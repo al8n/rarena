@@ -1124,19 +1124,40 @@ pub trait Allocator: sealed::Sealed {
 
   /// Calculates the checksum of the allocated memory (excluding the reserved memory specified by users through [`Options::with_reserved`]) of the allocator.
   ///
+  /// Bytes are fed to `cks` in chunks aligned to `self.page_size()`; callers requiring identical
+  /// digests across platforms with different OS page sizes should supply a chunk-boundary-invariant
+  /// [`BuildHasher`].
+  ///
+  /// # Panics
+  /// - Panics if `self.reserved_bytes() > self.allocated()` or `self.allocated() > self.capacity()`.
+  ///
   /// # Safety
+  /// - All bytes in `self.reserved_bytes()..self.allocated()` must be initialized and valid for
+  ///   shared reads (including any typed allocations in that range).
   /// - No concurrent writes or mutations to the arena's allocated memory or unified header may
   ///   occur on other threads while `checksum` is executing.
   /// - `cks` and the `Hasher` it produces must not reentrantly mutate, truncate, or remap this
   ///   arena during `checksum`.
   unsafe fn checksum<S: BuildHasher>(&self, cks: &S) -> u64 {
-    let allocated_memory = self.allocated_memory();
-    let reserved = self.reserved_slice().len();
-    let data = &allocated_memory[reserved..];
+    let reserved = self.reserved_bytes();
+    let allocated = self.allocated();
+    let capacity = self.capacity();
+    assert!(
+      reserved <= allocated && allocated <= capacity,
+      "arena checksum range [{reserved}..{allocated}] out of bounds (capacity={capacity})"
+    );
+
+    let total_len = allocated - reserved;
+    let data = if total_len == 0 {
+      &[]
+    } else {
+      // SAFETY: `reserved <= allocated <= capacity`, and the caller guarantees all bytes in
+      // `[reserved..allocated]` are initialized, valid for shared reads, and unmutated/unremapped
+      // for the duration of `checksum`.
+      unsafe { core::slice::from_raw_parts(self.raw_ptr().add(reserved), total_len) }
+    };
 
     let page_size = self.page_size();
-
-    let total_len = data.len();
     let full_pages = total_len / page_size;
     let remaining_bytes = total_len % page_size;
 

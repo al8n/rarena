@@ -30,7 +30,19 @@ mod sealed {
     pub(super) allocated: u32,
     pub(super) min_segment_size: u32,
     pub(super) discarded: u32,
+    _pad: [u8; 4],
   }
+
+  #[cfg(not(all(loom, test)))]
+  const _: () = {
+    assert!(mem::size_of::<Header>() == 24);
+    assert!(mem::align_of::<Header>() == 8);
+    assert!(mem::offset_of!(Header, sentinel) == 0);
+    assert!(mem::offset_of!(Header, allocated) == 8);
+    assert!(mem::offset_of!(Header, min_segment_size) == 12);
+    assert!(mem::offset_of!(Header, discarded) == 16);
+    assert!(mem::offset_of!(Header, _pad) == 20);
+  };
 
   impl super::super::sealed::Header for Header {
     #[inline]
@@ -40,6 +52,7 @@ mod sealed {
         sentinel: SegmentNode::sentinel(),
         min_segment_size,
         discarded: 0,
+        _pad: [0; 4],
       }
     }
 

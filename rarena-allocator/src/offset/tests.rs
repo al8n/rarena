@@ -557,6 +557,112 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
+    #[cfg(not(all(loom, test)))]
+    fn checksum_fresh_unified_arena() {
+      $crate::offset::tests::run(|| {
+        use core::hash::{BuildHasher, BuildHasherDefault, Hasher};
+
+        struct Fnv1a(u64);
+
+        impl Default for Fnv1a {
+          fn default() -> Self {
+            Self(0xcbf29ce484222325)
+          }
+        }
+
+        impl Hasher for Fnv1a {
+          fn finish(&self) -> u64 {
+            self.0
+          }
+
+          fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+              self.0 ^= u64::from(b);
+              self.0 = self.0.wrapping_mul(0x100000001b3);
+            }
+          }
+        }
+
+        assert_eq!(core::mem::size_of::<$header>(), 24);
+        assert_eq!(core::mem::align_of::<$header>(), 8);
+
+        for reserved in [0u32, 5] {
+          let arena = $crate::offset::Options::new()
+            .with_reserved(reserved)
+            .with_unify(true)
+            .with_capacity(1024)
+            .alloc::<$ty>()
+            .unwrap();
+          let cks = BuildHasherDefault::<Fnv1a>::default();
+          // SAFETY: `arena` is uniquely held on this thread, unified header bytes are fully
+          // initialized (including explicit trailing padding), and `Fnv1a` does not touch `arena`.
+          let checksum = unsafe { arena.checksum(&cks) };
+
+          let mut expected = cks.build_hasher();
+          expected.write(&arena.allocated_memory()[reserved as usize..]);
+          assert_eq!(checksum, expected.finish());
+        }
+      });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
+    fn checksum_capped_readonly_mmap_panics() {
+      $crate::offset::tests::run(|| {
+        use core::hash::BuildHasherDefault;
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir
+          .path()
+          .join(::std::format!("test_{}_checksum_capped_ro", $prefix));
+
+        {
+          // SAFETY: fresh exclusive temporary file for this test.
+          let arena = unsafe {
+            $crate::offset::Options::new()
+              .with_create_new(true)
+              .with_read(true)
+              .with_write(true)
+              .with_capacity(8192)
+              .map_mut::<$ty, _>(&p)
+              .unwrap()
+          };
+          let mut buf = arena.alloc_bytes(5000).unwrap();
+          buf.set_len(5000);
+          // SAFETY: `buf` is detached into the persisted arena image before flushing.
+          unsafe { buf.detach() };
+          arena.flush().unwrap();
+        }
+
+        // SAFETY: mapping the persisted file read-only with a smaller cap than `allocated`.
+        let ro = unsafe {
+          $crate::offset::Options::new()
+            .with_read(true)
+            .with_capacity(4096)
+            .map::<$ty, _>(&p)
+            .unwrap()
+        };
+        assert!(ro.allocated() > ro.capacity());
+
+        let cks = BuildHasherDefault::<crc32fast::Hasher>::default();
+        let res = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+          // SAFETY: `ro` is read-only and uniquely held; bounds check panics before slicing.
+          unsafe { ro.checksum(&cks) }
+        }));
+        assert!(
+          res.is_err(),
+          "capped read-only mapping must fail bounds check"
+        );
+      });
+    }
+
+    #[test]
     #[cfg_attr(miri, ignore)]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn recoverable() {
