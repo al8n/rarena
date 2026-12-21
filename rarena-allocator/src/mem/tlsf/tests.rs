@@ -6,7 +6,7 @@ mod profile_tests {
     mem::{align_of, size_of},
   };
 
-  use super::super::{TlsfCore, TlsfSpanMeta, mapping_insert};
+  use super::super::{TlsfCore, TlsfSpanMeta, mapping_insert, mapping_search};
   use crate::mem::{
     config::{
       DefaultTlsfProfile, TestTlsfFl14, TlsfProfile, tlsf_fl_shift, tlsf_max_block_size,
@@ -55,10 +55,21 @@ mod profile_tests {
       }
     }
 
+    let max_block = tlsf_max_block_size::<P>();
     assert_eq!(
-      mapping_insert::<P>(tlsf_max_block_size::<P>()),
+      mapping_insert::<P>(max_block),
       (P::FL_COUNT - 1, P::SL_LEN - 1)
     );
+
+    // At the exact lower boundary of the final bin, adding the rounding step
+    // exceeds MAX_BLOCK_SIZE, so Step A must yield None and fall back to Step B.
+    let last_bin_lo = (1usize << (P::FL_MAX + 1)) - (1usize << (P::FL_MAX - P::SL_BITS));
+    assert_eq!(
+      mapping_search::<P>(last_bin_lo - P::MIN_ALIGN),
+      Some((P::FL_COUNT - 1, P::SL_LEN - 1))
+    );
+    assert_eq!(mapping_search::<P>(last_bin_lo), None);
+    assert_eq!(mapping_search::<P>(max_block), None);
   }
 
   #[test]
@@ -363,12 +374,19 @@ mod span_tests {
   type Engine = CompositeTlsf<DefaultTlsfProfile, 12>;
   type Pool = GranuleSpanPool<12>;
 
-  fn check(engine: &Engine, pool: &Pool, live: usize) {
+  fn check_for<P: TlsfProfile>(engine: &CompositeTlsf<P, 12>, pool: &Pool, live: usize) {
     // SAFETY: Tests inspect a stable engine paired with its original pool.
     assert_eq!(unsafe { verify_composite_invariants(engine, pool) }, live);
   }
 
-  fn with_engine<const N: usize>(opts: TlsfOptions, test: impl FnOnce(&mut Engine, &mut Pool)) {
+  fn check(engine: &Engine, pool: &Pool, live: usize) {
+    check_for(engine, pool, live);
+  }
+
+  fn with_engine_for<P: TlsfProfile, const N: usize>(
+    opts: TlsfOptions,
+    test: impl FnOnce(&mut CompositeTlsf<P, 12>, &mut Pool),
+  ) {
     // Supply actual 8 KiB alignment even under symbolic alignment checking.
     #[repr(C, align(8192))]
     struct Pages<const BYTES: usize>([MaybeUninit<u8>; BYTES]);
@@ -382,15 +400,19 @@ mod span_tests {
       Pool::new(root, layout)
     };
     // SAFETY: Directory 1 is fresh and reserved exclusively for this engine.
-    let mut engine = unsafe { Engine::new(&pool, 1, opts, true) }.unwrap();
-    check(&engine, &pool, 0);
+    let mut engine = unsafe { CompositeTlsf::<P, 12>::new(&pool, 1, opts, true) }.unwrap();
+    check_for(&engine, &pool, 0);
     test(&mut engine, &mut pool);
-    check(&engine, &pool, 0);
+    check_for(&engine, &pool, 0);
     assert_eq!(engine.empty_spans_cached, 0);
     assert_eq!(
       pool.free_granule_count() + engine.descriptors.active_meta_granules(),
       pool.num_data_granules()
     );
+  }
+
+  fn with_engine<const N: usize>(opts: TlsfOptions, test: impl FnOnce(&mut Engine, &mut Pool)) {
+    with_engine_for::<DefaultTlsfProfile, N>(opts, test);
   }
 
   fn addr(block: NonNull<[u8]>) -> usize {
@@ -527,6 +549,55 @@ mod span_tests {
       unsafe { engine.deallocate(pool, addr(hit)) };
       check(engine, pool, 0);
       assert_eq!(engine.purge_to_pool(pool), 130 * G);
+    });
+  }
+
+  #[test]
+  fn c6_last_bin_lower_boundary_uses_step_b_instead_of_cached_span() {
+    use crate::mem::config::TestTlsfFl14;
+
+    // Two 32 KiB spans (8 * 4 KiB each) + 1 metadata granule + 1 descriptor granule = 18 * G.
+    let opts = TlsfOptions::new()
+      .with_span_size(8 * G)
+      .with_empty_span_cache_limit(1);
+    with_engine_for::<TestTlsfFl14, { 18 * G }>(opts, |engine, pool| {
+      // Leave a 512-byte-aligned 31_232 B free block in span 1 (bin (FL_COUNT - 1, 14)).
+      let keep_layout = Layout::from_size_align(1520 - W, TestTlsfFl14::MIN_ALIGN).unwrap();
+      let big_layout = Layout::from_size_align(32_000 - W, TestTlsfFl14::MIN_ALIGN).unwrap();
+      // Required block size 30_736 (bin (FL_COUNT - 1, 14)), search key 31_744 (exact lower
+      // boundary of final bin where rounded search key exceeds MAX_BLOCK_SIZE = 32_752).
+      let mid_layout = Layout::from_size_align(30_736 - W, 512).unwrap();
+
+      let keep = engine.allocate(pool, keep_layout, false).unwrap();
+      check_for(engine, pool, 1);
+
+      let big1 = engine.allocate(pool, big_layout, false).unwrap();
+      check_for(engine, pool, 2);
+      // SAFETY: big1 is live and exclusively owned in span 2.
+      unsafe { engine.deallocate(pool, addr(big1)) };
+      check_for(engine, pool, 1);
+      assert_eq!(engine.stats().empty_cached_spans, 1);
+
+      // Step A must return None at search_size = 31_744 so Step B reuses span 1's aligned block
+      // and leaves the cached second span intact.
+      let mid = engine.allocate(pool, mid_layout, false).unwrap();
+      check_for(engine, pool, 2);
+      assert!(addr(mid).is_multiple_of(512));
+      assert_eq!(engine.stats().empty_cached_spans, 1);
+
+      // The cached second span must still be available for a full-size allocation.
+      let big2 = engine.allocate(pool, big_layout, false).unwrap();
+      check_for(engine, pool, 3);
+      assert_eq!(engine.stats().empty_cached_spans, 0);
+      assert_eq!(engine.descriptors.live_constructions, 2);
+
+      // SAFETY: Return all three live blocks before pool drain.
+      unsafe {
+        engine.deallocate(pool, addr(big2));
+        engine.deallocate(pool, addr(mid));
+        engine.deallocate(pool, addr(keep));
+      }
+      assert_eq!(engine.purge_to_pool(pool), 8 * G);
     });
   }
 

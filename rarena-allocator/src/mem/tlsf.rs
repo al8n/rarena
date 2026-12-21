@@ -215,11 +215,14 @@ fn mapping_search<P: TlsfProfile>(size: usize) -> Option<Bin> {
   // SL_BITS <= raw <= FL_MAX < usize::BITS for these classes.
   let shift = raw - P::SL_BITS;
   let step = (1usize << shift) - 1;
+  if size.checked_add(step)? > tlsf_max_block_size::<P>() {
+    return None;
+  }
   let mut fl = raw - tlsf_fl_shift::<P>();
   let mut sl = ((size >> shift) & (P::SL_LEN - 1)) + usize::from((size & step) != 0);
   fl += sl >> P::SL_BITS;
   sl &= P::SL_LEN - 1;
-  (fl < P::FL_COUNT).then_some((fl, sl))
+  Some((fl, sl))
 }
 
 /// A prevalidated allocation plan. The caller keeps the free block linked,
