@@ -476,10 +476,10 @@ impl Allocator for Arena {
 
   #[inline]
   fn increase_discarded(&self, size: u32) {
+    self.add_discarded(size);
+
     #[cfg(feature = "tracing")]
     tracing::debug!("discard {size} bytes");
-
-    self.header_mut().discarded += size;
   }
 
   #[inline]
@@ -568,13 +568,20 @@ impl Allocator for Arena {
       },
     };
 
-    if final_offset < allocated
+    let discarded = if final_offset < allocated
       && matches!(self.freelist, Freelist::Optimistic | Freelist::Pessimistic)
     {
-      self.prune_freelist_above(final_offset);
-    }
+      self.prune_freelist_above(final_offset)
+    } else {
+      0
+    };
 
     self.header_mut().allocated = final_offset;
+    self.add_discarded(discarded);
+    #[cfg(feature = "tracing")]
+    if discarded > 0 {
+      tracing::debug!("discard {discarded} bytes");
+    }
   }
 
   #[inline]
@@ -641,6 +648,15 @@ impl Arena {
     // Safety:
     // The inner is always non-null, we only deallocate it when the memory refs is 1.
     unsafe { (*self.inner.as_ptr()).header_mut() }
+  }
+
+  #[inline]
+  fn add_discarded(&self, size: u32) {
+    if size == 0 {
+      return;
+    }
+    let header = self.header_mut();
+    header.discarded = header.discarded.saturating_add(size);
   }
 
   /// Returns the free list position to insert the value.
@@ -741,6 +757,8 @@ impl Arena {
 
       *current.as_inner_ref_mut() = encode_segment_node(node_size, segment_node.ptr_offset);
 
+      self.add_discarded(segment_node.data_offset - offset);
+
       #[cfg(feature = "tracing")]
       tracing::debug!(
         "create segment node ({} bytes) at {}, next segment {next_node_offset}",
@@ -748,7 +766,6 @@ impl Arena {
         segment_node.ptr_offset
       );
 
-      self.increase_discarded(segment_node.data_offset - offset);
       return true;
     }
   }
@@ -770,6 +787,8 @@ impl Arena {
 
     *current.as_inner_ref_mut() = encode_segment_node(node_size, segment_node.ptr_offset);
 
+    self.add_discarded(segment_node.data_offset - offset);
+
     #[cfg(feature = "tracing")]
     tracing::debug!(
       "create segment node ({} bytes) at {}, next segment {next_node_offset}",
@@ -777,7 +796,6 @@ impl Arena {
       segment_node.ptr_offset
     );
 
-    self.increase_discarded(segment_node.data_offset - offset);
     true
   }
 
@@ -795,13 +813,14 @@ impl Arena {
     if let Some(want) = offset.checked_add(size).filter(|&want| want <= self.cap) {
       header.allocated = want;
 
-      #[cfg(feature = "tracing")]
-      tracing::debug!("allocate {} bytes at offset {} from memory", size, offset);
-
       let allocated = Meta::new(self.ptr as _, offset, size);
       if self.zeroed {
         unsafe { allocated.clear(self) };
       }
+
+      #[cfg(feature = "tracing")]
+      tracing::debug!("allocate {} bytes at offset {} from memory", size, offset);
+
       return Ok(Some(allocated));
     }
 
@@ -981,6 +1000,9 @@ impl Arena {
       header.allocated = want;
       let mut allocated = Meta::new(self.ptr as _, offset, want - offset);
       allocated.align_to::<T>();
+      if self.zeroed {
+        unsafe { allocated.clear(self) };
+      }
 
       #[cfg(feature = "tracing")]
       tracing::debug!(
@@ -989,9 +1011,6 @@ impl Arena {
         offset
       );
 
-      if self.zeroed {
-        unsafe { allocated.clear(self) };
-      }
       return Ok(Some(allocated));
     }
 
@@ -1083,6 +1102,12 @@ impl Arena {
       // SAFETY: The unlinked segment's data belongs exclusively to this allocation.
       unsafe { allocated.clear(self) };
     }
+    #[cfg(feature = "tracing")]
+    tracing::debug!(
+      "allocate {} bytes at offset {} from segment",
+      allocated.ptr_size,
+      allocated.ptr_offset
+    );
     Ok(Some(allocated))
   }
 
@@ -1115,13 +1140,6 @@ impl Arena {
     let updated_prev = encode_segment_node(prev_node_size, next_next_node_offset);
 
     *prev_node.as_inner_ref_mut() = updated_prev;
-
-    #[cfg(feature = "tracing")]
-    tracing::debug!(
-      "allocate {} bytes at offset {} from segment",
-      needed,
-      segment_node.data_offset
-    );
 
     let mut memory_size = next_node_size;
     let data_end_offset = segment_node.data_offset + needed;
@@ -1204,13 +1222,6 @@ impl Arena {
 
     *current.as_inner_ref_mut() = encode_segment_node(current_node_size, next_next_offset);
 
-    #[cfg(feature = "tracing")]
-    tracing::debug!(
-      "allocate {} bytes at offset {} from segment",
-      needed,
-      segment_node.data_offset
-    );
-
     let mut memory_size = node_size;
     let data_end_offset = segment_node.data_offset + needed;
     // check if the remaining is enough to allocate a new segment.
@@ -1228,78 +1239,61 @@ impl Arena {
     Ok(allocated)
   }
 
-  fn prune_freelist_above(&self, limit: u32) {
+  fn prune_freelist_above(&self, limit: u32) -> u32 {
     let mut discarded = 0u32;
-    {
-      let header = self.header();
-      let mut current: &UnsafeCell<u64> = &header.sentinel;
-      let (mut current_node_size, mut next_offset) = decode_segment_node(*current.as_inner_ref());
+    let header = self.header();
+    let mut current: &UnsafeCell<u64> = &header.sentinel;
+    let (mut current_node_size, mut next_offset) = decode_segment_node(*current.as_inner_ref());
 
-      while next_offset != SENTINEL_SEGMENT_NODE_OFFSET {
-        let next = self.get_segment_node(next_offset);
-        let (next_node_size, next_next_offset) = decode_segment_node(*next.as_inner_ref());
+    while next_offset != SENTINEL_SEGMENT_NODE_OFFSET {
+      let next = self.get_segment_node(next_offset);
+      let (next_node_size, next_next_offset) = decode_segment_node(*next.as_inner_ref());
 
-        if next_node_size == REMOVED_SEGMENT_NODE {
-          *current.as_inner_ref_mut() = encode_segment_node(current_node_size, next_next_offset);
-          next_offset = next_next_offset;
-          continue;
+      if next_node_size == REMOVED_SEGMENT_NODE {
+        *current.as_inner_ref_mut() = encode_segment_node(current_node_size, next_next_offset);
+        next_offset = next_next_offset;
+        continue;
+      }
+
+      let data_offset = next_offset + SEGMENT_NODE_SIZE as u32;
+      let node_end = data_offset + next_node_size;
+      if node_end > limit {
+        *current.as_inner_ref_mut() = encode_segment_node(current_node_size, next_next_offset);
+        if limit > data_offset {
+          discarded = discarded.saturating_add(limit - data_offset);
         }
-
-        let data_offset = next_offset + SEGMENT_NODE_SIZE as u32;
-        let node_end = data_offset + next_node_size;
-        if node_end > limit {
-          *current.as_inner_ref_mut() = encode_segment_node(current_node_size, next_next_offset);
-          if limit > data_offset {
-            discarded += limit - data_offset;
-          }
-          next_offset = next_next_offset;
-        } else {
-          current = next;
-          current_node_size = next_node_size;
-          next_offset = next_next_offset;
-        }
+        next_offset = next_next_offset;
+      } else {
+        current = next;
+        current_node_size = next_node_size;
+        next_offset = next_next_offset;
       }
     }
 
-    if discarded > 0 {
-      self.increase_discarded(discarded);
-    }
+    discarded
   }
 
   #[inline]
   fn discard_freelist_in(&self) -> u32 {
-    let header = self.header();
-    let mut discarded = 0;
-
-    loop {
-      let sentinel = header.sentinel.as_inner_ref();
-      let (sentinel_node_size, head_node_offset) = decode_segment_node(*sentinel);
-
-      // free list is empty
-      if sentinel_node_size == SENTINEL_SEGMENT_NODE_SIZE
-        && head_node_offset == SENTINEL_SEGMENT_NODE_OFFSET
-      {
-        return discarded;
+    let mut discarded = 0u32;
+    {
+      let header = self.header();
+      let (sentinel_node_size, mut offset) = decode_segment_node(*header.sentinel.as_inner_ref());
+      if offset != SENTINEL_SEGMENT_NODE_OFFSET {
+        while offset != SENTINEL_SEGMENT_NODE_OFFSET {
+          let node = self.get_segment_node(offset);
+          let (node_size, next_offset) = decode_segment_node(*node.as_inner_ref());
+          discarded = discarded.saturating_add(node_size);
+          offset = next_offset;
+        }
+        *header.sentinel.as_inner_ref_mut() =
+          encode_segment_node(sentinel_node_size, SENTINEL_SEGMENT_NODE_OFFSET);
       }
-
-      let head = self.get_segment_node(head_node_offset);
-      let head_node_size_and_next_node_offset = head.as_inner_ref();
-      let (head_node_size, next_node_offset) =
-        decode_segment_node(*head_node_size_and_next_node_offset);
-
-      // Safety: the `next` and `node_size` are valid, because they just come from the sentinel.
-      let segment_node = unsafe { Segment::from_offset(self, head_node_offset, head_node_size) };
-
-      *header.sentinel.as_inner_mut() = encode_segment_node(sentinel_node_size, next_node_offset);
-
-      // incresase the discarded memory.
-
-      #[cfg(feature = "tracing")]
-      tracing::debug!("discard {} bytes", segment_node.data_size);
-      self.header_mut().discarded += segment_node.data_size;
-
-      discarded += segment_node.data_size;
     }
+    self.add_discarded(discarded);
+    #[cfg(feature = "tracing")]
+    tracing::debug!("discard {discarded} bytes");
+    discarded
   }
 
   /// Returns `true` if this offset and size is valid for a segment node.

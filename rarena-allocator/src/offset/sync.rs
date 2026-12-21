@@ -494,10 +494,10 @@ impl Allocator for Arena {
 
   #[inline]
   fn increase_discarded(&self, size: u32) {
+    self.add_discarded(size);
+
     #[cfg(feature = "tracing")]
     tracing::debug!("discard {size} bytes");
-
-    self.header().discarded.fetch_add(size, Ordering::Release);
   }
 
   #[inline]
@@ -584,13 +584,20 @@ impl Allocator for Arena {
       },
     };
 
-    if final_offset < allocated
+    let discarded = if final_offset < allocated
       && matches!(self.freelist, Freelist::Optimistic | Freelist::Pessimistic)
     {
-      self.lock_freelist().prune_above(final_offset);
-    }
+      self.lock_freelist().prune_above(final_offset)
+    } else {
+      0
+    };
 
     header.allocated.store(final_offset, Ordering::Release);
+    self.add_discarded(discarded);
+    #[cfg(feature = "tracing")]
+    if discarded > 0 {
+      tracing::debug!("discard {discarded} bytes");
+    }
   }
 
   #[inline]
@@ -614,6 +621,25 @@ impl Arena {
     // Safety:
     // The inner is always non-null, we only deallocate it when the memory refs is 1.
     unsafe { (*self.inner.as_ptr()).header() }
+  }
+
+  #[inline]
+  fn add_discarded(&self, size: u32) {
+    if size == 0 {
+      return;
+    }
+    let discarded = &self.header().discarded;
+    let mut cur = discarded.load(Ordering::Relaxed);
+    loop {
+      let next = cur.saturating_add(size);
+      if next == cur {
+        return;
+      }
+      match discarded.compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed) {
+        Ok(_) => return,
+        Err(actual) => cur = actual,
+      }
+    }
   }
 }
 
@@ -699,15 +725,11 @@ impl FreelistGuard<'_> {
         });
     }
     prev.set_next(segment.ptr_offset);
-    self
-      .arena
-      .header()
-      .discarded
-      .fetch_add(segment.overhead, Ordering::Release);
+    self.arena.add_discarded(segment.overhead);
     true
   }
 
-  fn prune_above(&mut self, limit: u32) {
+  fn prune_above(&mut self, limit: u32) -> u32 {
     let mut prev = Link::load(&self.arena.header().sentinel);
     let mut discarded = 0u32;
     while prev.next != SENTINEL_SEGMENT_NODE_OFFSET {
@@ -723,19 +745,13 @@ impl FreelistGuard<'_> {
       if node_end > limit {
         prev.set_next(node.next);
         if limit > data_offset {
-          discarded += limit - data_offset;
+          discarded = discarded.saturating_add(limit - data_offset);
         }
       } else {
         prev = node;
       }
     }
-    if discarded > 0 {
-      self
-        .arena
-        .header()
-        .discarded
-        .fetch_add(discarded, Ordering::Release);
-    }
+    discarded
   }
 
   fn allocate<T>(&mut self, requested: u32) -> Result<Meta, Error> {
@@ -841,13 +857,12 @@ impl Arena {
         Ordering::Acquire,
       ) {
         Ok(offset) => {
-          #[cfg(feature = "tracing")]
-          tracing::debug!("allocate {} bytes at offset {} from memory", size, offset);
-
           let allocated = Meta::new(self.ptr as _, offset, size);
           if self.zeroed {
             unsafe { allocated.clear(self) };
           }
+          #[cfg(feature = "tracing")]
+          tracing::debug!("allocate {} bytes at offset {} from memory", size, offset);
           return Ok(Some(allocated));
         }
         Err(x) => allocated = x,
@@ -1071,17 +1086,15 @@ impl Arena {
         Ok(offset) => {
           let mut allocated = Meta::new(self.ptr as _, offset, want - offset);
           allocated.align_to::<T>();
-
+          if self.zeroed {
+            unsafe { allocated.clear(self) };
+          }
           #[cfg(feature = "tracing")]
           tracing::debug!(
             "allocate {} bytes at offset {} from memory",
             want - offset,
             offset
           );
-
-          if self.zeroed {
-            unsafe { allocated.clear(self) };
-          }
           return Ok(Some(allocated));
         }
         Err(x) => allocated = x,
@@ -1212,15 +1225,15 @@ impl Arena {
     let header = self.header();
     let mut head = Link::load(&header.sentinel);
     let mut offset = head.next;
-    let mut discarded = 0;
+    let mut discarded = 0u32;
     while offset != SENTINEL_SEGMENT_NODE_OFFSET {
       let node = guard.link(offset);
-      discarded += node.size;
+      discarded = discarded.saturating_add(node.size);
       offset = node.next;
     }
     if head.next != SENTINEL_SEGMENT_NODE_OFFSET {
       head.set_next(SENTINEL_SEGMENT_NODE_OFFSET);
-      header.discarded.fetch_add(discarded, Ordering::Release);
+      self.add_discarded(discarded);
     }
     drop(guard);
     #[cfg(feature = "tracing")]

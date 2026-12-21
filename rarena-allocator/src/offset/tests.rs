@@ -707,6 +707,12 @@ macro_rules! common_unit_tests {
 
     #[test]
     #[cfg(not(all(loom, test)))]
+    fn discarded_counter_saturates_at_u32_max() {
+      $crate::offset::tests::reuse::discarded_saturates_at_u32_max::<$ty>();
+    }
+
+    #[test]
+    #[cfg(not(all(loom, test)))]
     fn zeroed_after_bump_rollback() {
       $crate::offset::tests::reuse::bump::<$ty>();
     }
@@ -3463,6 +3469,266 @@ pub(crate) mod reuse {
       // SAFETY: Exclusive quiescent access with no live allocations.
       unsafe { arena.rewind(ArenaPosition::Current(i64::MAX)) };
       assert_eq!(arena.allocated(), arena.capacity());
+    }
+  }
+
+  pub(crate) fn discarded_saturates_at_u32_max<A: Allocator>() {
+    for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
+      let arena = Options::new()
+        .with_capacity(256)
+        .with_unify(true)
+        .with_minimum_segment_size(1)
+        .with_freelist(policy)
+        .alloc::<A>()
+        .unwrap();
+
+      arena.increase_discarded(u32::MAX - 24);
+      assert_eq!(arena.discarded(), u32::MAX - 24);
+
+      let keep = arena.alloc_bytes(40).unwrap();
+      let straddle = arena.alloc_bytes(40).unwrap();
+      let mut tail = arena.alloc_bytes(16).unwrap();
+      // SAFETY: `tail` stays detached and is reclaimed by the quiescent rewind below.
+      unsafe { tail.detach() };
+
+      drop(straddle);
+      drop(keep);
+      assert_eq!(arena.discarded(), u32::MAX - 8);
+
+      // Adding the 16-byte straddling prefix crosses u32::MAX; must saturate and commit cursor.
+      // SAFETY: Exclusive quiescent access with no live references into `[96..128)`.
+      unsafe { arena.rewind(ArenaPosition::Start(96)) };
+      assert_eq!(arena.allocated(), 96);
+      assert_eq!(arena.discarded(), u32::MAX);
+
+      // Repeated straddling rewind, discard_freelist, increase_discarded, and tiny dealloc stay saturated.
+      assert_eq!(arena.discard_freelist().unwrap(), 32);
+      assert_eq!(arena.discarded(), u32::MAX);
+      arena.increase_discarded(100);
+      assert_eq!(arena.discarded(), u32::MAX);
+
+      let tiny = arena.alloc_bytes(4).unwrap();
+      let _live = arena.alloc_bytes(16).unwrap();
+      drop(tiny);
+      assert_eq!(arena.discarded(), u32::MAX);
+      drop(_live);
+
+      // Also check discard_freelist crossing u32::MAX directly.
+      let arena2 = Options::new()
+        .with_capacity(256)
+        .with_unify(true)
+        .with_minimum_segment_size(1)
+        .with_freelist(policy)
+        .alloc::<A>()
+        .unwrap();
+      arena2.increase_discarded(u32::MAX - 16);
+      let block = arena2.alloc_bytes(40).unwrap();
+      let _live = arena2.alloc_bytes(16).unwrap();
+      drop(block);
+      assert_eq!(arena2.discarded(), u32::MAX - 8);
+      assert_eq!(arena2.discard_freelist().unwrap(), 32);
+      assert_eq!(arena2.discarded(), u32::MAX);
+    }
+  }
+
+  #[test]
+  #[cfg(all(feature = "tracing", feature = "std", not(all(loom, test))))]
+  fn rewind_tracing_reentry_preserves_disjoint_allocations() {
+    use core::cell::RefCell;
+    use tracing::{Event, Id, Metadata, Subscriber, span};
+
+    struct UnsyncSlot {
+      arena: unsync::Arena,
+      fired: bool,
+      retained: Option<BytesMut<unsync::Arena>>,
+    }
+
+    // Unsync: thread-local clone exercised by subscriber on `tracing::debug!`.
+    std::thread_local! {
+      static UNSYNC_SLOT: RefCell<Option<UnsyncSlot>> = const { RefCell::new(None) };
+    }
+
+    struct UnsyncReentrantSubscriber;
+
+    impl Subscriber for UnsyncReentrantSubscriber {
+      fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+        true
+      }
+
+      fn new_span(&self, _span: &span::Attributes<'_>) -> Id {
+        Id::from_u64(1)
+      }
+
+      fn record(&self, _span: &Id, _values: &span::Record<'_>) {}
+
+      fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+      fn event(&self, _event: &Event<'_>) {
+        let arena_clone = UNSYNC_SLOT.with(|slot| {
+          let mut guard = slot.borrow_mut();
+          let state = guard.as_mut()?;
+          if state.fired {
+            return None;
+          }
+          state.fired = true;
+          Some(state.arena.clone())
+        });
+        if let Some(arena_clone) = arena_clone {
+          assert_eq!(arena_clone.allocated(), 96);
+          let mut retained = arena_clone.alloc_bytes_owned(8).unwrap();
+          retained.set_len(8);
+          retained.fill(0xCC);
+          UNSYNC_SLOT.with(|slot| {
+            slot.borrow_mut().as_mut().unwrap().retained = Some(retained);
+          });
+        }
+      }
+
+      fn enter(&self, _span: &Id) {}
+      fn exit(&self, _span: &Id) {}
+    }
+
+    for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
+      let arena = Options::new()
+        .with_capacity(256)
+        .with_unify(true)
+        .with_minimum_segment_size(1)
+        .with_freelist(policy)
+        .alloc::<unsync::Arena>()
+        .unwrap();
+
+      let keep = arena.alloc_bytes(40).unwrap();
+      let straddle = arena.alloc_bytes(40).unwrap();
+      let mut tail = arena.alloc_bytes(48).unwrap();
+      // SAFETY: `tail` stays detached and is reclaimed by the quiescent rewind below.
+      unsafe { tail.detach() };
+      assert_eq!(arena.allocated(), 160);
+      drop(straddle);
+      drop(keep);
+
+      UNSYNC_SLOT.with(|slot| {
+        *slot.borrow_mut() = Some(UnsyncSlot {
+          arena: arena.clone(),
+          fired: false,
+          retained: None,
+        });
+      });
+      tracing::subscriber::with_default(UnsyncReentrantSubscriber, || {
+        // SAFETY: Exclusive quiescent access; no live references into `[96..160)`.
+        unsafe { arena.rewind(ArenaPosition::Start(96)) };
+      });
+      let retained = UNSYNC_SLOT
+        .with(|slot| slot.borrow_mut().take().and_then(|state| state.retained))
+        .expect("subscriber must fire");
+      assert_eq!(retained.offset(), 96);
+      assert_eq!(retained.capacity(), 8);
+      assert_eq!(arena.allocated(), 104);
+
+      let mut next = arena.alloc_bytes(64).unwrap();
+      assert_eq!(next.offset(), 104);
+      next.set_len(64);
+      next.fill(0xDD);
+      assert!(retained.iter().all(|&b| b == 0xCC));
+      drop(next);
+      drop(retained);
+    }
+
+    #[cfg(target_has_atomic = "64")]
+    {
+      use std::sync::{Arc, Mutex};
+
+      struct SyncSlot {
+        arena: sync::Arena,
+        fired: bool,
+        retained: Option<BytesMut<sync::Arena>>,
+      }
+
+      struct SyncReentrantSubscriber {
+        slot: Arc<Mutex<SyncSlot>>,
+      }
+
+      impl Subscriber for SyncReentrantSubscriber {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+          true
+        }
+
+        fn new_span(&self, _span: &span::Attributes<'_>) -> Id {
+          Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &Id, _values: &span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+        fn event(&self, _event: &Event<'_>) {
+          let arena_clone = {
+            let mut guard = self.slot.lock().unwrap();
+            if guard.fired {
+              return;
+            }
+            guard.fired = true;
+            guard.arena.clone()
+          };
+          assert_eq!(arena_clone.allocated(), 96);
+          let mut retained = arena_clone.alloc_bytes_owned(8).unwrap();
+          retained.set_len(8);
+          retained.fill(0xCC);
+          self.slot.lock().unwrap().retained = Some(retained);
+        }
+
+        fn enter(&self, _span: &Id) {}
+        fn exit(&self, _span: &Id) {}
+      }
+
+      for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
+        let arena = Options::new()
+          .with_capacity(256)
+          .with_unify(true)
+          .with_minimum_segment_size(1)
+          .with_freelist(policy)
+          .alloc::<sync::Arena>()
+          .unwrap();
+
+        let keep = arena.alloc_bytes(40).unwrap();
+        let straddle = arena.alloc_bytes(40).unwrap();
+        let mut tail = arena.alloc_bytes(48).unwrap();
+        // SAFETY: `tail` stays detached and is reclaimed by the quiescent rewind below.
+        unsafe { tail.detach() };
+        assert_eq!(arena.allocated(), 160);
+        drop(straddle);
+        drop(keep);
+
+        let slot = Arc::new(Mutex::new(SyncSlot {
+          arena: arena.clone(),
+          fired: false,
+          retained: None,
+        }));
+        let sub = SyncReentrantSubscriber {
+          slot: Arc::clone(&slot),
+        };
+        tracing::subscriber::with_default(sub, || {
+          // SAFETY: Exclusive quiescent access; no live references into `[96..160)`.
+          unsafe { arena.rewind(ArenaPosition::Start(96)) };
+        });
+
+        let retained = slot
+          .lock()
+          .unwrap()
+          .retained
+          .take()
+          .expect("subscriber must fire");
+        assert_eq!(retained.offset(), 96);
+        assert_eq!(retained.capacity(), 8);
+        assert_eq!(arena.allocated(), 104);
+
+        let mut next = arena.alloc_bytes(64).unwrap();
+        assert_eq!(next.offset(), 104);
+        next.set_len(64);
+        next.fill(0xDD);
+        assert!(retained.iter().all(|&b| b == 0xCC));
+        drop(next);
+        drop(retained);
+      }
     }
   }
 
