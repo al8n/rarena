@@ -1,0 +1,17 @@
+[package]
+name = "no-panic-shims"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+tracing = ["rarena-allocator/tracing"]
+
+[dependencies]
+no-panic = "0.1"
+rarena-allocator = { workspace = true, features = ["std", "mem"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rarena_no_panic_lie)'] }

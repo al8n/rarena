@@ -2,6 +2,7 @@
 members = [
   "rarena",
   "rarena-allocator",
+  "no-panic-shims",
 ]
 resolver = "3"
 

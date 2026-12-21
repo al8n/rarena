@@ -72,6 +72,8 @@ rustix = { version = "1", default-features = false, optional = true, features = 
 windows-sys = { version = "0.61", default-features = false, optional = true, features = ["Win32_System_Memory", "Win32_System_SystemInformation"] }
 
 [dev-dependencies]
+allocator-api2-02 = { package = "allocator-api2", version = "0.2", default-features = false }
+bumpalo = { version = "3", features = ["allocator-api2"] }
 crc32fast = "1"
 crossbeam-queue = "0.3"
 criterion = "0.8"
@@ -90,6 +92,11 @@ loom = { workspace = true }
 name = "alloc"
 harness = false
 required-features = ["std", "offset"]
+
+[[bench]]
+name = "w3_epoch"
+harness = false
+required-features = ["std", "mem"]
 
 [package.metadata.docs.rs]
 all-features = true

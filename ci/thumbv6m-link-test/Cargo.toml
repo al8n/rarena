@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "thumbv6m-link-test"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rarena-allocator = { path = "../../rarena-allocator", default-features = false, features = ["mem"] }
+
+[profile.release]
+panic = "abort"
+lto = true

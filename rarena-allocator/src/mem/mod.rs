@@ -40,3 +40,6 @@ pub use options::{
 pub use stats::{
   ArenaStats, DiagnosticsSnapshot, EpochStats, MetricsSnapshot, PoolStats, PurgeReport,
 };
+
+#[cfg(test)]
+mod tests;

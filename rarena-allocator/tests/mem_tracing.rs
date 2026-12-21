@@ -1,0 +1,150 @@
+#![cfg(all(
+  feature = "mem",
+  feature = "tracing",
+  any(feature = "std", feature = "alloc"),
+  target_has_atomic = "ptr"
+))]
+
+use core::{
+  alloc::{Allocator, Layout},
+  mem::MaybeUninit,
+  sync::atomic::{AtomicBool, Ordering},
+};
+use std::sync::{Arc, Mutex};
+
+use rarena_allocator::mem::{
+  BackingKind, DetailedMetrics, EpochOptions, FallbackGlobal, LocalEpochArena, MemoryOptions,
+  NoMetrics, Options, PurgeMode, ReturnError,
+};
+use tracing::{Event, Id, Metadata, Subscriber, span};
+
+struct GuardSubscriber {
+  forbid: Arc<AtomicBool>,
+  targets: Arc<Mutex<Vec<String>>>,
+}
+
+impl Subscriber for GuardSubscriber {
+  fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+    true
+  }
+
+  fn new_span(&self, _span: &span::Attributes<'_>) -> Id {
+    if self.forbid.load(Ordering::SeqCst) {
+      panic!("library-controlled mem method must NEVER invoke tracing subscriber (new_span)");
+    }
+    Id::from_u64(1)
+  }
+
+  fn record(&self, _span: &Id, _values: &span::Record<'_>) {
+    if self.forbid.load(Ordering::SeqCst) {
+      panic!("library-controlled mem method must NEVER invoke tracing subscriber (record)");
+    }
+  }
+
+  fn record_follows_from(&self, _span: &Id, _follows: &Id) {
+    if self.forbid.load(Ordering::SeqCst) {
+      panic!("library-controlled mem method must NEVER invoke tracing subscriber (follows_from)");
+    }
+  }
+
+  fn event(&self, event: &Event<'_>) {
+    if self.forbid.load(Ordering::SeqCst) {
+      panic!(
+        "library-controlled mem method must NEVER invoke tracing subscriber (event target={})",
+        event.metadata().target()
+      );
+    }
+    self
+      .targets
+      .lock()
+      .unwrap()
+      .push(event.metadata().target().to_string());
+  }
+
+  fn enter(&self, _span: &Id) {}
+  fn exit(&self, _span: &Id) {}
+}
+
+#[derive(Clone, Copy)]
+#[repr(C, align(4096))]
+struct AlignedPage([MaybeUninit<u8>; 4096]);
+
+#[test]
+fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
+  let forbid = Arc::new(AtomicBool::new(true));
+  let targets = Arc::new(Mutex::new(Vec::new()));
+  let sub = GuardSubscriber {
+    forbid: Arc::clone(&forbid),
+    targets: Arc::clone(&targets),
+  };
+
+  tracing::subscriber::with_default(sub, || {
+    // Two independent mem arenas exercised while subscriber panics on ANY trace call!
+    let opts1 = Options::new()
+      .with_memory(
+        MemoryOptions::new()
+          .with_backing(BackingKind::AlignedHeap)
+          .with_virtual_capacity(256 * 1024),
+      )
+      .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024));
+    let arena1 =
+      LocalEpochArena::<16, true, true, ReturnError, DetailedMetrics>::try_new(opts1).unwrap();
+
+    let mut pages = vec![AlignedPage([MaybeUninit::new(0); 4096]); 8];
+    let len = pages.len() * 4096;
+    // SAFETY: contiguous AlignedPage array reinterpreted as [MaybeUninit<u8>].
+    let slice =
+      unsafe { core::slice::from_raw_parts_mut(pages.as_mut_ptr().cast::<MaybeUninit<u8>>(), len) };
+    let opts2 = Options::new().with_epoch(EpochOptions::new().with_chunk_size(4096));
+    let arena2 =
+      LocalEpochArena::<12, false, false, FallbackGlobal, NoMetrics>::try_from_slice(slice, opts2)
+        .unwrap();
+
+    let l64 = Layout::from_size_align(64, 8).unwrap();
+    let l128 = Layout::from_size_align(128, 8).unwrap();
+    let l32 = Layout::from_size_align(32, 8).unwrap();
+
+    let p1 = arena1.allocate(l64).unwrap();
+    // SAFETY: p1 is live with l64.
+    let p1 = unsafe { arena1.grow_zeroed(p1.cast(), l64, l128) }.unwrap();
+    // SAFETY: p1 is live with l128.
+    let p1 = unsafe { arena1.shrink(p1.cast(), l128, l32) }.unwrap();
+    // SAFETY: p1 is live with l32.
+    unsafe { arena1.deallocate(p1.cast(), l32) };
+
+    let p2 = arena2.allocate_zeroed(l64).unwrap();
+    // SAFETY: p2 is live with l64.
+    unsafe { arena2.deallocate(p2.cast(), l64) };
+
+    arena1.advance_epoch().unwrap();
+    arena1.reset_idle().unwrap();
+    arena1.try_reset_all().unwrap();
+    let stats = arena1.stats().unwrap();
+    let report = arena1.purge(PurgeMode::ToPool).unwrap();
+    let diag = arena1.take_diagnostics().unwrap();
+
+    let h = arena2.into_handle();
+    let _ = h.stats().unwrap();
+    drop(h);
+    drop(arena1);
+
+    // Zero events emitted during all library-controlled mem calls!
+    assert!(targets.lock().unwrap().is_empty());
+
+    // Now caller explicitly invokes emit_* outside allocator call stacks!
+    forbid.store(false, Ordering::SeqCst);
+    rarena_allocator::tracing::emit_stats(&stats);
+    rarena_allocator::tracing::emit_purge(&report);
+    rarena_allocator::tracing::emit_diagnostics(&diag);
+
+    let recorded = targets.lock().unwrap().clone();
+    assert_eq!(
+      recorded,
+      vec![
+        "rarena::stats".to_string(),
+        "rarena::purge".to_string(),
+        "rarena::diagnostics".to_string(),
+      ]
+    );
+  });
+}

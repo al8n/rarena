@@ -1,22 +1,37 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-set -ex
+TARGET="x86_64-unknown-linux-gnu"
 
-export ASAN_OPTIONS="detect_odr_violation=0 detect_leaks=0"
+echo "=== AddressSanitizer ==="
+export ASAN_OPTIONS="detect_odr_violation=0:detect_leaks=0"
+RUSTFLAGS="-Zsanitizer=address" \
+  cargo test -p rarena-allocator --all-features --target "$TARGET" --lib
+RUSTFLAGS="-Zsanitizer=address" \
+  cargo test -p rarena-allocator --all-features --target "$TARGET" \
+  --test mem_local --test mem_reentry --test mem_tls --test mem_tracing --test mem_leaks
 
-# Run address sanitizer
-RUSTFLAGS="--cfg all_skl_tests -Z sanitizer=address" \
-cargo test --lib --all-features --target x86_64-unknown-linux-gnu
+echo "=== LeakSanitizer ==="
+RUSTFLAGS="-Zsanitizer=leak" \
+  cargo test -Zbuild-std -p rarena-allocator --release --all-features --target "$TARGET" --lib
+RUSTFLAGS="-Zsanitizer=leak" \
+  cargo test -Zbuild-std -p rarena-allocator --release --all-features --target "$TARGET" \
+  --test mem_local --test mem_reentry --test mem_tls --test mem_tracing
 
-# Run leak sanitizer
-RUSTFLAGS="--cfg all_skl_tests -Zsanitizer=leak" \
-cargo test -Zbuild-std --release --tests --target x86_64-unknown-linux-gnu --features memmap
+echo "=== MemorySanitizer ==="
+RUSTFLAGS="-Zsanitizer=memory -Zsanitizer-memory-track-origins" \
+  cargo test -Zbuild-std -p rarena-allocator --release --features std,mem,serde,tracing --target "$TARGET" \
+  --lib -- mem::
+RUSTFLAGS="-Zsanitizer=memory -Zsanitizer-memory-track-origins" \
+  cargo test -Zbuild-std -p rarena-allocator --release --features std,mem,serde,tracing --target "$TARGET" \
+  --test mem_local --test mem_reentry --test mem_tls --test mem_tracing
+RUSTFLAGS="-Zsanitizer=memory -Zsanitizer-memory-track-origins" \
+  cargo test -Zbuild-std -p rarena-allocator --release --no-default-features --features offset,std,memmap --target "$TARGET" \
+  --lib
 
-# Run memory sanitizer
-RUSTFLAGS="--cfg all_skl_tests -Zsanitizer=memory -Zsanitizer-memory-track-origins" \
-RUSTDOCFLAGS="-Zsanitizer=memory -Zsanitizer-memory-track-origins" \
-cargo test -Zbuild-std --release --tests --target x86_64-unknown-linux-gnu --features memmap
-
-# Run thread sanitizer
-RUSTFLAGS="--cfg all_skl_tests -Z sanitizer=thread" \
-cargo -Zbuild-std test --lib --target x86_64-unknown-linux-gnu --features memmap
+echo "=== ThreadSanitizer ==="
+RUSTFLAGS="-Zsanitizer=thread" \
+  cargo test -Zbuild-std -p rarena-allocator --all-features --target "$TARGET" --lib
+RUSTFLAGS="-Zsanitizer=thread" \
+  cargo test -Zbuild-std -p rarena-allocator --all-features --target "$TARGET" \
+  --test mem_local --test mem_reentry --test mem_tls --test mem_tracing
