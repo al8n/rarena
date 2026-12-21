@@ -205,8 +205,16 @@ pub(crate) fn mapping_insert<P: TlsfProfile>(size: usize) -> (usize, usize) {
 }
 
 /// Round a representable search key up to the first guaranteed-fit bucket.
-#[inline]
+#[inline(always)]
 fn mapping_search<P: TlsfProfile>(size: usize) -> Option<Bin> {
+  let max_step = if P::FL_MAX >= P::SL_BITS {
+    (1usize << (P::FL_MAX - P::SL_BITS)) - 1
+  } else {
+    0
+  };
+  if size > tlsf_max_block_size::<P>() - max_step {
+    return None;
+  }
   let raw = (usize::BITS - 1 - size.leading_zeros()) as usize;
   if P::SL_BITS > tlsf_fl_shift::<P>() && raw < P::SL_BITS {
     return Some((0, (size - tlsf_min_block_size::<P>()) / P::MIN_ALIGN));
@@ -215,9 +223,6 @@ fn mapping_search<P: TlsfProfile>(size: usize) -> Option<Bin> {
   // SL_BITS <= raw <= FL_MAX < usize::BITS for these classes.
   let shift = raw - P::SL_BITS;
   let step = (1usize << shift) - 1;
-  if size.checked_add(step)? > tlsf_max_block_size::<P>() {
-    return None;
-  }
   let mut fl = raw - tlsf_fl_shift::<P>();
   let mut sl = ((size >> shift) & (P::SL_LEN - 1)) + usize::from((size & step) != 0);
   fl += sl >> P::SL_BITS;
@@ -544,7 +549,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
     }
   }
 
-  #[inline]
+  #[inline(always)]
   fn guaranteed_candidate(&self, search: usize) -> Option<Bin> {
     let (fl, sl) = mapping_search::<P>(search)?;
     // SAFETY: The search mapped a representable row and sl < SL_LEN <= 32.
