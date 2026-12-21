@@ -6,13 +6,17 @@ mod profile_tests {
     mem::{align_of, size_of},
   };
 
-  use super::super::{NONE, TlsfCore, TlsfSpanMeta, mapping_insert, mapping_search};
+  use super::super::{
+    NONE, TlsfCore, TlsfSpanMeta, W, in_bin, mapping_insert, mapping_search, req_block_size,
+    same_bin_from_raw,
+  };
   use crate::mem::{
     config::{
       DefaultTlsfProfile, TestTlsfFl14, TlsfProfile, tlsf_fl_shift, tlsf_max_block_size,
       tlsf_min_block_size,
     },
     error::InitError,
+    math::checked_align_up,
     options::TlsfOptions,
   };
 
@@ -80,7 +84,7 @@ mod profile_tests {
       false,
     );
     let last = (P::FL_COUNT - 1, P::SL_LEN - 1);
-    assert_eq!(index.head_slot(last).unwrap().insert(64), Some(NONE));
+    assert_eq!(index.head_slot(last).unwrap().insert(64), NONE);
     assert_eq!(index.fl_bitmap, 1u64 << last.0);
     assert_eq!(index.row_bits(last.0), 1u32 << last.1);
     let before = (index.fl_bitmap, index.sl_bitmap, index.blocks);
@@ -99,13 +103,89 @@ mod profile_tests {
       assert_eq!((index.fl_bitmap, index.sl_bitmap, index.blocks), before);
     }
     assert_eq!(index.head(last), 64);
-    assert_eq!(index.head_slot(last).unwrap().insert(128), Some(64));
+    assert_eq!(index.head_slot(last).unwrap().insert(128), 64);
     index.head_slot(last).unwrap().remove(64);
     assert_eq!((index.fl_bitmap, index.sl_bitmap, index.blocks), before);
     index.head_slot(last).unwrap().remove(NONE);
     assert_eq!(index.head(last), NONE);
     assert_eq!(index.fl_bitmap, 0);
     assert_eq!(index.row_bits(last.0), 0);
+  }
+
+  #[test]
+  fn size_and_bin_boundaries_match_checked_rounding_and_insertion() {
+    fn check<P: TlsfProfile>() {
+      let min = tlsf_min_block_size::<P>();
+      let max = tlsf_max_block_size::<P>();
+      let max_step = (1usize << (P::FL_MAX - P::SL_BITS)) - 1;
+      let check_boundary = |edge: usize| {
+        for size in [
+          edge - P::MIN_ALIGN,
+          edge - 1,
+          edge,
+          edge + 1,
+          edge + P::MIN_ALIGN,
+        ] {
+          let Some(request) = size.checked_sub(W) else {
+            continue;
+          };
+          let expected = checked_align_up(size, P::MIN_ALIGN)
+            .filter(|&bytes| bytes <= max)
+            .map(|bytes| bytes.max(min));
+          assert_eq!(req_block_size::<P>(request), expected, "block {size}");
+          if size < min {
+            continue;
+          }
+
+          let raw = size.ilog2() as usize;
+          let step = (1usize << raw.saturating_sub(P::SL_BITS)) - 1;
+          let search = (size <= max - max_step).then(|| mapping_insert::<P>(size + step));
+          assert_eq!(mapping_search::<P>(size), search, "search {size}");
+          if size > max {
+            continue;
+          }
+
+          let bin = mapping_insert::<P>(size);
+          assert!(in_bin::<P>(size, bin), "size {size}, bin {bin:?}");
+          if size.is_multiple_of(P::MIN_ALIGN) {
+            for larger in [size + P::MIN_ALIGN, size + min, max] {
+              if larger <= size || larger > max {
+                continue;
+              }
+              let other = mapping_insert::<P>(larger);
+              let same = bin == other;
+              assert_eq!(in_bin::<P>(size, other), same, "{size} vs {larger}");
+              assert_eq!(in_bin::<P>(larger, bin), same, "{larger} vs {size}");
+              assert_eq!(
+                same_bin_from_raw::<P>(size, larger, raw),
+                same,
+                "{size} to {larger}"
+              );
+            }
+          }
+        }
+      };
+
+      for raw in tlsf_fl_shift::<P>()..=P::FL_MAX {
+        let row = 1usize << raw;
+        let width = 1usize << raw.saturating_sub(P::SL_BITS);
+        for edge in (row..2 * row).step_by(width) {
+          check_boundary(edge);
+        }
+      }
+      check_boundary(max - max_step);
+      check_boundary(max);
+      check_boundary(max + P::MIN_ALIGN);
+      assert_eq!(req_block_size::<P>(0), Some(min));
+      assert_eq!(req_block_size::<P>(usize::MAX), None);
+    }
+
+    check::<DefaultTlsfProfile>();
+    check::<TestTlsfFl14>();
+    #[cfg(target_pointer_width = "64")]
+    check::<crate::mem::config::TlsfSl4Align16Fl28>();
+    #[cfg(target_pointer_width = "32")]
+    check::<crate::mem::config::TlsfSl4Align8Fl28>();
   }
 
   #[test]

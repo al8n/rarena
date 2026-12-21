@@ -17,7 +17,7 @@ use super::{
   },
   error::InitError,
   local::Resize,
-  math::{abs_align_pad, checked_align_up},
+  math::abs_align_pad,
   stats::TlsfStats,
 };
 
@@ -219,10 +219,15 @@ impl SpanBounds {
   }
 }
 
-#[inline]
+#[inline(always)]
 fn req_block_size<P: TlsfProfile>(size: usize) -> Option<usize> {
-  let bytes = checked_align_up(W.checked_add(size)?, P::MIN_ALIGN)?;
-  (bytes <= tlsf_max_block_size::<P>()).then_some(bytes.max(tlsf_min_block_size::<P>()))
+  // The aligned maximum is at most isize::MAX, so adding the rounding
+  // bias cannot overflow and the rounded size still fits the profile.
+  if size > tlsf_max_block_size::<P>() - W {
+    return None;
+  }
+  let bytes = (W + size + (P::MIN_ALIGN - 1)) & !(P::MIN_ALIGN - 1);
+  Some(bytes.max(tlsf_min_block_size::<P>()))
 }
 
 #[inline]
@@ -236,8 +241,12 @@ fn search_size<P: TlsfProfile>(required: usize, align: usize) -> Option<usize> {
 
 /// Physical block sizes lie between the profile's minimum and maximum.
 #[inline(always)]
-pub(crate) fn mapping_insert<P: TlsfProfile>(size: usize) -> (usize, usize) {
-  let raw = (usize::BITS - 1 - size.leading_zeros()) as usize;
+pub(crate) fn mapping_insert<P: TlsfProfile>(size: usize) -> Bin {
+  bin_from_raw::<P>(size, (usize::BITS - 1 - size.leading_zeros()) as usize)
+}
+
+#[inline(always)]
+fn bin_from_raw<P: TlsfProfile>(size: usize, raw: usize) -> Bin {
   let fl = raw - tlsf_fl_shift::<P>();
   let sl = if P::SL_BITS > tlsf_fl_shift::<P>() && raw < P::SL_BITS {
     // The smallest class on 32-bit SL5 has fewer than 32 representable sizes.
@@ -246,6 +255,28 @@ pub(crate) fn mapping_insert<P: TlsfProfile>(size: usize) -> (usize, usize) {
     (size >> (raw - P::SL_BITS)) & (P::SL_LEN - 1)
   };
   (fl, sl)
+}
+
+/// Compare the full size prefix, including the leading one that selects the row.
+#[inline(always)]
+fn in_bin<P: TlsfProfile>(size: usize, (fl, sl): Bin) -> bool {
+  let raw = fl + tlsf_fl_shift::<P>();
+  if P::SL_BITS > tlsf_fl_shift::<P>() && raw < P::SL_BITS {
+    return size >= tlsf_min_block_size::<P>()
+      && size < (1usize << P::SL_BITS)
+      && (size - tlsf_min_block_size::<P>()) / P::MIN_ALIGN == sl;
+  }
+  (size >> (raw - P::SL_BITS)) == ((1usize << P::SL_BITS) | sl)
+}
+
+/// The aligned block grew strictly and raw is the original size's exponent.
+#[inline(always)]
+fn same_bin_from_raw<P: TlsfProfile>(base: usize, enlarged: usize, raw: usize) -> bool {
+  if P::SL_BITS > tlsf_fl_shift::<P>() && raw < P::SL_BITS {
+    // Each sub-bin of the smallest 32-bit SL5 row holds one aligned size.
+    return false;
+  }
+  ((base ^ enlarged) >> (raw - P::SL_BITS)) == 0
 }
 
 /// Round a representable search key up to the first guaranteed-fit bucket.
@@ -267,10 +298,9 @@ fn mapping_search<P: TlsfProfile>(size: usize) -> Option<Bin> {
   // SL_BITS <= raw <= FL_MAX < usize::BITS for these classes.
   let shift = raw - P::SL_BITS;
   let step = (1usize << shift) - 1;
-  let mut fl = raw - tlsf_fl_shift::<P>();
-  let mut sl = ((size >> shift) & (P::SL_LEN - 1)) + usize::from((size & step) != 0);
-  fl += sl >> P::SL_BITS;
-  sl &= P::SL_LEN - 1;
+  let sl_plus = ((size + step) >> shift) - P::SL_LEN;
+  let fl = (raw - tlsf_fl_shift::<P>()) + (sl_plus >> P::SL_BITS);
+  let sl = sl_plus & (P::SL_LEN - 1);
   Some((fl, sl))
 }
 
@@ -354,31 +384,27 @@ struct Merged {
 struct HeadSlot<'a> {
   bin: Bin,
   head: &'a mut usize,
-  sl_bitmap: &'a mut [u32],
+  sl_row: &'a mut u32,
   fl_bitmap: &'a mut u64,
 }
 
 impl HeadSlot<'_> {
   #[inline(always)]
-  fn insert(self, hdr: usize) -> Option<usize> {
+  fn insert(self, hdr: usize) -> usize {
     let (fl, sl) = self.bin;
-    let bits = self.sl_bitmap.get_mut(fl)?;
     let head = *self.head;
     *self.head = hdr;
-    *bits |= 1u32 << sl;
+    *self.sl_row |= 1u32 << sl;
     *self.fl_bitmap |= 1u64 << fl;
-    Some(head)
+    head
   }
 
   #[inline(always)]
   fn remove(self, next: usize) {
     if next == NONE {
       let (fl, sl) = self.bin;
-      let Some(bits) = self.sl_bitmap.get_mut(fl) else {
-        return;
-      };
-      *bits &= !(1u32 << sl);
-      if *bits == 0 {
+      *self.sl_row &= !(1u32 << sl);
+      if *self.sl_row == 0 {
         *self.fl_bitmap &= !(1u64 << fl);
       }
     }
@@ -482,18 +508,19 @@ impl<P: TlsfProfile> TlsfCore<P> {
   #[inline(always)]
   fn head_slot(&mut self, (fl, sl): Bin) -> Option<HeadSlot<'_>> {
     let head = self.blocks.as_mut().get_mut(fl)?.as_mut().get_mut(sl)?;
+    let sl_row = self.sl_bitmap.as_mut().get_mut(fl)?;
     Some(HeadSlot {
       bin: (fl, sl),
       head,
-      sl_bitmap: self.sl_bitmap.as_mut(),
+      sl_row,
       fl_bitmap: &mut self.fl_bitmap,
     })
   }
 
   // Direct replacement is only for lists whose occupancy stays unchanged.
   #[inline(always)]
-  fn head_mut(&mut self, bin: Bin) -> Option<&mut usize> {
-    Some(self.head_slot(bin)?.head)
+  fn head_mut(&mut self, (fl, sl): Bin) -> Option<&mut usize> {
+    self.blocks.as_mut().get_mut(fl)?.as_mut().get_mut(sl)
   }
 
   /// # Safety
@@ -542,9 +569,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
     let Some(slot) = self.head_slot(bin) else {
       return;
     };
-    let Some(head) = slot.insert(hdr) else {
-      return;
-    };
+    let head = slot.insert(hdr);
     // SAFETY: The block is detached. Any old head is a distinct free block.
     unsafe {
       self.write_free(root, hdr, size, flags, head, NONE);
@@ -652,7 +677,11 @@ impl<P: TlsfProfile> TlsfCore<P> {
 
   #[inline(always)]
   fn guaranteed_candidate(&self, search: usize) -> Option<Bin> {
-    let (fl, sl) = mapping_search::<P>(search)?;
+    self.occupied_bin(mapping_search::<P>(search)?)
+  }
+
+  #[inline(always)]
+  fn occupied_bin(&self, (fl, sl): Bin) -> Option<Bin> {
     let row = *self.sl_bitmap.as_ref().get(fl)?;
     let mask = row & (u32::MAX << sl);
     if mask != 0 {
@@ -668,6 +697,24 @@ impl<P: TlsfProfile> TlsfCore<P> {
     let fl = higher.trailing_zeros() as usize;
     let row = *self.sl_bitmap.as_ref().get(fl)?;
     (row != 0).then(|| (fl, row.trailing_zeros() as usize))
+  }
+
+  #[inline(always)]
+  fn guaranteed_slot(&mut self, search: usize) -> Option<(HeadSlot<'_>, usize)> {
+    let (fl, sl) = self.occupied_bin(mapping_search::<P>(search)?)?;
+    let head = self.blocks.as_mut().get_mut(fl)?.as_mut().get_mut(sl)?;
+    let hdr = *head;
+    if hdr == NONE {
+      return None;
+    }
+    let sl_row = self.sl_bitmap.as_mut().get_mut(fl)?;
+    let slot = HeadSlot {
+      bin: (fl, sl),
+      head,
+      sl_row,
+      fl_bitmap: &mut self.fl_bitmap,
+    };
+    Some((slot, hdr))
   }
 
   /// # Safety
@@ -927,26 +974,20 @@ impl<P: TlsfProfile> TlsfCore<P> {
   }
 
   /// # Safety
-  /// bin is a nonempty guaranteed-fit class for search_size(required, align).
+  /// search is the representable result of search_size(required, align).
   /// The index and root are paired, and align is a power of two.
   #[inline(always)]
-  unsafe fn allocate_head(
+  unsafe fn try_allocate_guaranteed(
     &mut self,
     root: NonNull<u8>,
-    bin: Bin,
+    search: usize,
     required: usize,
     align: usize,
     split_threshold: usize,
     zeroed: bool,
-  ) -> Result<NonNull<[u8]>, AllocError> {
+  ) -> Option<NonNull<[u8]>> {
     let words = self.words(root);
-    let Some(slot) = self.head_slot(bin) else {
-      return Err(AllocError);
-    };
-    let hdr = *slot.head;
-    if hdr == NONE {
-      return Err(AllocError);
-    }
+    let (slot, hdr) = self.guaranteed_slot(search)?;
     // SAFETY: The selected bin has a linked head with an initialized header.
     let header = unsafe { words.read(hdr) };
     let size = header & SIZE_MASK;
@@ -975,12 +1016,11 @@ impl<P: TlsfProfile> TlsfCore<P> {
     let min_split = split_threshold.max(min);
     let inherited = header & INHERITED;
     let usable = if rem >= min_split {
-      let new_bin = mapping_insert::<P>(rem);
       // SAFETY: The suffix and any prefix each hold a full free block.
       // Detach the head before a prefix can overwrite its links. The
       // successor still follows free storage, even at the sentinel.
       unsafe {
-        if new_bin == bin {
+        if in_bin::<P>(rem, slot.bin) {
           // The suffix takes the old head's place without changing occupancy.
           let next = words.read(hdr + W);
           *slot.head = tail;
@@ -991,6 +1031,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
           let flags = self.install_prefix(root, hdr, aligned_hdr, inherited);
           self.write_word(root, aligned_hdr, required | flags);
         } else {
+          let new_bin = mapping_insert::<P>(rem);
           slot.pop_head(words, hdr);
           let flags = self.install_prefix(root, hdr, aligned_hdr, inherited);
           self.write_word(root, aligned_hdr, required | flags);
@@ -1012,7 +1053,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
       allocated - W
     };
     // SAFETY: The allocation excludes the prefix and any free suffix.
-    Ok(unsafe { self.payload(root, aligned_hdr, usable, zeroed) })
+    Some(unsafe { self.payload(root, aligned_hdr, usable, zeroed) })
   }
 
   /// # Safety
@@ -1048,20 +1089,29 @@ impl<P: TlsfProfile> TlsfCore<P> {
     let required = req_block_size::<P>(layout.size()).ok_or(AllocError)?;
     let align = layout.align();
     let search = if align <= P::MIN_ALIGN {
-      if let Some(bin) = self.guaranteed_candidate(required) {
-        // SAFETY: Every payload already meets MIN_ALIGN, so required suffices.
-        return unsafe {
-          self.allocate_head(root, bin, required, P::MIN_ALIGN, split_threshold, zeroed)
-        };
+      // SAFETY: Every payload already meets MIN_ALIGN, so required suffices.
+      if let Some(block) = unsafe {
+        self.try_allocate_guaranteed(
+          root,
+          required,
+          required,
+          P::MIN_ALIGN,
+          split_threshold,
+          zeroed,
+        )
+      } {
+        return Ok(block);
       }
       Some(required)
     } else {
       let search = search_size::<P>(required, align).filter(|&s| s <= tlsf_max_block_size::<P>());
+      // SAFETY: The search key covers even the longest alignment prefix.
       if let Some(size) = search
-        && let Some(bin) = self.guaranteed_candidate(size)
+        && let Some(block) = unsafe {
+          self.try_allocate_guaranteed(root, size, required, align, split_threshold, zeroed)
+        }
       {
-        // SAFETY: The smallest block in this bin fits even the longest prefix.
-        return unsafe { self.allocate_head(root, bin, required, align, split_threshold, zeroed) };
+        return Ok(block);
       }
       search
     };
@@ -1200,16 +1250,17 @@ impl<P: TlsfProfile> TlsfCore<P> {
         let prev = self.read_word(root, hdr - W);
         let prev_word = self.read_word(root, prev);
         let prev_size = prev_word & SIZE_MASK;
-        let prev_bin = mapping_insert::<P>(prev_size);
+        let raw = (usize::BITS - 1 - prev_size.leading_zeros()) as usize;
         let combined = prev_size + size;
         let flags = prev_word & INHERITED;
-        if next & FREE_BIT == 0 && mapping_insert::<P>(combined) == prev_bin {
+        if next & FREE_BIT == 0 && same_bin_from_raw::<P>(prev_size, combined, raw) {
           let prev_back = self.read_word(root, prev + 2 * W);
           if prev_back == NONE {
             // A stationary head retains both links.
             self.write_word(root, prev, combined | flags | FREE_BIT);
             self.write_word(root, end - W, prev);
           } else {
+            let prev_bin = bin_from_raw::<P>(prev_size, raw);
             let Some(link) = self.promote_interior(root, prev, prev_back, prev, prev_bin) else {
               return;
             };
@@ -1218,7 +1269,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
           self.write_word(root, end, next | PREV_FREE_BIT);
           return;
         }
-        self.unlink_in_bin(root, prev, prev_bin);
+        self.unlink_in_bin(root, prev, bin_from_raw::<P>(prev_size, raw));
         (prev, combined, flags)
       }
     } else {
@@ -1231,15 +1282,16 @@ impl<P: TlsfProfile> TlsfCore<P> {
     unsafe {
       if next & FREE_BIT != 0 {
         let next_size = next & SIZE_MASK;
-        let next_bin = mapping_insert::<P>(next_size);
+        let raw = (usize::BITS - 1 - next_size.leading_zeros()) as usize;
+        let next_bin = bin_from_raw::<P>(next_size, raw);
         let merged_total = total + next_size;
-        let merged_bin = mapping_insert::<P>(merged_total);
-        if merged_bin == next_bin {
+        if same_bin_from_raw::<P>(next_size, merged_total, raw) {
           let Some(link) = self.move_to_front(root, end, start, next_bin) else {
             return;
           };
           self.write_free(root, start, merged_total, flags, link, NONE);
         } else {
+          let merged_bin = mapping_insert::<P>(merged_total);
           self.unlink_in_bin(root, end, next_bin);
           self.insert_in_bin(root, start, merged_total, flags, merged_bin);
         }
@@ -1297,14 +1349,14 @@ impl<P: TlsfProfile> TlsfCore<P> {
           next
         };
         let new_size = end - tail;
-        let new_bin = mapping_insert::<P>(new_size);
         // SAFETY: The existing free links are outside the live payload. Resolve
         // the final fallible lookup before releasing any bytes of that payload.
         // A free successor's own successor already follows free storage.
         unsafe {
           let replacement = if free {
-            let next_bin = mapping_insert::<P>(next_size);
-            if new_bin == next_bin {
+            let raw = (usize::BITS - 1 - next_size.leading_zeros()) as usize;
+            let next_bin = bin_from_raw::<P>(next_size, raw);
+            if same_bin_from_raw::<P>(next_size, new_size, raw) {
               Some(self.move_to_front(root, next, tail, next_bin)?)
             } else {
               self.unlink_in_bin(root, next, next_bin);
@@ -1321,7 +1373,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
           if let Some(link) = replacement {
             self.write_free(root, tail, new_size, 0, link, NONE);
           } else {
-            self.insert_in_bin(root, tail, new_size, 0, new_bin);
+            self.insert(root, tail, new_size, 0);
           }
           usable = required - W;
         }
