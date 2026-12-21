@@ -6,7 +6,7 @@ mod profile_tests {
     mem::{align_of, size_of},
   };
 
-  use super::super::{TlsfCore, TlsfSpanMeta, mapping_insert, mapping_search};
+  use super::super::{NONE, TlsfCore, TlsfSpanMeta, mapping_insert, mapping_search};
   use crate::mem::{
     config::{
       DefaultTlsfProfile, TestTlsfFl14, TlsfProfile, tlsf_fl_shift, tlsf_max_block_size,
@@ -73,6 +73,37 @@ mod profile_tests {
   }
 
   #[test]
+  fn invalid_bins_are_empty_and_leave_both_tables_unchanged() {
+    type P = TestTlsfFl14;
+    let mut index = TlsfCore::<P>::new(
+      #[cfg(rarena_asan_poison)]
+      false,
+    );
+    let last = (P::FL_COUNT - 1, P::SL_LEN - 1);
+    assert!(index.set_head(last, 64));
+    let before = (index.fl_bitmap, index.sl_bitmap, index.blocks);
+    for fl in [P::FL_COUNT, usize::MAX] {
+      assert_eq!(index.row_bits(fl), 0);
+    }
+    for bin in [
+      (P::FL_COUNT, 0),
+      (last.0, P::SL_LEN),
+      (usize::MAX, last.1),
+      (last.0, usize::MAX),
+    ] {
+      assert_eq!(index.head(bin), NONE);
+      assert!(index.head_mut(bin).is_none());
+      assert!(!index.set_head(bin, 128));
+      assert!(!index.set_head(bin, NONE));
+      assert_eq!((index.fl_bitmap, index.sl_bitmap, index.blocks), before);
+    }
+    assert_eq!(index.head(last), 64);
+    assert!(index.set_head(last, NONE));
+    assert_eq!(index.fl_bitmap, 0);
+    assert_eq!(index.row_bits(last.0), 0);
+  }
+
+  #[test]
   fn profiles_map_power_boundaries_and_have_expected_sizes() {
     assert_eq!(size_of::<TlsfSpanMeta>(), 64);
     assert_eq!(align_of::<TlsfSpanMeta>(), 64);
@@ -85,8 +116,9 @@ mod profile_tests {
 
       check_profile::<TlsfSl4Align16Fl28>();
       check_profile::<TlsfSl5Align16Fl32>();
-      assert_eq!(size_of::<TlsfCore<TlsfSl4Align16Fl28>>(), 3_176);
-      assert_eq!(size_of::<TlsfCore<TlsfSl5Align16Fl32>>(), 7_288);
+      let extra = if cfg!(rarena_asan_poison) { 8 } else { 0 };
+      assert_eq!(size_of::<TlsfCore<TlsfSl4Align16Fl28>>(), 3_176 + extra);
+      assert_eq!(size_of::<TlsfCore<TlsfSl5Align16Fl32>>(), 7_288 + extra);
       assert_eq!(align_of::<TlsfCore<TlsfSl4Align16Fl28>>(), 8);
       assert_eq!(align_of::<TlsfCore<TlsfSl5Align16Fl32>>(), 8);
       assert_eq!(
@@ -102,7 +134,8 @@ mod profile_tests {
       check_profile::<TlsfSl4Align8Fl28>();
       check_profile::<TlsfSl5Align8Fl28>();
       let alignment = align_of::<u64>().max(align_of::<usize>());
-      let aligned_size = |size: usize| (size + alignment - 1) & !(alignment - 1);
+      let extra = usize::from(cfg!(rarena_asan_poison));
+      let aligned_size = |size: usize| (size + extra + alignment - 1) & !(alignment - 1);
       assert_eq!(
         size_of::<TlsfCore<TlsfSl4Align8Fl28>>(),
         aligned_size(1_708)
@@ -174,6 +207,7 @@ mod invariants {
   // Walk each span without consulting buckets. Only the header of an
   // allocated block is read, never its payload, even if it once held links.
   unsafe fn walk<P: TlsfProfile>(
+    index: &TlsfCore<P>,
     root: NonNull<u8>,
     bounds: SpanBounds,
     free: &mut BTreeMap<usize, usize>,
@@ -185,7 +219,7 @@ mod invariants {
       assert_eq!((root.addr().get() + hdr + W) % P::MIN_ALIGN, 0);
       // SAFETY: The validated first header and each physical successor are
       // initialized metadata words, read through the ASan-aware accessor.
-      let word = unsafe { read_word(root, hdr) };
+      let word = unsafe { index.read_word(root, hdr) };
       assert_eq!(word & SPAN_FIRST_BIT != 0, hdr == bounds.first_header);
       assert_eq!(word & PREV_FREE_BIT != 0, prev_free);
       let size = word & SIZE_MASK;
@@ -196,7 +230,7 @@ mod invariants {
       if is_free {
         assert!(!prev_free, "uncoalesced neighbors at {hdr}");
         // SAFETY: The final word of every free block is its initialized footer.
-        assert_eq!(unsafe { read_word(root, hdr + size - W) }, hdr);
+        assert_eq!(unsafe { index.read_word(root, hdr + size - W) }, hdr);
         assert!(free.insert(hdr, size).is_none());
       } else {
         live += 1;
@@ -207,7 +241,7 @@ mod invariants {
     assert_eq!(hdr, bounds.end_sentinel);
     // SAFETY: The span includes this separate initialized sentinel word.
     assert_eq!(
-      unsafe { read_word(root, hdr) },
+      unsafe { index.read_word(root, hdr) },
       if prev_free { PREV_FREE_BIT } else { 0 }
     );
     live
@@ -249,9 +283,9 @@ mod invariants {
           // SAFETY: The independent physical walk identified a free block
           // of at least four words. Both link words are initialized.
           unsafe {
-            assert_eq!(read_word(root, hdr + 2 * W), prev);
+            assert_eq!(index.read_word(root, hdr + 2 * W), prev);
             prev = hdr;
-            hdr = read_word(root, hdr + W);
+            hdr = index.read_word(root, hdr + W);
           }
         }
       }
@@ -281,7 +315,7 @@ mod invariants {
     let mut free = BTreeMap::new();
     // SAFETY: The caller supplies the initialized span for this index.
     unsafe {
-      let live = walk::<P>(root, bounds, &mut free);
+      let live = walk(index, root, bounds, &mut free);
       check_index(index, root, free);
       live
     }
@@ -326,7 +360,7 @@ mod invariants {
       assert_eq!(bounds.first_header, meta.first_hdr_off);
       assert_eq!(bounds.end_sentinel, meta.sentinel_off);
       // SAFETY: Each checked descriptor owns one initialized span.
-      let blocks = unsafe { walk::<P>(engine.root, bounds, &mut free) };
+      let blocks = unsafe { walk(&engine.core, engine.root, bounds, &mut free) };
       assert_eq!(blocks, meta.live_allocs);
       if blocks == 0 {
         assert_eq!(meta.cache_state, SpanState::EmptyCached);
@@ -400,7 +434,17 @@ mod span_tests {
       Pool::new(root, layout)
     };
     // SAFETY: Directory 1 is fresh and reserved exclusively for this engine.
-    let mut engine = unsafe { CompositeTlsf::<P, 12>::new(&pool, 1, opts, true) }.unwrap();
+    let mut engine = unsafe {
+      CompositeTlsf::<P, 12>::new(
+        &pool,
+        1,
+        opts,
+        true,
+        #[cfg(rarena_asan_poison)]
+        true,
+      )
+    }
+    .unwrap();
     check_for(&engine, &pool, 0);
     test(&mut engine, &mut pool);
     check_for(&engine, &pool, 0);
@@ -409,6 +453,11 @@ mod span_tests {
       pool.free_granule_count() + engine.descriptors.active_meta_granules(),
       pool.num_data_granules()
     );
+    #[cfg(rarena_asan_poison)]
+    // SAFETY: The owned Box still backs all N bytes. No engine access follows.
+    unsafe {
+      restore(root, N);
+    }
   }
 
   fn with_engine<const N: usize>(opts: TlsfOptions, test: impl FnOnce(&mut Engine, &mut Pool)) {
@@ -891,20 +940,22 @@ mod span_tests {
     arena.verify_invariants();
   }
 
-  #[cfg(rarena_asan_poison)]
+  #[cfg(all(rarena_asan_poison, any(feature = "std", feature = "alloc")))]
   #[test]
   fn c6_asan_live_payloads_headers_sentinel_and_freed_bytes() {
+    use crate::mem::{BackingKind, MemoryOptions};
+
     unsafe extern "C" {
       fn __asan_address_is_poisoned(addr: *const u8) -> core::ffi::c_int;
     }
 
     let m = tlsf_min_block_size::<DefaultTlsfProfile>();
-    let mut bytes = Storage([MaybeUninit::uninit(); G]);
-    let mut arena = LocalTlsfArena::<DefaultTlsfProfile>::try_from_slice(
-      &mut bytes.0[..2 * m + A],
-      Options::new(),
-    )
-    .unwrap();
+    let opts = Options::new().with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AlignedHeap)
+        .with_virtual_capacity(2 * m + A),
+    );
+    let mut arena = LocalTlsfArena::<DefaultTlsfProfile>::try_new(opts).unwrap();
     let small = Layout::new::<u8>();
     let first = arena.allocate(small).unwrap();
     arena.verify_invariants();

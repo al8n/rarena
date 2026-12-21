@@ -361,7 +361,14 @@ impl<'a, P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> LocalTlsfInner<'a, P, O
     }
     // SAFETY: bounds describes this exact initialized window. The core owns
     // the whole span exclusively and stays paired with region until drop.
-    let core = unsafe { TlsfCore::standalone(root, bounds) };
+    let core = unsafe {
+      TlsfCore::standalone(
+        root,
+        bounds,
+        #[cfg(rarena_asan_poison)]
+        region.is_owned(),
+      )
+    };
     Ok(Self {
       region_live_allocs: 0,
       split_threshold: opts.tlsf.split_threshold,
@@ -378,9 +385,9 @@ impl<'a, P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> LocalTlsfInner<'a, P, O
 #[cfg(rarena_asan_poison)]
 impl<P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> Drop for LocalTlsfInner<'_, P, O, M> {
   fn drop(&mut self) {
-    if !self.region.is_leaked() {
+    if self.region.is_owned() && !self.region.is_leaked() {
       // SAFETY: the last owner has exclusive access to this still-backed
-      // window. Restore even borrowed storage containing a forgotten block.
+      // window. Restore it before the region releases the allocation.
       unsafe { super::tlsf::restore(self.region.usable_base, self.region.usable_len) };
     }
   }
@@ -1524,7 +1531,7 @@ fn tlsf_fitting_layouts_account_for_the_entire_physical_payload() {
 
 #[cfg(all(test, rarena_asan_poison))]
 #[test]
-fn tlsf_forgotten_block_restores_borrowed_storage_on_drop() {
+fn tlsf_forgotten_arena_leaves_every_borrowed_byte_accessible() {
   unsafe extern "C" {
     fn __asan_address_is_poisoned(addr: *const u8) -> core::ffi::c_int;
   }
@@ -1532,18 +1539,57 @@ fn tlsf_forgotten_block_restores_borrowed_storage_on_drop() {
   #[repr(align(64))]
   struct Storage([MaybeUninit<u8>; 4096]);
   let mut storage = Storage([MaybeUninit::uninit(); 4096]);
-  let mut arena =
-    LocalTlsfArena::<DefaultTlsfProfile>::try_from_slice(&mut storage.0, Options::new()).unwrap();
-  let _forgotten = arena.allocate(Layout::new::<u8>()).unwrap();
-  let (root, len) = arena.cell.inner.get_mut().bounds();
-  // SAFETY: the last byte belongs to the sentinel in the live borrowed span.
-  let last = unsafe { root.byte_add(len - 1) };
-  // SAFETY: querying ASan shadow state does not read the poisoned byte.
-  assert_ne!(unsafe { __asan_address_is_poisoned(last.as_ptr()) }, 0);
-  drop(arena);
-  for byte in &storage.0 {
-    // SAFETY: the full original storage belongs to the caller again.
-    let state = unsafe { __asan_address_is_poisoned(ptr::from_ref(byte).cast()) };
-    assert_eq!(state, 0);
+  {
+    let arena =
+      LocalTlsfArena::<DefaultTlsfProfile>::try_from_slice(&mut storage.0, Options::new()).unwrap();
+    let _block = arena.allocate(Layout::new::<u8>()).unwrap();
+    // The caller can end the borrow without ever running the arena's Drop.
+    core::mem::forget(Box::new(arena));
   }
+  for (i, byte) in storage.0.iter_mut().enumerate() {
+    // SAFETY: the exclusive borrow has ended. Querying shadow state does
+    // not read the possibly uninitialized contents of the original storage.
+    let state = unsafe { __asan_address_is_poisoned(ptr::from_ref(byte).cast()) };
+    assert_eq!(state, 0, "borrowed byte {i} remained poisoned");
+    byte.write(i as u8);
+  }
+  for (i, byte) in storage.0.iter().enumerate() {
+    // SAFETY: every byte was initialized in the preceding loop.
+    assert_eq!(unsafe { byte.assume_init() }, i as u8);
+  }
+}
+
+#[cfg(all(test, rarena_asan_poison, any(feature = "std", feature = "alloc")))]
+#[test]
+fn tlsf_owned_storage_is_poisoned_until_clean_drop() {
+  use super::{BackingKind, MemoryOptions};
+
+  unsafe extern "C" {
+    fn __asan_address_is_poisoned(addr: *const u8) -> core::ffi::c_int;
+  }
+
+  let opts = Options::new().with_memory(
+    MemoryOptions::new()
+      .with_backing(BackingKind::AlignedHeap)
+      .with_virtual_capacity(4096),
+  );
+  let mut arena = LocalTlsfArena::<DefaultTlsfProfile>::try_new(opts).unwrap();
+  let layout = Layout::new::<u8>();
+  let block = arena.allocate(layout).unwrap();
+  let (root, len) = arena.cell.inner.get_mut().bounds();
+  // SAFETY: the live backing contains the header, payload and final sentinel.
+  // Shadow queries do not read the bytes being inspected.
+  unsafe {
+    let payload = block.cast::<u8>();
+    assert_ne!(__asan_address_is_poisoned(payload.byte_sub(1).as_ptr()), 0);
+    assert_eq!(__asan_address_is_poisoned(payload.as_ptr()), 0);
+    assert_ne!(
+      __asan_address_is_poisoned(root.byte_add(len - 1).as_ptr()),
+      0
+    );
+    arena.deallocate(payload, layout);
+    assert_ne!(__asan_address_is_poisoned(payload.as_ptr()), 0);
+  }
+  // Region::drop checks the full allocation before returning it to Global.
+  drop(arena);
 }

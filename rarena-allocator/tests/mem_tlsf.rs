@@ -1226,12 +1226,13 @@ fn c11_long_running_pool_reclamation_and_purge_idempotency() {
 #[test]
 fn c6_asan_uaf_and_redzone_overrun_negative_controls() {
   if let Ok(mode) = std::env::var("RARENA_ASAN_NEG_CONTROL") {
-    let mut backing = AlignedBacking::new(4096, 0);
-    let arena = LocalTlsfArena::<DefaultTlsfProfile, ReturnError, NoMetrics>::try_from_slice(
-      backing.as_mut_slice(),
-      Options::new(),
-    )
-    .expect("asan arena");
+    let opts = Options::new().with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AlignedHeap)
+        .with_virtual_capacity(4096),
+    );
+    let arena = LocalTlsfArena::<DefaultTlsfProfile, ReturnError, NoMetrics>::try_new(opts)
+      .expect("asan arena");
     let l = Layout::from_size_align(32, 8).unwrap();
     match mode.as_str() {
       "uaf" => {
