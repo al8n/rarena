@@ -99,6 +99,7 @@ pub enum PreFault {
 /// OS huge-page / large-page reservation policy for `AnonymousMmap` backings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum HugePagePolicy {
   /// Regular OS pages.
   None,
@@ -108,6 +109,33 @@ pub enum HugePagePolicy {
   Explicit2MiB,
   /// Explicit 1 GiB huge pages (`MAP_HUGETLB | MAP_HUGE_1GB` on Linux).
   Explicit1GiB,
+  /// Explicit OS huge pages of size `1usize << shift` bytes (`MAP_HUGETLB | (shift << 26)` on
+  /// Linux; matches `GetLargePageMinimum()` on Windows).
+  ///
+  /// Valid shifts satisfy `12 <= shift`, `(shift as u32) < usize::BITS - 1`, and `shift <= 63`.
+  ExplicitShift(u8),
+}
+
+#[inline]
+pub(crate) const fn is_valid_explicit_shift(shift: u8) -> bool {
+  shift >= 12 && (shift as u32) < usize::BITS - 1 && shift <= 63
+}
+
+impl HugePagePolicy {
+  /// Constructs an explicit huge-page policy for a power-of-two size in bytes.
+  ///
+  /// Returns `None` if `bytes` is not a power of two, is smaller than `4096`, or exceeds
+  /// `isize::MAX`.
+  #[inline]
+  pub const fn explicit_bytes(bytes: usize) -> Option<Self> {
+    if bytes.is_power_of_two() && bytes >= 4096 && bytes <= (isize::MAX as usize) {
+      let shift = bytes.trailing_zeros() as u8;
+      if is_valid_explicit_shift(shift) {
+        return Some(Self::ExplicitShift(shift));
+      }
+    }
+    None
+  }
 }
 
 /// Fallback behavior when explicit huge pages / large pages cannot be reserved.
@@ -131,23 +159,29 @@ pub enum PurgeMode {
 }
 
 /// Virtual-memory and backing configuration for `mem` arenas.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, vitrina::View)]
+#[view(
+  get(by = copy, const, attrs(inline)),
+  with(const, attrs(inline)),
+  set(const, attrs(inline)),
+  view = none
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MemoryOptions {
   /// Requested virtual capacity in bytes for owned backings.
-  pub virtual_capacity: usize,
+  virtual_capacity: usize,
   /// Owned backing strategy (`AnonymousMmap` or `AlignedHeap`).
-  pub backing: BackingKind,
+  backing: BackingKind,
   /// Prefault policy applied at initialization.
-  pub prefault: PreFault,
+  prefault: PreFault,
   /// Lock the initialized range in RAM (`mlock` / `VirtualLock`).
-  pub mlock: bool,
+  mlock: bool,
   /// Huge-page / large-page reservation policy.
-  pub huge_pages: HugePagePolicy,
+  huge_pages: HugePagePolicy,
   /// Fallback policy when explicit huge pages cannot be reserved.
-  pub huge_page_fallback: HugePageFallback,
+  huge_page_fallback: HugePageFallback,
   /// Scrub freed user bytes before writing internal free metadata or returning tails.
-  pub zero_on_free: bool,
+  zero_on_free: bool,
 }
 
 impl MemoryOptions {
@@ -169,62 +203,6 @@ impl MemoryOptions {
       zero_on_free: false,
     }
   }
-
-  /// Sets the requested virtual capacity in bytes.
-  #[must_use]
-  #[inline]
-  pub const fn with_virtual_capacity(mut self, bytes: usize) -> Self {
-    self.virtual_capacity = bytes;
-    self
-  }
-
-  /// Sets the owned backing strategy.
-  #[must_use]
-  #[inline]
-  pub const fn with_backing(mut self, backing: BackingKind) -> Self {
-    self.backing = backing;
-    self
-  }
-
-  /// Sets the prefault policy.
-  #[must_use]
-  #[inline]
-  pub const fn with_prefault(mut self, prefault: PreFault) -> Self {
-    self.prefault = prefault;
-    self
-  }
-
-  /// Enables or disables locking memory in RAM.
-  #[must_use]
-  #[inline]
-  pub const fn with_mlock(mut self, mlock: bool) -> Self {
-    self.mlock = mlock;
-    self
-  }
-
-  /// Sets the huge-page reservation policy.
-  #[must_use]
-  #[inline]
-  pub const fn with_huge_pages(mut self, huge_pages: HugePagePolicy) -> Self {
-    self.huge_pages = huge_pages;
-    self
-  }
-
-  /// Sets the huge-page fallback policy.
-  #[must_use]
-  #[inline]
-  pub const fn with_huge_page_fallback(mut self, fallback: HugePageFallback) -> Self {
-    self.huge_page_fallback = fallback;
-    self
-  }
-
-  /// Enables or disables scrubbing user bytes on deallocation and tail-splitting shrink.
-  #[must_use]
-  #[inline]
-  pub const fn with_zero_on_free(mut self, zero_on_free: bool) -> Self {
-    self.zero_on_free = zero_on_free;
-    self
-  }
 }
 
 impl Default for MemoryOptions {
@@ -235,17 +213,23 @@ impl Default for MemoryOptions {
 }
 
 /// Configuration for the epoch bump engine (`EpochCore` / `LocalEpochArena`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, vitrina::View)]
+#[view(
+  get(by = copy, const, attrs(inline)),
+  with(const, attrs(inline)),
+  set(const, attrs(inline)),
+  view = none
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EpochOptions {
   /// Target size in bytes of each ordinary epoch chunk (rounded up to a multiple of granule size).
-  pub chunk_size: usize,
+  chunk_size: usize,
   /// Number of ordinary chunks eagerly acquired at initialization (`0` enables lazy first-alloc init).
-  pub initial_chunks: usize,
+  initial_chunks: usize,
   /// Optional hard cap on total owned chunks (`owned_ordinary_chunks + owned_oversize_chunks`).
-  pub max_chunks: Option<usize>,
+  max_chunks: Option<usize>,
   /// Whether idle chunks above `initial_chunks` are automatically returned to `GranuleSpanPool`.
-  pub release_excess_chunks: bool,
+  release_excess_chunks: bool,
 }
 
 impl EpochOptions {
@@ -259,38 +243,6 @@ impl EpochOptions {
       release_excess_chunks: true,
     }
   }
-
-  /// Sets the target ordinary chunk size in bytes.
-  #[must_use]
-  #[inline]
-  pub const fn with_chunk_size(mut self, bytes: usize) -> Self {
-    self.chunk_size = bytes;
-    self
-  }
-
-  /// Sets the number of eagerly acquired ordinary chunks (`0` for lazy initialization).
-  #[must_use]
-  #[inline]
-  pub const fn with_initial_chunks(mut self, chunks: usize) -> Self {
-    self.initial_chunks = chunks;
-    self
-  }
-
-  /// Sets the optional hard cap on total owned ordinary plus oversize chunks.
-  #[must_use]
-  #[inline]
-  pub const fn with_max_chunks(mut self, max_chunks: Option<usize>) -> Self {
-    self.max_chunks = max_chunks;
-    self
-  }
-
-  /// Sets whether excess idle chunks above `initial_chunks` are released back to the granule pool.
-  #[must_use]
-  #[inline]
-  pub const fn with_release_excess_chunks(mut self, release: bool) -> Self {
-    self.release_excess_chunks = release;
-    self
-  }
 }
 
 impl Default for EpochOptions {
@@ -301,22 +253,28 @@ impl Default for EpochOptions {
 }
 
 /// Configuration for the TLSF engine (`TlsfCore` / `LocalTlsfArena` and composite TLSF views).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, vitrina::View)]
+#[view(
+  get(by = copy, const, attrs(inline)),
+  with(const, attrs(inline)),
+  set(const, attrs(inline)),
+  view = none
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TlsfOptions {
   /// Target size in bytes of each fresh composite TLSF span (rounded up to a multiple of granule
   /// size). Ignored by standalone `LocalTlsfArena`.
-  pub span_size: usize,
+  span_size: usize,
   /// Size threshold in bytes at or above which composite arenas route directly to `HugeSpan`
   /// (rounded up to a multiple of granule size; defaults to `1 MiB`).
-  pub huge_direct_threshold: usize,
+  huge_direct_threshold: usize,
   /// Minimum remainder size in bytes required to split a carved or grown/shrunk block. The
   /// effective threshold is `max(M, split_threshold)`.
-  pub split_threshold: usize,
+  split_threshold: usize,
   /// Whether `grow` / `grow_zeroed` attempts to expand in place into a free physical successor.
-  pub in_place_grow: bool,
+  in_place_grow: bool,
   /// Maximum number of empty composite TLSF spans cached before retiring directly to the pool.
-  pub empty_span_cache_limit: usize,
+  empty_span_cache_limit: usize,
 }
 
 impl TlsfOptions {
@@ -331,46 +289,6 @@ impl TlsfOptions {
       in_place_grow: true,
       empty_span_cache_limit: 2,
     }
-  }
-
-  /// Sets the target composite TLSF span size in bytes.
-  #[must_use]
-  #[inline]
-  pub const fn with_span_size(mut self, bytes: usize) -> Self {
-    self.span_size = bytes;
-    self
-  }
-
-  /// Sets the composite direct huge-span threshold in bytes.
-  #[must_use]
-  #[inline]
-  pub const fn with_huge_direct_threshold(mut self, bytes: usize) -> Self {
-    self.huge_direct_threshold = bytes;
-    self
-  }
-
-  /// Sets the minimum remainder size in bytes required to split a block.
-  #[must_use]
-  #[inline]
-  pub const fn with_split_threshold(mut self, bytes: usize) -> Self {
-    self.split_threshold = bytes;
-    self
-  }
-
-  /// Enables or disables in-place growth into a free physical successor block.
-  #[must_use]
-  #[inline]
-  pub const fn with_in_place_grow(mut self, enabled: bool) -> Self {
-    self.in_place_grow = enabled;
-    self
-  }
-
-  /// Sets the maximum number of empty composite TLSF spans retained in the span cache.
-  #[must_use]
-  #[inline]
-  pub const fn with_empty_span_cache_limit(mut self, limit: usize) -> Self {
-    self.empty_span_cache_limit = limit;
-    self
   }
 
   /// Validates post-rounding composite physical TLSF span geometry against `PAGE_SHIFT` and `P`.
@@ -415,16 +333,22 @@ impl Default for TlsfOptions {
 }
 
 /// Top-level configuration for `mem` arenas.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, vitrina::View)]
+#[view(
+  get(by = copy, const, attrs(inline)),
+  with(const, attrs(inline)),
+  set(const, attrs(inline)),
+  view = none
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Options {
   /// Virtual-memory and backing configuration.
-  pub memory: MemoryOptions,
+  memory: MemoryOptions,
   /// Epoch engine configuration.
-  pub epoch: EpochOptions,
+  epoch: EpochOptions,
   /// TLSF engine configuration.
   #[cfg_attr(feature = "serde", serde(default))]
-  pub tlsf: TlsfOptions,
+  tlsf: TlsfOptions,
 }
 
 impl Options {
@@ -436,30 +360,6 @@ impl Options {
       epoch: EpochOptions::new(),
       tlsf: TlsfOptions::new(),
     }
-  }
-
-  /// Replaces the memory options.
-  #[must_use]
-  #[inline]
-  pub const fn with_memory(mut self, memory: MemoryOptions) -> Self {
-    self.memory = memory;
-    self
-  }
-
-  /// Replaces the epoch options.
-  #[must_use]
-  #[inline]
-  pub const fn with_epoch(mut self, epoch: EpochOptions) -> Self {
-    self.epoch = epoch;
-    self
-  }
-
-  /// Replaces the TLSF options.
-  #[must_use]
-  #[inline]
-  pub const fn with_tlsf(mut self, tlsf: TlsfOptions) -> Self {
-    self.tlsf = tlsf;
-    self
   }
 
   /// Validates common option invariants for the given `PAGE_SHIFT` (`12..=20`) for an owned backing.
@@ -537,6 +437,12 @@ impl Options {
           #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
           {
             return Err(InitError::UnsupportedOption);
+          }
+          #[cfg(all(feature = "std", not(target_family = "wasm")))]
+          if let HugePagePolicy::ExplicitShift(shift) = self.memory.huge_pages
+            && !is_valid_explicit_shift(shift)
+          {
+            return Err(InitError::InvalidOptions);
           }
         }
         BackingKind::AlignedHeap => {

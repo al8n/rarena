@@ -186,18 +186,18 @@ fn c3_r64_reentry_during_pinned_external_and_handle_drop() {
   assert!(ran, "reentry hook must have executed during PinnedExternal");
 
   let st = handle.stats().unwrap();
-  let m = st.metrics.unwrap();
-  assert_eq!(st.region_live_allocs, 1);
-  assert_eq!(st.fallback_live_allocs, 1);
-  assert_eq!(st.retained_region_frees, 0);
-  assert_eq!(st.retained_fallback_frees, 0);
+  let m = st.metrics().unwrap();
+  assert_eq!(st.region_live_allocs(), 1);
+  assert_eq!(st.fallback_live_allocs(), 1);
+  assert_eq!(st.retained_region_frees(), 0);
+  assert_eq!(st.retained_fallback_frees(), 0);
   // Pre-admission rejections MUST NOT increment failed_alloc_count!
-  assert_eq!(m.failed_alloc_count, 0);
+  assert_eq!(m.failed_alloc_count(), 0);
   let diag = handle.take_diagnostics().unwrap();
-  assert_eq!(diag.oom_events, 0);
-  assert_eq!(diag.fallback_events, 1);
+  assert_eq!(diag.oom_events(), 0);
+  assert_eq!(diag.fallback_events(), 1);
   // 3 allocator rejections (alloc, grow, shrink) + 6 maintenance rejections = 9.
-  assert_eq!(diag.reentry_rejected_events, 9);
+  assert_eq!(diag.reentry_rejected_events(), 9);
 
   // Clean up both blocks -> ZERO leaks!
   // SAFETY: fb_blk and reg are live with l8k and l64.
@@ -255,13 +255,13 @@ fn r64_global_to_global_realloc_failure_increments_failed_and_oom() {
   }
 
   let st = arena.stats().unwrap();
-  let m = st.metrics.unwrap();
-  assert_eq!(st.fallback_live_allocs, 1);
-  assert_eq!(m.failed_alloc_count, 3);
-  assert_eq!(m.realloc_count, 0);
+  let m = st.metrics().unwrap();
+  assert_eq!(st.fallback_live_allocs(), 1);
+  assert_eq!(m.failed_alloc_count(), 3);
+  assert_eq!(m.realloc_count(), 0);
   let diag = arena.take_diagnostics().unwrap();
-  assert_eq!(diag.oom_events, 3);
-  assert_eq!(diag.fallback_events, 0);
+  assert_eq!(diag.oom_events(), 3);
+  assert_eq!(diag.fallback_events(), 0);
 
   // SAFETY: blk is live on Global with l8k.
   unsafe { arena.deallocate(blk.cast(), l8k) };
@@ -343,10 +343,10 @@ fn c8_tls_initializing_and_closing_reentry() {
     TlsReentry::init(opts).expect("tls init");
 
     let st = TlsReentry::stats().unwrap();
-    assert_eq!(st.retained_region_frees, 0);
-    assert_eq!(st.retained_fallback_frees, 0);
+    assert_eq!(st.retained_region_frees(), 0);
+    assert_eq!(st.retained_fallback_frees(), 0);
     let diag = TlsReentry::take_diagnostics().unwrap();
-    assert_eq!(diag.reentry_rejected_events, 5);
+    assert_eq!(diag.reentry_rejected_events(), 5);
 
     fn close_hook() {
       let handle = TlsReentry::new();
@@ -408,7 +408,7 @@ fn c10_w3_zero_harness_allocations_during_timed_window() {
     0,
     "W3 hot loop on rarena must perform 0 Global allocations"
   );
-  assert_eq!(arena.stats().unwrap().region_live_allocs, 0);
+  assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
 }
 
 #[test]
@@ -485,13 +485,13 @@ fn c3_r64_tlsf_reentry_during_pinned_external_and_global_realloc_failure() {
   assert!(TLSF_REENTRY.with(|c| c.borrow_mut().take().unwrap().ran));
 
   let st = handle.stats().unwrap();
-  let m = st.metrics.unwrap();
-  assert_eq!(st.region_live_allocs, 1);
-  assert_eq!(st.fallback_live_allocs, 1);
-  assert_eq!(m.failed_alloc_count, 0);
+  let m = st.metrics().unwrap();
+  assert_eq!(st.region_live_allocs(), 1);
+  assert_eq!(st.fallback_live_allocs(), 1);
+  assert_eq!(m.failed_alloc_count(), 0);
   let diag = handle.take_diagnostics().unwrap();
-  assert_eq!(diag.fallback_events, 1);
-  assert_eq!(diag.reentry_rejected_events, 6);
+  assert_eq!(diag.fallback_events(), 1);
+  assert_eq!(diag.reentry_rejected_events(), 6);
 
   // Inject Global -> Global realloc failures and confirm failed_alloc_count & oom_events increment.
   let l16k = Layout::from_size_align(16384, 8).unwrap();
@@ -507,10 +507,15 @@ fn c3_r64_tlsf_reentry_during_pinned_external_and_global_realloc_failure() {
   assert!(unsafe { handle.shrink(fb.cast(), l8k, l4k) }.is_err());
 
   assert_eq!(
-    handle.stats().unwrap().metrics.unwrap().failed_alloc_count,
+    handle
+      .stats()
+      .unwrap()
+      .metrics()
+      .unwrap()
+      .failed_alloc_count(),
     3
   );
-  assert_eq!(handle.take_diagnostics().unwrap().oom_events, 3);
+  assert_eq!(handle.take_diagnostics().unwrap().oom_events(), 3);
 
   // SAFETY: fb and reg are live with l8k and l64.
   unsafe {
@@ -564,7 +569,7 @@ fn c10_w4_w5_zero_harness_allocations_rarena_and_rlsf() {
     0,
     "W4/W5 hot loops on LocalTlsfArena must perform 0 Global allocations"
   );
-  assert_eq!(arena.stats().unwrap().region_live_allocs, 0);
+  assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
 
   // Third-party rlsf 0.2 uses integer-to-pointer casts and header alignment assumptions
   // incompatible with Miri's strict-provenance and symbolic-alignment checks.

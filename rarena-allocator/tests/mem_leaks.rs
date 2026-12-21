@@ -161,15 +161,15 @@ fn c3_r64_retained_region_and_fallback_frees_and_shrink_to_zero() {
   let fb2 = handle.allocate(l8k).expect("trigger PinnedExternal");
 
   let st = handle.stats().unwrap();
-  let m = st.metrics.unwrap();
-  assert_eq!(st.region_live_allocs, 2);
-  assert_eq!(st.fallback_live_allocs, 2);
-  assert_eq!(st.retained_region_frees, 2);
-  assert_eq!(st.retained_fallback_frees, 1);
+  let m = st.metrics().unwrap();
+  assert_eq!(st.region_live_allocs(), 2);
+  assert_eq!(st.fallback_live_allocs(), 2);
+  assert_eq!(st.retained_region_frees(), 2);
+  assert_eq!(st.retained_fallback_frees(), 1);
   // Backend DetailedMetrics was NEVER accessed during reentrancy!
-  assert_eq!(m.dealloc_count, 0);
+  assert_eq!(m.dealloc_count(), 0);
   let diag = handle.take_diagnostics().unwrap();
-  assert_eq!(diag.reentry_rejected_events, 3);
+  assert_eq!(diag.reentry_rejected_events(), 3);
 
   // Free fb2 normally; retained blocks keep backing safely leaked on drop.
   // SAFETY: fb2 is live on Global with l8k.
@@ -259,14 +259,14 @@ fn c3_r64_tlsf_retained_region_and_fallback_frees() {
   let fb2 = handle.allocate(l8k).expect("trigger PinnedExternal");
 
   let st = handle.stats().unwrap();
-  let m = st.metrics.unwrap();
-  assert_eq!(st.region_live_allocs, 2);
-  assert_eq!(st.fallback_live_allocs, 2);
-  assert_eq!(st.retained_region_frees, 2);
-  assert_eq!(st.retained_fallback_frees, 1);
-  assert_eq!(m.dealloc_count, 0);
+  let m = st.metrics().unwrap();
+  assert_eq!(st.region_live_allocs(), 2);
+  assert_eq!(st.fallback_live_allocs(), 2);
+  assert_eq!(st.retained_region_frees(), 2);
+  assert_eq!(st.retained_fallback_frees(), 1);
+  assert_eq!(m.dealloc_count(), 0);
   assert_eq!(
-    handle.take_diagnostics().unwrap().reentry_rejected_events,
+    handle.take_diagnostics().unwrap().reentry_rejected_events(),
     3
   );
 

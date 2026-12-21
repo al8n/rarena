@@ -333,11 +333,11 @@ fn run_verify() {
   let cks_rarena = run_w5_ops(&mut rarena, W5_OPS_PER_ITER, false).expect("rarena W5 run");
   assert_eq!(cks_rarena, W5_REF_CHECKSUM, "rarena W5 checksum mismatch");
   let st = rarena.stats().expect("stats");
-  assert_eq!(st.region_live_allocs, 0);
-  assert_eq!(st.fallback_live_allocs, 0);
+  assert_eq!(st.region_live_allocs(), 0);
+  assert_eq!(st.fallback_live_allocs(), 0);
   let diag = rarena.take_diagnostics().expect("diag");
-  assert_eq!(diag.oom_events, 0);
-  assert_eq!(diag.fallback_events, 0);
+  assert_eq!(diag.oom_events(), 0);
+  assert_eq!(diag.fallback_events(), 0);
 
   let mut rlsf_backing = vec![MaybeUninit::<u8>::uninit(); W5_POOL_BYTES];
   {
@@ -360,7 +360,10 @@ fn run_verify() {
     "corrupted W5 trace MUST be rejected before deallocation"
   );
   assert_eq!(
-    rarena.stats().expect("stats after neg").region_live_allocs,
+    rarena
+      .stats()
+      .expect("stats after neg")
+      .region_live_allocs(),
     0
   );
 
@@ -459,11 +462,11 @@ fn run_abba_json(contender: &str, max_blocks: usize, samples: usize) {
   json.push_str("]}");
 
   let st = rarena.stats().expect("stats");
-  assert_eq!(st.region_live_allocs, 0);
-  assert_eq!(st.fallback_live_allocs, 0);
+  assert_eq!(st.region_live_allocs(), 0);
+  assert_eq!(st.fallback_live_allocs(), 0);
   let diag = rarena.take_diagnostics().expect("diag");
-  assert_eq!(diag.oom_events, 0);
-  assert_eq!(diag.fallback_events, 0);
+  assert_eq!(diag.oom_events(), 0);
+  assert_eq!(diag.fallback_events(), 0);
 
   println!("{json}");
 }

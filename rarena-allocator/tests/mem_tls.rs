@@ -131,10 +131,10 @@ fn c8_c9_tls_full_lifecycle_reinit_and_detailed_metrics() {
       assert!(s[..64].iter().all(|&b| b == 0x2A));
       assert!(s[64..].iter().all(|&b| b == 0));
     }
-    let m = TlsLifecycle::stats().unwrap().metrics.unwrap();
-    assert_eq!(m.alloc_count, 1);
-    assert_eq!(m.realloc_count, 1);
-    assert_eq!(m.in_place_grow_hits, 1);
+    let m = TlsLifecycle::stats().unwrap().metrics().unwrap();
+    assert_eq!(m.alloc_count(), 1);
+    assert_eq!(m.realloc_count(), 1);
+    assert_eq!(m.in_place_grow_hits(), 1);
 
     // Free and destroy cleanly -> Destroyed -> re-init on live thread succeeds!
     // SAFETY: p is live with l128.
@@ -143,7 +143,7 @@ fn c8_c9_tls_full_lifecycle_reinit_and_detailed_metrics() {
     TlsLifecycle::reset_idle().unwrap();
     TlsLifecycle::try_reset_all().unwrap();
     let _ = TlsLifecycle::purge(PurgeMode::ToPool).unwrap();
-    assert_eq!(TlsLifecycle::take_diagnostics().unwrap().purge_calls, 1);
+    assert_eq!(TlsLifecycle::take_diagnostics().unwrap().purge_calls(), 1);
 
     TlsLifecycle::try_destroy().expect("destroy cleanly");
     assert_eq!(TlsLifecycle::stats(), Err(TlsControlError::NotInitialized));
@@ -267,7 +267,7 @@ fn c8_unregistered_tls_slot_drop_leaves_live_keys_usable() {
     >::new();
     drop(standalone);
 
-    assert_eq!(TlsLiveIsolated::stats().unwrap().region_live_allocs, 1);
+    assert_eq!(TlsLiveIsolated::stats().unwrap().region_live_allocs(), 1);
     let q = handle.allocate(l64).expect("alloc after standalone drop");
     // SAFETY: p and q are live allocations with layout l64.
     unsafe {
@@ -334,17 +334,20 @@ fn c8_c9_tls_tlsf_lifecycle_reinit_and_detailed_metrics() {
       assert!(s[64..].iter().all(|&b| b == 0));
     }
     let st = TlsTlsfLifecycle::stats().unwrap();
-    assert!(st.tlsf.is_some() && st.epoch.is_none());
-    let m = st.metrics.unwrap();
-    assert_eq!(m.alloc_count, 1);
-    assert_eq!(m.realloc_count, 1);
-    assert_eq!(m.tail_lifo_hits, 0);
+    assert!(st.tlsf().is_some() && st.epoch().is_none());
+    let m = st.metrics().unwrap();
+    assert_eq!(m.alloc_count(), 1);
+    assert_eq!(m.realloc_count(), 1);
+    assert_eq!(m.tail_lifo_hits(), 0);
 
     // SAFETY: p is live with l128.
     unsafe { h.deallocate(p.cast(), l128) };
     let rep = TlsTlsfLifecycle::purge(PurgeMode::ReleasePhysical).unwrap();
-    assert_eq!(rep.scanned_free_bytes, 0);
-    assert_eq!(TlsTlsfLifecycle::take_diagnostics().unwrap().purge_calls, 1);
+    assert_eq!(rep.scanned_free_bytes(), 0);
+    assert_eq!(
+      TlsTlsfLifecycle::take_diagnostics().unwrap().purge_calls(),
+      1
+    );
 
     TlsTlsfLifecycle::try_destroy().expect("destroy cleanly");
     assert_eq!(

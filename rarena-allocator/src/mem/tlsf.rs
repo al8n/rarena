@@ -1588,7 +1588,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
     let block = unsafe {
       self
         .core
-        .allocate_from_block(self.root, plan, self.options.split_threshold, zeroed)
+        .allocate_from_block(self.root, plan, self.options.split_threshold(), zeroed)
     }?;
     // SAFETY: A linked free block belongs to a Live descriptor. The full
     // fit was checked while that block was still linked.
@@ -1639,7 +1639,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
     Ok(unsafe {
       self
         .core
-        .allocate_fresh(root, plan, self.options.split_threshold, zeroed)
+        .allocate_fresh(root, plan, self.options.split_threshold(), zeroed)
     })
   }
 
@@ -1669,8 +1669,8 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
         old,
         new,
         kind,
-        self.options.split_threshold,
-        self.options.in_place_grow,
+        self.options.split_threshold(),
+        self.options.in_place_grow(),
         self.zero_on_free,
       )
     }
@@ -1707,7 +1707,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
       assert_eq!(merged.end, meta.sentinel_off);
     }
     self.active_spans -= 1;
-    if self.empty_spans_cached < self.options.empty_span_cache_limit {
+    if self.empty_spans_cached < self.options.empty_span_cache_limit() {
       // SAFETY: Coalescing the final allocation detached the entire span.
       unsafe { self.core.publish(self.root, merged) };
       meta.cache_state = SpanState::EmptyCached;
@@ -1793,7 +1793,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
     pool: &mut GranuleSpanPool<PAGE_SHIFT>,
     limit: usize,
   ) -> usize {
-    self.options.empty_span_cache_limit = limit;
+    self.options.set_empty_span_cache_limit(limit);
     self.drain_to(pool, limit)
   }
 
@@ -1808,7 +1808,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
         self.root,
         self.active_spans,
         self.empty_spans_cached,
-        self.options.empty_span_cache_limit,
+        self.options.empty_span_cache_limit(),
       )
     }
   }

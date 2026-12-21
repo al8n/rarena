@@ -461,7 +461,7 @@ mod invariants {
     }
     assert_eq!(active, engine.active_spans);
     assert_eq!(cached.len(), engine.empty_spans_cached);
-    assert!(cached.len() <= engine.options.empty_span_cache_limit);
+    assert!(cached.len() <= engine.options.empty_span_cache_limit());
     let mut prev = DESC_NONE;
     let mut id = engine.empty_span_list;
     while id != DESC_NONE {

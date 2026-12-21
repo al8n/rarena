@@ -262,11 +262,11 @@ fn run_verify() {
   .expect("rarena W4 run");
   assert_eq!(cks_rarena, W4_REF_CHECKSUM, "rarena W4 checksum mismatch");
   let st = rarena.stats().expect("stats");
-  assert_eq!(st.region_live_allocs, 0);
-  assert_eq!(st.fallback_live_allocs, 0);
+  assert_eq!(st.region_live_allocs(), 0);
+  assert_eq!(st.fallback_live_allocs(), 0);
   let diag = rarena.take_diagnostics().expect("diag");
-  assert_eq!(diag.oom_events, 0);
-  assert_eq!(diag.fallback_events, 0);
+  assert_eq!(diag.oom_events(), 0);
+  assert_eq!(diag.fallback_events(), 0);
 
   let mut rlsf_backing = vec![MaybeUninit::<u8>::uninit(); W4_POOL_BYTES];
   {
@@ -315,7 +315,10 @@ fn run_verify() {
     "corrupted W4 trace MUST be rejected before deallocation"
   );
   assert_eq!(
-    rarena.stats().expect("stats after neg").region_live_allocs,
+    rarena
+      .stats()
+      .expect("stats after neg")
+      .region_live_allocs(),
     0
   );
 
@@ -480,11 +483,11 @@ fn run_abba_json(contender: &str, max_blocks: usize, samples: usize) {
   json.push_str("]}");
 
   let st = rarena.stats().expect("stats");
-  assert_eq!(st.region_live_allocs, 0);
-  assert_eq!(st.fallback_live_allocs, 0);
+  assert_eq!(st.region_live_allocs(), 0);
+  assert_eq!(st.fallback_live_allocs(), 0);
   let diag = rarena.take_diagnostics().expect("diag");
-  assert_eq!(diag.oom_events, 0);
-  assert_eq!(diag.fallback_events, 0);
+  assert_eq!(diag.oom_events(), 0);
+  assert_eq!(diag.fallback_events(), 0);
 
   println!("{json}");
 }

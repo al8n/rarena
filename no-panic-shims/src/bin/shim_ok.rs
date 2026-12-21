@@ -59,16 +59,16 @@ fn exercise_local_external_no_metrics(
   let _ = arena.reset_idle();
   let _ = arena.try_reset_all();
   if let Ok(s) = arena.stats() {
-    acc = acc.wrapping_add(s.pool.usable_window_bytes);
+    acc = acc.wrapping_add(s.pool().usable_window_bytes());
   }
   if let Ok(d) = arena.take_diagnostics() {
-    acc = acc.wrapping_add(d.oom_events as usize);
+    acc = acc.wrapping_add(d.oom_events() as usize);
   }
   if let Ok(r) = arena.purge(PurgeMode::ToPool) {
-    acc = acc.wrapping_add(r.returned_to_pool_bytes);
+    acc = acc.wrapping_add(r.returned_to_pool_bytes());
   }
   if let Ok(r) = arena.purge(PurgeMode::ReleasePhysical) {
-    acc = acc.wrapping_add(r.scanned_free_bytes);
+    acc = acc.wrapping_add(r.scanned_free_bytes());
   }
   acc
 }
@@ -114,8 +114,8 @@ fn exercise_local_external_detailed(
   let _ = arena.try_reset_all();
   if let Ok(s) = arena.stats() {
     acc = acc.wrapping_add(s.total_live_allocs());
-    if let Some(m) = s.metrics {
-      acc = acc.wrapping_add(m.alloc_count as usize);
+    if let Some(m) = s.metrics() {
+      acc = acc.wrapping_add(m.alloc_count() as usize);
     }
   }
   let _ = arena.take_diagnostics();
@@ -159,7 +159,7 @@ fn exercise_local_owned_fallback(sz1: usize, sz2: usize, align: usize) -> usize 
   }
   let _ = arena.purge(PurgeMode::ReleasePhysical);
   if let Ok(s) = arena.stats() {
-    acc = acc.wrapping_add(s.pool.free_granules as usize);
+    acc = acc.wrapping_add(s.pool().free_granules() as usize);
   }
   acc
 }
@@ -189,7 +189,7 @@ fn exercise_local_mmap(sz1: usize, align: usize) -> usize {
   let _ = arena.advance_epoch();
   let _ = arena.reset_idle();
   if let Ok(r) = arena.purge(PurgeMode::ReleasePhysical) {
-    acc = acc.wrapping_add(r.advised_attempted_bytes);
+    acc = acc.wrapping_add(r.advised_attempted_bytes());
   }
   acc
 }
@@ -240,16 +240,16 @@ fn exercise_tlsf_external_no_metrics(
     unsafe { arena.deallocate(p.cast(), l1) };
   }
   if let Ok(s) = arena.stats() {
-    acc = acc.wrapping_add(s.pool.usable_window_bytes);
+    acc = acc.wrapping_add(s.pool().usable_window_bytes());
   }
   if let Ok(d) = arena.take_diagnostics() {
-    acc = acc.wrapping_add(d.oom_events as usize);
+    acc = acc.wrapping_add(d.oom_events() as usize);
   }
   if let Ok(r) = arena.purge(PurgeMode::ToPool) {
-    acc = acc.wrapping_add(r.returned_to_pool_bytes);
+    acc = acc.wrapping_add(r.returned_to_pool_bytes());
   }
   if let Ok(r) = arena.purge(PurgeMode::ReleasePhysical) {
-    acc = acc.wrapping_add(r.scanned_free_bytes);
+    acc = acc.wrapping_add(r.scanned_free_bytes());
   }
   acc
 }
@@ -297,8 +297,8 @@ fn exercise_tlsf_external_detailed(
   }
   if let Ok(s) = arena.stats() {
     acc = acc.wrapping_add(s.total_live_allocs());
-    if let Some(m) = s.metrics {
-      acc = acc.wrapping_add(m.alloc_count as usize);
+    if let Some(m) = s.metrics() {
+      acc = acc.wrapping_add(m.alloc_count() as usize);
     }
   }
   let _ = arena.take_diagnostics();
@@ -346,9 +346,9 @@ fn exercise_tlsf_owned_fallback(sz1: usize, sz2: usize, align: usize) -> usize {
   }
   let _ = arena.purge(PurgeMode::ReleasePhysical);
   if let Ok(s) = arena.stats()
-    && let Some(t) = s.tlsf
+    && let Some(t) = s.tlsf()
   {
-    acc = acc.wrapping_add(t.free_bytes);
+    acc = acc.wrapping_add(t.free_bytes());
   }
   acc
 }
@@ -375,7 +375,7 @@ fn exercise_tlsf_mmap(sz1: usize, align: usize) -> usize {
     unsafe { arena.deallocate(p.cast(), l1) };
   }
   if let Ok(r) = arena.purge(PurgeMode::ReleasePhysical) {
-    acc = acc.wrapping_add(r.advised_attempted_bytes);
+    acc = acc.wrapping_add(r.advised_attempted_bytes());
   }
   acc
 }
