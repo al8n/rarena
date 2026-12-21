@@ -954,6 +954,104 @@ mod loom_freelist {
       });
     }
   }
+
+  #[test]
+  fn none_and_discard_dealloc_serializes_with_discarded() {
+    for freelist in [Freelist::None, Freelist::Discard] {
+      loom::model(move || {
+        let arena = Options::new()
+          .with_capacity(512)
+          .with_unify(true)
+          .with_maximum_retries(1)
+          .with_freelist(freelist)
+          .alloc::<Arena>()
+          .unwrap();
+        let mut a = arena.alloc_bytes(4).unwrap();
+        let a_offset = a.buffer_offset() as u32;
+        let a_size = a.buffer_capacity() as u32;
+        // SAFETY: Detach so this test drives `dealloc` directly across both `None` and `Discard`.
+        unsafe { a.detach() };
+        drop(a);
+
+        let mut b = arena.alloc_bytes(8).unwrap();
+        let b_offset = b.buffer_offset() as u32;
+        let b_size = b.buffer_capacity() as u32;
+        assert_eq!(b_offset, a_offset + a_size);
+        // SAFETY: Detach so the worker thread owns the exclusive deallocation of `b`.
+        unsafe { b.detach() };
+        drop(b);
+
+        let other = arena.clone();
+        let worker = loom::thread::spawn(move || {
+          // SAFETY: `b` was detached above and has no remaining references.
+          assert!(unsafe { other.dealloc(b_offset, b_size) });
+          other.discarded()
+        });
+
+        // SAFETY: `a` was detached above and has no remaining references.
+        assert!(unsafe { arena.dealloc(a_offset, a_size) });
+        let observed_discarded = worker.join().unwrap();
+        let final_allocated = arena.allocated();
+
+        assert!(
+          final_allocated == a_offset as usize || observed_discarded >= a_size,
+          "impossible history for {freelist:?}: final_allocated={final_allocated}, a_offset={a_offset}, observed_discarded={observed_discarded}"
+        );
+      });
+    }
+  }
+
+  #[test]
+  fn slow_path_prefers_recovered_bump_before_splitting_freelist() {
+    for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+      loom::model(move || {
+        let arena = Options::new()
+          .with_capacity(1024)
+          .with_unify(true)
+          .with_minimum_segment_size(16)
+          .with_maximum_retries(1)
+          .with_freelist(freelist)
+          .alloc::<Arena>()
+          .unwrap();
+        let align = mem::align_of::<SegmentNode>() as u32;
+        let pad_len = (align - (arena.allocated() as u32 % align)) % align;
+        if pad_len > 0 {
+          let mut pad = arena.alloc_bytes(pad_len).unwrap();
+          // SAFETY: Keep alignment padding live for the lifetime of this arena.
+          unsafe { pad.detach() };
+        }
+        let big = arena.alloc_bytes_owned(248 + NODE).unwrap();
+        assert_eq!(big.buffer_offset() % mem::align_of::<SegmentNode>(), 0);
+        let sep_len = arena.remaining() as u32 - 64;
+        let mut sep = arena.alloc_bytes(sep_len).unwrap();
+        // SAFETY: Keep the separator live so `big` stays non-tail while `tail` rolls back.
+        unsafe { sep.detach() };
+        drop(sep);
+        let tail = arena.alloc_bytes_owned(64).unwrap();
+        assert_eq!(arena.remaining(), 0);
+        // Saturate discarded ahead of the race so freelist insertion avoids CAS branches.
+        arena.increase_discarded(u32::MAX);
+
+        let worker = loom::thread::spawn(move || {
+          drop(tail);
+          drop(big);
+        });
+
+        if let Ok(mut small) = arena.alloc_bytes(64) {
+          // SAFETY: Detach so Loom does not explore post-race teardown of `small`.
+          unsafe { small.detach() };
+        }
+        worker.join().unwrap();
+
+        // Every sequential ordering of the 64-byte request and `drop(tail); drop(big)`
+        // leaves the 248-byte segment intact in the freelist.
+        let mut large = arena.alloc_bytes(248).unwrap();
+        assert_eq!(large.capacity(), 248);
+        // SAFETY: Detach so Loom does not explore post-assertion teardown.
+        unsafe { large.detach() };
+      });
+    }
+  }
 }
 
 /// Test SegmentNode Debug impl for sync Arena

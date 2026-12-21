@@ -457,7 +457,19 @@ impl Allocator for Arena {
 
     match self.freelist {
       Freelist::None | Freelist::Discard => {
-        self.increase_discarded(size);
+        let guard = self.lock_freelist();
+        if header
+          .allocated
+          .compare_exchange(end, offset, Ordering::AcqRel, Ordering::Acquire)
+          .is_ok()
+        {
+          drop(guard);
+          return true;
+        }
+        self.add_discarded(size);
+        drop(guard);
+        #[cfg(feature = "tracing")]
+        tracing::debug!("discard {size} bytes");
         true
       }
       Freelist::Optimistic | Freelist::Pessimistic => {
@@ -506,7 +518,7 @@ impl Allocator for Arena {
 
   #[inline]
   fn discarded(&self) -> u32 {
-    if !self.ro && matches!(self.freelist, Freelist::Optimistic | Freelist::Pessimistic) {
+    if !self.ro {
       let _guard = self.lock_freelist();
       self.header().discarded.load(Ordering::Acquire)
     } else {
@@ -542,18 +554,11 @@ impl Allocator for Arena {
       return;
     }
 
-    if matches!(self.freelist, Freelist::Optimistic | Freelist::Pessimistic) {
-      let _guard = self.lock_freelist();
-      self
-        .header()
-        .min_segment_size
-        .store(size, Ordering::Release);
-    } else {
-      self
-        .header()
-        .min_segment_size
-        .store(size, Ordering::Release);
-    }
+    let _guard = self.lock_freelist();
+    self
+      .header()
+      .min_segment_size
+      .store(size, Ordering::Release);
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -1255,12 +1260,16 @@ impl Arena {
 
     let mut attempts = 1;
     let (mut allocated, from_memory) = loop {
-      // Hold the freelist guard across both the freelist scan and bump recheck
-      // so concurrent freelist insertions and tail rollbacks cannot alternate
+      // Hold the freelist guard across the bump recheck and freelist scan so
+      // recovered bump space is preferred over splitting a freelist segment,
+      // and concurrent freelist insertions and tail rollbacks cannot alternate
       // past us. Release the guard before alignment, clearing, or tracing.
       let mut guard = self.lock_freelist();
-      let result = guard.allocate::<T>(requested);
-      match result {
+      if let Some(bumped) = try_bump() {
+        drop(guard);
+        break (bumped, true);
+      }
+      match guard.allocate::<T>(requested) {
         Ok(allocated) => {
           drop(guard);
           break (allocated, false);
