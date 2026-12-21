@@ -407,7 +407,6 @@ jobs:
       - name: Build docs with -Dwarnings
         run: cargo doc --workspace --exclude no-panic-shims --lib --no-deps --all-features
         env:
-          RUSTFLAGS: --cfg docsrs
           RUSTDOCFLAGS: --cfg docsrs -Dwarnings
 
   coverage:

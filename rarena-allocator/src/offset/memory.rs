@@ -376,15 +376,15 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
 
     if !create_new {
       let (_, prefix_size) = header_meta::<H>(reserved, true);
-      if file_size.checked_sub(opts.offset).unwrap_or_default() < prefix_size as u64 {
+      if file_size.saturating_sub(opts.offset) < prefix_size as u64 {
         return Err(invalid_input("file is not in a valid layout"));
       }
     }
 
-    if let Some(cap) = opts.capacity {
-      if file_size < opts.offset + cap as u64 {
-        file.set_len(opts.offset + cap as u64)?;
-      }
+    if let Some(cap) = opts.capacity
+      && file_size < opts.offset + cap as u64
+    {
+      file.set_len(opts.offset + cap as u64)?;
     }
 
     unsafe {
@@ -418,7 +418,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
           let allocated = (*header_ptr).load_allocated() as usize;
 
           if cap > allocated {
-            ptr::write_bytes(ptr.add(allocated), 0, cap - allocated as usize);
+            ptr::write_bytes(ptr.add(allocated), 0, cap - allocated);
           }
 
           super::sanity_check(
@@ -550,7 +550,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     };
 
     let (_, prefix_size) = header_meta::<H>(reserved as usize, true);
-    if size.checked_sub(opts.offset).unwrap_or_default() < prefix_size as u64 {
+    if size.saturating_sub(opts.offset) < prefix_size as u64 {
       return Err(invalid_input("file is not in a valid layout"));
     }
 
@@ -737,8 +737,8 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   /// - offset and len must be valid and in bounds.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) unsafe fn mlock(&self, offset: usize, len: usize) -> std::io::Result<()> {
+    #[cfg(not(windows))]
     unsafe {
-      #[cfg(not(windows))]
       match &self.backend {
         MemoryBackend::MmapMut { buf, .. } => {
           let buf = &**buf;
@@ -774,13 +774,13 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
         }
         _ => Ok(()),
       }
+    }
 
-      #[cfg(windows)]
-      {
-        let _ = offset;
-        let _ = len;
-        Ok(())
-      }
+    #[cfg(windows)]
+    {
+      let _ = offset;
+      let _ = len;
+      Ok(())
     }
   }
 
@@ -788,8 +788,8 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   /// - offset and len must be valid and in bounds.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) unsafe fn munlock(&self, offset: usize, len: usize) -> std::io::Result<()> {
+    #[cfg(not(windows))]
     unsafe {
-      #[cfg(not(windows))]
       match &self.backend {
         MemoryBackend::MmapMut { buf, .. } => {
           let buf = &**buf;
@@ -825,13 +825,13 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
         }
         _ => Ok(()),
       }
+    }
 
-      #[cfg(windows)]
-      {
-        let _ = offset;
-        let _ = len;
-        Ok(())
-      }
+    #[cfg(windows)]
+    {
+      let _ = offset;
+      let _ = len;
+      Ok(())
     }
   }
 

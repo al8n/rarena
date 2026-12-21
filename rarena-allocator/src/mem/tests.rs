@@ -407,7 +407,7 @@ fn c1_huge_span_all_four_paths_nonzero_start_with_guards() {
       moved_start = s.start;
       // SAFETY: s.offset is a checked offset returned by alloc_granules_aligned.
       Ok(core::ptr::NonNull::slice_from_raw_parts(
-        unsafe { p.ptr_at(s.offset) },
+        p.ptr_at(s.offset),
         s.bytes,
       ))
     })
@@ -682,7 +682,7 @@ fn c5_prefault_saturation_and_modeled_physical_purge() {
 
   // 3. 4/16/64 KiB OS pages x weaker/equal/stronger granules + locked prefix + partial failure continuation.
   for &os_page in &[4096usize, 16384, 65536] {
-    for &(page_shift, run_count) in &[(12u32, 32u32), (14, 16), (16, 8)] {
+    for &(page_shift, run_count) in &[(12u32, 64u32), (14, 16), (16, 8)] {
       let g = granule_size(page_shift);
       let usable_base = 0x10_0000usize;
       let data_base = usable_base + g;

@@ -1637,11 +1637,7 @@ impl Arena {
     }
 
     let available_bytes = size - segmented_node_size as u32;
-    if available_bytes < self.header().min_segment_size.load(Ordering::Acquire) {
-      return false;
-    }
-
-    true
+    available_bytes >= self.header().min_segment_size.load(Ordering::Acquire)
   }
 
   #[inline]

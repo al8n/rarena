@@ -73,7 +73,7 @@ pub enum ArenaPosition {
 
 bitflags::bitflags! {
   #[derive(Clone, Copy)]
-  struct MemoryFlags: u8 {
+  pub(crate) struct MemoryFlags: u8 {
     const ON_DISK = 0b0000_0001;
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     const MMAP = 0b0000_0010;
@@ -138,10 +138,10 @@ fn sanity_check(
   let stored_freelist = data[FREELIST_OFFSET];
   let stored_freelist = Freelist::try_from(stored_freelist).map_err(invalid_data)?;
 
-  if let Some(freelist) = freelist {
-    if stored_freelist != freelist {
-      return Err(bad_freelist());
-    }
+  if let Some(freelist) = freelist
+    && stored_freelist != freelist
+  {
+    return Err(bad_freelist());
   }
 
   let stored_magic_version: u16 = u16::from_le_bytes(

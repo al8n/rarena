@@ -3324,7 +3324,7 @@ pub(crate) fn object_owned<A: Allocator>(a: A) {
     assert_eq!(*owned.as_ref(), 100);
   }
   let _ptr = owned.as_mut_ptr();
-  assert!(!_ptr.as_ptr().is_null());
+  assert_ne!(_ptr.as_ptr().addr(), 0);
 
   // Test Buffer trait on Owned
   let cap = owned.capacity();
@@ -3984,7 +3984,7 @@ pub(crate) fn get_bytes_and_pointers<A: Allocator>(a: A) {
   let aligned = unsafe { a.get_aligned_pointer::<u64>(offset) };
   assert!(!aligned.is_null());
   let aligned_mut = unsafe { a.get_aligned_pointer_mut::<u64>(offset) };
-  assert!(!aligned_mut.as_ptr().is_null());
+  assert_ne!(aligned_mut.as_ptr().addr(), 0);
 
   // Test get_bytes_mut
   let bytes_mut = unsafe { a.get_bytes_mut(offset, 10) };
@@ -4424,7 +4424,7 @@ pub(crate) fn bytes_align_and_put<A: Allocator>(a: A) {
 
   // Test align_to
   let ptr = buf.align_to::<u64>().unwrap();
-  assert!(!ptr.as_ptr().is_null());
+  assert_ne!(ptr.as_ptr().addr(), 0);
   assert_eq!(ptr.as_ptr() as usize % mem::align_of::<u64>(), 0);
 
   // Test put
@@ -4437,7 +4437,7 @@ pub(crate) fn bytes_align_and_put<A: Allocator>(a: A) {
 
   // Test align_to with ZST
   let ptr = buf.align_to::<()>().unwrap();
-  assert!(!ptr.as_ptr().is_null());
+  assert_ne!(ptr.as_ptr().addr(), 0);
 }
 
 #[cfg(not(all(loom, test)))]
@@ -4453,7 +4453,7 @@ pub(crate) fn refmut_write_read<A: Allocator>(a: A) {
       assert_eq!(*r.as_ref(), 67890u64);
     }
     let ptr = r.as_mut_ptr();
-    assert!(!ptr.as_ptr().is_null());
+    assert_ne!(ptr.as_ptr().addr(), 0);
   }
 
   // Test Owned with write, as_ref, as_mut, as_mut_ptr
@@ -4466,7 +4466,7 @@ pub(crate) fn refmut_write_read<A: Allocator>(a: A) {
       assert_eq!(*owned.as_ref(), 100u64);
     }
     let ptr = owned.as_mut_ptr();
-    assert!(!ptr.as_ptr().is_null());
+    assert_ne!(ptr.as_ptr().addr(), 0);
   }
 
   // Test RefMut with Vec<u8> (slot type, needs drop)
@@ -4841,7 +4841,7 @@ pub(crate) fn object_ref_mut<A: Allocator + core::fmt::Debug>(a: A) {
       assert_eq!(*owned.as_ref(), 100u64);
     }
     let ptr = owned.as_mut_ptr();
-    assert!(!ptr.as_ptr().is_null());
+    assert_ne!(ptr.as_ptr().addr(), 0);
   }
 
   // Test flush on objects (mmap)

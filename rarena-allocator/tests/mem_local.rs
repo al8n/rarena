@@ -706,7 +706,12 @@ fn external_slice_unaligned_prefixes_capacity_equations_and_forgotten_alloc() {
     let p: NonNull<[u8]> = arena.allocate(l).unwrap();
     // SAFETY: p is live and writable over 0..128.
     unsafe { p.cast::<u8>().as_ptr().write_bytes(0x5A, 128) };
-    core::mem::forget(p);
+    let _ = p;
+    #[cfg(any(feature = "std", feature = "alloc"))]
+    {
+      let boxed = Box::new_in(MaybeUninit::<u8>::new(0x5A), &arena);
+      core::mem::forget(boxed);
+    }
     drop(arena);
     // Reclaiming `raw` as `[MaybeUninit<u8>]` after `'a` ends never reads uninit `u8` and leaks 0 bytes.
     assert_eq!(raw.len(), 10 * 4096 + prefix);

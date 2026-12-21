@@ -4,7 +4,6 @@ version = "0.8.0"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 license.workspace = true
 description = "High-performance arena allocators and data structures for Rust."
 categories = ["data-structures", "memory-management", "concurrency", "no-std"]

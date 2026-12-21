@@ -8,6 +8,17 @@ fi
 
 TARGET="$1"
 
+if [ "$(uname)" = "Linux" ]; then
+  case "$TARGET" in
+    aarch64-unknown-linux-gnu)
+      sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      ;;
+    i686-unknown-linux-gnu)
+      sudo apt-get update && sudo apt-get install -y gcc-multilib
+      ;;
+  esac
+fi
+
 rustup toolchain install nightly --component miri --no-self-update
 rustup override set nightly
 cargo miri setup --target "$TARGET"
