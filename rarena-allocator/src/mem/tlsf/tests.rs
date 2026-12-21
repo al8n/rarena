@@ -758,4 +758,92 @@ mod span_tests {
     check_shadow(first, true);
     check_shadow(second, true);
   }
+
+  #[test]
+  fn c11_composite_tlsf_long_running_span_reclamation_and_purge() {
+    let opts = TlsfOptions::new()
+      .with_span_size(2 * G)
+      .with_empty_span_cache_limit(2);
+    // 16 data-plus-metadata granules let multiple 2-granule spans churn and recycle.
+    with_engine::<{ 16 * G }>(opts, |engine, pool| {
+      let waves: usize = if cfg!(miri) { 4 } else { 20 };
+      let mut prev_anchor: Option<usize> = None;
+      let mut stable_meta_granules = None;
+
+      for wave in 0..waves {
+        let mut live: Vec<usize> = Vec::new();
+        for i in 0..6 {
+          let sz = 256 + ((wave * 7 + i * 193) % 1536);
+          let align = if i.is_multiple_of(3) { 64 } else { A };
+          let layout = Layout::from_size_align(sz, align).unwrap();
+          let blk = engine.allocate(pool, layout, false).expect("wave alloc");
+          assert!(addr(blk).is_multiple_of(align));
+          live.push(addr(blk));
+        }
+
+        // Hold one anchor across the wave boundary, releasing the previous wave's anchor.
+        let anchor_layout = Layout::from_size_align(512, 32).unwrap();
+        let anchor = engine
+          .allocate(pool, anchor_layout, true)
+          .expect("anchor alloc");
+        let anchor_addr = addr(anchor);
+        if let Some(old_addr) = prev_anchor.take() {
+          // SAFETY: old_addr is a live allocation from the previous wave.
+          unsafe { engine.deallocate(pool, old_addr) };
+        }
+        prev_anchor = Some(anchor_addr);
+
+        for a in live.drain(..) {
+          // SAFETY: each address is a live allocation from this wave.
+          unsafe { engine.deallocate(pool, a) };
+        }
+
+        check(engine, pool, 1);
+        let st = engine.stats();
+        assert!(st.empty_cached_spans <= 2);
+        let meta_g = engine.descriptors.active_meta_granules();
+        if let Some(prev_meta) = stable_meta_granules {
+          assert_eq!(
+            meta_g, prev_meta,
+            "metadata granules must not creep across waves"
+          );
+        } else {
+          stable_meta_granules = Some(meta_g);
+        }
+      }
+
+      if let Some(old_addr) = prev_anchor.take() {
+        // SAFETY: final anchor is still live.
+        unsafe { engine.deallocate(pool, old_addr) };
+      }
+      check(engine, pool, 0);
+
+      // Explicit purge drains cached empty spans back to the pool and is idempotent.
+      let cached_before = engine.stats().empty_cached_spans;
+      let returned1 = engine.purge_to_pool(pool);
+      assert_eq!(returned1, cached_before * 2 * G);
+      assert_eq!(engine.purge_to_pool(pool), 0);
+      check(engine, pool, 0);
+      assert_eq!(engine.stats().active_spans, 0);
+      assert_eq!(engine.stats().empty_cached_spans, 0);
+      assert_eq!(engine.stats().free_blocks, 0);
+      assert_eq!(
+        pool.free_granule_count() + engine.descriptors.active_meta_granules(),
+        pool.num_data_granules()
+      );
+      assert_eq!(pool.largest_free_span_granules(), pool.free_granule_count());
+
+      // Next wave can reclaim full span capacity after purge.
+      let full_span_layout = Layout::from_size_align(2 * G - A - W, A).unwrap();
+      let reused = engine
+        .allocate(pool, full_span_layout, false)
+        .expect("full span reuse after purge");
+      check(engine, pool, 1);
+      // SAFETY: reused is live.
+      unsafe { engine.deallocate(pool, addr(reused)) };
+      assert_eq!(engine.purge_to_pool(pool), 2 * G);
+      assert_eq!(engine.purge_to_pool(pool), 0);
+      check(engine, pool, 0);
+    });
+  }
 }

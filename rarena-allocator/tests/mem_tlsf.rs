@@ -293,14 +293,17 @@ fn c6_zero_on_free_scrubs_payload_and_shrink_tail() {
     arena.deallocate(shrunk.cast(), l64);
   }
   // Verify zero_on_free scrubs payload on deallocate as well (bounded by a live guard block).
-  let victim = arena.allocate(l512).expect("alloc victim");
+  // Subtracting one header word gives an exact power-of-two 512-byte physical block on both
+  // 32-bit and 64-bit profiles so Step A maps directly to the freed block's exact bucket.
+  let l_exact = Layout::from_size_align(512 - size_of::<usize>(), 8).unwrap();
+  let victim = arena.allocate(l_exact).expect("alloc victim");
   let guard = arena.allocate(l64).expect("alloc guard");
   // SAFETY: victim is live over 0..victim.len().
   unsafe {
     victim.cast::<u8>().as_ptr().write_bytes(0xEE, victim.len());
-    arena.deallocate(victim.cast(), l512);
+    arena.deallocate(victim.cast(), l_exact);
   }
-  let again = arena.allocate(l512).expect("realloc victim slot");
+  let again = arena.allocate(l_exact).expect("realloc victim slot");
   assert_eq!(again.cast::<u8>(), victim.cast::<u8>());
   // SAFETY: again reuses victim's scrubbed slot; bytes between free links and footer are zero.
   unsafe {
@@ -310,7 +313,7 @@ fn c6_zero_on_free_scrubs_payload_and_shrink_tail() {
         .iter()
         .all(|&b| b == 0)
     );
-    arena.deallocate(again.cast(), l512);
+    arena.deallocate(again.cast(), l_exact);
     arena.deallocate(guard.cast(), l64);
   }
   assert_eq!(arena.stats().unwrap().region_live_allocs, 0);
@@ -861,6 +864,226 @@ fn c10_w4_op_counter_scaling() {
     assert_eq!(*expected_tlsf_ops.get_or_insert(tlsf_ops), tlsf_ops);
     assert_eq!(map_writes, 2 * granules as usize);
   }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[test]
+fn c11_long_running_pool_reclamation_and_purge_idempotency() {
+  let capacity = if cfg!(miri) { 128 * 1024 } else { 1024 * 1024 };
+  let waves: usize = if cfg!(miri) { 6 } else { 48 };
+  let burst: usize = if cfg!(miri) { 20 } else { 160 };
+
+  #[cfg(all(
+    feature = "std",
+    not(miri),
+    not(target_family = "wasm"),
+    any(unix, windows)
+  ))]
+  let backing = BackingKind::AnonymousMmap;
+  #[cfg(not(all(
+    feature = "std",
+    not(miri),
+    not(target_family = "wasm"),
+    any(unix, windows)
+  )))]
+  let backing = BackingKind::AlignedHeap;
+
+  let opts = Options::new().with_memory(
+    MemoryOptions::new()
+      .with_backing(backing)
+      .with_virtual_capacity(capacity),
+  );
+  let arena = LocalTlsfArena::<DefaultTlsfProfile, ReturnError, DetailedMetrics>::try_new(opts)
+    .expect("preallocated TLSF arena");
+
+  let init_stats = arena.stats().expect("initial stats");
+  let init_tlsf = init_stats.tlsf.expect("tlsf stats");
+  let init_committed = init_stats.pool.committed_bytes;
+  assert_eq!(init_tlsf.free_blocks, 1);
+  let init_free_bytes = init_tlsf.largest_free_block_bytes;
+  assert_eq!(init_tlsf.free_bytes, init_free_bytes);
+
+  let mut rng = SplitMix64(0x0C11_5EED_CAFE_BABE);
+  let mut prev_anchors: Vec<(NonNull<u8>, Layout, u8)> = Vec::new();
+  let mut curr_anchors: Vec<(NonNull<u8>, Layout, u8)> = Vec::new();
+  let mut warmup_peak_live = 0usize;
+
+  for wave in 0..waves {
+    let mut wave_live: Vec<(NonNull<u8>, Layout, u8)> = Vec::with_capacity(burst);
+    for i in 0..burst {
+      let sz = 24 + (rng.next() as usize % if cfg!(miri) { 512 } else { 2048 });
+      let align = match i % 5 {
+        0 => 8,
+        1 => 16,
+        2 => 64,
+        3 => 256,
+        _ => 512,
+      };
+      let l = Layout::from_size_align(sz, align).unwrap();
+      let pat = ((wave + i) & 0xFF) as u8;
+      let blk = arena.allocate(l).expect("wave alloc");
+      assert!(blk.cast::<u8>().addr().get().is_multiple_of(align));
+      // SAFETY: blk is exclusively owned over 0..blk.len() >= sz.
+      unsafe {
+        blk.cast::<u8>().as_ptr().write_bytes(pat, sz);
+      }
+
+      // Exercise in-place and relocating grow/shrink inside the wave.
+      let (ptr, layout) = if i.is_multiple_of(4) {
+        let grow_l = Layout::from_size_align(sz + 128, align.max(64)).unwrap();
+        // SAFETY: blk is live with l and grow_l.size() >= l.size().
+        let grown = unsafe { arena.grow_zeroed(blk.cast(), l, grow_l) }.expect("wave grow");
+        // SAFETY: preserved prefix matches pat and new suffix is zeroed.
+        unsafe {
+          let s = core::slice::from_raw_parts(grown.cast::<u8>().as_ptr(), grown.len());
+          assert!(s[..sz].iter().all(|&b| b == pat));
+          assert!(s[sz..].iter().all(|&b| b == 0));
+        }
+        let shrink_l = Layout::from_size_align(sz / 2 + 8, align.min(64)).unwrap();
+        // SAFETY: grown is live with grow_l and shrink_l.size() <= grow_l.size().
+        let shrunk = unsafe { arena.shrink(grown.cast(), grow_l, shrink_l) }.expect("wave shrink");
+        (shrunk.cast(), shrink_l)
+      } else {
+        (blk.cast(), l)
+      };
+
+      if i < 4 {
+        curr_anchors.push((ptr, layout, pat));
+      } else {
+        wave_live.push((ptr, layout, pat));
+      }
+    }
+
+    // Release anchors from two waves ago so live footprints overlap across waves.
+    for (ptr, layout, pat) in prev_anchors.drain(..) {
+      // SAFETY: ptr is live with layout and initialized to pat.
+      unsafe {
+        let s = core::slice::from_raw_parts(ptr.as_ptr(), layout.size());
+        assert!(s.iter().all(|&b| b == pat));
+        arena.deallocate(ptr, layout);
+      }
+    }
+
+    // Drain current wave in interleaved order to stress both backward and forward coalescing.
+    let mut drain_idx = 0usize;
+    while !wave_live.is_empty() {
+      let take = if drain_idx.is_multiple_of(2) {
+        0
+      } else {
+        wave_live.len() - 1
+      };
+      let (ptr, layout, pat) = wave_live.swap_remove(take);
+      // SAFETY: ptr is live with layout and initialized to pat.
+      unsafe {
+        let s = core::slice::from_raw_parts(ptr.as_ptr(), layout.size());
+        assert!(s.iter().all(|&b| b == pat));
+        arena.deallocate(ptr, layout);
+      }
+      drain_idx += 1;
+    }
+
+    let st = arena.stats().expect("wave stats");
+    let metrics = st.metrics.expect("detailed metrics");
+    assert_eq!(st.pool.committed_bytes, init_committed);
+    assert_eq!(st.fallback_live_allocs, 0);
+    assert_eq!(st.region_live_allocs, curr_anchors.len());
+    if wave < 3 {
+      warmup_peak_live = warmup_peak_live.max(metrics.live_returned_bytes);
+    } else {
+      // Steady-state anchor footprint remains tightly bounded (no monotonic leak/creep).
+      assert!(
+        metrics.live_returned_bytes <= warmup_peak_live.saturating_mul(2).max(16 * 1024),
+        "steady-state live bytes crept upward at wave {wave}: {} vs warmup {warmup_peak_live}",
+        metrics.live_returned_bytes
+      );
+    }
+
+    core::mem::swap(&mut prev_anchors, &mut curr_anchors);
+
+    // Mid-run full drain check proves temporary anchor overlap never wedges the pool.
+    if wave == waves / 2 {
+      for (ptr, layout, pat) in prev_anchors.drain(..) {
+        // SAFETY: ptr is live with layout.
+        unsafe {
+          let s = core::slice::from_raw_parts(ptr.as_ptr(), layout.size());
+          assert!(s.iter().all(|&b| b == pat));
+          arena.deallocate(ptr, layout);
+        }
+      }
+      let mid = arena.stats().expect("mid stats");
+      let mid_tlsf = mid.tlsf.expect("mid tlsf");
+      assert_eq!(mid.region_live_allocs, 0);
+      assert_eq!(mid.metrics.unwrap().live_returned_bytes, 0);
+      assert_eq!(mid_tlsf.free_blocks, 1);
+      assert_eq!(mid_tlsf.free_bytes, init_free_bytes);
+      assert_eq!(mid_tlsf.largest_free_block_bytes, init_free_bytes);
+    }
+  }
+
+  // Final drain: every live handle drops and all freed blocks coalesce into one clean span.
+  for (ptr, layout, pat) in prev_anchors.drain(..).chain(curr_anchors.drain(..)) {
+    // SAFETY: ptr is live with layout.
+    unsafe {
+      let s = core::slice::from_raw_parts(ptr.as_ptr(), layout.size());
+      assert!(s.iter().all(|&b| b == pat));
+      arena.deallocate(ptr, layout);
+    }
+  }
+
+  let drained = arena.stats().expect("drained stats");
+  let drained_tlsf = drained.tlsf.expect("drained tlsf");
+  let drained_metrics = drained.metrics.expect("drained metrics");
+  assert_eq!(drained.region_live_allocs, 0);
+  assert_eq!(drained.fallback_live_allocs, 0);
+  assert_eq!(drained_metrics.live_requested_bytes, 0);
+  assert_eq!(drained_metrics.live_returned_bytes, 0);
+  assert_eq!(drained_tlsf.free_blocks, 1);
+  assert_eq!(drained_tlsf.free_bytes, init_free_bytes);
+  assert_eq!(drained_tlsf.largest_free_block_bytes, init_free_bytes);
+
+  // Explicit purge calls are safe, idempotent, and preserve full-capacity reuse.
+  for mode in [PurgeMode::ToPool, PurgeMode::ReleasePhysical] {
+    let r1 = arena.purge(mode).expect("purge 1");
+    let r2 = arena.purge(mode).expect("purge 2");
+    assert_eq!(r1.returned_to_pool_bytes, 0);
+    assert_eq!(r2.returned_to_pool_bytes, 0);
+    assert_eq!(r1.failed_bytes, 0);
+    assert_eq!(r2.failed_bytes, 0);
+  }
+  assert_eq!(
+    arena.stats().expect("post-purge stats").tlsf,
+    Some(init_tlsf)
+  );
+
+  // Near-full-capacity single allocation succeeds after full churn + purge.
+  let full_layout = Layout::from_size_align(
+    init_free_bytes - size_of::<usize>(),
+    DefaultTlsfProfile::MIN_ALIGN,
+  )
+  .unwrap();
+  let full = arena
+    .allocate(full_layout)
+    .expect("near-full-capacity allocation must succeed after churn and purge");
+  assert_eq!(full.len(), full_layout.size());
+  // SAFETY: full is live over 0..full.len().
+  unsafe {
+    full.cast::<u8>().as_ptr().write(0xA5);
+    full
+      .cast::<u8>()
+      .byte_add(full.len() - 1)
+      .as_ptr()
+      .write(0x5A);
+    assert_eq!(full.cast::<u8>().as_ptr().read(), 0xA5);
+    assert_eq!(
+      full.cast::<u8>().byte_add(full.len() - 1).as_ptr().read(),
+      0x5A
+    );
+    arena.deallocate(full.cast(), full_layout);
+  }
+  let final_stats = arena.stats().expect("final stats");
+  assert_eq!(final_stats.region_live_allocs, 0);
+  assert_eq!(final_stats.metrics.unwrap().live_returned_bytes, 0);
+  assert_eq!(final_stats.tlsf, Some(init_tlsf));
 }
 
 #[cfg(all(feature = "std", rarena_asan_poison, not(miri)))]
