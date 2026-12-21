@@ -866,6 +866,55 @@ mod loom_freelist {
       });
     }
   }
+
+  #[test]
+  fn rejected_dealloc_publishes_discarded_before_unlock() {
+    for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+      loom::model(move || {
+        let arena = Options::new()
+          .with_capacity(512)
+          .with_unify(true)
+          .with_minimum_segment_size(64)
+          .with_maximum_retries(1)
+          .with_freelist(freelist)
+          .alloc::<Arena>()
+          .unwrap();
+        let align = mem::align_of::<SegmentNode>() as u32;
+        let block_size = 56 + NODE;
+        let pad_len = (align - (arena.allocated() as u32 % align)) % align;
+        if pad_len > 0 {
+          let mut pad = arena.alloc_bytes(pad_len).unwrap();
+          // SAFETY: Keep alignment padding live for the lifetime of this arena.
+          unsafe { pad.detach() };
+        }
+        let block = arena.alloc_bytes_owned(block_size).unwrap();
+        assert_eq!(block.buffer_offset() % mem::align_of::<SegmentNode>(), 0);
+        let mut fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+        // SAFETY: Keep the tail live so `block` cannot roll back the bump cursor.
+        unsafe { fill.detach() };
+        drop(fill);
+        assert_eq!(arena.remaining(), 0);
+
+        let other = arena.clone();
+        let worker = loom::thread::spawn(move || {
+          other.set_minimum_segment_size(32);
+          other.discarded()
+        });
+
+        drop(block);
+        let observed_discarded = worker.join().unwrap();
+
+        if observed_discarded < block_size {
+          // Worker lowered `min_segment_size` before `drop(block)` acquired `FreelistGuard`,
+          // so `drop(block)` must have recycled the 56-byte payload into the freelist.
+          let mut got = arena.alloc_bytes(56).unwrap();
+          assert_eq!(got.capacity(), 56);
+          // SAFETY: Detach so Loom does not explore post-assertion teardown.
+          unsafe { got.detach() };
+        }
+      });
+    }
+  }
 }
 
 /// Test SegmentNode Debug impl for sync Arena

@@ -476,8 +476,10 @@ impl Allocator for Arena {
           return true;
         }
         let Some(segment) = segment else {
+          self.add_discarded(size);
           drop(guard);
-          self.increase_discarded(size);
+          #[cfg(feature = "tracing")]
+          tracing::debug!("discard {size} bytes");
           return false;
         };
         guard.insert_segment(segment);
