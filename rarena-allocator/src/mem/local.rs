@@ -41,7 +41,6 @@ pub struct OwnerToken(pub(super) ());
 #[doc(hidden)]
 pub trait Backend: Sized {
   type Tracker: MetricsTracker;
-  #[cfg(any(feature = "std", feature = "alloc"))]
   const FALLBACK_GLOBAL: bool;
   #[cfg(any(feature = "std", feature = "alloc"))]
   fn try_owned(opts: Options, token: OwnerToken) -> Result<Self, InitError>
@@ -162,7 +161,6 @@ impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy>
 {
   type Tracker = M::Storage;
 
-  #[cfg(any(feature = "std", feature = "alloc"))]
   const FALLBACK_GLOBAL: bool = O::FALLBACK_GLOBAL;
 
   #[cfg(any(feature = "std", feature = "alloc"))]
@@ -364,6 +362,7 @@ impl<A: LocalArenaBackend> LocalCell<A> {
     }
   }
 
+  #[inline]
   fn observers(&self) -> Observers<'_> {
     Observers {
       retained_region_frees: &self.retained_region_frees,
@@ -389,19 +388,43 @@ impl<A: LocalArenaBackend> Drop for LocalCell<A> {
   }
 }
 
-/// An admitted operation. The raw backend pointer is reborrowed only between
-/// external calls. The shell and its independent counters stay shared throughout.
-pub(super) struct Access<'a, A: LocalArenaBackend, S: From<LocalBorrowState>> {
-  inner: NonNull<A>,
-  state: &'a Cell<S>,
-  observers: Observers<'a>,
+/// A direct borrow or a native TLS slot already spans the entire operation.
+/// Only a shared handle needs to retain an extra owner across a Global call.
+pub(super) trait AccessOwner {
   #[cfg(any(feature = "std", feature = "alloc"))]
-  shared: Option<&'a Rc<LocalCell<A>>>,
+  fn retain(&mut self);
+}
+
+impl AccessOwner for () {
   #[cfg(any(feature = "std", feature = "alloc"))]
+  #[inline]
+  fn retain(&mut self) {}
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+pub(super) struct SharedOwner<'a, A: LocalArenaBackend> {
+  shared: &'a Rc<LocalCell<A>>,
   keep_alive: Option<Rc<LocalCell<A>>>,
 }
 
-impl<A: LocalArenaBackend, S: From<LocalBorrowState>> Drop for Access<'_, A, S> {
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: LocalArenaBackend> AccessOwner for SharedOwner<'_, A> {
+  #[inline]
+  fn retain(&mut self) {
+    self.keep_alive = Some(Rc::clone(self.shared));
+  }
+}
+
+/// An admitted operation. The raw backend pointer is reborrowed only between
+/// external calls. The shell and its independent counters stay shared throughout.
+pub(super) struct Access<'a, E: Entry + 'a> {
+  inner: NonNull<E::Arena>,
+  state: &'a Cell<E::State>,
+  observers: Observers<'a>,
+  _owner: E::Owner<'a>,
+}
+
+impl<E: Entry> Drop for Access<'_, E> {
   #[inline]
   fn drop(&mut self) {
     self.state.set(LocalBorrowState::Ready.into());
@@ -409,30 +432,31 @@ impl<A: LocalArenaBackend, S: From<LocalBorrowState>> Drop for Access<'_, A, S> 
   }
 }
 
-impl<'a, A: LocalArenaBackend, S: From<LocalBorrowState>> Access<'a, A, S> {
+impl<'a, E: Entry> Access<'a, E> {
+  const METRICS_ENABLED: bool = <<E::Arena as Backend>::Tracker as MetricsTracker>::ENABLED;
+  const FALLBACK_GLOBAL: bool = <E::Arena as Backend>::FALLBACK_GLOBAL;
+
   /// # Safety
   /// The owner must be Ready, and the pointer must stay valid and exclusively
   /// guarded by this state for the duration of the admitted operation.
   #[inline]
   pub(super) unsafe fn borrow(
-    inner: NonNull<A>,
-    state: &'a Cell<S>,
+    inner: NonNull<E::Arena>,
+    state: &'a Cell<E::State>,
     observers: Observers<'a>,
+    owner: E::Owner<'a>,
   ) -> Self {
     state.set(LocalBorrowState::Borrowed.into());
     Self {
       inner,
       state,
       observers,
-      #[cfg(any(feature = "std", feature = "alloc"))]
-      shared: None,
-      #[cfg(any(feature = "std", feature = "alloc"))]
-      keep_alive: None,
+      _owner: owner,
     }
   }
 
   #[inline]
-  pub(super) fn backend(&mut self) -> &mut A {
+  pub(super) fn backend(&mut self) -> &mut E::Arena {
     // SAFETY: the admission guard excludes every other backend access. The returned
     // borrow prevents calling external() or dropping this guard while it is live.
     unsafe { self.inner.as_mut() }
@@ -441,8 +465,7 @@ impl<'a, A: LocalArenaBackend, S: From<LocalBorrowState>> Access<'a, A, S> {
   #[cfg(any(feature = "std", feature = "alloc"))]
   #[inline]
   fn external<U>(&mut self, call: impl FnOnce() -> U) -> U {
-    // Hold an additional strong owner through the call, commit, and guard drop.
-    self.keep_alive = self.shared.map(Rc::clone);
+    self._owner.retain();
     self.state.set(LocalBorrowState::PinnedExternal.into());
     let result = call();
     self.state.set(LocalBorrowState::Borrowed.into());
@@ -464,7 +487,9 @@ impl<'a, A: LocalArenaBackend, S: From<LocalBorrowState>> Access<'a, A, S> {
   #[inline]
   fn failed(&mut self) -> Result<NonNull<[u8]>, AllocError> {
     let counts = self.backend().counts_mut();
-    counts.metrics.record_failed_alloc();
+    if Self::METRICS_ENABLED {
+      counts.metrics.record_failed_alloc();
+    }
     counts.diagnostics.record_oom();
     Err(AllocError)
   }
@@ -474,13 +499,15 @@ impl<'a, A: LocalArenaBackend, S: From<LocalBorrowState>> Access<'a, A, S> {
     if let Ok(block) = self.backend().allocate_region(layout, zeroed) {
       let counts = self.backend().counts_mut();
       counts.region_live_allocs += 1;
-      counts
-        .metrics
-        .record_region_alloc(layout.size(), block.len());
+      if Self::METRICS_ENABLED {
+        counts
+          .metrics
+          .record_region_alloc(layout.size(), block.len());
+      }
       return Ok(block);
     }
     #[cfg(any(feature = "std", feature = "alloc"))]
-    if A::FALLBACK_GLOBAL {
+    if Self::FALLBACK_GLOBAL {
       let result = self.external(|| {
         if zeroed {
           Global.allocate_zeroed(layout)
@@ -495,7 +522,9 @@ impl<'a, A: LocalArenaBackend, S: From<LocalBorrowState>> Access<'a, A, S> {
         }
         let counts = self.backend().counts_mut();
         counts.fallback_live_allocs += 1;
-        counts.metrics.record_fallback_alloc(layout.size());
+        if Self::METRICS_ENABLED {
+          counts.metrics.record_fallback_alloc(layout.size());
+        }
         counts.diagnostics.record_fallback();
         return Ok(block);
       }
@@ -507,18 +536,21 @@ impl<'a, A: LocalArenaBackend, S: From<LocalBorrowState>> Access<'a, A, S> {
   unsafe fn deallocate(&mut self, ptr: NonNull<u8>, old: Layout) {
     let (root, len) = self.backend().bounds();
     let off = ptr.addr().get().wrapping_sub(root.addr().get());
-    if off < len {
-      // SAFETY: a fitting live block inside the window belongs to the epoch engine.
+    // With ReturnError every live nonzero block comes from the region.
+    if !Self::FALLBACK_GLOBAL || off < len {
+      // SAFETY: a fitting live region block belongs to the epoch engine.
       let tail = unsafe { self.backend().deallocate_region(off, old) };
       let counts = self.backend().counts_mut();
       counts.region_live_allocs -= 1;
-      counts.metrics.record_region_dealloc(old.size());
-      if tail {
-        counts.metrics.record_tail_lifo_hit();
+      if Self::METRICS_ENABLED {
+        counts.metrics.record_region_dealloc(old.size());
+        if tail {
+          counts.metrics.record_tail_lifo_hit();
+        }
       }
     }
     #[cfg(any(feature = "std", feature = "alloc"))]
-    if off >= len && A::FALLBACK_GLOBAL {
+    if Self::FALLBACK_GLOBAL && off >= len {
       if self.backend().zero_on_free() {
         // SAFETY: old fits this block and the caller transferred exclusive ownership.
         unsafe { ptr.as_ptr().write_bytes(0, old.size()) };
@@ -527,7 +559,9 @@ impl<'a, A: LocalArenaBackend, S: From<LocalBorrowState>> Access<'a, A, S> {
       self.external(|| unsafe { Global.deallocate(ptr, old) });
       let counts = self.backend().counts_mut();
       counts.fallback_live_allocs -= 1;
-      counts.metrics.record_fallback_dealloc();
+      if Self::METRICS_ENABLED {
+        counts.metrics.record_fallback_dealloc();
+      }
     }
   }
 
@@ -541,9 +575,9 @@ impl<'a, A: LocalArenaBackend, S: From<LocalBorrowState>> Access<'a, A, S> {
   ) -> Result<NonNull<[u8]>, AllocError> {
     let (root, len) = self.backend().bounds();
     let off = ptr.addr().get().wrapping_sub(root.addr().get());
-    if off >= len {
+    if Self::FALLBACK_GLOBAL && off >= len {
       #[cfg(any(feature = "std", feature = "alloc"))]
-      if A::FALLBACK_GLOBAL {
+      {
         // SAFETY: Global owns this exact incoming pointer. The caller guarantees
         // a fitting old layout and the size relation required by kind.
         let result = self.external(|| unsafe {
@@ -554,11 +588,13 @@ impl<'a, A: LocalArenaBackend, S: From<LocalBorrowState>> Access<'a, A, S> {
           }
         });
         if let Ok(block) = result {
-          self
-            .backend()
-            .counts_mut()
-            .metrics
-            .record_global_to_global_realloc(new.size());
+          if Self::METRICS_ENABLED {
+            self
+              .backend()
+              .counts_mut()
+              .metrics
+              .record_global_to_global_realloc(new.size());
+          }
           return Ok(block);
         }
       }
@@ -566,20 +602,39 @@ impl<'a, A: LocalArenaBackend, S: From<LocalBorrowState>> Access<'a, A, S> {
     }
     // SAFETY: the valid source lies in the region. Only its numerical offset reaches the backend.
     if let Some(block) = unsafe { self.backend().resize_in_place(off, old, new, kind) } {
-      let metrics = &mut self.backend().counts_mut().metrics;
-      metrics.record_region_to_region_realloc(old.size(), new.size(), block.len());
-      metrics.record_tail_lifo_hit();
-      if new.size() > old.size() {
-        metrics.record_in_place_grow_hit();
+      if Self::METRICS_ENABLED {
+        let metrics = &mut self.backend().counts_mut().metrics;
+        metrics.record_region_to_region_realloc(old.size(), new.size(), block.len());
+        metrics.record_tail_lifo_hit();
+        if new.size() > old.size() {
+          metrics.record_in_place_grow_hit();
+        }
       }
       return Ok(block);
     }
 
+    // SAFETY: a missed in-place resize leaves the entire live region block unchanged.
+    unsafe { self.relocate(root, off, old, new, kind) }
+  }
+
+  /// # Safety
+  /// The exclusively owned region block at root + off fits old. Both layouts
+  /// are nonzero and satisfy the size relation for kind.
+  #[cold]
+  #[inline(never)]
+  unsafe fn relocate(
+    &mut self,
+    root: NonNull<u8>,
+    off: usize,
+    old: Layout,
+    new: Layout,
+    kind: Resize,
+  ) -> Result<NonNull<[u8]>, AllocError> {
     // No mutation of the source is permitted until a disjoint destination exists.
     let (block, fallback) = match self.backend().allocate_region(new, false) {
       Ok(block) => (block, false),
       #[cfg(any(feature = "std", feature = "alloc"))]
-      Err(_) if A::FALLBACK_GLOBAL => match self.external(|| Global.allocate(new)) {
+      Err(_) if Self::FALLBACK_GLOBAL => match self.external(|| Global.allocate(new)) {
         Ok(block) => (block, true),
         Err(_) => return self.failed(),
       },
@@ -605,35 +660,42 @@ impl<'a, A: LocalArenaBackend, S: From<LocalBorrowState>> Access<'a, A, S> {
     // SAFETY: copying succeeded and ownership of the source now returns to its engine.
     let tail = unsafe { self.backend().deallocate_region(off, old) };
     let counts = self.backend().counts_mut();
-    if tail {
-      counts.metrics.record_tail_lifo_hit();
-    }
     if fallback {
       counts.region_live_allocs -= 1;
       counts.fallback_live_allocs += 1;
-      counts
-        .metrics
-        .record_region_to_global_realloc(old.size(), new.size());
       counts.diagnostics.record_fallback();
-    } else {
-      counts
-        .metrics
-        .record_region_to_region_realloc(old.size(), new.size(), block.len());
+    }
+    if Self::METRICS_ENABLED {
+      if tail {
+        counts.metrics.record_tail_lifo_hit();
+      }
+      if fallback {
+        counts
+          .metrics
+          .record_region_to_global_realloc(old.size(), new.size());
+      } else {
+        counts
+          .metrics
+          .record_region_to_region_realloc(old.size(), new.size(), block.len());
+      }
     }
     Ok(block)
   }
 }
 
 /// Shared allocator front end. Pure zero-size cases precede even TLS lookup.
-pub(super) trait Entry {
+pub(super) trait Entry: Sized {
   type Arena: LocalArenaBackend;
   type State: From<LocalBorrowState>;
   type Error;
+  type Owner<'a>: AccessOwner
+  where
+    Self: 'a;
 
   fn with_access<U>(
     &self,
     free: Option<NonNull<u8>>,
-    f: impl FnOnce(&mut Access<'_, Self::Arena, Self::State>) -> U,
+    f: impl FnOnce(&mut Access<'_, Self>) -> U,
   ) -> Result<U, Self::Error>;
 
   #[inline]
@@ -729,23 +791,27 @@ pub(super) use allocator_methods;
 
 pub(super) trait LocalOwner {
   type Target: LocalArenaBackend;
+  type Owner<'a>: AccessOwner
+  where
+    Self: 'a;
   fn cell(&self) -> &LocalCell<Self::Target>;
-  #[cfg(any(feature = "std", feature = "alloc"))]
-  fn shared(&self) -> Option<&Rc<LocalCell<Self::Target>>> {
-    None
-  }
+  fn access_owner(&self) -> Self::Owner<'_>;
 }
 
 impl<H: LocalOwner> Entry for H {
   type Arena = H::Target;
   type State = LocalBorrowState;
   type Error = ControlError;
+  type Owner<'a>
+    = <H as LocalOwner>::Owner<'a>
+  where
+    Self: 'a;
 
   #[inline]
   fn with_access<U>(
     &self,
     free: Option<NonNull<u8>>,
-    f: impl FnOnce(&mut Access<'_, Self::Arena, Self::State>) -> U,
+    f: impl FnOnce(&mut Access<'_, Self>) -> U,
   ) -> Result<U, ControlError> {
     let cell = self.cell();
     let observers = cell.observers();
@@ -756,16 +822,13 @@ impl<H: LocalOwner> Entry for H {
     // SAFETY: this Ready cell is single-threaded. No callback runs between the
     // state check and admission, and only the guard can reborrow the backend.
     let mut access = unsafe {
-      Access::borrow(
+      Access::<Self>::borrow(
         NonNull::new_unchecked(cell.inner.get()),
         &cell.state,
         observers,
+        self.access_owner(),
       )
     };
-    #[cfg(any(feature = "std", feature = "alloc"))]
-    {
-      access.shared = self.shared();
-    }
     Ok(f(&mut access))
   }
 }
@@ -874,6 +937,12 @@ impl<'a, const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPol
   for LocalEpochArena<'a, P, T, R, O, M>
 {
   type Target = LocalEpochInner<'a, P, T, R, O, M>;
+  type Owner<'b>
+    = ()
+  where
+    Self: 'b;
+  #[inline]
+  fn access_owner(&self) {}
   #[inline]
   fn cell(&self) -> &LocalCell<Self::Target> {
     &self.cell
@@ -909,6 +978,12 @@ impl<A: LocalEpochBackend> LocalEpochRef<'_, A> {
 
 impl<A: LocalEpochBackend> LocalOwner for LocalEpochRef<'_, A> {
   type Target = A;
+  type Owner<'a>
+    = ()
+  where
+    Self: 'a;
+  #[inline]
+  fn access_owner(&self) {}
   #[inline]
   fn cell(&self) -> &LocalCell<A> {
     self.cell
@@ -957,13 +1032,20 @@ mod handles {
 
       impl<A: $bound> LocalOwner for $handle<A> {
         type Target = A;
+        type Owner<'a>
+          = SharedOwner<'a, A>
+        where
+          Self: 'a;
         #[inline]
         fn cell(&self) -> &LocalCell<A> {
           &self.cell
         }
         #[inline]
-        fn shared(&self) -> Option<&Rc<LocalCell<A>>> {
-          Some(&self.cell)
+        fn access_owner(&self) -> SharedOwner<'_, A> {
+          SharedOwner {
+            shared: &self.cell,
+            keep_alive: None,
+          }
         }
       }
 

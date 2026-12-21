@@ -123,6 +123,11 @@ impl Region<'static> {
   #[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
   fn map(opts: MemoryOptions, align: usize, explicit: bool) -> Result<Self, InitError> {
     let page = os_page_size();
+    // Reject a failed system query (including sysconf's -1 cast to usize)
+    // before it can enter the reservation, trimming or advice calculations.
+    if !page.is_power_of_two() {
+      return Err(InitError::UnsupportedOption);
+    }
     let (release_granularity, base_align) = if explicit {
       let huge = vm::huge_page_size(opts.huge_pages)?;
       if !huge.is_power_of_two() || huge < align {
@@ -132,6 +137,9 @@ impl Region<'static> {
     } else {
       (page, vm::allocation_granularity(page))
     };
+    if !base_align.is_power_of_two() || base_align < page {
+      return Err(InitError::UnsupportedOption);
+    }
     let usable_len = aligned_len(opts.virtual_capacity, release_granularity.max(align))?;
     let raw_len = usable_len
       .checked_add(align.saturating_sub(base_align))
@@ -162,7 +170,7 @@ impl Region<'static> {
       .ok_or(InitError::AllocationFailed)?;
     if end > raw_len
       || addr.checked_add(raw_len).is_none()
-      || (explicit && !addr.is_multiple_of(release_granularity))
+      || (explicit && addr & (release_granularity - 1) != 0)
     {
       return Err(InitError::AllocationFailed);
     }
@@ -322,8 +330,8 @@ impl<'a> Region<'a> {
     if len == 0
       || off < self.locked_len
       || off.checked_add(len).ok_or(())? > self.usable_len
-      || !abs_start.is_multiple_of(granularity)
-      || !len.is_multiple_of(granularity)
+      || !granularity.is_power_of_two()
+      || (abs_start | len) & (granularity - 1) != 0
     {
       return Err(());
     }

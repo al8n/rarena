@@ -15,7 +15,8 @@ use super::{
   error::InitError,
   math::{
     MAX_GRANULES, abs_align_pad, bytes_to_granules_ceil, checked_align_up, granule_range_bytes,
-    granule_size, granules_to_bytes, is_valid_page_shift, metas_per_granule,
+    granule_size, granules_to_bytes, is_valid_page_shift, meta_granules_for_descriptors,
+    metas_per_granule,
   },
 };
 
@@ -129,7 +130,7 @@ impl MetadataLayout {
       return Err(InitError::CapacityTooSmall);
     }
     let overflow = InitError::ExceedsMaxGranules;
-    let dir_len = total.div_ceil(metas_per_granule(PAGE_SHIFT));
+    let dir_len = meta_granules_for_descriptors(total, PAGE_SHIFT).ok_or(overflow)?;
     let dir_bytes_each = dir_len.checked_mul(size_of::<*mut u8>()).ok_or(overflow)?;
     let dir_end = dir_bytes_each.checked_mul(directories).ok_or(overflow)?;
     let links_off = checked_align_up(dir_end, align_of::<SpanLink>()).ok_or(overflow)?;
@@ -1016,7 +1017,7 @@ impl<T: Copy> DescriptorPool<T> {
     pool: &mut GranuleSpanPool<PAGE_SHIFT>,
     count: u32,
     align: usize,
-    tag: fn(u32) -> TagMode,
+    tag: impl FnOnce(u32) -> TagMode,
     validate: impl FnOnce(Span) -> Result<V, AllocError>,
     construct: impl FnOnce(Span, V) -> T,
   ) -> Result<(u32, V), AllocError> {

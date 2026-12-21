@@ -152,6 +152,9 @@ impl ArenaStats {
 
 /// Crate-internal sealed tracker interface guaranteeing zero bytes and zero instructions for `NoMetrics`.
 pub trait MetricsTracker: Default + Copy {
+  /// Whether the allocator needs to compute and record metric-only events.
+  const ENABLED: bool;
+
   fn record_region_alloc(&mut self, requested: usize, returned: usize);
   fn record_fallback_alloc(&mut self, requested: usize);
   fn record_region_to_region_realloc(
@@ -175,6 +178,8 @@ pub trait MetricsTracker: Default + Copy {
 pub struct NoMetricsStorage;
 
 impl MetricsTracker for NoMetricsStorage {
+  const ENABLED: bool = false;
+
   #[inline(always)]
   fn record_region_alloc(&mut self, _requested: usize, _returned: usize) {}
 
@@ -224,6 +229,8 @@ pub struct DetailedMetricsStorage {
 }
 
 impl MetricsTracker for DetailedMetricsStorage {
+  const ENABLED: bool = true;
+
   #[inline]
   fn record_region_alloc(&mut self, requested: usize, returned: usize) {
     self.inner.live_returned_bytes = self.inner.live_returned_bytes.saturating_add(returned);

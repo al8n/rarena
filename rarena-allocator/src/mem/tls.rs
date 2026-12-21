@@ -81,6 +81,7 @@ pub(super) enum TlsState {
 }
 
 impl From<LocalBorrowState> for TlsState {
+  #[inline]
   fn from(value: LocalBorrowState) -> Self {
     match value {
       LocalBorrowState::Ready => Self::Ready,
@@ -286,6 +287,7 @@ impl<A: LocalArenaBackend + 'static> TlsKey<A> {
   }
 
   /// Initialize this thread's slot with a new owned arena.
+  #[inline]
   pub fn init(&self, opts: Options) -> Result<(), InitError> {
     self
       .slot(|slot| slot.init(opts))
@@ -293,6 +295,7 @@ impl<A: LocalArenaBackend + 'static> TlsKey<A> {
   }
 
   /// Release the arena if no live or retained allocations remain, permitting reinitialization.
+  #[inline]
   pub fn try_destroy(&self) -> Result<(), DestroyError> {
     self
       .slot(TlsSlot::try_destroy)
@@ -300,16 +303,19 @@ impl<A: LocalArenaBackend + 'static> TlsKey<A> {
   }
 
   /// Snapshot the calling thread's capacity, ownership gauges and optional metrics.
+  #[inline]
   pub fn stats(&self) -> Result<ArenaStats, TlsControlError> {
     self.with_access(None, |access| access.stats())
   }
 
   /// Drain diagnostic events while preserving ownership gauges and cumulative metrics.
+  #[inline]
   pub fn take_diagnostics(&self) -> Result<DiagnosticsSnapshot, TlsControlError> {
     self.with_access(None, |access| access.take_diagnostics())
   }
 
   /// Return cached chunks to the pool and optionally release free physical pages.
+  #[inline]
   pub fn purge(&self, mode: PurgeMode) -> Result<PurgeReport, TlsControlError> {
     self.with_access(None, |access| access.backend().purge(mode))
   }
@@ -317,16 +323,19 @@ impl<A: LocalArenaBackend + 'static> TlsKey<A> {
 
 impl<A: LocalEpochBackend + 'static> TlsKey<A> {
   /// Seal the active epoch while preserving all live blocks.
+  #[inline]
   pub fn advance_epoch(&self) -> Result<(), TlsControlError> {
     self.with_access(None, |access| access.backend().advance_epoch())
   }
 
   /// Recycle epoch chunks that have no live allocations.
+  #[inline]
   pub fn reset_idle(&self) -> Result<(), TlsControlError> {
     self.with_access(None, |access| access.backend().reset_idle())
   }
 
   /// Reset every epoch chunk, failing without mutation if any epoch block remains live.
+  #[inline]
   pub fn try_reset_all(&self) -> Result<(), TlsResetError> {
     self
       .with_access(None, |access| access.backend().try_reset_all())
@@ -346,18 +355,22 @@ impl<A: LocalArenaBackend + 'static> Entry for TlsKey<A> {
   type Arena = A;
   type State = TlsState;
   type Error = TlsControlError;
+  type Owner<'a>
+    = ()
+  where
+    Self: 'a;
 
   #[inline]
   fn with_access<U>(
     &self,
     free: Option<NonNull<u8>>,
-    f: impl FnOnce(&mut Access<'_, A, TlsState>) -> U,
+    f: impl FnOnce(&mut Access<'_, Self>) -> U,
   ) -> Result<U, TlsControlError> {
     self.slot(|slot| {
       let ptr = slot.ready(free)?;
       // SAFETY: Ready guarantees the unique initialized box remains attached
       // until admission ends. There is no callback between ready() and borrow().
-      let mut access = unsafe { Access::borrow(ptr, &slot.state, slot.observers()) };
+      let mut access = unsafe { Access::<Self>::borrow(ptr, &slot.state, slot.observers(), ()) };
       Ok(f(&mut access))
     })?
   }

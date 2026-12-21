@@ -20,13 +20,13 @@ pub(crate) const fn is_valid_page_shift(page_shift: u32) -> bool {
 /// Returns the granule size in bytes (`1 << page_shift`).
 #[inline]
 pub(crate) const fn granule_size(page_shift: u32) -> usize {
-  1usize << page_shift
+  1usize.unbounded_shl(page_shift)
 }
 
 /// Returns the number of 64-byte metadata descriptors that fit in one granule.
 #[inline]
 pub(crate) const fn metas_per_granule(page_shift: u32) -> usize {
-  (1usize << page_shift) / 64
+  granule_size(page_shift) >> 6
 }
 
 /// Rounds `val` up to the next multiple of power-of-two `align`, returning `None` on overflow.
@@ -53,7 +53,7 @@ pub(crate) const fn granules_to_bytes(g: u32, page_shift: u32) -> Option<usize> 
   if !is_valid_page_shift(page_shift) {
     return None;
   }
-  let g_bytes = 1usize << page_shift;
+  let g_bytes = granule_size(page_shift);
   match (g as usize).checked_mul(g_bytes) {
     Some(bytes) if bytes <= isize::MAX as usize => Some(bytes),
     _ => None,
@@ -66,7 +66,7 @@ pub(crate) const fn bytes_to_granules_ceil(bytes: usize, page_shift: u32) -> Opt
   if bytes == 0 || !is_valid_page_shift(page_shift) {
     return None;
   }
-  let g_size = 1usize << page_shift;
+  let g_size = granule_size(page_shift);
   let rounded = match bytes.checked_add(g_size - 1) {
     Some(v) => v,
     None => return None,
@@ -138,8 +138,9 @@ pub(crate) const fn meta_granules_for_descriptors(
     return Some(0);
   }
   let m = metas_per_granule(page_shift);
-  match desc_count.checked_add(m - 1) {
-    Some(v) => Some(v / m),
+  // The number of slots is a power of two, as in DescriptorPool::slot.
+  match desc_count.checked_add(m.saturating_sub(1)) {
+    Some(v) => v.checked_shr(m.trailing_zeros()),
     None => None,
   }
 }
