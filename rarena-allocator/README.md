@@ -40,12 +40,14 @@ Both implement the `Allocator` trait, which provides methods for allocating byte
 ## Quick Start
 
 ```rust
-use rarena_allocator::{Allocator, Options};
+# #[cfg(all(feature = "offset", feature = "std"))]
+# {
+use rarena_allocator::offset::{Allocator, Options};
 
 // Create a thread-safe arena with 1MB capacity
 let arena = Options::new()
     .with_capacity(1024 * 1024)
-    .alloc::<rarena_allocator::sync::Arena>()
+    .alloc::<rarena_allocator::offset::sync::Arena>()
     .unwrap();
 
 // Allocate bytes from the arena
@@ -57,12 +59,13 @@ let arena2 = arena.clone();
 std::thread::spawn(move || {
     let _ = arena2.alloc_bytes(128).unwrap();
 });
+# }
 ```
 
 ### File-backed Arena (Persistence)
 
 ```rust,ignore
-use rarena_allocator::{Allocator, Options};
+use rarena_allocator::offset::{Allocator, Options};
 
 // Create a file-backed arena
 let arena = unsafe {
@@ -71,7 +74,7 @@ let arena = unsafe {
         .with_create_new(true)
         .with_read(true)
         .with_write(true)
-        .map_mut::<rarena_allocator::sync::Arena, _>("my_arena.db")
+        .map_mut::<rarena_allocator::offset::sync::Arena, _>("my_arena.db")
         .unwrap()
 };
 
@@ -83,7 +86,7 @@ let arena = unsafe {
     Options::new()
         .with_read(true)
         .with_write(true)
-        .map_mut::<rarena_allocator::sync::Arena, _>("my_arena.db")
+        .map_mut::<rarena_allocator::offset::sync::Arena, _>("my_arena.db")
         .unwrap()
 };
 ```
@@ -146,47 +149,35 @@ Remaining segments are reinserted only if they are larger than `Options::minimum
 
 ```toml
 [dependencies]
-rarena-allocator = "0.7"
+rarena-allocator = "0.8"
 ```
 
 ### Feature Flags
 
 | Feature          | Default | Description                                                                      |
 |------------------|---------|----------------------------------------------------------------------------------|
-| `std`            | Yes     | Standard library support                                                         |
-| `alloc`          | No      | `no_std` with `alloc` crate (heap allocation)                                    |
-| `memmap`         | No      | File-backed and anonymous memory-mapped arenas                                   |
-| `allocator_api`  | No      | Integration with unstable `allocator_api` (requires nightly Rust)               |
-| `allocator_api2` | No      | Integration with stable allocator API (`core::alloc::Allocator` / `allocator_api2`) |
+| `std`            | Yes     | Standard library support (independent capability tier)                           |
+| `alloc`          | No      | `no_std` with `alloc` crate (independent capability tier)                        |
+| `mem`            | Yes     | Virtual-memory and local/TLS `core::alloc::Allocator` arenas (`v0.8` surface)    |
+| `offset`         | No      | Legacy offset-addressed lock-free arena allocator (`v0.7` surface)               |
+| `memmap`         | No      | File-backed and anonymous memory-mapped arenas (requires `std` + `offset`)       |
+| `allocator_api2` | No      | Optional `allocator-api2` trait integration on `offset` arenas                   |
+| `serde`          | No      | Serialization for `mem` options, statistics, and diagnostics snapshots           |
+| `tracing`        | No      | Caller-driven `tracing` snapshot export (`tracing::emit_*`)                      |
 
-- `no_std` setup:
-
-  ```toml
-  [dependencies]
-  rarena-allocator = { version = "0.7", default-features = false, features = ["alloc"] }
-  ```
-
-- With memory-mapped file support:
+- `no_std` setup (`core` only, external slice backing):
 
   ```toml
   [dependencies]
-  rarena-allocator = { version = "0.7", features = ["memmap"] }
+  rarena-allocator = { version = "0.8", default-features = false, features = ["mem"] }
   ```
 
-- With `allocator_api2` integration (stable):
+- Legacy `offset` surface with `std` and memory-mapped files:
 
   ```toml
   [dependencies]
-  rarena-allocator = { version = "0.7", features = ["allocator_api2"] }
+  rarena-allocator = { version = "0.8", features = ["offset", "memmap"] }
   ```
-
-- With nightly `allocator_api` integration (unstable):
-
-  ```toml
-  [dependencies]
-  rarena-allocator = { version = "0.7", features = ["allocator_api"] }
-  ```
-  > Requires a nightly toolchain and the unstable `allocator_api` feature.
 
 ## Benchmarks
 

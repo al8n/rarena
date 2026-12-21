@@ -1,0 +1,168 @@
+name: Benchmarks
+
+on:
+  pull_request:
+    paths:
+      - 'rarena-allocator/src/**'
+      - 'rarena-allocator/benches/**'
+      - 'Cargo.toml'
+      - 'rarena-allocator/Cargo.toml'
+      - 'ci/**'
+      - '.github/workflows/benchmark.yml'
+  workflow_dispatch:
+    inputs:
+      blocks:
+        description: 'Accepted ABBA blocks per contender comparison (default: 10)'
+        required: false
+        default: '10'
+        type: string
+      samples:
+        description: 'Timed iterations per half-block (default: 100)'
+        required: false
+        default: '100'
+        type: string
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  MSRV: "1.100.0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  bench-check:
+    name: bench-check (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: ubuntu-x86_64
+          - os: ubuntu-24.04-arm
+            label: ubuntu-aarch64
+          - os: macos-latest
+            label: macos-aarch64
+          - os: windows-latest
+            label: windows-x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust MSRV
+        run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
+      - name: Cache cargo build and registry
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-bench-check-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-bench-check-
+      - name: Compile all benchmarks
+        run: cargo bench -p rarena-allocator --all-features --benches --no-run
+      - name: Verify W3 portable checksum and negative controls
+        run: cargo bench -p rarena-allocator --bench w3_epoch -- --verify
+      - name: Selftest benchmark Python evaluators
+        if: matrix.label == 'ubuntu-x86_64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile ci/abba_w3.py ci/check_nometrics_parity.py
+          python3 ci/abba_w3.py --selftest
+          python3 ci/check_nometrics_parity.py --selftest
+
+  w3-abba:
+    name: w3-abba (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: ubuntu-x86_64
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            label: ubuntu-aarch64
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C llvm-args=-align-all-functions=6 -C target-cpu=native
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C llvm-args=-align-all-functions=6 -C target-cpu=native
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust MSRV
+        run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
+      - name: Cache cargo registry
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-w3-reg-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-w3-reg-
+      - name: Build W3 benchmark binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin_path="$(cargo bench -p rarena-allocator --bench w3_epoch --target "${{ matrix.target }}" --no-run --message-format=json \
+            | python3 -c 'import json,sys; exes=[m["executable"] for line in sys.stdin if (m:=json.loads(line)).get("reason")=="compiler-artifact" and m.get("executable") and m.get("target",{}).get("name")=="w3_epoch"]; assert exes, "w3_epoch binary not found"; print(exes[-1])')"
+          echo "W3_BIN=$bin_path" >> "$GITHUB_ENV"
+      - name: Run W3 ABBA contender gates (System, bumpalo)
+        shell: bash
+        env:
+          BLOCKS: ${{ inputs.blocks || '10' }}
+          SAMPLES: ${{ inputs.samples || '100' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/w3"
+          {
+            echo "## W3_json_packvec_frame ABBA Results (${{ matrix.label }})"
+            echo ""
+            echo "| Comparison | Geom Mean | 95% CI | Gate | Verdict |"
+            echo "| :--- | :---: | :---: | :---: | :---: |"
+          } > "$RUNNER_TEMP/w3/summary.md"
+          python3 ci/abba_w3.py --bench-bin "$W3_BIN" --contender system --threshold 0.33 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w3/system.json" --enforce | tee -a "$RUNNER_TEMP/w3/summary.md"
+          python3 ci/abba_w3.py --bench-bin "$W3_BIN" --contender bumpalo --threshold 1.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w3/bumpalo.json" --enforce | tee -a "$RUNNER_TEMP/w3/summary.md"
+          cat "$RUNNER_TEMP/w3/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload W3 ABBA artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: w3-abba-${{ matrix.label }}
+          path: ${{ runner.temp }}/w3/
+          retention-days: 30
+
+  nometrics-callgrind-parity:
+    name: nometrics-callgrind-parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust MSRV and valgrind
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
+          sudo apt-get update && sudo apt-get install -y valgrind
+      - name: Cache cargo registry
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ubuntu-callgrind-reg-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ubuntu-callgrind-reg-
+      - name: Verify 0-instruction and 0-byte NoMetrics parity via Callgrind
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 ci/check_nometrics_parity.py --repo-root . --work-dir "$RUNNER_TEMP/nometrics-parity" --summary-out "$GITHUB_STEP_SUMMARY"

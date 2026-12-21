@@ -1,0 +1,1235 @@
+//! Granule ownership, out-of-band free runs, and transactional descriptor storage.
+//!
+//! A pool owns no Rust references into the backing. Only its directory, link and
+//! page-map tables live in the reserved prefix. The indexes below always count
+//! from the first granule *after* the prefix.
+
+use core::{
+  alloc::{AllocError, Layout},
+  marker::PhantomData,
+  mem::{align_of, size_of},
+  ptr::{self, NonNull},
+};
+
+use super::{
+  error::InitError,
+  math::{
+    MAX_GRANULES, abs_align_pad, bytes_to_granules_ceil, checked_align_up, granule_range_bytes,
+    granule_size, granules_to_bytes, is_valid_page_shift, meta_granules_for_descriptors,
+    metas_per_granule,
+  },
+};
+
+pub(crate) const DESC_NONE: u32 = u32::MAX;
+const LINK_NONE: u32 = u32::MAX;
+const PARTIAL_BIN_SCAN_LIMIT: usize = 64;
+const SLOT_BYTES: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+struct SpanLink {
+  prev: u32,
+  next: u32,
+}
+
+impl SpanLink {
+  const EMPTY: Self = Self {
+    prev: LINK_NONE,
+    next: LINK_NONE,
+  };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+struct PageMapEntry(u32);
+
+impl PageMapEntry {
+  const UNASSIGNED: Self = Self(0);
+  const INTERNAL_META: Self = Self(0xb000_0000);
+  const HUGE_TAIL: Self = Self(0xb000_0001);
+  const HUGE_INTERIOR: Self = Self(0xb000_0002);
+
+  #[inline]
+  fn free_len(self) -> Option<u32> {
+    (self.0 != 0 && self.0 <= MAX_GRANULES).then_some(self.0)
+  }
+
+  #[inline]
+  fn epoch_id(self) -> Option<u32> {
+    (self.0 >> 30 == 3).then_some(self.0 & 0x3fff_ffff)
+  }
+
+  #[inline]
+  fn huge_len(self) -> Option<u32> {
+    let count = self.0 & MAX_GRANULES;
+    (self.0 >> 28 == 10 && count != 0).then_some(count)
+  }
+}
+
+const _: () = {
+  assert!(size_of::<SpanLink>() == 8 && align_of::<SpanLink>() == 4);
+  assert!(size_of::<PageMapEntry>() == 4 && align_of::<PageMapEntry>() == 4);
+};
+
+/// Tag a span according to its physical owner. Validate the payload before unlinking.
+#[derive(Clone, Copy)]
+pub(crate) enum TagMode {
+  InternalMeta,
+  #[allow(dead_code, reason = "Reserved for the slab engine")]
+  SmallSlab(u32),
+  #[allow(dead_code, reason = "Reserved for the composite TLSF engine")]
+  TlsfSpan(u32),
+  #[allow(
+    dead_code,
+    reason = "Reserved for direct huge spans in composite arenas"
+  )]
+  HugeSpan,
+  BumpEpoch(u32),
+}
+
+impl TagMode {
+  #[inline]
+  fn entry(self, len: u32) -> Option<PageMapEntry> {
+    match self {
+      Self::InternalMeta if len == 1 => Some(PageMapEntry::INTERNAL_META),
+      Self::SmallSlab(id) if len == 1 && id < 1 << 30 => Some(PageMapEntry(0x4000_0000 | id)),
+      Self::TlsfSpan(id) if id < 1 << 29 => Some(PageMapEntry(0x8000_0000 | id)),
+      Self::HugeSpan => Some(PageMapEntry(0xa000_0000 | len)),
+      Self::BumpEpoch(id) if id < 1 << 30 => Some(PageMapEntry(0xc000_0000 | id)),
+      _ => None,
+    }
+  }
+}
+
+/// Both tables reserve space for *all* granules. This makes the prefix size
+/// independent of the number of data granules left after subtracting it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MetadataLayout {
+  dir_len: usize,
+  dir_bytes_each: usize,
+  directories: usize,
+  links_off: usize,
+  pagemap_off: usize,
+  pub(crate) metadata_reserved_bytes: usize,
+  num_data_granules: u32,
+}
+
+impl MetadataLayout {
+  pub(crate) fn new<const PAGE_SHIFT: u32>(
+    usable_len: usize,
+    directories: usize,
+  ) -> Result<Self, InitError> {
+    if !is_valid_page_shift(PAGE_SHIFT) || !(1..=3).contains(&directories) {
+      return Err(InitError::InvalidOptions);
+    }
+    let total = usable_len >> PAGE_SHIFT;
+    if total > MAX_GRANULES as usize {
+      return Err(InitError::ExceedsMaxGranules);
+    }
+    if total == 0 {
+      return Err(InitError::CapacityTooSmall);
+    }
+    let overflow = InitError::ExceedsMaxGranules;
+    let dir_len = meta_granules_for_descriptors(total, PAGE_SHIFT).ok_or(overflow)?;
+    let dir_bytes_each = dir_len.checked_mul(size_of::<*mut u8>()).ok_or(overflow)?;
+    let dir_end = dir_bytes_each.checked_mul(directories).ok_or(overflow)?;
+    let links_off = checked_align_up(dir_end, align_of::<SpanLink>()).ok_or(overflow)?;
+    let links_end = links_off
+      .checked_add(total.checked_mul(size_of::<SpanLink>()).ok_or(overflow)?)
+      .ok_or(overflow)?;
+    let pagemap_off = checked_align_up(links_end, align_of::<PageMapEntry>()).ok_or(overflow)?;
+    let end = pagemap_off
+      .checked_add(
+        total
+          .checked_mul(size_of::<PageMapEntry>())
+          .ok_or(overflow)?,
+      )
+      .ok_or(overflow)?;
+    let reserved = bytes_to_granules_ceil(end, PAGE_SHIFT).ok_or(overflow)?;
+    if reserved as usize >= total {
+      return Err(InitError::CapacityTooSmall);
+    }
+    Ok(Self {
+      dir_len,
+      dir_bytes_each,
+      directories,
+      links_off,
+      pagemap_off,
+      metadata_reserved_bytes: granules_to_bytes(reserved, PAGE_SHIFT).ok_or(overflow)?,
+      num_data_granules: (total as u32) - reserved,
+    })
+  }
+
+  fn directory_offset(&self, index: usize) -> Option<usize> {
+    if index >= self.directories {
+      return None;
+    }
+    self.dir_bytes_each.checked_mul(index)
+  }
+
+  #[inline]
+  pub(crate) fn num_data_granules(&self) -> u32 {
+    self.num_data_granules
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GranuleBin {
+  Small(usize),
+  Large(usize, usize),
+}
+
+/// Precondition on every call is a run length in 1..=MAX_GRANULES.
+#[inline]
+pub(crate) fn map_granule_insert(len: u32) -> GranuleBin {
+  if len <= 15 {
+    return GranuleBin::Small((len - 1) as usize);
+  }
+  let fl_raw = u32::BITS - 1 - len.leading_zeros();
+  let sl = (len >> (fl_raw - 3)) & 7;
+  GranuleBin::Large((fl_raw - 4) as usize, sl as usize)
+}
+
+/// Round up to a guaranteed-fit bin. The last partial bin can overflow the map.
+#[inline]
+pub(crate) fn map_granule_search(req: u32) -> Option<(usize, usize)> {
+  if !(16..=MAX_GRANULES).contains(&req) {
+    return None;
+  }
+  let fl_raw = u32::BITS - 1 - req.leading_zeros();
+  let rounded = req.checked_add((1u32 << (fl_raw - 3)) - 1)?;
+  if rounded > MAX_GRANULES {
+    return None;
+  }
+  match map_granule_insert(rounded) {
+    GranuleBin::Large(fl, sl) => Some((fl, sl)),
+    GranuleBin::Small(_) => None,
+  }
+}
+
+#[repr(C)]
+struct RunIndex {
+  small_heads: [u32; 15],
+  large_heads: [[u32; 8]; 24],
+  fl_bitmap: u32,
+  sl_bitmap: [u8; 24],
+  small_bitmap: u16,
+}
+
+const _: () = assert!(size_of::<RunIndex>() == 860);
+
+impl RunIndex {
+  const EMPTY: Self = Self {
+    small_heads: [LINK_NONE; 15],
+    large_heads: [[LINK_NONE; 8]; 24],
+    fl_bitmap: 0,
+    sl_bitmap: [0; 24],
+    small_bitmap: 0,
+  };
+
+  #[inline]
+  fn head(&self, bin: GranuleBin) -> u32 {
+    match bin {
+      GranuleBin::Small(i) => self.small_heads.get(i),
+      GranuleBin::Large(fl, sl) => self.large_heads.get(fl).and_then(|row| row.get(sl)),
+    }
+    .copied()
+    .unwrap_or(LINK_NONE)
+  }
+
+  // This is the sole writer of bucket heads and availability bits. The checked
+  // accesses also bound every shift, including on targets without native atomics.
+  #[inline]
+  fn set_head(&mut self, bin: GranuleBin, head: u32) {
+    match bin {
+      GranuleBin::Small(i) => {
+        if let Some(slot) = self.small_heads.get_mut(i) {
+          *slot = head;
+          if head == LINK_NONE {
+            self.small_bitmap &= !(1 << i);
+          } else {
+            self.small_bitmap |= 1 << i;
+          }
+        }
+      }
+      GranuleBin::Large(fl, sl) => {
+        if let Some(slot) = self.large_heads.get_mut(fl).and_then(|row| row.get_mut(sl))
+          && let Some(bits) = self.sl_bitmap.get_mut(fl)
+        {
+          *slot = head;
+          if head == LINK_NONE {
+            *bits &= !(1 << sl);
+            if *bits == 0 {
+              self.fl_bitmap &= !(1 << fl);
+            }
+          } else {
+            *bits |= 1 << sl;
+            self.fl_bitmap |= 1 << fl;
+          }
+        }
+      }
+    }
+  }
+
+  #[inline]
+  fn first_large(&self, fl: usize, sl: usize) -> Option<u32> {
+    let mask = *self.sl_bitmap.get(fl)? & (!0u8 << sl);
+    if mask != 0 {
+      return Some(self.head(GranuleBin::Large(fl, mask.trailing_zeros() as usize)));
+    }
+    if fl + 1 >= 24 {
+      return None;
+    }
+    let mask = self.fl_bitmap & (!0u32 << (fl + 1));
+    if mask == 0 {
+      return None;
+    }
+    let fl = mask.trailing_zeros() as usize;
+    let bits = *self.sl_bitmap.get(fl)?;
+    (bits != 0).then(|| self.head(GranuleBin::Large(fl, bits.trailing_zeros() as usize)))
+  }
+}
+
+/// A checked data span with an offset from the usable root (including the prefix).
+#[derive(Clone, Copy)]
+pub(crate) struct Span {
+  pub(crate) start: u32,
+  pub(crate) count: u32,
+  pub(crate) offset: usize,
+  pub(crate) bytes: usize,
+}
+
+/// The root keeps the provenance of the entire, exclusively borrowed region.
+/// Moving this control structure never moves any of the pointed-to storage.
+#[repr(C)]
+pub(crate) struct GranuleSpanPool<const PAGE_SHIFT: u32> {
+  root: NonNull<u8>,
+  layout: MetadataLayout,
+  links: NonNull<SpanLink>,
+  pages: NonNull<PageMapEntry>,
+  bins: RunIndex,
+  free_count: u32,
+}
+
+impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
+  /// # Safety
+  /// The region at root must match this layout and PAGE_SHIFT, be granule-aligned,
+  /// nonwrapping and at most isize::MAX bytes long, with the prefix zeroed.
+  /// The pool and its associated descriptor pools must have exclusive use of
+  /// that region for their entire lifetimes.
+  pub(crate) unsafe fn new(root: NonNull<u8>, layout: MetadataLayout) -> Self {
+    // SAFETY: Both checked table ranges lie in the aligned zeroed prefix. Write
+    // all-ones links only for operational granules. The unused suffix stays zero.
+    let (links, pages) = unsafe {
+      let links = root.byte_add(layout.links_off).cast::<SpanLink>();
+      links
+        .as_ptr()
+        .write_bytes(0xff, layout.num_data_granules as usize);
+      (
+        links,
+        root.byte_add(layout.pagemap_off).cast::<PageMapEntry>(),
+      )
+    };
+    let mut pool = Self {
+      root,
+      layout,
+      links,
+      pages,
+      bins: RunIndex::EMPTY,
+      free_count: 0,
+    };
+    pool.insert_run(0, layout.num_data_granules);
+    pool
+  }
+
+  #[inline]
+  pub(crate) fn metadata_reserved_bytes(&self) -> usize {
+    self.layout.metadata_reserved_bytes
+  }
+
+  #[inline]
+  pub(crate) fn num_data_granules(&self) -> u32 {
+    self.layout.num_data_granules
+  }
+
+  #[inline]
+  pub(crate) fn free_granule_count(&self) -> u32 {
+    self.free_count
+  }
+
+  #[inline]
+  pub(crate) fn root_addr(&self) -> usize {
+    self.root.addr().get()
+  }
+
+  #[inline]
+  fn data_range(&self, start: u32, count: u32) -> Option<(usize, usize)> {
+    granule_range_bytes(
+      start,
+      count,
+      PAGE_SHIFT,
+      self
+        .root_addr()
+        .checked_add(self.metadata_reserved_bytes())?,
+      granules_to_bytes(self.num_data_granules(), PAGE_SHIFT)?,
+    )
+  }
+
+  #[inline]
+  fn span(&self, start: u32, count: u32) -> Option<Span> {
+    let (begin, end) = self.data_range(start, count)?;
+    Some(Span {
+      start,
+      count,
+      offset: self.metadata_reserved_bytes().checked_add(begin)?,
+      bytes: end - begin,
+    })
+  }
+
+  /// # Safety
+  /// The caller has checked that off is in the usable window.
+  #[inline]
+  pub(crate) unsafe fn ptr_at(&self, off: usize) -> NonNull<u8> {
+    // SAFETY: The caller supplied an in-bounds byte offset from this live root.
+    unsafe { self.root.byte_add(off) }
+  }
+
+  #[inline]
+  pub(crate) fn epoch_id(&self, off: usize) -> Option<u32> {
+    let g = off.checked_sub(self.metadata_reserved_bytes())? >> PAGE_SHIFT;
+    self.page(u32::try_from(g).ok()?).epoch_id()
+  }
+
+  #[inline]
+  fn page(&self, g: u32) -> PageMapEntry {
+    if g >= self.num_data_granules() {
+      return PageMapEntry::UNASSIGNED;
+    }
+    // SAFETY: This initialized, aligned entry is inside the operational table.
+    unsafe { self.pages.as_ptr().add(g as usize).read() }
+  }
+
+  #[inline]
+  fn set_page(&mut self, g: u32, value: PageMapEntry) {
+    if g < self.num_data_granules() {
+      // SAFETY: The pool exclusively owns this in-range map entry.
+      unsafe { self.pages.as_ptr().add(g as usize).write(value) }
+    }
+  }
+
+  #[inline]
+  fn link(&self, g: u32) -> SpanLink {
+    if g >= self.num_data_granules() {
+      return SpanLink::EMPTY;
+    }
+    // SAFETY: Every operational link was initialized during pool construction.
+    unsafe { self.links.as_ptr().add(g as usize).read() }
+  }
+
+  #[inline]
+  fn set_link(&mut self, g: u32, link: SpanLink) {
+    if g < self.num_data_granules() {
+      // SAFETY: The pool exclusively owns this in-range link entry.
+      unsafe { self.links.as_ptr().add(g as usize).write(link) }
+    }
+  }
+
+  // Only called with checked nonempty maximal runs contained in the data range.
+  fn insert_run(&mut self, start: u32, len: u32) {
+    self.set_page(start, PageMapEntry(len));
+    if len > 1 {
+      self.set_page(start + len - 1, PageMapEntry(len));
+    }
+    let bin = map_granule_insert(len);
+    let head = self.bins.head(bin);
+    self.set_link(
+      start,
+      SpanLink {
+        prev: LINK_NONE,
+        next: head,
+      },
+    );
+    if head != LINK_NONE {
+      self.set_link(
+        head,
+        SpanLink {
+          prev: start,
+          ..self.link(head)
+        },
+      );
+    }
+    self.bins.set_head(bin, start);
+    self.free_count += len;
+  }
+
+  fn unlink_run(&mut self, start: u32, len: u32) {
+    let bin = map_granule_insert(len);
+    let SpanLink { prev, next } = self.link(start);
+    if prev != LINK_NONE {
+      self.set_link(
+        prev,
+        SpanLink {
+          next,
+          ..self.link(prev)
+        },
+      );
+    } else {
+      self.bins.set_head(bin, next);
+    }
+    if next != LINK_NONE {
+      self.set_link(
+        next,
+        SpanLink {
+          prev,
+          ..self.link(next)
+        },
+      );
+    }
+    self.set_link(start, SpanLink::EMPTY);
+    self.set_page(start, PageMapEntry::UNASSIGNED);
+    if len > 1 {
+      self.set_page(start + len - 1, PageMapEntry::UNASSIGNED);
+    }
+    self.free_count -= len;
+  }
+
+  pub(crate) fn find_span(&self, req: u32) -> Option<(u32, u32)> {
+    if !(1..=MAX_GRANULES).contains(&req) {
+      return None;
+    }
+    if req <= 15 {
+      let mask = self.bins.small_bitmap & (!0u16 << (req - 1));
+      if mask != 0 {
+        let i = mask.trailing_zeros();
+        return Some((self.bins.head(GranuleBin::Small(i as usize)), i + 1));
+      }
+      let start = self.bins.first_large(0, 0)?;
+      return Some((start, self.page(start).free_len()?));
+    }
+
+    if let Some((fl, sl)) = map_granule_search(req)
+      && let Some(start) = self.bins.first_large(fl, sl)
+    {
+      return Some((start, self.page(start).free_len()?));
+    }
+
+    // Even a rounding overflow or an empty higher-level mask leaves the
+    // request's own partially fitting bin available for a bounded scan.
+    let mut cur = self.bins.head(map_granule_insert(req));
+    for _ in 0..PARTIAL_BIN_SCAN_LIMIT {
+      if cur == LINK_NONE {
+        break;
+      }
+      let len = self.page(cur).free_len()?;
+      if len >= req {
+        return Some((cur, len));
+      }
+      cur = self.link(cur).next;
+    }
+    None
+  }
+
+  /// Carve a fresh range. All arithmetic, containment and tag checks precede
+  /// unlinking. A failed request never transiently removes a candidate.
+  pub(crate) fn alloc_granules_aligned(
+    &mut self,
+    req: u32,
+    align: usize,
+    mode: TagMode,
+  ) -> Option<Span> {
+    if !(1..=MAX_GRANULES).contains(&req) || !align.is_power_of_two() {
+      return None;
+    }
+    let tag = mode.entry(req)?;
+    let align_g = u32::try_from((align >> PAGE_SHIFT).max(1)).ok()?;
+    let total = req.checked_add(align_g - 1)?;
+    if total > MAX_GRANULES {
+      return None;
+    }
+    granules_to_bytes(req, PAGE_SHIFT)?;
+    let (start, found) = self.find_span(total)?;
+    let (rel_start, _) = self.data_range(start, found)?;
+    let base = self
+      .root_addr()
+      .checked_add(self.metadata_reserved_bytes())?;
+    let pad = abs_align_pad(base, rel_start, align)?;
+    let prefix = u32::try_from(pad >> PAGE_SHIFT).ok()?;
+    let aligned = start.checked_add(prefix)?;
+    let end = aligned.checked_add(req)?;
+    let found_end = start.checked_add(found)?;
+    if end > found_end {
+      return None;
+    }
+    let span = self.span(aligned, req)?;
+
+    self.unlink_run(start, found);
+    match mode {
+      TagMode::HugeSpan => {
+        self.set_page(aligned, tag);
+        if req > 1 {
+          self.set_page(end - 1, PageMapEntry::HUGE_TAIL);
+        }
+      }
+      TagMode::SmallSlab(_) | TagMode::InternalMeta => self.set_page(aligned, tag),
+      TagMode::TlsfSpan(_) | TagMode::BumpEpoch(_) => {
+        for g in aligned..end {
+          self.set_page(g, tag);
+        }
+      }
+    }
+    if prefix != 0 {
+      self.insert_run(start, prefix);
+    }
+    if end < found_end {
+      self.insert_run(end, found_end - end);
+    }
+    Some(span)
+  }
+
+  fn free_successor(&self, start: u32) -> Option<(u32, u32)> {
+    let len = self.page(start).free_len()?;
+    let end = start.checked_add(len)?;
+    (end <= self.num_data_granules() && self.page(end - 1).free_len() == Some(len))
+      .then_some((len, end))
+  }
+
+  /// Return a disjoint, previously allocated range. Absorbed neighbors are
+  /// unlinked while both physical boundaries still identify their original bin.
+  fn free_granules(&mut self, start: u32, count: u32) {
+    let Some(end) = start.checked_add(count) else {
+      return;
+    };
+    if count == 0 || end > self.num_data_granules() {
+      return;
+    }
+    let mut merged = start;
+    let mut len = count;
+    if start != 0
+      && let Some(prev) = self.page(start - 1).free_len()
+      && prev <= start
+      && self.page(start - prev).free_len() == Some(prev)
+    {
+      merged = start - prev;
+      self.unlink_run(merged, prev);
+      len += prev;
+    }
+    if let Some((next, _)) = self.free_successor(end) {
+      self.unlink_run(end, next);
+      len += next;
+    }
+    if merged != start {
+      self.set_page(start, PageMapEntry::UNASSIGNED);
+    }
+    if merged + len != end {
+      self.set_page(end - 1, PageMapEntry::UNASSIGNED);
+    }
+    self.insert_run(merged, len);
+  }
+
+  /// Return a span whose descriptor ID was repeated across the map.
+  pub(crate) fn release_span(&mut self, start: u32, count: u32) {
+    if let Some(end) = start.checked_add(count)
+      && end <= self.num_data_granules()
+    {
+      for g in start..end {
+        self.set_page(g, PageMapEntry::UNASSIGNED);
+      }
+      self.free_granules(start, count);
+    }
+  }
+
+  fn runs_from(&self, head: u32) -> impl Iterator<Item = (u32, u32)> + '_ {
+    let mut cur = head;
+    core::iter::from_fn(move || {
+      if cur == LINK_NONE {
+        return None;
+      }
+      let start = cur;
+      let len = self.page(start).free_len()?;
+      cur = self.link(start).next;
+      Some((start, len))
+    })
+  }
+
+  #[cfg(any(feature = "std", test))]
+  pub(crate) fn free_runs(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+    self
+      .bins
+      .small_heads
+      .iter()
+      .chain(self.bins.large_heads.iter().flatten())
+      .flat_map(|&head| self.runs_from(head))
+  }
+
+  #[cfg(any(feature = "std", test))]
+  #[allow(
+    dead_code,
+    reason = "The current purge advisor consumes the iterator directly"
+  )]
+  pub(crate) fn for_each_free_run(&self, mut visit: impl FnMut(u32, u32)) {
+    for (start, len) in self.free_runs() {
+      visit(start, len);
+    }
+  }
+
+  pub(crate) fn largest_free_span_granules(&self) -> u32 {
+    if self.bins.fl_bitmap == 0 {
+      return u16::BITS - self.bins.small_bitmap.leading_zeros();
+    }
+    let fl = (u32::BITS - 1 - self.bins.fl_bitmap.leading_zeros()) as usize;
+    let Some(&bits) = self.bins.sl_bitmap.get(fl) else {
+      return 0;
+    };
+    if bits == 0 {
+      return 0;
+    }
+    let sl = (u8::BITS - 1 - bits.leading_zeros()) as usize;
+    self
+      .runs_from(self.bins.head(GranuleBin::Large(fl, sl)))
+      .map(|(_, len)| len)
+      .max()
+      .unwrap_or(0)
+  }
+}
+
+// Direct huge-span routing is installed with the composite arenas. Keep this
+// transaction next to the index whose boundary and split rules it relies on.
+#[allow(
+  dead_code,
+  reason = "HugeSpan is exercised independently before composite routing"
+)]
+impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
+  /// Resize a live huge span, using the calling view to allocate a replacement.
+  ///
+  /// # Safety
+  /// start identifies an exclusively owned live HugeSpan fitting old. The new
+  /// layout and zeroing flag satisfy Allocator's resize contract. The relocation
+  /// route must leave the source live and return a disjoint, writable block
+  /// fitting new, derived from this pool's root or returned verbatim by Global.
+  pub(crate) unsafe fn resize_huge(
+    &mut self,
+    start: u32,
+    old: Layout,
+    new: Layout,
+    grow_zeroed: bool,
+    zero_on_free: bool,
+    relocate: impl FnOnce(&mut Self, Layout) -> Result<NonNull<[u8]>, AllocError>,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    let old_g = self.page(start).huge_len().ok_or(AllocError)?;
+    let span = self.span(start, old_g).ok_or(AllocError)?;
+    // SAFETY: span checked both ends of the original live range.
+    let source = unsafe { self.ptr_at(span.offset) };
+    let aligned = source.addr().get() & (new.align() - 1) == 0;
+    if aligned && let Some(new_g) = bytes_to_granules_ceil(new.size(), PAGE_SHIFT) {
+      if new_g == old_g {
+        // No map writes, even for a single granule with coincident boundaries.
+        if grow_zeroed {
+          // SAFETY: old fits the live block and the caller relinquished its tail.
+          unsafe {
+            source
+              .byte_add(old.size())
+              .as_ptr()
+              .write_bytes(0, span.bytes - old.size())
+          };
+        }
+        return Ok(NonNull::slice_from_raw_parts(source, span.bytes));
+      }
+      if new_g < old_g {
+        let bytes = granules_to_bytes(new_g, PAGE_SHIFT).ok_or(AllocError)?;
+        if zero_on_free {
+          // SAFETY: The discarded tail is still exclusively owned by the source.
+          unsafe {
+            source
+              .byte_add(bytes)
+              .as_ptr()
+              .write_bytes(0, span.bytes - bytes)
+          };
+        }
+        self.set_page(start, PageMapEntry(0xa000_0000 | new_g));
+        if new_g > 1 {
+          self.set_page(start + new_g - 1, PageMapEntry::HUGE_TAIL);
+        }
+        self.free_granules(start + new_g, old_g - new_g);
+        return Ok(NonNull::slice_from_raw_parts(source, bytes));
+      }
+
+      let need = new_g - old_g;
+      if let Some(succ) = start.checked_add(old_g)
+        && succ < self.num_data_granules()
+        && let Some((avail, _)) = self.free_successor(succ)
+        && avail >= need
+        && let Some((rel_start, rel_end)) = self.data_range(start, new_g)
+      {
+        let bytes = rel_end - rel_start;
+        let end = start + new_g;
+        self.unlink_run(succ, avail);
+        self.set_page(start, PageMapEntry(0xa000_0000 | new_g));
+        if succ < end - 1 {
+          self.set_page(succ, PageMapEntry::HUGE_INTERIOR);
+        }
+        self.set_page(end - 1, PageMapEntry::HUGE_TAIL);
+        if avail > need {
+          self.insert_run(end, avail - need);
+        }
+        if grow_zeroed {
+          // SAFETY: The validated successor is now exclusively part of the block.
+          unsafe {
+            source
+              .byte_add(old.size())
+              .as_ptr()
+              .write_bytes(0, bytes - old.size())
+          };
+        }
+        return Ok(NonNull::slice_from_raw_parts(source, bytes));
+      }
+    }
+
+    // Relocation is the only fallible part of this branch. In particular no
+    // payload byte is cleared before the replacement allocation succeeds.
+    let dest = relocate(self, new)?;
+    let target = dest.cast::<u8>();
+    // SAFETY: The callback's contract ensures disjoint live ranges. The original
+    // root and the callback's returned pointer retain their respective provenance.
+    unsafe {
+      ptr::copy_nonoverlapping(source.as_ptr(), target.as_ptr(), old.size().min(new.size()));
+      if grow_zeroed {
+        target
+          .byte_add(old.size())
+          .as_ptr()
+          .write_bytes(0, dest.len() - old.size());
+      }
+      if zero_on_free {
+        source.as_ptr().write_bytes(0, span.bytes);
+      }
+    }
+    self.free_granules(start, old_g);
+    Ok(dest)
+  }
+}
+
+/// The ID, raw slot and any newly provisioned directory entry are private to
+/// one transaction. No typed descriptor exists until the final write.
+pub(crate) struct Reservation<T> {
+  pub(crate) id: u32,
+  slot: NonNull<T>,
+  fresh_meta: Option<(usize, u32)>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FaultPoint {
+  Reserved,
+  Acquired,
+  Validated,
+}
+
+/// A segmented directory of 64-byte slots. T is plain, library-owned metadata
+/// without destructors or user callbacks. A free slot contains only a u32 link.
+pub(crate) struct DescriptorPool<T> {
+  directory: NonNull<*mut u8>,
+  dir_len: usize,
+  slots_shift: u32,
+  max_ids: u32,
+  bump_next: u32,
+  bump_cap: u32,
+  free_head: u32,
+  active_meta_granules: u32,
+  marker: PhantomData<T>,
+  #[cfg(test)]
+  fault: Option<(FaultPoint, usize)>,
+  #[cfg(test)]
+  pub(crate) live_constructions: usize,
+}
+
+impl<T: Copy> DescriptorPool<T> {
+  /// # Safety
+  /// The caller exclusively claims the zeroed directory for this engine and
+  /// keeps its pool alive until after the descriptor pool is retired.
+  pub(crate) unsafe fn new<const PAGE_SHIFT: u32>(
+    pool: &GranuleSpanPool<PAGE_SHIFT>,
+    directory: usize,
+    tag_max_ids: u32,
+  ) -> Result<Self, InitError> {
+    const {
+      assert!(size_of::<T>() == SLOT_BYTES && align_of::<T>() == SLOT_BYTES);
+    }
+    if !matches!(tag_max_ids, 0x2000_0000 | 0x4000_0000) {
+      return Err(InitError::InvalidOptions);
+    }
+    let offset = pool
+      .layout
+      .directory_offset(directory)
+      .ok_or(InitError::InvalidOptions)?;
+    let slots = metas_per_granule(PAGE_SHIFT);
+    let dir_len = pool.layout.dir_len;
+    let capacity = dir_len
+      .checked_mul(slots)
+      .ok_or(InitError::ExceedsMaxGranules)?;
+    Ok(Self {
+      // SAFETY: The checked pointer-aligned directory range lies in the prefix.
+      directory: unsafe { pool.root.byte_add(offset).cast() },
+      dir_len,
+      slots_shift: slots.trailing_zeros(),
+      max_ids: capacity.min(tag_max_ids as usize) as u32,
+      bump_next: 0,
+      bump_cap: 0,
+      free_head: DESC_NONE,
+      active_meta_granules: 0,
+      marker: PhantomData,
+      #[cfg(test)]
+      fault: None,
+      #[cfg(test)]
+      live_constructions: 0,
+    })
+  }
+
+  #[inline]
+  pub(crate) fn active_meta_granules(&self) -> u32 {
+    self.active_meta_granules
+  }
+
+  /// # Safety
+  /// The ID must belong to a provisioned directory entry. This does not imply
+  /// that any bytes of the slot itself have been initialized.
+  #[inline]
+  unsafe fn slot(&self, id: u32) -> NonNull<T> {
+    // Slots per granule is exactly 2^(PAGE_SHIFT - 6). Use the quotient and
+    // remainder directly, without a variable divide on the allocation path.
+    let dir = (id >> self.slots_shift) as usize;
+    let index = id as usize & ((1usize << self.slots_shift) - 1);
+    // SAFETY: The directory stores a root-derived, aligned granule pointer for
+    // each provisioned entry. A slot is exactly 64 bytes within its granule.
+    unsafe {
+      let base = self.directory.as_ptr().add(dir).read();
+      NonNull::new_unchecked(base.byte_add(index * SLOT_BYTES).cast())
+    }
+  }
+
+  /// # Safety
+  /// id must be Live in this directory, neither Fresh nor a FreeLink.
+  #[inline]
+  pub(crate) unsafe fn get(&self, id: u32) -> &T {
+    // SAFETY: The live descriptor was completely initialized at commit.
+    unsafe { self.slot(id).as_ref() }
+  }
+
+  /// # Safety
+  /// id must be Live in this directory, neither Fresh nor a FreeLink.
+  #[inline]
+  pub(crate) unsafe fn get_mut(&mut self, id: u32) -> &mut T {
+    // SAFETY: The mutable pool borrow excludes all other slot accesses.
+    unsafe { self.slot(id).as_mut() }
+  }
+
+  pub(crate) fn reserve_id<const PAGE_SHIFT: u32>(
+    &mut self,
+    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+  ) -> Result<Reservation<T>, AllocError> {
+    if self.free_head != DESC_NONE {
+      let id = self.free_head;
+      // SAFETY: Each recycled ID is provisioned and starts with one initialized
+      // link word. Never read T or the rest of the detached FreeLink.
+      let slot = unsafe { self.slot(id) };
+      // SAFETY: Only the initialized first word of the free slot is read.
+      self.free_head = unsafe { slot.cast::<u32>().as_ptr().read() };
+      return Ok(Reservation {
+        id,
+        slot,
+        fresh_meta: None,
+      });
+    }
+
+    let mut fresh_meta = None;
+    if self.bump_next == self.bump_cap {
+      let dir = (self.bump_cap >> self.slots_shift) as usize;
+      if dir >= self.dir_len || self.bump_cap >= self.max_ids {
+        return Err(AllocError);
+      }
+      let meta = pool
+        .alloc_granules_aligned(1, granule_size(PAGE_SHIFT), TagMode::InternalMeta)
+        .ok_or(AllocError)?;
+      // SAFETY: This checked, freshly reserved granule is disjoint from the
+      // directory, and dir is in range. The slots themselves remain untouched.
+      unsafe {
+        self
+          .directory
+          .as_ptr()
+          .add(dir)
+          .write(pool.ptr_at(meta.offset).as_ptr())
+      };
+      self.bump_cap += (1usize << self.slots_shift) as u32;
+      self.active_meta_granules += 1;
+      fresh_meta = Some((dir, meta.start));
+    }
+    let id = self.bump_next;
+    self.bump_next += 1;
+    // SAFETY: The bump cursor was below the cap of the provisioned directory.
+    let slot = unsafe { self.slot(id) };
+    Ok(Reservation {
+      id,
+      slot,
+      fresh_meta,
+    })
+  }
+
+  fn restore_link(&mut self, id: u32, slot: NonNull<T>) {
+    // SAFETY: These slots are exclusively detached or finalized. Initialize
+    // the first word before publishing the ID, including for a Fresh rollback.
+    unsafe { slot.cast::<u32>().as_ptr().write(self.free_head) };
+    self.free_head = id;
+  }
+
+  /// # Safety
+  /// The reservation is the sole outstanding reservation of this pool and
+  /// the transaction has already returned any data span it acquired.
+  pub(crate) unsafe fn rollback_id<const PAGE_SHIFT: u32>(
+    &mut self,
+    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    reservation: Reservation<T>,
+  ) {
+    if let Some((dir, g)) = reservation.fresh_meta {
+      // SAFETY: This was the last entry provisioned, with no committed slots.
+      unsafe { self.directory.as_ptr().add(dir).write(ptr::null_mut()) };
+      self.bump_next -= 1;
+      self.bump_cap -= (1usize << self.slots_shift) as u32;
+      self.active_meta_granules -= 1;
+      pool.set_page(g, PageMapEntry::UNASSIGNED);
+      pool.free_granules(g, 1);
+    } else {
+      self.restore_link(reservation.id, reservation.slot);
+    }
+  }
+
+  /// # Safety
+  /// The reservation belongs to this pool and its data span has been validated.
+  pub(crate) unsafe fn commit_write(&mut self, reserved: Reservation<T>, value: T) -> u32 {
+    // SAFETY: The exclusive reservation remains Fresh or a detached FreeLink.
+    // This single whole-slot write publishes the first and only Live value.
+    unsafe { ptr::write(reserved.slot.as_ptr(), value) };
+    #[cfg(test)]
+    {
+      self.live_constructions += 1;
+    }
+    reserved.id
+  }
+
+  /// The callbacks are private engine logic. All fit checks belong in validate.
+  /// construct is infallible and called exactly once, after every rollback point.
+  pub(crate) fn acquire<const PAGE_SHIFT: u32, V: Copy>(
+    &mut self,
+    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    count: u32,
+    align: usize,
+    tag: impl FnOnce(u32) -> TagMode,
+    validate: impl FnOnce(Span) -> Result<V, AllocError>,
+    construct: impl FnOnce(Span, V) -> T,
+  ) -> Result<(u32, V), AllocError> {
+    let reserved = self.reserve_id(pool)?;
+    #[cfg(test)]
+    if self.inject(FaultPoint::Reserved) {
+      // SAFETY: The sole reservation has not acquired a data span.
+      unsafe { self.rollback_id(pool, reserved) };
+      return Err(AllocError);
+    }
+    let Some(span) = pool.alloc_granules_aligned(count, align, tag(reserved.id)) else {
+      // SAFETY: Acquiring a data span failed without publishing any ownership.
+      unsafe { self.rollback_id(pool, reserved) };
+      return Err(AllocError);
+    };
+    #[cfg(test)]
+    if self.inject(FaultPoint::Acquired) {
+      pool.release_span(span.start, span.count);
+      // SAFETY: The only acquired span was returned above.
+      unsafe { self.rollback_id(pool, reserved) };
+      return Err(AllocError);
+    }
+    let Ok(value) = validate(span) else {
+      pool.release_span(span.start, span.count);
+      // SAFETY: The only acquired span was returned above.
+      unsafe { self.rollback_id(pool, reserved) };
+      return Err(AllocError);
+    };
+    #[cfg(test)]
+    if self.inject(FaultPoint::Validated) {
+      pool.release_span(span.start, span.count);
+      // SAFETY: The only acquired span was returned above.
+      unsafe { self.rollback_id(pool, reserved) };
+      return Err(AllocError);
+    }
+
+    // SAFETY: This reservation is still detached and its data span has passed
+    // all engine-specific checks. There is no fallible work after construction.
+    let id = unsafe { self.commit_write(reserved, construct(span, value)) };
+    Ok((id, value))
+  }
+
+  /// # Safety
+  /// The engine has finished all accesses to this Live descriptor and removed
+  /// every membership that could subsequently observe the retired ID.
+  pub(crate) unsafe fn retire_id(&mut self, id: u32) {
+    // SAFETY: A Live slot is provisioned. Its Copy value requires no drop.
+    let slot = unsafe { self.slot(id) };
+    self.restore_link(id, slot);
+  }
+
+  #[cfg(test)]
+  fn inject(&mut self, at: FaultPoint) -> bool {
+    if let Some((point, skip)) = self.fault
+      && point == at
+    {
+      if skip == 0 {
+        self.fault = None;
+        return true;
+      }
+      self.fault = Some((point, skip - 1));
+    }
+    false
+  }
+}
+
+#[cfg(test)]
+#[allow(
+  dead_code,
+  reason = "Test hooks for the C1/C2/C4 transaction falsifiers"
+)]
+impl<T: Copy> DescriptorPool<T> {
+  pub(crate) fn fail_at(&mut self, point: FaultPoint, skip: usize) {
+    self.fault = Some((point, skip));
+  }
+
+  pub(crate) fn allocation_state(&self) -> (u32, u32, u32, u32) {
+    (
+      self.bump_next,
+      self.bump_cap,
+      self.free_head,
+      self.active_meta_granules,
+    )
+  }
+}
+
+#[cfg(test)]
+#[allow(
+  dead_code,
+  reason = "Boundary oracle for width-dependent C2 metadata tests"
+)]
+impl MetadataLayout {
+  pub(crate) fn table_offsets(&self) -> (usize, usize, usize, usize) {
+    (
+      self.dir_len,
+      self.dir_bytes_each,
+      self.links_off,
+      self.pagemap_off,
+    )
+  }
+}
+
+#[cfg(test)]
+#[allow(
+  dead_code,
+  reason = "Physical partition and index oracle for C1 tests and shadow fuzzing"
+)]
+impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
+  /// Walk physical memory independently of the search index. Interior free
+  /// granules can contain obsolete non-free huge-span boundary markers.
+  pub(crate) fn verify_invariants(&self) {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut runs = BTreeMap::new();
+    let mut descriptor_spans = BTreeSet::new();
+    let mut g = 0;
+    let mut free = 0;
+    let mut largest = 0;
+    let mut previous_free = false;
+    while g < self.num_data_granules() {
+      let tag = self.page(g);
+      let mut end = g + 1;
+      if let Some(len) = tag.free_len() {
+        assert!(!previous_free, "adjacent free runs at {g}");
+        assert!(len <= self.num_data_granules() - g);
+        end = g + len;
+        assert_eq!(self.page(end - 1), tag);
+        assert!(runs.insert(g, len).is_none());
+        free += len;
+        largest = largest.max(len);
+        previous_free = true;
+      } else {
+        previous_free = false;
+        assert_eq!(self.link(g), SpanLink::EMPTY);
+        if let Some(len) = tag.huge_len() {
+          assert!(len <= self.num_data_granules() - g);
+          end = g + len;
+          if len > 1 {
+            assert_eq!(self.page(end - 1), PageMapEntry::HUGE_TAIL);
+          }
+        } else if tag.epoch_id().is_some() || tag.0 >> 29 == 4 {
+          assert!(
+            descriptor_spans.insert(tag.0),
+            "discontiguous descriptor span"
+          );
+          while end < self.num_data_granules() && self.page(end) == tag {
+            end += 1;
+          }
+        } else if tag.0 >> 30 == 1 {
+          assert!(descriptor_spans.insert(tag.0), "duplicate slab descriptor");
+        } else {
+          assert_eq!(tag, PageMapEntry::INTERNAL_META, "orphan granule {g}");
+        }
+      }
+      for i in g + 1..end {
+        assert_eq!(self.link(i), SpanLink::EMPTY);
+        if i < end - 1 && (previous_free || tag.huge_len().is_some()) {
+          assert!(matches!(
+            self.page(i),
+            PageMapEntry::UNASSIGNED | PageMapEntry::HUGE_TAIL | PageMapEntry::HUGE_INTERIOR
+          ));
+        }
+      }
+      g = end;
+    }
+    assert_eq!(g, self.num_data_granules());
+    assert_eq!(self.free_count, free);
+
+    let mut verify_bin = |bin, mut node| {
+      let mut prev = LINK_NONE;
+      while node != LINK_NONE {
+        assert!(node < self.num_data_granules());
+        let Some(len) = runs.remove(&node) else {
+          panic!("duplicate or phantom free run at {node}")
+        };
+        assert_eq!(map_granule_insert(len), bin);
+        let link = self.link(node);
+        assert_eq!(link.prev, prev);
+        if link.next != LINK_NONE {
+          assert!(link.next < self.num_data_granules());
+          assert_eq!(self.link(link.next).prev, node);
+        }
+        prev = node;
+        node = link.next;
+      }
+    };
+    let mut small = 0u16;
+    for (i, &head) in self.bins.small_heads.iter().enumerate() {
+      verify_bin(GranuleBin::Small(i), head);
+      if head != LINK_NONE {
+        small |= 1 << i;
+      }
+    }
+    assert_eq!(self.bins.small_bitmap, small);
+    let mut fl_bits = 0u32;
+    for (fl, row) in self.bins.large_heads.iter().enumerate() {
+      let mut sl_bits = 0u8;
+      for (sl, &head) in row.iter().enumerate() {
+        verify_bin(GranuleBin::Large(fl, sl), head);
+        if head != LINK_NONE {
+          sl_bits |= 1 << sl;
+        }
+      }
+      assert_eq!(self.bins.sl_bitmap.get(fl), Some(&sl_bits));
+      if sl_bits != 0 {
+        fl_bits |= 1 << fl;
+      }
+    }
+    assert_eq!(self.bins.fl_bitmap, fl_bits);
+    assert!(runs.is_empty(), "unindexed physical runs");
+    assert_eq!(self.largest_free_span_granules(), largest);
+  }
+}

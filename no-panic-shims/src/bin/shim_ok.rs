@@ -1,0 +1,391 @@
+use core::{
+  alloc::{Allocator, Layout},
+  hint::black_box,
+  mem::MaybeUninit,
+};
+
+#[cfg(not(debug_assertions))]
+use no_panic::no_panic;
+
+use rarena_allocator::mem::{
+  BackingKind, DetailedMetrics, EpochOptions, FallbackGlobal, LocalEpochArena, MemoryOptions,
+  NoMetrics, Options, PurgeMode, ReturnError,
+};
+
+#[cfg_attr(not(debug_assertions), no_panic)]
+#[inline(never)]
+fn exercise_local_external_no_metrics(
+  buf: &mut [MaybeUninit<u8>],
+  sz1: usize,
+  sz2: usize,
+  align: usize,
+) -> usize {
+  let Ok(l1) = Layout::from_size_align(sz1, align) else {
+    return 0;
+  };
+  let Ok(l2) = Layout::from_size_align(sz2, align) else {
+    return 0;
+  };
+  let opts = Options::new().with_epoch(EpochOptions::new().with_chunk_size(4096));
+  let Ok(arena) =
+    LocalEpochArena::<12, true, true, ReturnError, NoMetrics>::try_from_slice(buf, opts)
+  else {
+    return 0;
+  };
+
+  let mut acc = 0usize;
+  if let Ok(p) = arena.allocate(l1) {
+    acc = acc.wrapping_add(p.len());
+    let p = if l2.size() >= l1.size() {
+      // SAFETY: p is live and fits l1, and l2.size() >= l1.size().
+      unsafe { arena.grow(p.cast(), l1, l2) }.unwrap_or(p)
+    } else {
+      // SAFETY: p is live and fits l1, and l2.size() <= l1.size().
+      unsafe { arena.shrink(p.cast(), l1, l2) }.unwrap_or(p)
+    };
+    let cur = if p.len() == l2.size() { l2 } else { l1 };
+    // SAFETY: p is live and fits cur.
+    unsafe { arena.deallocate(p.cast(), cur) };
+  }
+
+  let view = arena.epoch();
+  if let Ok(p) = view.allocate_zeroed(l1) {
+    acc = acc.wrapping_add(p.len());
+    // SAFETY: p is live and fits l1.
+    unsafe { view.deallocate(p.cast(), l1) };
+  }
+
+  let _ = arena.advance_epoch();
+  let _ = arena.reset_idle();
+  let _ = arena.try_reset_all();
+  if let Ok(s) = arena.stats() {
+    acc = acc.wrapping_add(s.pool.usable_window_bytes);
+  }
+  if let Ok(d) = arena.take_diagnostics() {
+    acc = acc.wrapping_add(d.oom_events as usize);
+  }
+  if let Ok(r) = arena.purge(PurgeMode::ToPool) {
+    acc = acc.wrapping_add(r.returned_to_pool_bytes);
+  }
+  if let Ok(r) = arena.purge(PurgeMode::ReleasePhysical) {
+    acc = acc.wrapping_add(r.scanned_free_bytes);
+  }
+  acc
+}
+
+#[cfg_attr(not(debug_assertions), no_panic)]
+#[inline(never)]
+fn exercise_local_external_detailed(
+  buf: &mut [MaybeUninit<u8>],
+  sz1: usize,
+  sz2: usize,
+  align: usize,
+) -> usize {
+  let Ok(l1) = Layout::from_size_align(sz1, align) else {
+    return 0;
+  };
+  let Ok(l2) = Layout::from_size_align(sz2, align) else {
+    return 0;
+  };
+  let opts = Options::new()
+    .with_memory(MemoryOptions::new().with_zero_on_free(true))
+    .with_epoch(EpochOptions::new().with_chunk_size(4096));
+  let Ok(arena) =
+    LocalEpochArena::<12, true, false, ReturnError, DetailedMetrics>::try_from_slice(buf, opts)
+  else {
+    return 0;
+  };
+
+  let mut acc = 0usize;
+  if let Ok(p) = arena.allocate(l1) {
+    let p = if l2.size() >= l1.size() {
+      // SAFETY: p is live and fits l1, and l2.size() >= l1.size().
+      unsafe { arena.grow_zeroed(p.cast(), l1, l2) }.unwrap_or(p)
+    } else {
+      // SAFETY: p is live and fits l1, and l2.size() <= l1.size().
+      unsafe { arena.shrink(p.cast(), l1, l2) }.unwrap_or(p)
+    };
+    let cur = if p.len() == l2.size() { l2 } else { l1 };
+    // SAFETY: p is live and fits cur.
+    unsafe { arena.deallocate(p.cast(), cur) };
+  }
+  let _ = arena.advance_epoch();
+  let _ = arena.reset_idle();
+  let _ = arena.try_reset_all();
+  if let Ok(s) = arena.stats() {
+    acc = acc.wrapping_add(s.total_live_allocs());
+    if let Some(m) = s.metrics {
+      acc = acc.wrapping_add(m.alloc_count as usize);
+    }
+  }
+  let _ = arena.take_diagnostics();
+  let _ = arena.purge(PurgeMode::ToPool);
+  acc
+}
+
+#[cfg_attr(not(debug_assertions), no_panic)]
+#[inline(never)]
+fn exercise_local_owned_fallback(sz1: usize, sz2: usize, align: usize) -> usize {
+  let Ok(l1) = Layout::from_size_align(sz1, align) else {
+    return 0;
+  };
+  let Ok(l2) = Layout::from_size_align(sz2, align) else {
+    return 0;
+  };
+  let opts = Options::new()
+    .with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AlignedHeap)
+        .with_virtual_capacity(256 * 1024),
+    )
+    .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024));
+  let Ok(arena) = LocalEpochArena::<16, true, true, FallbackGlobal, DetailedMetrics>::try_new(opts)
+  else {
+    return 0;
+  };
+  let mut acc = 0usize;
+  if let Ok(p) = arena.allocate(l1) {
+    acc = acc.wrapping_add(p.len());
+    let p = if l2.size() >= l1.size() {
+      // SAFETY: p is live and fits l1.
+      unsafe { arena.grow_zeroed(p.cast(), l1, l2) }.unwrap_or(p)
+    } else {
+      // SAFETY: p is live and fits l1.
+      unsafe { arena.shrink(p.cast(), l1, l2) }.unwrap_or(p)
+    };
+    let cur = if p.len() == l2.size() { l2 } else { l1 };
+    // SAFETY: p is live and fits cur.
+    unsafe { arena.deallocate(p.cast(), cur) };
+  }
+  let _ = arena.purge(PurgeMode::ReleasePhysical);
+  if let Ok(s) = arena.stats() {
+    acc = acc.wrapping_add(s.pool.free_granules as usize);
+  }
+  acc
+}
+
+#[cfg_attr(not(debug_assertions), no_panic)]
+#[inline(never)]
+fn exercise_local_mmap(sz1: usize, align: usize) -> usize {
+  let Ok(l1) = Layout::from_size_align(sz1, align) else {
+    return 0;
+  };
+  let opts = Options::new()
+    .with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AnonymousMmap)
+        .with_virtual_capacity(256 * 1024),
+    )
+    .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024));
+  let Ok(arena) = LocalEpochArena::<16, true, true, ReturnError, NoMetrics>::try_new(opts) else {
+    return 0;
+  };
+  let mut acc = 0usize;
+  if let Ok(p) = arena.allocate(l1) {
+    acc = acc.wrapping_add(p.len());
+    // SAFETY: p is live and fits l1.
+    unsafe { arena.deallocate(p.cast(), l1) };
+  }
+  let _ = arena.advance_epoch();
+  let _ = arena.reset_idle();
+  if let Ok(r) = arena.purge(PurgeMode::ReleasePhysical) {
+    acc = acc.wrapping_add(r.advised_attempted_bytes);
+  }
+  acc
+}
+
+#[cfg(all(
+  not(target_family = "wasm"),
+  any(
+    all(
+      target_os = "linux",
+      target_pointer_width = "64",
+      any(target_env = "gnu", target_env = "musl"),
+      any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+      )
+    ),
+    all(
+      target_os = "macos",
+      any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(
+      target_os = "windows",
+      target_env = "msvc",
+      target_vendor = "pc",
+      any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(
+      target_os = "freebsd",
+      target_pointer_width = "64",
+      any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(
+      target_os = "netbsd",
+      target_pointer_width = "64",
+      any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+  )
+))]
+mod tls_shims {
+  use super::*;
+  use rarena_allocator::mem::{LocalEpochInner, tls::define_tls_arena};
+
+  define_tls_arena!(struct TlsNoMetrics: LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>;);
+  define_tls_arena!(struct TlsDetailed: LocalEpochInner<'static, 16, true, true, FallbackGlobal, DetailedMetrics>;);
+
+  #[cfg_attr(not(debug_assertions), no_panic)]
+  #[inline(never)]
+  pub(super) fn exercise_tls_no_metrics(sz1: usize, sz2: usize, align: usize) -> usize {
+    let Ok(l1) = Layout::from_size_align(sz1, align) else {
+      return 0;
+    };
+    let Ok(l2) = Layout::from_size_align(sz2, align) else {
+      return 0;
+    };
+    let opts = Options::new()
+      .with_memory(
+        MemoryOptions::new()
+          .with_backing(BackingKind::AlignedHeap)
+          .with_virtual_capacity(256 * 1024),
+      )
+      .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024));
+    let mut acc = 0usize;
+    if TlsNoMetrics::init(opts).is_ok() {
+      let handle = TlsNoMetrics::new();
+      if let Ok(p) = handle.allocate(l1) {
+        acc = acc.wrapping_add(p.len());
+        let p = if l2.size() >= l1.size() {
+          // SAFETY: p is live and fits l1.
+          unsafe { handle.grow(p.cast(), l1, l2) }.unwrap_or(p)
+        } else {
+          // SAFETY: p is live and fits l1.
+          unsafe { handle.shrink(p.cast(), l1, l2) }.unwrap_or(p)
+        };
+        let cur = if p.len() == l2.size() { l2 } else { l1 };
+        // SAFETY: p is live and fits cur.
+        unsafe { handle.deallocate(p.cast(), cur) };
+      }
+      let _ = TlsNoMetrics::advance_epoch();
+      let _ = TlsNoMetrics::reset_idle();
+      let _ = TlsNoMetrics::try_reset_all();
+      let _ = TlsNoMetrics::stats();
+      let _ = TlsNoMetrics::take_diagnostics();
+      let _ = TlsNoMetrics::purge(PurgeMode::ToPool);
+      let _ = TlsNoMetrics::try_destroy();
+    }
+    acc
+  }
+
+  #[cfg_attr(not(debug_assertions), no_panic)]
+  #[inline(never)]
+  pub(super) fn exercise_tls_detailed(sz1: usize, sz2: usize, align: usize) -> usize {
+    let Ok(l1) = Layout::from_size_align(sz1, align) else {
+      return 0;
+    };
+    let Ok(l2) = Layout::from_size_align(sz2, align) else {
+      return 0;
+    };
+    let opts = Options::new()
+      .with_memory(
+        MemoryOptions::new()
+          .with_backing(BackingKind::AlignedHeap)
+          .with_virtual_capacity(256 * 1024),
+      )
+      .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024));
+    let mut acc = 0usize;
+    if TlsDetailed::init(opts).is_ok() {
+      let handle = TlsDetailed::new();
+      if let Ok(p) = handle.allocate_zeroed(l1) {
+        acc = acc.wrapping_add(p.len());
+        let p = if l2.size() >= l1.size() {
+          // SAFETY: p is live and fits l1.
+          unsafe { handle.grow_zeroed(p.cast(), l1, l2) }.unwrap_or(p)
+        } else {
+          // SAFETY: p is live and fits l1.
+          unsafe { handle.shrink(p.cast(), l1, l2) }.unwrap_or(p)
+        };
+        let cur = if p.len() == l2.size() { l2 } else { l1 };
+        // SAFETY: p is live and fits cur.
+        unsafe { handle.deallocate(p.cast(), cur) };
+      }
+      let _ = TlsDetailed::stats();
+      let _ = TlsDetailed::take_diagnostics();
+      let _ = TlsDetailed::purge(PurgeMode::ReleasePhysical);
+      let _ = TlsDetailed::try_destroy();
+    }
+    acc
+  }
+}
+
+fn main() {
+  let mut storage = vec![MaybeUninit::<u8>::uninit(); 64 * 1024];
+  let _ = black_box(exercise_local_external_no_metrics(
+    black_box(&mut storage),
+    black_box(64),
+    black_box(256),
+    black_box(16),
+  ));
+  let _ = black_box(exercise_local_external_detailed(
+    black_box(&mut storage),
+    black_box(128),
+    black_box(64),
+    black_box(8),
+  ));
+  let _ = black_box(exercise_local_owned_fallback(
+    black_box(64),
+    black_box(512),
+    black_box(16),
+  ));
+  let _ = black_box(exercise_local_mmap(black_box(128), black_box(8)));
+
+  #[cfg(all(
+    not(target_family = "wasm"),
+    any(
+      all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl"),
+        any(
+          target_arch = "x86_64",
+          target_arch = "aarch64",
+          target_arch = "riscv64"
+        )
+      ),
+      all(
+        target_os = "macos",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+      ),
+      all(
+        target_os = "windows",
+        target_env = "msvc",
+        target_vendor = "pc",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+      ),
+      all(
+        target_os = "freebsd",
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+      ),
+      all(
+        target_os = "netbsd",
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+      ),
+    )
+  ))]
+  {
+    let _ = black_box(tls_shims::exercise_tls_no_metrics(
+      black_box(64),
+      black_box(256),
+      black_box(16),
+    ));
+    let _ = black_box(tls_shims::exercise_tls_detailed(
+      black_box(64),
+      black_box(256),
+      black_box(16),
+    ));
+  }
+}

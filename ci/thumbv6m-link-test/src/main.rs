@@ -1,0 +1,46 @@
+#![no_std]
+#![no_main]
+
+use core::{
+  alloc::{Allocator, Layout},
+  hint::black_box,
+  mem::MaybeUninit,
+  panic::PanicInfo,
+};
+
+use rarena_allocator::mem::{
+  EpochOptions, LocalEpochArena, NoMetrics, Options, PurgeMode, ReturnError,
+};
+
+#[panic_handler]
+fn panic(_info: &PanicInfo<'_>) -> ! {
+  loop {
+    core::hint::spin_loop();
+  }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _start() -> ! {
+  let mut backing = [MaybeUninit::<u8>::uninit(); 24 * 1024];
+  let opts = Options::new().with_epoch(EpochOptions::new().with_chunk_size(4096));
+  if let Ok(arena) = LocalEpochArena::<12, true, true, ReturnError, NoMetrics>::try_from_slice(
+    black_box(&mut backing),
+    opts,
+  ) {
+    if let Ok(layout) = Layout::from_size_align(64, 8)
+      && let Ok(block) = arena.allocate(layout)
+    {
+      let _ = black_box(block.len());
+      // SAFETY: block is live and matches layout.
+      unsafe { arena.deallocate(block.cast(), layout) };
+    }
+    let _ = black_box(arena.advance_epoch());
+    let _ = black_box(arena.reset_idle());
+    let _ = black_box(arena.try_reset_all());
+    let _ = black_box(arena.stats());
+    let _ = black_box(arena.purge(PurgeMode::ToPool));
+  }
+  loop {
+    core::hint::spin_loop();
+  }
+}

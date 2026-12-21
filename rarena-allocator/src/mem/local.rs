@@ -1,0 +1,1140 @@
+//! Single-thread ownership, allocator admission and fallback dispatch.
+
+use core::{
+  alloc::{AllocError, Allocator, Layout},
+  cell::{Cell, UnsafeCell},
+  marker::PhantomData,
+  mem::MaybeUninit,
+  ptr::{self, NonNull},
+};
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+use std::{alloc::Global, rc::Rc};
+
+#[cfg(feature = "std")]
+use super::region::run_physical_purge_with_advisor;
+use super::{
+  epoch::EpochCore,
+  error::{ControlError, InitError, ResetError},
+  granule::GranuleSpanPool,
+  math::granule_size,
+  options::{MetricsPolicy, NoMetrics, OomPolicy, Options, PurgeMode, ReturnError},
+  region::Region,
+  sealed,
+  stats::{
+    ArenaStats, DiagnosticsCounters, DiagnosticsSnapshot, MetricsTracker, PoolStats, PurgeReport,
+  },
+};
+
+/// A sealed arena implementation shared by local views and thread-local slots.
+pub trait LocalArenaBackend: sealed::Sealed + Backend {}
+
+/// A sealed arena implementation providing epoch operations.
+pub trait LocalEpochBackend: LocalArenaBackend + EpochBackend {}
+
+// A generic caller bounded by a public marker can resolve supertrait methods.
+// Require an internal token so no such caller can construct a detached backend.
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[doc(hidden)]
+pub struct OwnerToken(pub(super) ());
+
+// Private supertraits keep implementation details out of the public extension surface.
+// An implementation must never invoke external code while a backend borrow is held.
+#[doc(hidden)]
+pub trait Backend: Sized {
+  type Tracker: MetricsTracker;
+  const FALLBACK_GLOBAL: bool;
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  fn try_owned(opts: Options, token: OwnerToken) -> Result<Self, InitError>
+  where
+    Self: 'static;
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  fn zero_on_free(&self) -> bool;
+  fn bounds(&self) -> (NonNull<u8>, usize);
+  #[inline]
+  fn in_region(&self, addr: usize) -> bool {
+    let (root, len) = self.bounds();
+    addr.wrapping_sub(root.addr().get()) < len
+  }
+  fn leak_backing(&mut self);
+  fn total_live_allocs(&self) -> usize;
+  fn counts_mut(&mut self) -> &mut Accounting<Self::Tracker>;
+  fn stats(&self) -> ArenaStats;
+  fn purge(&mut self, mode: PurgeMode) -> PurgeReport;
+  fn allocate_region(&mut self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError>;
+  /// # Safety
+  /// The address must identify a live, exclusively owned region block fitting old.
+  unsafe fn deallocate_region(&mut self, addr: usize, old: Layout) -> bool;
+  /// # Safety
+  /// Both layouts are nonempty and satisfy the requested allocator operation
+  /// for a live, exclusively owned region block at addr.
+  unsafe fn resize_in_place(
+    &mut self,
+    addr: usize,
+    old: Layout,
+    new: Layout,
+    kind: Resize,
+  ) -> Option<NonNull<[u8]>>;
+}
+
+#[doc(hidden)]
+pub trait EpochBackend {
+  fn advance_epoch(&mut self);
+  fn reset_idle(&mut self);
+  fn try_reset_all(&mut self) -> Result<(), ResetError>;
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Resize {
+  Grow,
+  GrowZeroed,
+  Shrink,
+}
+
+#[doc(hidden)]
+#[derive(Default)]
+pub struct Accounting<M> {
+  fallback_live_allocs: usize,
+  diagnostics: DiagnosticsCounters,
+  metrics: M,
+}
+
+impl<M: MetricsTracker> Accounting<M> {
+  #[inline]
+  fn tracks_metrics(&self) -> bool {
+    M::ENABLED
+  }
+}
+
+/// Engine state used as the backend parameter of local views and TLS handles.
+///
+/// The region and all the structures addressing it move together. No pointer in
+/// those structures points to the address of this value.
+#[repr(C)]
+pub struct LocalEpochInner<
+  'a,
+  const PAGE_SHIFT: u32 = 16,
+  const TAIL_LIFO: bool = true,
+  const AUTO_RESET: bool = true,
+  O: OomPolicy = ReturnError,
+  M: MetricsPolicy = NoMetrics,
+> {
+  epoch: EpochCore<PAGE_SHIFT, TAIL_LIFO, AUTO_RESET>,
+  counts: Accounting<M::Storage>,
+  region: Region<'a>,
+  _policy: PhantomData<O>,
+  // Keep the large free-run index behind the active chunk and accounting.
+  pool: GranuleSpanPool<PAGE_SHIFT>,
+}
+
+impl<'a, const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy>
+  LocalEpochInner<'a, P, T, R, O, M>
+{
+  fn build(mut region: Region<'a>, opts: Options) -> Result<Self, InitError> {
+    let layout = EpochCore::<P, T, R>::layout(region.usable_len, opts.epoch)?;
+    region.initialize(layout.metadata_reserved_bytes, opts.memory)?;
+    // SAFETY: capacity was validated against this exact window and its prefix was
+    // just zeroed. The pool is used only together with its owning region.
+    let mut pool = unsafe { GranuleSpanPool::<P>::new(region.usable_base, layout) };
+    // SAFETY: this fresh pool supplies one exclusive descriptor directory. Both
+    // the pool and its backing outlive the resulting epoch engine.
+    let epoch = unsafe { EpochCore::new(&mut pool, opts.epoch, opts.memory.zero_on_free)? };
+    let mut counts = Accounting::default();
+    if region.hugepage_fallback {
+      counts.diagnostics.record_hugepage_fallback();
+    }
+    Ok(Self {
+      epoch,
+      counts,
+      region,
+      _policy: PhantomData,
+      pool,
+    })
+  }
+}
+
+impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy> sealed::Sealed
+  for LocalEpochInner<'_, P, T, R, O, M>
+{
+}
+impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy> LocalArenaBackend
+  for LocalEpochInner<'_, P, T, R, O, M>
+{
+}
+impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy> LocalEpochBackend
+  for LocalEpochInner<'_, P, T, R, O, M>
+{
+}
+
+impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy> Backend
+  for LocalEpochInner<'_, P, T, R, O, M>
+{
+  type Tracker = M::Storage;
+
+  const FALLBACK_GLOBAL: bool = O::FALLBACK_GLOBAL;
+
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  fn try_owned(opts: Options, _token: OwnerToken) -> Result<Self, InitError>
+  where
+    Self: 'static,
+  {
+    opts.validate::<P>()?;
+    let region = Region::try_new(opts.memory, granule_size(P))?;
+    Self::build(region, opts)
+  }
+
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  #[inline]
+  fn zero_on_free(&self) -> bool {
+    self.epoch.zero_on_free()
+  }
+
+  #[inline]
+  fn bounds(&self) -> (NonNull<u8>, usize) {
+    (self.region.usable_base, self.region.usable_len)
+  }
+
+  fn leak_backing(&mut self) {
+    self.region.leak_backing();
+  }
+
+  #[inline]
+  fn total_live_allocs(&self) -> usize {
+    // Every region allocation in this standalone arena is an epoch allocation.
+    // Use the same authoritative gauge for stats, reset and destruction.
+    self
+      .epoch
+      .epoch_region_live_allocs()
+      .saturating_add(self.counts.fallback_live_allocs)
+  }
+
+  #[inline]
+  fn counts_mut(&mut self) -> &mut Accounting<Self::Tracker> {
+    &mut self.counts
+  }
+
+  fn stats(&self) -> ArenaStats {
+    let region = &self.region;
+    let metadata_reserved_bytes = self.pool.metadata_reserved_bytes();
+    ArenaStats {
+      pool: PoolStats {
+        requested_capacity: region.requested_capacity,
+        raw_reserved_bytes: region.raw_len,
+        committed_bytes: region.committed_len,
+        usable_window_bytes: region.usable_len,
+        metadata_reserved_bytes,
+        user_data_bytes: region.usable_len - metadata_reserved_bytes,
+        internal_meta_active_bytes: self.epoch.internal_meta_active_bytes(),
+        total_data_granules: self.pool.num_data_granules(),
+        free_granules: self.pool.free_granule_count(),
+        largest_free_span_granules: self.pool.largest_free_span_granules(),
+        locked_bytes: region.locked_len,
+      },
+      epoch: Some(self.epoch.stats(&self.pool)),
+      region_live_allocs: self.epoch.epoch_region_live_allocs(),
+      fallback_live_allocs: self.counts.fallback_live_allocs,
+      retained_region_frees: 0,
+      retained_fallback_frees: 0,
+      metrics: self.counts.metrics.snapshot(),
+    }
+  }
+
+  fn purge(&mut self, mode: PurgeMode) -> PurgeReport {
+    let returned = self.epoch.purge_to_pool(&mut self.pool);
+    let mut report = PurgeReport::default();
+    #[cfg(not(feature = "std"))]
+    let _ = mode;
+    #[cfg(feature = "std")]
+    if mode == PurgeMode::ReleasePhysical {
+      let region = &self.region;
+      let root = region.usable_base.addr().get();
+      let meta = self.pool.metadata_reserved_bytes();
+      if let Some(data) = root.checked_add(meta) {
+        report = run_physical_purge_with_advisor(
+          self.pool.free_runs(),
+          data,
+          region.usable_len - meta,
+          root,
+          region.locked_len,
+          region.release_granularity(),
+          P,
+          |addr, len| region.advise_release(addr, len),
+        );
+      }
+    }
+    report.returned_to_pool_bytes = returned;
+    self.counts.diagnostics.record_purge();
+    report
+  }
+
+  #[inline]
+  fn allocate_region(&mut self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
+    if zeroed {
+      self.epoch.allocate_zeroed(&mut self.pool, layout)
+    } else {
+      self.epoch.allocate(&mut self.pool, layout)
+    }
+  }
+
+  #[inline]
+  unsafe fn deallocate_region(&mut self, addr: usize, old: Layout) -> bool {
+    // SAFETY: addr and old identify the caller's live epoch block in this pool.
+    unsafe { self.epoch.deallocate_addr(&mut self.pool, addr, old) }
+  }
+
+  #[inline]
+  unsafe fn resize_in_place(
+    &mut self,
+    addr: usize,
+    old: Layout,
+    new: Layout,
+    kind: Resize,
+  ) -> Option<NonNull<[u8]>> {
+    // SAFETY: the caller guarantees a live block, fitting old layout and valid resize direction.
+    unsafe {
+      self
+        .epoch
+        .resize_in_place(addr, old, new, kind == Resize::GrowZeroed)
+    }
+  }
+}
+
+impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy> EpochBackend
+  for LocalEpochInner<'_, P, T, R, O, M>
+{
+  fn advance_epoch(&mut self) {
+    self.epoch.advance_epoch(&mut self.pool);
+  }
+
+  fn reset_idle(&mut self) {
+    self.epoch.reset_idle(&mut self.pool);
+  }
+
+  fn try_reset_all(&mut self) -> Result<(), ResetError> {
+    self.epoch.try_reset_all(&mut self.pool)
+  }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LocalBorrowState {
+  Ready,
+  Borrowed,
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  PinnedExternal,
+}
+
+/// These counters remain independently accessible while the backend is borrowed.
+pub(super) struct Observers<'a> {
+  pub(super) retained_region_frees: &'a Cell<usize>,
+  pub(super) retained_fallback_frees: &'a Cell<usize>,
+  pub(super) reentry_rejected_events: &'a Cell<u64>,
+}
+
+impl Observers<'_> {
+  #[cold]
+  #[inline(never)]
+  pub(super) fn reject(&self, free: Option<NonNull<u8>>, root: usize, len: usize) {
+    self
+      .reentry_rejected_events
+      .set(self.reentry_rejected_events.get().saturating_add(1));
+    if let Some(ptr) = free {
+      let counter = if ptr.addr().get().wrapping_sub(root) < len {
+        self.retained_region_frees
+      } else {
+        self.retained_fallback_frees
+      };
+      counter.set(counter.get().saturating_add(1));
+    }
+  }
+
+  pub(super) fn can_destroy(&self, live_allocs: usize) -> bool {
+    // The saturating sum is zero iff both live gauges are zero.
+    live_allocs == 0
+      && self.retained_region_frees.get() == 0
+      && self.retained_fallback_frees.get() == 0
+  }
+}
+
+#[repr(C)]
+pub(crate) struct LocalCell<A: LocalArenaBackend> {
+  state: Cell<LocalBorrowState>,
+  inner: UnsafeCell<A>,
+  region_root_addr: usize,
+  region_usable_len: usize,
+  retained_region_frees: Cell<usize>,
+  retained_fallback_frees: Cell<usize>,
+  reentry_rejected_events: Cell<u64>,
+}
+
+impl<A: LocalArenaBackend> LocalCell<A> {
+  fn new(inner: A) -> Self {
+    let (root, len) = inner.bounds();
+    Self {
+      state: Cell::new(LocalBorrowState::Ready),
+      inner: UnsafeCell::new(inner),
+      region_root_addr: root.addr().get(),
+      region_usable_len: len,
+      retained_region_frees: Cell::new(0),
+      retained_fallback_frees: Cell::new(0),
+      reentry_rejected_events: Cell::new(0),
+    }
+  }
+
+  #[inline]
+  fn observers(&self) -> Observers<'_> {
+    Observers {
+      retained_region_frees: &self.retained_region_frees,
+      retained_fallback_frees: &self.retained_fallback_frees,
+      reentry_rejected_events: &self.reentry_rejected_events,
+    }
+  }
+}
+
+impl<A: LocalArenaBackend> Drop for LocalCell<A> {
+  fn drop(&mut self) {
+    // Last-owner access is exclusive. A forgotten owned allocation keeps its mapping
+    // alive, while borrowed storage always returns to its original owner.
+    let live_allocs = self.inner.get_mut().total_live_allocs();
+    let observers = Observers {
+      retained_region_frees: &self.retained_region_frees,
+      retained_fallback_frees: &self.retained_fallback_frees,
+      reentry_rejected_events: &self.reentry_rejected_events,
+    };
+    if !observers.can_destroy(live_allocs) {
+      self.inner.get_mut().leak_backing();
+    }
+  }
+}
+
+/// A direct borrow or a native TLS slot already spans the entire operation.
+/// Only a shared handle needs to retain an extra owner across a Global call.
+pub(super) trait AccessOwner {
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  fn retain(&mut self);
+}
+
+impl AccessOwner for () {
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  #[inline]
+  fn retain(&mut self) {}
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+pub(super) struct SharedOwner<'a, A: LocalArenaBackend> {
+  shared: &'a Rc<LocalCell<A>>,
+  keep_alive: Option<Rc<LocalCell<A>>>,
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: LocalArenaBackend> AccessOwner for SharedOwner<'_, A> {
+  #[inline]
+  fn retain(&mut self) {
+    self.keep_alive = Some(Rc::clone(self.shared));
+  }
+}
+
+/// An admitted operation. The raw backend pointer is reborrowed only between
+/// external calls. The shell and its independent counters stay shared throughout.
+pub(super) struct Access<'a, E: Entry + 'a> {
+  inner: NonNull<E::Arena>,
+  state: &'a Cell<E::State>,
+  observers: Observers<'a>,
+  _owner: E::Owner<'a>,
+}
+
+impl<E: Entry> Drop for Access<'_, E> {
+  #[inline]
+  fn drop(&mut self) {
+    if E::NEED_STATE_GUARD {
+      self.state.set(LocalBorrowState::Ready.into());
+    }
+    // Any keep-alive Rc drops only after Ready has been restored.
+  }
+}
+
+impl<'a, E: Entry> Access<'a, E> {
+  const METRICS_ENABLED: bool = <<E::Arena as Backend>::Tracker as MetricsTracker>::ENABLED;
+  const FALLBACK_GLOBAL: bool = <E::Arena as Backend>::FALLBACK_GLOBAL;
+
+  /// # Safety
+  /// The owner must be Ready and the pointer must remain valid throughout
+  /// the operation. When the state guard is elided, the entire operation
+  /// must exclude reentry by construction.
+  #[inline]
+  pub(super) unsafe fn borrow(
+    inner: NonNull<E::Arena>,
+    state: &'a Cell<E::State>,
+    observers: Observers<'a>,
+    owner: E::Owner<'a>,
+  ) -> Self {
+    if E::NEED_STATE_GUARD {
+      state.set(LocalBorrowState::Borrowed.into());
+    }
+    Self {
+      inner,
+      state,
+      observers,
+      _owner: owner,
+    }
+  }
+
+  #[inline]
+  pub(super) fn backend(&mut self) -> &mut E::Arena {
+    // SAFETY: Admission excludes overlapping access through the state guard
+    // or a callback-free local operation. The borrow prevents external()
+    // and dropping this access while the backend is borrowed.
+    unsafe { self.inner.as_mut() }
+  }
+
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  #[inline]
+  fn external<U>(&mut self, call: impl FnOnce() -> U) -> U {
+    self._owner.retain();
+    self.state.set(LocalBorrowState::PinnedExternal.into());
+    let result = call();
+    self.state.set(LocalBorrowState::Borrowed.into());
+    result
+  }
+
+  pub(super) fn stats(&mut self) -> ArenaStats {
+    let mut stats = self.backend().stats();
+    stats.retained_region_frees = self.observers.retained_region_frees.get();
+    stats.retained_fallback_frees = self.observers.retained_fallback_frees.get();
+    stats
+  }
+
+  pub(super) fn take_diagnostics(&mut self) -> DiagnosticsSnapshot {
+    let reentry = self.observers.reentry_rejected_events.replace(0);
+    self.backend().counts_mut().diagnostics.take(reentry)
+  }
+
+  // Pass only the accounting state so the hot caller need not materialize
+  // the entire admission guard just to handle an allocation failure.
+  #[cold]
+  #[inline(never)]
+  fn failed(
+    counts: &mut Accounting<<E::Arena as Backend>::Tracker>,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    if counts.tracks_metrics() {
+      counts.metrics.record_failed_alloc();
+    }
+    counts.diagnostics.record_oom();
+    Err(AllocError)
+  }
+
+  #[inline]
+  fn allocate(&mut self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
+    if let Ok(block) = self.backend().allocate_region(layout, zeroed) {
+      let counts = self.backend().counts_mut();
+      if counts.tracks_metrics() {
+        counts
+          .metrics
+          .record_region_alloc(layout.size(), block.len());
+      }
+      return Ok(block);
+    }
+    #[cfg(any(feature = "std", feature = "alloc"))]
+    if Self::FALLBACK_GLOBAL {
+      let result = self.external(|| {
+        if zeroed {
+          Global.allocate_zeroed(layout)
+        } else {
+          Global.allocate(layout)
+        }
+      });
+      if let Ok(block) = result {
+        if zeroed {
+          // SAFETY: the entire slice returned by Global is exclusively ours.
+          unsafe { block.cast::<u8>().as_ptr().write_bytes(0, block.len()) };
+        }
+        let counts = self.backend().counts_mut();
+        counts.fallback_live_allocs += 1;
+        if counts.tracks_metrics() {
+          counts.metrics.record_fallback_alloc(layout.size());
+        }
+        counts.diagnostics.record_fallback();
+        return Ok(block);
+      }
+    }
+    Self::failed(self.backend().counts_mut())
+  }
+
+  #[inline]
+  unsafe fn deallocate(&mut self, ptr: NonNull<u8>, old: Layout) {
+    // Pass the absolute address. Only FallbackGlobal needs the region bounds.
+    let off = ptr.addr().get();
+    #[cfg(any(feature = "std", feature = "alloc"))]
+    if Self::FALLBACK_GLOBAL && !self.backend().in_region(off) {
+      if self.backend().zero_on_free() {
+        // SAFETY: old fits this block and the caller transferred exclusive ownership.
+        unsafe { ptr.as_ptr().write_bytes(0, old.size()) };
+      }
+      // SAFETY: outside the region the original pointer belongs to Global, and old fits.
+      self.external(|| unsafe { Global.deallocate(ptr, old) });
+      let counts = self.backend().counts_mut();
+      counts.fallback_live_allocs -= 1;
+      if counts.tracks_metrics() {
+        counts.metrics.record_fallback_dealloc();
+      }
+      return;
+    }
+    // SAFETY: every live nonzero block under ReturnError is a region block.
+    // Under FallbackGlobal we excluded Global blocks above.
+    let tail = unsafe { self.backend().deallocate_region(off, old) };
+    let counts = self.backend().counts_mut();
+    if counts.tracks_metrics() {
+      counts.metrics.record_region_dealloc(old.size());
+      if tail {
+        counts.metrics.record_tail_lifo_hit();
+      }
+    }
+  }
+
+  #[inline]
+  unsafe fn resize(
+    &mut self,
+    ptr: NonNull<u8>,
+    old: Layout,
+    new: Layout,
+    kind: Resize,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    let addr = ptr.addr().get();
+    if Self::FALLBACK_GLOBAL && !self.backend().in_region(addr) {
+      #[cfg(any(feature = "std", feature = "alloc"))]
+      {
+        // SAFETY: Global owns this exact incoming pointer. The caller guarantees
+        // a fitting old layout and the size relation required by kind.
+        let result = self.external(|| unsafe {
+          match kind {
+            Resize::Grow => Global.grow(ptr, old, new),
+            Resize::GrowZeroed => Global.grow_zeroed(ptr, old, new),
+            Resize::Shrink => Global.shrink(ptr, old, new),
+          }
+        });
+        if let Ok(block) = result {
+          if Self::METRICS_ENABLED {
+            self
+              .backend()
+              .counts_mut()
+              .metrics
+              .record_global_to_global_realloc(new.size());
+          }
+          return Ok(block);
+        }
+      }
+      return Self::failed(self.backend().counts_mut());
+    }
+    // SAFETY: the source lies in the region. Only its numerical address reaches the backend.
+    if let Some(block) = unsafe { self.backend().resize_in_place(addr, old, new, kind) } {
+      if Self::METRICS_ENABLED {
+        let metrics = &mut self.backend().counts_mut().metrics;
+        metrics.record_region_to_region_realloc(old.size(), new.size(), block.len());
+        metrics.record_tail_lifo_hit();
+        if new.size() > old.size() {
+          metrics.record_in_place_grow_hit();
+        }
+      }
+      return Ok(block);
+    }
+
+    // SAFETY: a missed in-place resize leaves the entire live region block unchanged.
+    unsafe { self.relocate(addr, old, new, kind) }
+  }
+
+  /// # Safety
+  /// The exclusively owned region block at absolute address off fits old. Both layouts
+  /// are nonzero and satisfy the size relation for kind.
+  #[cold]
+  #[inline(never)]
+  unsafe fn relocate(
+    &mut self,
+    off: usize,
+    old: Layout,
+    new: Layout,
+    kind: Resize,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    // No mutation of the source is permitted until a disjoint destination exists.
+    let (block, fallback) = match self.backend().allocate_region(new, false) {
+      Ok(block) => (block, false),
+      #[cfg(any(feature = "std", feature = "alloc"))]
+      Err(_) if Self::FALLBACK_GLOBAL => match self.external(|| Global.allocate(new)) {
+        Ok(block) => (block, true),
+        Err(_) => return Self::failed(self.backend().counts_mut()),
+      },
+      Err(_) => return Self::failed(self.backend().counts_mut()),
+    };
+    let (root, _) = self.backend().bounds();
+    let src_offset = off - root.addr().get();
+    let dst = block.cast::<u8>();
+    // SAFETY: the live source covers old.size() bytes from the checked offset.
+    // Both the new region allocation and a Global allocation are disjoint from
+    // it and cover new.size(). Each pointer retains its own backing's provenance.
+    unsafe {
+      ptr::copy_nonoverlapping(
+        root.byte_add(src_offset).as_ptr(),
+        dst.as_ptr(),
+        old.size().min(new.size()),
+      );
+      if kind == Resize::GrowZeroed {
+        dst
+          .byte_add(old.size())
+          .as_ptr()
+          .write_bytes(0, block.len() - old.size());
+      }
+    }
+    // SAFETY: copying succeeded and ownership of the source now returns to its engine.
+    let tail = unsafe { self.backend().deallocate_region(off, old) };
+    let counts = self.backend().counts_mut();
+    if fallback {
+      counts.fallback_live_allocs += 1;
+      counts.diagnostics.record_fallback();
+    }
+    if counts.tracks_metrics() {
+      if tail {
+        counts.metrics.record_tail_lifo_hit();
+      }
+      if fallback {
+        counts
+          .metrics
+          .record_region_to_global_realloc(old.size(), new.size());
+      } else {
+        counts
+          .metrics
+          .record_region_to_region_realloc(old.size(), new.size(), block.len());
+      }
+    }
+    Ok(block)
+  }
+}
+
+/// Shared allocator front end. Pure zero-size cases precede even TLS lookup.
+pub(super) trait Entry: Sized {
+  // Only single-threaded local operations without callbacks can elide the
+  // state transitions. TLS always needs its slot lifecycle enforced.
+  const NEED_STATE_GUARD: bool;
+  type Arena: LocalArenaBackend;
+  type State: From<LocalBorrowState>;
+  type Error;
+  type Owner<'a>: AccessOwner
+  where
+    Self: 'a;
+
+  fn with_access<U>(
+    &self,
+    free: Option<NonNull<u8>>,
+    f: impl FnOnce(&mut Access<'_, Self>) -> U,
+  ) -> Result<U, Self::Error>;
+
+  #[inline]
+  fn allocate_impl(&self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
+    if layout.size() == 0 {
+      return Ok(NonNull::slice_from_raw_parts(layout.dangling_ptr(), 0));
+    }
+    self
+      .with_access(None, |access| access.allocate(layout, zeroed))
+      .map_err(|_| AllocError)?
+  }
+
+  #[inline]
+  unsafe fn deallocate_impl(&self, ptr: NonNull<u8>, old: Layout) {
+    if old.size() != 0 {
+      // SAFETY: the caller supplied a live allocation with a fitting layout.
+      let _ = self.with_access(Some(ptr), |access| unsafe { access.deallocate(ptr, old) });
+    }
+  }
+
+  #[inline]
+  unsafe fn resize_impl(
+    &self,
+    ptr: NonNull<u8>,
+    old: Layout,
+    new: Layout,
+    kind: Resize,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    if old.size() == 0 {
+      return self.allocate_impl(new, kind == Resize::GrowZeroed);
+    }
+    if new.size() == 0 {
+      // SAFETY: shrinking a live nonempty block to zero transfers the same ownership as a free.
+      unsafe { self.deallocate_impl(ptr, old) };
+      return Ok(NonNull::slice_from_raw_parts(new.dangling_ptr(), 0));
+    }
+    // SAFETY: the caller supplied the live pointer, fitting layout and legal resize direction.
+    self
+      .with_access(None, |access| unsafe { access.resize(ptr, old, new, kind) })
+      .map_err(|_| AllocError)?
+  }
+}
+
+// Keep every Allocator implementation on the same six entry points.
+macro_rules! allocator_methods {
+  () => {
+    #[inline]
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+      self.allocate_impl(layout, false)
+    }
+    #[inline]
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+      self.allocate_impl(layout, true)
+    }
+    #[inline]
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, old: Layout) {
+      // SAFETY: forwarded unchanged under the Allocator contract.
+      unsafe { self.deallocate_impl(ptr, old) }
+    }
+    #[inline]
+    unsafe fn grow(
+      &self,
+      ptr: NonNull<u8>,
+      old: Layout,
+      new: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+      // SAFETY: the caller satisfies the grow contract.
+      unsafe { self.resize_impl(ptr, old, new, $crate::mem::local::Resize::Grow) }
+    }
+    #[inline]
+    unsafe fn grow_zeroed(
+      &self,
+      ptr: NonNull<u8>,
+      old: Layout,
+      new: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+      // SAFETY: the caller satisfies the grow_zeroed contract.
+      unsafe { self.resize_impl(ptr, old, new, $crate::mem::local::Resize::GrowZeroed) }
+    }
+    #[inline]
+    unsafe fn shrink(
+      &self,
+      ptr: NonNull<u8>,
+      old: Layout,
+      new: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+      // SAFETY: the caller satisfies the shrink contract.
+      unsafe { self.resize_impl(ptr, old, new, $crate::mem::local::Resize::Shrink) }
+    }
+  };
+}
+pub(super) use allocator_methods;
+
+pub(super) trait LocalOwner {
+  type Target: LocalArenaBackend;
+  type Owner<'a>: AccessOwner
+  where
+    Self: 'a;
+  fn cell(&self) -> &LocalCell<Self::Target>;
+  fn access_owner(&self) -> Self::Owner<'_>;
+}
+
+impl<H: LocalOwner> Entry for H {
+  const NEED_STATE_GUARD: bool = H::Target::FALLBACK_GLOBAL;
+  type Arena = H::Target;
+  type State = LocalBorrowState;
+  type Error = ControlError;
+  type Owner<'a>
+    = <H as LocalOwner>::Owner<'a>
+  where
+    Self: 'a;
+
+  #[inline(always)]
+  fn with_access<U>(
+    &self,
+    free: Option<NonNull<u8>>,
+    f: impl FnOnce(&mut Access<'_, Self>) -> U,
+  ) -> Result<U, ControlError> {
+    let cell = self.cell();
+    if Self::NEED_STATE_GUARD && cell.state.get() != LocalBorrowState::Ready {
+      cell
+        .observers()
+        .reject(free, cell.region_root_addr, cell.region_usable_len);
+      return Err(ControlError::InFlight);
+    }
+    // SAFETY: All views share this single-threaded cell. FallbackGlobal
+    // checks Ready and enters Borrowed before any possible Global callback.
+    // With ReturnError the private operation closures and sealed backends
+    // and trackers call no user code or Global, including during purge
+    // (synchronous OS advice only). Keep these operations callback-free
+    // or restore the guard before introducing a reentrant path.
+    let mut access = unsafe {
+      Access::<Self>::borrow(
+        NonNull::new_unchecked(cell.inner.get()),
+        &cell.state,
+        cell.observers(),
+        self.access_owner(),
+      )
+    };
+    Ok(f(&mut access))
+  }
+}
+
+macro_rules! control_methods {
+  () => {
+    /// Snapshot capacity, ownership and any enabled metrics.
+    pub fn stats(&self) -> Result<ArenaStats, ControlError> {
+      self.with_access(None, |access| access.stats())
+    }
+
+    /// Drain diagnostic events without resetting allocation gauges or metrics.
+    pub fn take_diagnostics(&self) -> Result<DiagnosticsSnapshot, ControlError> {
+      self.with_access(None, |access| access.take_diagnostics())
+    }
+
+    /// Return cached chunks to the pool and optionally release free physical pages.
+    pub fn purge(&self, mode: PurgeMode) -> Result<PurgeReport, ControlError> {
+      self.with_access(None, |access| access.backend().purge(mode))
+    }
+  };
+}
+
+macro_rules! epoch_methods {
+  () => {
+    /// Seal the active epoch. Its live allocations remain valid.
+    pub fn advance_epoch(&self) -> Result<(), ControlError> {
+      self.with_access(None, |access| access.backend().advance_epoch())
+    }
+
+    /// Recycle only chunks that have no live allocations.
+    pub fn reset_idle(&self) -> Result<(), ControlError> {
+      self.with_access(None, |access| access.backend().reset_idle())
+    }
+
+    /// Reset every epoch chunk, failing without mutation while any epoch block is live.
+    pub fn try_reset_all(&self) -> Result<(), ResetError> {
+      self
+        .with_access(None, |access| access.backend().try_reset_all())
+        .map_err(|_| ResetError::InFlight)?
+    }
+  };
+}
+
+/// Single-threaded bump arena with epoch retirement and optional tail reuse.
+///
+/// Allocations live in separate backing storage and survive moves of the arena.
+/// Its borrowed view and owned handles share the same allocation domain. Reentrant
+/// frees are conservatively retained, so their storage remains live indefinitely.
+pub struct LocalEpochArena<
+  'a,
+  const PAGE_SHIFT: u32 = 16,
+  const TAIL_LIFO: bool = true,
+  const AUTO_RESET: bool = true,
+  O: OomPolicy = ReturnError,
+  M: MetricsPolicy = NoMetrics,
+> {
+  cell: LocalCell<LocalEpochInner<'a, PAGE_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>,
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy>
+  LocalEpochArena<'static, P, T, R, O, M>
+{
+  /// Reserve owned storage and acquire the configured initial chunks.
+  pub fn try_new(opts: Options) -> Result<Self, InitError> {
+    Ok(Self {
+      cell: LocalCell::new(LocalEpochInner::try_owned(opts, OwnerToken(()))?),
+    })
+  }
+}
+
+impl<'a, const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy>
+  LocalEpochArena<'a, P, T, R, O, M>
+{
+  /// Exclusively borrow an uninitialized byte slice for the arena's full lifetime.
+  ///
+  /// The slice determines capacity. Alignment may discard bytes at either edge.
+  /// Locking and huge-page requests are unsupported with borrowed storage.
+  pub fn try_from_slice(buf: &'a mut [MaybeUninit<u8>], opts: Options) -> Result<Self, InitError> {
+    opts.validate_external_slice::<P>()?;
+    let region = Region::try_from_slice(buf, granule_size(P))?;
+    Ok(Self {
+      cell: LocalCell::new(LocalEpochInner::build(region, opts)?),
+    })
+  }
+
+  /// Borrow the same allocator as an epoch view.
+  pub fn epoch(&self) -> LocalEpochArenaRef<'_, 'a, P, T, R, O, M> {
+    LocalEpochRef { cell: &self.cell }
+  }
+
+  /// Move the arena into a shared local handle without moving its backing.
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  pub fn into_handle(self) -> LocalEpochArenaHandle<'a, P, T, R, O, M> {
+    LocalHandle {
+      cell: Rc::new(self.cell),
+    }
+  }
+
+  control_methods!();
+  epoch_methods!();
+}
+
+impl<'a, const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy> LocalOwner
+  for LocalEpochArena<'a, P, T, R, O, M>
+{
+  type Target = LocalEpochInner<'a, P, T, R, O, M>;
+  type Owner<'b>
+    = ()
+  where
+    Self: 'b;
+  #[inline]
+  fn access_owner(&self) {}
+  #[inline]
+  fn cell(&self) -> &LocalCell<Self::Target> {
+    &self.cell
+  }
+}
+
+// SAFETY: single-threaded admission preserves exclusive backend access. Moving
+// this owner leaves allocation addresses unchanged. References also implement
+// Allocator through core's blanket implementation.
+unsafe impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy> Allocator
+  for LocalEpochArena<'_, P, T, R, O, M>
+{
+  self::allocator_methods!();
+}
+
+/// A copyable epoch view borrowing its owner's admission guard and backing.
+pub struct LocalEpochRef<'b, A: LocalEpochBackend> {
+  cell: &'b LocalCell<A>,
+}
+
+impl<A: LocalEpochBackend> Copy for LocalEpochRef<'_, A> {}
+
+impl<A: LocalEpochBackend> Clone for LocalEpochRef<'_, A> {
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+impl<A: LocalEpochBackend> LocalEpochRef<'_, A> {
+  control_methods!();
+  epoch_methods!();
+}
+
+impl<A: LocalEpochBackend> LocalOwner for LocalEpochRef<'_, A> {
+  type Target = A;
+  type Owner<'a>
+    = ()
+  where
+    Self: 'a;
+  #[inline]
+  fn access_owner(&self) {}
+  #[inline]
+  fn cell(&self) -> &LocalCell<A> {
+    self.cell
+  }
+}
+
+// SAFETY: every copy borrows the same cell and uses its owner's admission rules.
+unsafe impl<A: LocalEpochBackend> Allocator for LocalEpochRef<'_, A> {
+  self::allocator_methods!();
+}
+
+/// Borrowed view of a standalone epoch arena.
+pub type LocalEpochArenaRef<
+  'b,
+  'a,
+  const PAGE_SHIFT: u32 = 16,
+  const TAIL_LIFO: bool = true,
+  const AUTO_RESET: bool = true,
+  O = ReturnError,
+  M = NoMetrics,
+> = LocalEpochRef<'b, LocalEpochInner<'a, PAGE_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+mod handles {
+  use super::*;
+
+  /// A cloneable local allocator sharing a single backing and admission guard.
+  pub struct LocalHandle<A: LocalArenaBackend> {
+    pub(super) cell: Rc<LocalCell<A>>,
+  }
+
+  /// A cloneable epoch view of the same allocation domain as its primary handle.
+  pub struct LocalEpochHandle<A: LocalEpochBackend> {
+    cell: Rc<LocalCell<A>>,
+  }
+
+  macro_rules! handle_impl {
+    ($handle:ident, $bound:ident) => {
+      impl<A: $bound> Clone for $handle<A> {
+        fn clone(&self) -> Self {
+          Self {
+            cell: Rc::clone(&self.cell),
+          }
+        }
+      }
+
+      impl<A: $bound> LocalOwner for $handle<A> {
+        type Target = A;
+        type Owner<'a>
+          = SharedOwner<'a, A>
+        where
+          Self: 'a;
+        #[inline]
+        fn cell(&self) -> &LocalCell<A> {
+          &self.cell
+        }
+        #[inline]
+        fn access_owner(&self) -> SharedOwner<'_, A> {
+          SharedOwner {
+            shared: &self.cell,
+            keep_alive: None,
+          }
+        }
+      }
+
+      impl<A: $bound> $handle<A> {
+        control_methods!();
+      }
+
+      // SAFETY: every clone shares the same admission rules and cell, kept alive
+      // through external allocator callbacks and subsequent accounting.
+      unsafe impl<A: $bound> Allocator for $handle<A> {
+        super::allocator_methods!();
+      }
+    };
+  }
+
+  handle_impl!(LocalHandle, LocalArenaBackend);
+  handle_impl!(LocalEpochHandle, LocalEpochBackend);
+
+  impl<A: LocalEpochBackend> LocalHandle<A> {
+    /// Clone the shared cell into an epoch view.
+    pub fn epoch(&self) -> LocalEpochHandle<A> {
+      LocalEpochHandle {
+        cell: Rc::clone(&self.cell),
+      }
+    }
+
+    epoch_methods!();
+  }
+
+  impl<A: LocalEpochBackend> LocalEpochHandle<A> {
+    epoch_methods!();
+  }
+
+  /// Owned primary handle for a standalone epoch arena.
+  pub type LocalEpochArenaHandle<
+    'a,
+    const PAGE_SHIFT: u32 = 16,
+    const TAIL_LIFO: bool = true,
+    const AUTO_RESET: bool = true,
+    O = ReturnError,
+    M = NoMetrics,
+  > = LocalHandle<LocalEpochInner<'a, PAGE_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
+
+  /// Owned epoch view for a standalone epoch arena.
+  pub type LocalEpochArenaEpochHandle<
+    'a,
+    const PAGE_SHIFT: u32 = 16,
+    const TAIL_LIFO: bool = true,
+    const AUTO_RESET: bool = true,
+    O = ReturnError,
+    M = NoMetrics,
+  > = LocalEpochHandle<LocalEpochInner<'a, PAGE_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+pub use handles::{
+  LocalEpochArenaEpochHandle, LocalEpochArenaHandle, LocalEpochHandle, LocalHandle,
+};

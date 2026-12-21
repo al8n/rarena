@@ -5,6 +5,8 @@ ignore:
   - rarena-allocator/examples/
   - rarena-allocator/benches/
   - rarena-allocator/tests/
+  - no-panic-shims/
+  - ci/
   - "**/*tests.rs"
   - "**/tests/*"
 

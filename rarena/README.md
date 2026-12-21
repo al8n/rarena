@@ -21,39 +21,46 @@ English | [简体中文][zh-cn-url]
 
 ## Overview
 
-`rarena` is an umbrella crate that re-exports [`rarena-allocator`](../rarena-allocator/) as `rarena::allocator`. It provides a convenient single dependency for using the lock-free ARENA allocator.
+`rarena` is an umbrella crate that re-exports [`rarena-allocator`](../rarena-allocator/) (`rarena::mem` and `rarena::offset`).
 
 ## Quick Start
 
 ```rust
-use rarena::allocator::{Allocator, Options};
+# #[cfg(all(feature = "offset", feature = "std"))]
+# {
+use rarena::offset::{Allocator, Options};
 
-// Thread-safe arena with 1MB capacity
+// Thread-safe offset arena with 1MB capacity
 let arena = Options::new()
     .with_capacity(1024 * 1024)
-    .alloc::<rarena::allocator::sync::Arena>()
+    .alloc::<rarena::offset::sync::Arena>()
     .unwrap();
 
 // Allocate bytes
 let bytes = arena.alloc_bytes(256).unwrap();
+# let _ = bytes;
+# }
 ```
 
 ## Installation
 
 ```toml
 [dependencies]
-rarena = "0.7"
+rarena = "0.8"
 ```
 
 ### Feature Flags
 
-| Feature          | Default | Description                                                     |
-|------------------|---------|-----------------------------------------------------------------|
-| `std`            | Yes     | Standard library support                                        |
-| `alloc`          | No      | `no_std` with heap allocation                                   |
-| `allocator_api`  | No      | Nightly-only `Allocator` trait integration (requires nightly)   |
-| `allocator_api2` | No      | Stable `Allocator` trait integration via the allocator crates   |
-| `memmap`         | No      | File-backed and anonymous memory-mapped arenas                  |
+| Feature          | Default | Description                                                                   |
+|------------------|---------|-------------------------------------------------------------------------------|
+| `std`            | Yes     | Standard library support (independent capability tier)                        |
+| `alloc`          | No      | `no_std` with `alloc` crate (independent capability tier)                     |
+| `mem`            | Yes     | Virtual-memory and local/TLS `core::alloc::Allocator` arenas (`v0.8` surface) |
+| `offset`         | No      | Legacy offset-addressed lock-free arena allocator (`v0.7` surface)            |
+| `memmap`         | No      | File-backed and anonymous memory-mapped arenas                                |
+| `allocator_api2` | No      | Optional `allocator-api2` trait integration on `offset` arenas                |
+| `serde`          | No      | Serialization for `mem` options, statistics, and diagnostics snapshots        |
+| `tracing`        | No      | Caller-driven `tracing` snapshot export (`rarena::tracing::emit_*`)           |
 
 See the [`rarena-allocator` README](../rarena-allocator/README.md) for detailed documentation.
 
