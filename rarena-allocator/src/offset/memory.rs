@@ -505,6 +505,10 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     opts: Options,
     f: impl FnOnce(MmapOptions, &std::fs::File) -> std::io::Result<memmap2::MmapMut>,
   ) -> std::io::Result<Self> {
+    if !opts.offset.is_multiple_of(mem::align_of::<H>() as u64) {
+      return Err(invalid_input("unaligned arena header"));
+    }
+
     // The aligned header and the start of its data must fit in arena offsets.
     let reserved = opts.reserved() as usize;
     let Some((_, prefix_size)) = header_meta::<H>(reserved, true) else {
@@ -696,6 +700,9 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
         std::io::ErrorKind::NotFound,
         "file not found",
       ));
+    }
+    if !opts.offset.is_multiple_of(mem::align_of::<H>() as u64) {
+      return Err(invalid_input("unaligned arena header"));
     }
 
     // clear write permissions

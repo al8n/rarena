@@ -1001,6 +1001,12 @@ impl Arena {
     }
 
     let size = aligned_bytes_size::<T>(self, extra)?;
+    if self.flag.contains(MemoryFlags::ON_DISK) && mem::align_of::<T>() > self.page_size as usize {
+      return Err(Error::InsufficientSpace {
+        requested: size,
+        available: 0,
+      });
+    }
     if let Some(mut allocated) = self.try_bump_aligned::<T>(size) {
       allocated.align_bytes_to::<T>();
       if self.zeroed {
@@ -1098,6 +1104,12 @@ impl Arena {
     let size = aligned_bytes_size::<T>(self, 0)?;
     if size == 0 {
       return Ok(None);
+    }
+    if self.flag.contains(MemoryFlags::ON_DISK) && mem::align_of::<T>() > self.page_size as usize {
+      return Err(Error::InsufficientSpace {
+        requested: size,
+        available: 0,
+      });
     }
 
     if let Some(mut allocated) = self.try_bump_aligned::<T>(size) {

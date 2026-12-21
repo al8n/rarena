@@ -114,12 +114,6 @@ impl SegmentNode {
       SENTINEL_SEGMENT_NODE_OFFSET,
     )))
   }
-
-  #[allow(clippy::mut_from_ref)]
-  #[inline]
-  fn as_inner_mut(&self) -> &mut u64 {
-    unsafe { &mut *self.0.as_inner_mut() }
-  }
 }
 
 struct Segment<'a> {
@@ -143,14 +137,18 @@ impl<'a> Segment<'a> {
   }
 
   #[inline]
-  fn as_mut(&mut self) -> &mut SegmentNode {
-    // SAFETY: The deallocated range is exclusive until the node is published.
-    unsafe { &mut *self.arena.segment_node_ptr(self.ptr_offset) }
-  }
-
-  #[inline]
   fn update_next_node(&mut self, next: u32) {
-    *self.as_mut().as_inner_mut() = encode_segment_node(self.data_size, next);
+    // SAFETY: The deallocated range is exclusive and may contain uninitialized bytes;
+    // initialize the complete aligned node via raw write before publishing the link.
+    unsafe {
+      self
+        .arena
+        .segment_node_ptr(self.ptr_offset)
+        .write(SegmentNode(UnsafeCell::new(encode_segment_node(
+          self.data_size,
+          next,
+        ))));
+    }
   }
 }
 
@@ -971,6 +969,12 @@ impl Arena {
     }
 
     let size = aligned_bytes_size::<T>(self, extra)?;
+    if self.flag.contains(MemoryFlags::ON_DISK) && mem::align_of::<T>() > self.page_size as usize {
+      return Err(Error::InsufficientSpace {
+        requested: size,
+        available: 0,
+      });
+    }
     let header = self.header_mut();
     if let Some(want) = aligned_bytes_end::<T>(self.ptr, header.allocated, size, self.cap) {
       let offset = header.allocated;
@@ -1059,6 +1063,12 @@ impl Arena {
     let size = aligned_bytes_size::<T>(self, 0)?;
     if size == 0 {
       return Ok(None);
+    }
+    if self.flag.contains(MemoryFlags::ON_DISK) && mem::align_of::<T>() > self.page_size as usize {
+      return Err(Error::InsufficientSpace {
+        requested: size,
+        available: 0,
+      });
     }
 
     let header = self.header_mut();

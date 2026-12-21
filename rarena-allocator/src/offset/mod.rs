@@ -433,6 +433,30 @@ macro_rules! put_varint {
   }
 }
 
+trait ArenaSource {
+  type Arena: Allocator;
+
+  fn arena_ref(&self) -> Option<&Self::Arena>;
+}
+
+impl<A: Allocator> ArenaSource for &A {
+  type Arena = A;
+
+  #[inline]
+  fn arena_ref(&self) -> Option<&A> {
+    Some(self)
+  }
+}
+
+impl<A: Allocator> ArenaSource for either::Either<A, core::ptr::NonNull<u8>> {
+  type Arena = A;
+
+  #[inline]
+  fn arena_ref(&self) -> Option<&A> {
+    self.as_ref().left()
+  }
+}
+
 macro_rules! impl_bytes_mut_utils {
   (align) => {
     /// Advance the buffer length by the padding needed to align `T`.
@@ -447,6 +471,15 @@ macro_rules! impl_bytes_mut_utils {
     fn aligned_ptr<T>(&mut self, size: usize) -> Result<core::ptr::NonNull<T>, InsufficientSpace> {
       if mem::size_of::<T>() == 0 {
         return Ok(core::ptr::NonNull::dangling());
+      }
+      if let Some(arena) = ArenaSource::arena_ref(&self.arena)
+        && arena.is_ondisk()
+        && mem::align_of::<T>() > arena.page_size()
+      {
+        return Err(InsufficientSpace::new(
+          NonZeroUsize::new(size.max(1)).unwrap(),
+          0,
+        ));
       }
 
       let cursor = self.as_mut_ptr().wrapping_add(self.len);

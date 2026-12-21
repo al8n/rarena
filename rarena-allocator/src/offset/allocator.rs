@@ -239,6 +239,9 @@ pub trait Allocator: sealed::Sealed {
   /// assert_eq!(foo.field1, 10);
   /// assert_eq!(foo.field2.load(Ordering::Acquire), 20);
   /// ```
+  ///
+  /// For file-backed arenas, `core::mem::align_of::<T>()` must not exceed [`page_size`](Allocator::page_size)
+  /// so aligned offsets remain stable across reopen.
   unsafe fn alloc<T>(&self) -> Result<RefMut<'_, T, Self>, Error>;
 
   /// Allocates a byte slice that can hold a well-aligned `T` and extra `size` bytes.
@@ -248,6 +251,9 @@ pub trait Allocator: sealed::Sealed {
   /// ```text
   /// | T | [u8; size] |
   /// ```
+  ///
+  /// For file-backed arenas, `core::mem::align_of::<T>()` must not exceed [`page_size`](Allocator::page_size)
+  /// so aligned offsets remain stable across reopen.
   ///
   /// ## Example
   ///
@@ -814,13 +820,18 @@ pub trait Allocator: sealed::Sealed {
   /// `mem::size_of::<T>()` bytes that follow it.
   ///
   /// # Panics
-  /// Panics if the aligned offset overflows `u32` or the aligned range exceeds
-  /// the arena capacity.
+  /// Panics if the aligned offset overflows `u32`, the aligned range exceeds
+  /// the arena capacity, or the arena is file-backed and
+  /// `core::mem::align_of::<T>() > self.page_size()`.
   #[inline]
   unsafe fn get_aligned_pointer<T>(&self, offset: usize) -> *const T {
     if offset == 0 {
       return core::ptr::null();
     }
+    assert!(
+      !self.is_ondisk() || core::mem::align_of::<T>() <= self.page_size(),
+      "alignment exceeds file-backed page alignment"
+    );
 
     let base = self.raw_ptr();
     let aligned = aligned_pointer_offset::<T>(base, offset, self.capacity());
@@ -840,12 +851,17 @@ pub trait Allocator: sealed::Sealed {
   ///
   /// # Panics
   /// Panics if the arena is read-only, even for offset zero. Also panics if the
-  /// aligned offset overflows `u32` or the aligned range exceeds the arena capacity.
+  /// aligned offset overflows `u32`, the aligned range exceeds the arena capacity,
+  /// or the arena is file-backed and `core::mem::align_of::<T>() > self.page_size()`.
   unsafe fn get_aligned_pointer_mut<T>(&self, offset: usize) -> core::ptr::NonNull<T> {
     assert!(!self.read_only(), "ARENA is read-only");
     if offset == 0 {
       return NonNull::dangling();
     }
+    assert!(
+      !self.is_ondisk() || core::mem::align_of::<T>() <= self.page_size(),
+      "alignment exceeds file-backed page alignment"
+    );
 
     let base = self.raw_mut_ptr();
     let aligned = aligned_pointer_offset::<T>(base, offset, self.capacity());

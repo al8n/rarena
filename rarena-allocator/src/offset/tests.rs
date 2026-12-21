@@ -719,6 +719,12 @@ macro_rules! common_unit_tests {
 
     #[test]
     #[cfg(not(all(loom, test)))]
+    fn uninitialized_freelist_reuse_is_valid() {
+      $crate::offset::tests::reuse::uninitialized_freelist_reuse::<$ty>();
+    }
+
+    #[test]
+    #[cfg(not(all(loom, test)))]
     fn zeroed_after_bump_rollback() {
       $crate::offset::tests::reuse::bump::<$ty>();
     }
@@ -3567,6 +3573,36 @@ pub(crate) mod reuse {
     }
   }
 
+  pub(crate) fn uninitialized_freelist_reuse<A: Allocator>() {
+    for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
+      let arena = Options::new()
+        .with_capacity(256)
+        .with_unify(true)
+        .with_zeroed(false)
+        .with_minimum_segment_size(1)
+        .with_freelist(policy)
+        .alloc::<A>()
+        .unwrap();
+
+      // Misalign the returned range by 1 byte so the freelist node header lands
+      // inside uninitialized payload bytes, matching allocator_api2 deallocation.
+      let _pad = arena.alloc_bytes(1).unwrap();
+      // SAFETY: `MaybeUninit<[u8; 64]>` has no destructor and requires no initialization.
+      let mut slot = unsafe { arena.alloc::<core::mem::MaybeUninit<[u8; 64]>>() }.unwrap();
+      let slot_offset = slot.offset();
+      slot.write(core::mem::MaybeUninit::uninit());
+      let _fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+      drop(slot);
+
+      let mut reused = arena.alloc_bytes(48).unwrap();
+      assert!(reused.offset() >= slot_offset + 8);
+      reused.set_len(48);
+      reused.fill(0xAB);
+      assert!(reused.iter().all(|&b| b == 0xAB));
+      drop(reused);
+    }
+  }
+
   #[test]
   #[cfg(all(feature = "tracing", feature = "std", not(all(loom, test))))]
   fn rewind_tracing_reentry_preserves_disjoint_allocations() {
@@ -5129,12 +5165,142 @@ mod persisted_freelist {
       .unwrap_err();
       assert_eq!(err.kind(), ErrorKind::InvalidInput);
       assert!(!fresh.exists());
+
+      let unaligned_fresh = dir.join("never_created_unaligned_offset");
+      // SAFETY: Rejected before creating or extending the file.
+      let err = unsafe {
+        OPTIONS
+          .with_create_new(true)
+          .with_offset(1)
+          .with_capacity(4096)
+          .map_mut::<A, _>(&unaligned_fresh)
+      }
+      .unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::InvalidInput);
+      assert!(!unaligned_fresh.exists());
+
+      // SAFETY: Rejected before opening or modifying the existing file.
+      let err = unsafe {
+        OPTIONS
+          .with_offset(1)
+          .with_capacity(4096)
+          .map_mut::<A, _>(&existing)
+      }
+      .unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::InvalidInput);
+      assert_eq!(fs::read(&existing).unwrap(), bytes);
+
+      // SAFETY: Rejected before mapping the existing file read-only.
+      let err = unsafe { OPTIONS.with_offset(1).map::<A, _>(&existing) }.unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::InvalidInput);
     }
 
     let dir = tempfile::tempdir().unwrap();
     check::<unsync::Arena>(dir.path());
     #[cfg(target_has_atomic = "64")]
     check::<sync::Arena>(dir.path());
+  }
+
+  #[test]
+  fn rejects_over_page_aligned_types_on_disk() {
+    #[repr(C, align(131072))]
+    struct OverPageAligned {
+      _byte: u8,
+    }
+
+    #[repr(align(131072))]
+    struct OverPageAlignedZst;
+
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Align16Record([u8; 16]);
+
+    fn check<A: Allocator + core::fmt::Debug>(dir: &Path, name: &str) {
+      let path = dir.join(name);
+      let opts = Options::new()
+        .with_capacity(512 * 1024)
+        .with_read(true)
+        .with_write(true)
+        .with_create_new(true);
+      // SAFETY: Fresh exclusive temporary file for this test.
+      let arena = unsafe { opts.map_mut::<A, _>(&path) }.unwrap();
+      assert!(arena.is_ondisk());
+      assert!(arena.page_size() < mem::align_of::<OverPageAligned>());
+
+      // SAFETY: Over-page-aligned typed allocation is rejected before touching memory.
+      assert!(matches!(
+        unsafe { arena.alloc::<OverPageAligned>() },
+        Err(Error::InsufficientSpace {
+          requested: 131072,
+          available: 0,
+        })
+      ));
+
+      assert!(matches!(
+        arena.alloc_aligned_bytes::<OverPageAlignedZst>(16),
+        Err(Error::InsufficientSpace {
+          requested: 16,
+          available: 0,
+        })
+      ));
+
+      let mut buf = arena.alloc_bytes(262_144).unwrap();
+      assert!(buf.align_to::<OverPageAligned>().is_err());
+      drop(buf);
+
+      let mut owned = arena.alloc_bytes_owned(262_144).unwrap();
+      assert!(owned.align_to::<OverPageAligned>().is_err());
+      drop(owned);
+
+      let data_offset = arena.data_offset();
+      assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          // SAFETY: Must panic on alignment exceeding page_size before dereferencing.
+          let _ = unsafe { arena.get_aligned_pointer::<OverPageAligned>(data_offset) };
+        }))
+        .is_err()
+      );
+      assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          // SAFETY: Must panic on alignment exceeding page_size before dereferencing.
+          let _ = unsafe { arena.get_aligned_pointer_mut::<OverPageAligned>(data_offset) };
+        }))
+        .is_err()
+      );
+      drop(arena);
+
+      // Types with align <= page_size persist and reopen to the exact same bytes even with offset 8.
+      let skewed = dir.join(format!("{name}_skewed"));
+      let skewed_opts = Options::new()
+        .with_capacity(256)
+        .with_offset(8)
+        .with_read(true)
+        .with_write(true);
+      let saved_offset = {
+        // SAFETY: Fresh exclusive temporary file for this test.
+        let writer = unsafe { skewed_opts.with_create_new(true).map_mut::<A, _>(&skewed) }.unwrap();
+        // SAFETY: `Align16Record` is plain bytes with no destructor.
+        let mut rec = unsafe { writer.alloc::<Align16Record>() }.unwrap();
+        rec.write(Align16Record([0x3C; 16]));
+        // SAFETY: Detach so the record remains persisted after flush.
+        unsafe { rec.detach() };
+        let offset = rec.offset();
+        writer.flush().unwrap();
+        offset
+      };
+      // SAFETY: Exclusive read-only reopen of the flushed file.
+      let reader = unsafe { skewed_opts.map::<A, _>(&skewed) }.unwrap();
+      // SAFETY: `saved_offset` points to the initialized `Align16Record`.
+      let ptr = unsafe { reader.get_aligned_pointer::<Align16Record>(saved_offset) };
+      assert!(ptr.is_aligned());
+      // SAFETY: `Align16Record` was initialized before flush and is immutable here.
+      assert_eq!(unsafe { *ptr }, Align16Record([0x3C; 16]));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    check::<unsync::Arena>(dir.path(), "unsync");
+    #[cfg(target_has_atomic = "64")]
+    check::<sync::Arena>(dir.path(), "sync");
   }
 }
 
