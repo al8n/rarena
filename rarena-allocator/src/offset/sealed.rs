@@ -89,6 +89,9 @@ pub trait Header: Sized {
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   fn load_allocated(&self) -> u32;
+
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  fn load_sentinel(&self) -> u64;
 }
 
 /// Sealed trait to prevent users from implementing the trait, so allowing the clippy warning here is okay.

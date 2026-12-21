@@ -340,6 +340,7 @@ jobs:
 
   miri-sb:
     name: miri-sb (${{ matrix.target }})
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -370,6 +371,7 @@ jobs:
 
   miri-tb:
     name: miri-tb (${{ matrix.target }})
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:

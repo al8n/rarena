@@ -8,43 +8,44 @@ use super::stats::{ArenaStats, DiagnosticsSnapshot, PurgeReport};
 
 /// Emits a structured `tracing` event describing an [`ArenaStats`] snapshot.
 pub fn emit_stats(stats: &ArenaStats) {
-  let m = stats.metrics.unwrap_or_default();
-  let has_metrics = stats.metrics.is_some();
-  let epoch_live = stats.epoch.map_or(0, |e| e.epoch_region_live_allocs);
-  let epoch_ordinary = stats.epoch.map_or(0, |e| e.owned_ordinary_chunks);
-  let epoch_oversize = stats.epoch.map_or(0, |e| e.owned_oversize_chunks);
+  let pool = stats.pool();
+  let m = stats.metrics().unwrap_or_default();
+  let has_metrics = stats.metrics().is_some();
+  let epoch_live = stats.epoch().map_or(0, |e| e.epoch_region_live_allocs());
+  let epoch_ordinary = stats.epoch().map_or(0, |e| e.owned_ordinary_chunks());
+  let epoch_oversize = stats.epoch().map_or(0, |e| e.owned_oversize_chunks());
   tracing::info!(
     target: "rarena::stats",
-    requested_capacity = stats.pool.requested_capacity,
-    raw_reserved_bytes = stats.pool.raw_reserved_bytes,
-    committed_bytes = stats.pool.committed_bytes,
-    usable_window_bytes = stats.pool.usable_window_bytes,
-    metadata_reserved_bytes = stats.pool.metadata_reserved_bytes,
-    user_data_bytes = stats.pool.user_data_bytes,
-    internal_meta_active_bytes = stats.pool.internal_meta_active_bytes,
-    total_data_granules = stats.pool.total_data_granules,
-    free_granules = stats.pool.free_granules,
-    largest_free_span_granules = stats.pool.largest_free_span_granules,
-    locked_bytes = stats.pool.locked_bytes,
-    region_live_allocs = stats.region_live_allocs,
-    fallback_live_allocs = stats.fallback_live_allocs,
-    retained_region_frees = stats.retained_region_frees,
-    retained_fallback_frees = stats.retained_fallback_frees,
+    requested_capacity = pool.requested_capacity(),
+    raw_reserved_bytes = pool.raw_reserved_bytes(),
+    committed_bytes = pool.committed_bytes(),
+    usable_window_bytes = pool.usable_window_bytes(),
+    metadata_reserved_bytes = pool.metadata_reserved_bytes(),
+    user_data_bytes = pool.user_data_bytes(),
+    internal_meta_active_bytes = pool.internal_meta_active_bytes(),
+    total_data_granules = pool.total_data_granules(),
+    free_granules = pool.free_granules(),
+    largest_free_span_granules = pool.largest_free_span_granules(),
+    locked_bytes = pool.locked_bytes(),
+    region_live_allocs = stats.region_live_allocs(),
+    fallback_live_allocs = stats.fallback_live_allocs(),
+    retained_region_frees = stats.retained_region_frees(),
+    retained_fallback_frees = stats.retained_fallback_frees(),
     epoch_region_live_allocs = epoch_live,
     epoch_ordinary_chunks = epoch_ordinary,
     epoch_oversize_chunks = epoch_oversize,
     detailed_metrics = has_metrics,
-    live_returned_bytes = m.live_returned_bytes,
-    peak_live_returned_bytes = m.peak_live_returned_bytes,
-    alloc_count = m.alloc_count,
-    dealloc_count = m.dealloc_count,
-    realloc_count = m.realloc_count,
-    fallback_alloc_count = m.fallback_alloc_count,
-    fallback_dealloc_count = m.fallback_dealloc_count,
-    failed_alloc_count = m.failed_alloc_count,
-    bytes_requested_total = m.bytes_requested_total,
-    tail_lifo_hits = m.tail_lifo_hits,
-    in_place_grow_hits = m.in_place_grow_hits,
+    live_returned_bytes = m.live_returned_bytes(),
+    peak_live_returned_bytes = m.peak_live_returned_bytes(),
+    alloc_count = m.alloc_count(),
+    dealloc_count = m.dealloc_count(),
+    realloc_count = m.realloc_count(),
+    fallback_alloc_count = m.fallback_alloc_count(),
+    fallback_dealloc_count = m.fallback_dealloc_count(),
+    failed_alloc_count = m.failed_alloc_count(),
+    bytes_requested_total = m.bytes_requested_total(),
+    tail_lifo_hits = m.tail_lifo_hits(),
+    in_place_grow_hits = m.in_place_grow_hits(),
     "rarena stats snapshot"
   );
 }
@@ -53,12 +54,12 @@ pub fn emit_stats(stats: &ArenaStats) {
 pub fn emit_purge(report: &PurgeReport) {
   tracing::info!(
     target: "rarena::purge",
-    returned_to_pool_bytes = report.returned_to_pool_bytes,
-    scanned_free_bytes = report.scanned_free_bytes,
-    advised_attempted_bytes = report.advised_attempted_bytes,
-    advised_succeeded_bytes = report.advised_succeeded_bytes,
-    skipped_bytes = report.skipped_bytes,
-    failed_bytes = report.failed_bytes,
+    returned_to_pool_bytes = report.returned_to_pool_bytes(),
+    scanned_free_bytes = report.scanned_free_bytes(),
+    advised_attempted_bytes = report.advised_attempted_bytes(),
+    advised_succeeded_bytes = report.advised_succeeded_bytes(),
+    skipped_bytes = report.skipped_bytes(),
+    failed_bytes = report.failed_bytes(),
     "rarena purge report"
   );
 }
@@ -67,11 +68,11 @@ pub fn emit_purge(report: &PurgeReport) {
 pub fn emit_diagnostics(diag: &DiagnosticsSnapshot) {
   tracing::info!(
     target: "rarena::diagnostics",
-    oom_events = diag.oom_events,
-    fallback_events = diag.fallback_events,
-    hugepage_fallback_events = diag.hugepage_fallback_events,
-    purge_calls = diag.purge_calls,
-    reentry_rejected_events = diag.reentry_rejected_events,
+    oom_events = diag.oom_events(),
+    fallback_events = diag.fallback_events(),
+    hugepage_fallback_events = diag.hugepage_fallback_events(),
+    purge_calls = diag.purge_calls(),
+    reentry_rejected_events = diag.reentry_rejected_events(),
     "rarena diagnostics snapshot"
   );
 }

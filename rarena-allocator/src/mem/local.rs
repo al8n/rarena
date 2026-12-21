@@ -132,14 +132,14 @@ impl<'a, const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPol
   LocalEpochInner<'a, P, T, R, O, M>
 {
   fn build(mut region: Region<'a>, opts: Options) -> Result<Self, InitError> {
-    let layout = EpochCore::<P, T, R>::layout(region.usable_len, opts.epoch)?;
-    region.initialize(layout.metadata_reserved_bytes, opts.memory)?;
+    let layout = EpochCore::<P, T, R>::layout(region.usable_len, opts.epoch())?;
+    region.initialize(layout.metadata_reserved_bytes, opts.memory())?;
     // SAFETY: capacity was validated against this exact window and its prefix was
     // just zeroed. The pool is used only together with its owning region.
     let mut pool = unsafe { GranuleSpanPool::<P>::new(region.usable_base, layout) };
     // SAFETY: this fresh pool supplies one exclusive descriptor directory. Both
     // the pool and its backing outlive the resulting epoch engine.
-    let epoch = unsafe { EpochCore::new(&mut pool, opts.epoch, opts.memory.zero_on_free)? };
+    let epoch = unsafe { EpochCore::new(&mut pool, opts.epoch(), opts.memory().zero_on_free())? };
     let mut counts = Accounting::default();
     if region.hugepage_fallback {
       counts.diagnostics.record_hugepage_fallback();
@@ -180,7 +180,7 @@ impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy>
     Self: 'static,
   {
     opts.validate::<P>()?;
-    let region = Region::try_new(opts.memory, granule_size(P))?;
+    let region = Region::try_new(opts.memory(), granule_size(P))?;
     Self::build(region, opts)
   }
 

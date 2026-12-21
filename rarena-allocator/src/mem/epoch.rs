@@ -124,12 +124,12 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   /// eager initialization. A lazy arena must still be able to create one chunk.
   pub(crate) fn layout(usable_len: usize, opts: EpochOptions) -> Result<MetadataLayout, InitError> {
     let layout = MetadataLayout::new::<PAGE_SHIFT>(usable_len, 1)?;
-    let chunks = opts.initial_chunks.max(1);
-    if opts.max_chunks.is_some_and(|max| max < chunks) {
+    let chunks = opts.initial_chunks().max(1);
+    if opts.max_chunks().is_some_and(|max| max < chunks) {
       return Err(InitError::InvalidOptions);
     }
     let pages =
-      bytes_to_granules_ceil(opts.chunk_size, PAGE_SHIFT).ok_or(InitError::InvalidOptions)?;
+      bytes_to_granules_ceil(opts.chunk_size(), PAGE_SHIFT).ok_or(InitError::InvalidOptions)?;
     let descriptors =
       meta_granules_for_descriptors(chunks, PAGE_SHIFT).ok_or(InitError::CapacityTooSmall)?;
     let minimum = chunks
@@ -164,7 +164,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     zero_on_free: bool,
   ) -> Result<Self, InitError> {
     let chunk_granules =
-      bytes_to_granules_ceil(opts.chunk_size, PAGE_SHIFT).ok_or(InitError::InvalidOptions)?;
+      bytes_to_granules_ceil(opts.chunk_size(), PAGE_SHIFT).ok_or(InitError::InvalidOptions)?;
     let chunk_cap =
       granules_to_bytes(chunk_granules, PAGE_SHIFT).ok_or(InitError::CapacityTooSmall)?;
     let sentinel = Self::empty_ptr();
@@ -174,7 +174,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
       active_live_allocs: 0,
       active_base: sentinel,
       zero_on_free,
-      release_excess_chunks: opts.release_excess_chunks,
+      release_excess_chunks: opts.release_excess_chunks(),
       chunk_granules,
       active: None,
       inactive_live_allocs: 0,
@@ -185,8 +185,8 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
       owned_ordinary_chunks: 0,
       owned_oversize_chunks: 0,
       next_generation: 1,
-      initial_chunks: opts.initial_chunks,
-      max_chunks: opts.max_chunks,
+      initial_chunks: opts.initial_chunks(),
+      max_chunks: opts.max_chunks(),
       // SAFETY: The constructor owns the fresh first directory exclusively.
       descriptors: unsafe { DescriptorPool::new(pool, 0, 1 << 30)? },
     })
@@ -783,8 +783,8 @@ fn c4_active_replacement_rollback_and_sealed_frees() {
   let second = offset(epoch.allocate(&mut pool, half).unwrap());
   let old_id = epoch.active.unwrap();
   let before = epoch.stats(&pool);
-  assert_eq!(before.active_cursor_bytes, 4096);
-  assert_eq!(before.epoch_region_live_allocs, 2);
+  assert_eq!(before.active_cursor_bytes(), 4096);
+  assert_eq!(before.epoch_region_live_allocs(), 2);
   // The relative end can exceed isize::MAX even for a valid new Layout.
   let huge = Layout::from_size_align(isize::MAX as usize, 1).unwrap();
   // SAFETY: second is the live tail and huge satisfies the grow size relation.
@@ -819,7 +819,7 @@ fn c4_active_replacement_rollback_and_sealed_frees() {
     epoch.deallocate(&mut pool, first, half);
     epoch.deallocate(&mut pool, next, small);
   }
-  assert_eq!(epoch.stats(&pool).active_cursor_bytes, 0);
+  assert_eq!(epoch.stats(&pool).active_cursor_bytes(), 0);
   let larger = Layout::new::<[u8; 2049]>();
   // SAFETY: second is still live. Its end coincides with the empty active
   // cursor, but its start is outside the active range.
@@ -827,7 +827,7 @@ fn c4_active_replacement_rollback_and_sealed_frees() {
     unsafe { epoch.resize_in_place(pool.root_addr() + second, half, larger, false) }.is_none()
   );
   epoch.advance_epoch(&mut pool);
-  assert_eq!(epoch.stats(&pool).active_capacity_bytes, 0);
+  assert_eq!(epoch.stats(&pool).active_capacity_bytes(), 0);
   assert_eq!(
     epoch.try_reset_all(&mut pool),
     Err(ResetError::Busy { live_allocs: 1 })
@@ -841,7 +841,7 @@ fn c4_active_replacement_rollback_and_sealed_frees() {
   // SAFETY: The original sealed chunk still owns second.
   unsafe { epoch.deallocate(&mut pool, second, half) };
   assert_eq!(epoch.active_live_allocs, 1);
-  assert_eq!(epoch.stats(&pool).active_cursor_bytes, small.size());
+  assert_eq!(epoch.stats(&pool).active_cursor_bytes(), small.size());
   assert_eq!(epoch.epoch_region_live_allocs(), 1);
   // SAFETY: The new active allocation survived the sealed chunk's last free.
   unsafe { epoch.deallocate(&mut pool, reused, small) };

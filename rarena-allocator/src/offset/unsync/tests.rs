@@ -16,6 +16,64 @@ fn test_meta_eq() {
   assert_ne!(a, b);
 }
 
+#[test]
+#[cfg(all(target_pointer_width = "64", not(all(loom, test))))]
+fn oversized_typed_allocation_preserves_arena() {
+  for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+    let arena = Options::new()
+      .with_capacity(256)
+      .with_freelist(freelist)
+      .alloc::<Arena>()
+      .unwrap();
+    let allocated = arena.allocated();
+    // RefMut contains an inline MaybeUninit<T>, so use the same private allocation
+    // path without placing the oversized return type on the test thread's stack.
+    assert!(matches!(
+      arena.alloc_in::<[u8; u32::MAX as usize + 1]>(),
+      Err(Error::InsufficientSpace { .. })
+    ));
+    assert_eq!(arena.allocated(), allocated);
+  }
+}
+
+#[test]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(miri),
+  not(all(loom, test))
+))]
+fn over_page_aligned_typed_allocation_rejected_on_disk() {
+  #[repr(C, align(131072))]
+  struct OverPageAligned {
+    _byte: u8,
+  }
+
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join("unsync_over_page_aligned");
+  // SAFETY: Fresh exclusive temporary file for this test.
+  let arena = unsafe {
+    Options::new()
+      .with_capacity(512 * 1024)
+      .with_read(true)
+      .with_write(true)
+      .with_create_new(true)
+      .map_mut::<Arena, _>(&path)
+  }
+  .unwrap();
+  assert!(arena.is_ondisk());
+  assert!(arena.page_size() < mem::align_of::<OverPageAligned>());
+  // Exercise `alloc_in` directly so `RefMut<OverPageAligned>` is not placed on the stack.
+  assert!(matches!(
+    arena.alloc_in::<OverPageAligned>(),
+    Err(Error::InsufficientSpace {
+      requested: 131072,
+      available: 0,
+    })
+  ));
+}
+
 fn truncate(mut arena: Arena) {
   let mut b = arena.alloc_bytes(100).unwrap();
   b.set_len(100);
@@ -102,92 +160,46 @@ fn test_truncate_map_anon_unify() {
 
 #[test]
 #[cfg(not(all(loom, test)))]
+fn tiny_tail_is_rejected_before_node_alignment() {
+  let arena = Options::new().with_capacity(128).alloc::<Arena>().unwrap();
+  // These segment checks reject the range without accessing storage at the offset.
+  let last_aligned = u32::MAX - 7;
+  for (offset, size, charge) in [
+    (0, 1, 0),
+    (last_aligned, 0, 0),
+    (last_aligned, 1, 1),
+    (last_aligned - 1, 8, 8),
+  ] {
+    let before = arena.discarded();
+    assert!(!arena.validate_segment(offset, size));
+    assert_eq!(arena.discarded(), before);
+    assert!(matches!(arena.try_new_segment(offset, size), Err(c) if c == charge));
+    assert_eq!(arena.discarded(), before + charge);
+  }
+}
+
+#[test]
+#[cfg(not(all(loom, test)))]
 fn test_alloc_type_in_slow_path() {
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
-      .with_capacity(2048)
-      .with_freelist(crate::offset::Freelist::Optimistic)
-      .alloc::<Arena>()
-      .unwrap();
-
-    // Create segments (non-detached allocs become segments when main is full)
-    for i in 1..=5 {
-      let _ = arena.alloc_bytes(i * 100).unwrap();
-    }
-    let remaining = arena.remaining();
-    let _ = arena.alloc_bytes(remaining as u32).unwrap();
-
-    // Now allocate typed objects from segments (slow path)
-    for _ in 0..3 {
-      let _ = unsafe { arena.alloc::<u32>() };
-    }
-  });
+  crate::offset::tests::reuse::typed::<Arena>(Freelist::Optimistic);
 }
 
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_type_in_slow_path_pessimistic() {
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
-      .with_capacity(2048)
-      .with_freelist(crate::offset::Freelist::Pessimistic)
-      .alloc::<Arena>()
-      .unwrap();
-
-    for i in 1..=5 {
-      let _ = arena.alloc_bytes(i * 100).unwrap();
-    }
-    let remaining = arena.remaining();
-    let _ = arena.alloc_bytes(remaining as u32).unwrap();
-
-    for _ in 0..3 {
-      let _ = unsafe { arena.alloc::<u32>() };
-    }
-  });
+  crate::offset::tests::reuse::typed::<Arena>(Freelist::Pessimistic);
 }
 
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_aligned_in_slow_path() {
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
-      .with_capacity(2048)
-      .with_freelist(crate::offset::Freelist::Optimistic)
-      .alloc::<Arena>()
-      .unwrap();
-
-    for i in 1..=5 {
-      let _ = arena.alloc_bytes(i * 100).unwrap();
-    }
-    let remaining = arena.remaining();
-    let _ = arena.alloc_bytes(remaining as u32).unwrap();
-
-    for _ in 0..3 {
-      let _ = arena.alloc_aligned_bytes::<u64>(8);
-    }
-  });
+  crate::offset::tests::reuse::aligned::<Arena>(Freelist::Optimistic);
 }
 
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_aligned_in_slow_path_pessimistic() {
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
-      .with_capacity(2048)
-      .with_freelist(crate::offset::Freelist::Pessimistic)
-      .alloc::<Arena>()
-      .unwrap();
-
-    for i in 1..=5 {
-      let _ = arena.alloc_bytes(i * 100).unwrap();
-    }
-    let remaining = arena.remaining();
-    let _ = arena.alloc_bytes(remaining as u32).unwrap();
-
-    for _ in 0..3 {
-      let _ = arena.alloc_aligned_bytes::<u64>(8);
-    }
-  });
+  crate::offset::tests::reuse::aligned::<Arena>(Freelist::Pessimistic);
 }
 
 #[test]
@@ -352,4 +364,76 @@ fn test_allocator_api2_aligned() {
       unsafe { arena.deallocate(ptr.cast(), layout) };
     }
   });
+}
+
+#[test]
+#[cfg(not(all(loom, test)))]
+fn zero_size_freelist_nodes_are_spliced_in_memory() {
+  // Leading zero-size node on Optimistic and Pessimistic paths.
+  for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
+    let arena = Options::new()
+      .with_capacity(256)
+      .with_unify(true)
+      .with_freelist(policy)
+      .alloc::<Arena>()
+      .unwrap();
+    let b1 = arena.alloc_bytes(32).unwrap();
+    let b2 = arena.alloc_bytes(48).unwrap();
+    let _fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+    drop(b1);
+    drop(b2);
+
+    let (head_off, next_off, live_size) = if policy == Freelist::Optimistic {
+      (64u32, 32u32, 24u32)
+    } else {
+      (32u32, 64u32, 40u32)
+    };
+    *arena.get_segment_node(head_off).as_inner_ref_mut() =
+      encode_segment_node(REMOVED_SEGMENT_NODE, next_off);
+
+    let got = arena.alloc_bytes(live_size).unwrap();
+    assert_eq!(got.offset(), next_off as usize + SEGMENT_NODE_SIZE);
+    assert_eq!(arena.discard_freelist().unwrap(), 0);
+  }
+
+  // Interior zero-size node spliced during optimistic and pessimistic dealloc insertion.
+  for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
+    let arena = Options::new()
+      .with_capacity(256)
+      .with_unify(true)
+      .with_freelist(policy)
+      .alloc::<Arena>()
+      .unwrap();
+    let b0 = arena.alloc_bytes(28).unwrap();
+    let _pad = arena.alloc_bytes(4).unwrap();
+    let b1 = arena.alloc_bytes(32).unwrap();
+    let b2 = arena.alloc_bytes(48).unwrap();
+    let b3 = arena.alloc_bytes(32).unwrap();
+    let _fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+    drop(b0);
+    drop(b1);
+    drop(b2);
+
+    // b0 -> 32 (20B), b1 -> 64 (24B), b2 -> 96 (40B); mark middle node 64 zero-size.
+    let next_after_mid = if policy == Freelist::Optimistic {
+      32u32
+    } else {
+      96u32
+    };
+    *arena.get_segment_node(64).as_inner_ref_mut() =
+      encode_segment_node(REMOVED_SEGMENT_NODE, next_after_mid);
+
+    // Dropping b3 (144, data_size 24B) traverses and splices out zero-size node 64.
+    drop(b3);
+    let mid = arena.alloc_bytes(24).unwrap();
+    if policy == Freelist::Optimistic {
+      assert_eq!(mid.offset(), 104);
+      let second = arena.alloc_bytes(24).unwrap();
+      assert_eq!(second.offset(), 152);
+      assert_eq!(arena.discard_freelist().unwrap(), 20);
+    } else {
+      assert_eq!(mid.offset(), 152);
+      assert_eq!(arena.discard_freelist().unwrap(), 60);
+    }
+  }
 }

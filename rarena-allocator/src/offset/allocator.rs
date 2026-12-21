@@ -1,8 +1,23 @@
-use core::ptr::NonNull;
-
-use dbutils::checksum::{BuildChecksumer, Checksumer};
+use core::{
+  hash::{BuildHasher, Hasher},
+  ptr::NonNull,
+};
 
 use super::*;
+
+#[inline]
+fn aligned_pointer_offset<T>(base: *const u8, offset: usize, capacity: usize) -> usize {
+  let offset = u32::try_from(offset).expect("offset exceeds arena range");
+  let aligned =
+    align_offset_for_base::<T>(base, offset).expect("aligned offset exceeds arena range") as usize;
+  assert!(
+    aligned
+      .checked_add(mem::size_of::<T>())
+      .is_some_and(|end| end <= capacity),
+    "aligned pointer out of bounds"
+  );
+  aligned
+}
 
 macro_rules! impl_bytes_utils_for_allocator {
   ($this:ident::$from:ident($ty:ident, $offset:ident)) => {{
@@ -224,6 +239,9 @@ pub trait Allocator: sealed::Sealed {
   /// assert_eq!(foo.field1, 10);
   /// assert_eq!(foo.field2.load(Ordering::Acquire), 20);
   /// ```
+  ///
+  /// For file-backed arenas, `core::mem::align_of::<T>()` must not exceed [`page_size`](Allocator::page_size)
+  /// so aligned offsets remain stable across reopen.
   unsafe fn alloc<T>(&self) -> Result<RefMut<'_, T, Self>, Error>;
 
   /// Allocates a byte slice that can hold a well-aligned `T` and extra `size` bytes.
@@ -233,6 +251,9 @@ pub trait Allocator: sealed::Sealed {
   /// ```text
   /// | T | [u8; size] |
   /// ```
+  ///
+  /// For file-backed arenas, `core::mem::align_of::<T>()` must not exceed [`page_size`](Allocator::page_size)
+  /// so aligned offsets remain stable across reopen.
   ///
   /// ## Example
   ///
@@ -789,44 +810,63 @@ pub trait Allocator: sealed::Sealed {
     }
   }
 
-  /// Returns an aligned pointer to the memory at the given offset.
+  /// Returns a pointer to the first address aligned for `T` at or after `offset`.
   ///
-  /// ## Safety
-  /// - `offset..offset + mem::size_of::<T>() + padding` must be allocated memory.
-  /// - `offset` must be less than the capacity of the allocator.
+  /// Offset zero returns a null pointer and requires no allocation.
+  ///
+  /// # Safety
+  /// A nonzero `offset` must be less than the arena capacity. The range starting
+  /// at that offset must be allocated for both the alignment padding and the
+  /// `mem::size_of::<T>()` bytes that follow it.
+  ///
+  /// # Panics
+  /// Panics if the aligned offset overflows `u32`, the aligned range exceeds
+  /// the arena capacity, or the arena is file-backed and
+  /// `core::mem::align_of::<T>() > self.page_size()`.
   #[inline]
   unsafe fn get_aligned_pointer<T>(&self, offset: usize) -> *const T {
-    unsafe {
-      if offset == 0 {
-        return core::ptr::null();
-      }
-
-      let align_offset = align_offset::<T>(offset as u32) as usize;
-      self.raw_ptr().add(align_offset).cast()
+    if offset == 0 {
+      return core::ptr::null();
     }
+    assert!(
+      !self.is_ondisk() || core::mem::align_of::<T>() <= self.page_size(),
+      "alignment exceeds file-backed page alignment"
+    );
+
+    let base = self.raw_ptr();
+    let aligned = aligned_pointer_offset::<T>(base, offset, self.capacity());
+    // SAFETY: The caller owns the allocated range including the alignment padding.
+    unsafe { base.add(aligned).cast() }
   }
 
-  /// Returns an aligned pointer to the memory at the given offset.
-  /// If the allocator is read-only, then this method will return a null pointer.
+  /// Returns a mutable pointer to the first address aligned for `T` at or after `offset`.
   ///
-  /// ## Safety
-  /// - `offset..offset + mem::size_of::<T>() + padding` must be allocated memory.
-  /// - `offset` must be less than the capacity of the allocator.
+  /// On a writable arena, offset zero returns [`NonNull::dangling()`] and
+  /// requires no allocation.
   ///
-  /// # Panic
-  /// - If the allocator is read-only, then this method will panic.
+  /// # Safety
+  /// A nonzero `offset` must be less than the arena capacity. The range starting
+  /// at that offset must be allocated for both the alignment padding and the
+  /// `mem::size_of::<T>()` bytes that follow it.
+  ///
+  /// # Panics
+  /// Panics if the arena is read-only, even for offset zero. Also panics if the
+  /// aligned offset overflows `u32`, the aligned range exceeds the arena capacity,
+  /// or the arena is file-backed and `core::mem::align_of::<T>() > self.page_size()`.
   unsafe fn get_aligned_pointer_mut<T>(&self, offset: usize) -> core::ptr::NonNull<T> {
-    unsafe {
-      assert!(!self.read_only(), "ARENA is read-only");
-
-      if offset == 0 {
-        return NonNull::dangling();
-      }
-
-      let align_offset = align_offset::<T>(offset as u32) as usize;
-      let ptr = self.raw_mut_ptr().add(align_offset).cast();
-      NonNull::new_unchecked(ptr)
+    assert!(!self.read_only(), "ARENA is read-only");
+    if offset == 0 {
+      return NonNull::dangling();
     }
+    assert!(
+      !self.is_ondisk() || core::mem::align_of::<T>() <= self.page_size(),
+      "alignment exceeds file-backed page alignment"
+    );
+
+    let base = self.raw_mut_ptr();
+    let aligned = aligned_pointer_offset::<T>(base, offset, self.capacity());
+    // SAFETY: The aligned range is in the caller's allocation within the non-null arena.
+    unsafe { NonNull::new_unchecked(base.add(aligned).cast()) }
   }
 
   /// Returns a bytes slice from the allocator.
@@ -1122,36 +1162,58 @@ pub trait Allocator: sealed::Sealed {
   }
 
   /// Calculates the checksum of the allocated memory (excluding the reserved memory specified by users through [`Options::with_reserved`]) of the allocator.
-  fn checksum<S: BuildChecksumer>(&self, cks: &S) -> u64 {
-    let allocated_memory = self.allocated_memory(); // Get the memory to be checksummed
-    let reserved = self.reserved_slice().len();
-    let data = &allocated_memory[reserved..];
+  ///
+  /// Bytes are fed to `cks` in chunks aligned to `self.page_size()`; callers requiring identical
+  /// digests across platforms with different OS page sizes should supply a chunk-boundary-invariant
+  /// [`BuildHasher`].
+  ///
+  /// # Panics
+  /// - Panics if `self.reserved_bytes() > self.allocated()` or `self.allocated() > self.capacity()`.
+  ///
+  /// # Safety
+  /// - All bytes in `self.reserved_bytes()..self.allocated()` must be initialized and valid for
+  ///   shared reads (including any typed allocations in that range).
+  /// - No concurrent writes or mutations to the arena's allocated memory or unified header may
+  ///   occur on other threads while `checksum` is executing.
+  /// - `cks` and the `Hasher` it produces must not reentrantly mutate, truncate, or remap this
+  ///   arena during `checksum`.
+  unsafe fn checksum<S: BuildHasher>(&self, cks: &S) -> u64 {
+    let reserved = self.reserved_bytes();
+    let allocated = self.allocated();
+    let capacity = self.capacity();
+    assert!(
+      reserved <= allocated && allocated <= capacity,
+      "arena checksum range [{reserved}..{allocated}] out of bounds (capacity={capacity})"
+    );
 
-    let page_size = self.page_size(); // Get the size of each page
+    let total_len = allocated - reserved;
+    let data = if total_len == 0 {
+      &[]
+    } else {
+      // SAFETY: `reserved <= allocated <= capacity`, and the caller guarantees all bytes in
+      // `[reserved..allocated]` are initialized, valid for shared reads, and unmutated/unremapped
+      // for the duration of `checksum`.
+      unsafe { core::slice::from_raw_parts(self.raw_ptr().add(reserved), total_len) }
+    };
 
-    let total_len = data.len(); // Total length of the allocated memory
-    let full_pages = total_len / page_size; // Calculate how many full pages there are
-    let remaining_bytes = total_len % page_size; // Calculate the number of remaining bytes
+    let page_size = self.page_size();
+    let full_pages = total_len / page_size;
+    let remaining_bytes = total_len % page_size;
 
-    let mut hasher = cks.build_checksumer(); // Create the hasher
+    let mut hasher = cks.build_hasher();
 
-    // Iterate over each full page
     for page_id in 0..full_pages {
       let start = page_id * page_size;
       let end = start + page_size;
-
-      // Feed each page's slice into the hasher
-      hasher.update(&data[start..end]);
+      hasher.write(&data[start..end]);
     }
 
-    // Handle any remaining bytes that don’t fill a full page
     if remaining_bytes > 0 {
       let start = full_pages * page_size;
-      hasher.update(&data[start..total_len]); // Process the remaining bytes
+      hasher.write(&data[start..total_len]);
     }
 
-    // Finalize and return the checksum
-    hasher.digest()
+    hasher.finish()
   }
 
   /// Returns the minimum segment size of the allocator.
