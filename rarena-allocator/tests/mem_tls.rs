@@ -249,3 +249,35 @@ fn c8_tls_macro_cfg_and_attrs() {
   let a = AttrTestedTls::default();
   let _b = a;
 }
+
+#[test]
+fn c8_unregistered_tls_slot_drop_leaves_live_keys_usable() {
+  define_tls_arena!(struct TlsLiveIsolated: LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>;);
+
+  std::thread::spawn(|| {
+    TlsLiveIsolated::init(small_heap_opts()).expect("init live key");
+    let handle = TlsLiveIsolated::new();
+    let l64 = Layout::from_size_align(64, 8).unwrap();
+    let p = handle.allocate(l64).expect("alloc before standalone drop");
+
+    // Dropping a standalone TlsSlot::new() that was never accessed via a TlsKey
+    // must leave the thread active and unrelated live keys usable.
+    let standalone = rarena_allocator::mem::tls::TlsSlot::<
+      LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>,
+    >::new();
+    drop(standalone);
+
+    assert_eq!(TlsLiveIsolated::stats().unwrap().region_live_allocs, 1);
+    let q = handle.allocate(l64).expect("alloc after standalone drop");
+    // SAFETY: p and q are live allocations with layout l64.
+    unsafe {
+      handle.deallocate(q.cast(), l64);
+      handle.deallocate(p.cast(), l64);
+    }
+    TlsLiveIsolated::try_destroy().expect("destroy cleanly after standalone drop");
+    TlsLiveIsolated::init(small_heap_opts()).expect("re-init cleanly after standalone drop");
+    TlsLiveIsolated::try_destroy().expect("final destroy cleanly");
+  })
+  .join()
+  .expect("unregistered slot isolation thread panicked");
+}

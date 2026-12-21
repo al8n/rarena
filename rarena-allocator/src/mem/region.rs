@@ -13,10 +13,11 @@ use super::options::BackingKind;
 use super::options::{HugePageFallback, HugePagePolicy};
 use super::{
   error::InitError,
-  math::{abs_align_pad, align_down, bounded_prefault_end, checked_align_up, granule_range_bytes},
+  math::{abs_align_pad, align_down, bounded_prefault_end, checked_align_up},
   options::{MemoryOptions, PreFault},
-  stats::PurgeReport,
 };
+#[cfg(any(feature = "std", test))]
+use super::{math::granule_range_bytes, stats::PurgeReport};
 
 enum RegionBacking {
   ExternalSlice,
@@ -313,6 +314,7 @@ impl<'a> Region<'a> {
     self.leak_on_drop = true;
   }
 
+  #[cfg(feature = "std")]
   pub(crate) fn release_granularity(&self) -> Option<usize> {
     match self.backing {
       #[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
@@ -322,6 +324,7 @@ impl<'a> Region<'a> {
   }
 
   /// Issue advice only for a free run selected by the pool's exclusive purge pass.
+  #[cfg(feature = "std")]
   pub(crate) fn advise_release(&self, abs_start: usize, len: usize) -> Result<(), ()> {
     let granularity = self.release_granularity().ok_or(())?;
     let off = abs_start
@@ -378,6 +381,7 @@ impl Drop for Region<'_> {
 }
 
 /// Scan maximal free granule runs and round the unlocked interval inward in absolute addresses.
+#[cfg(any(feature = "std", test))]
 #[allow(clippy::too_many_arguments)] // Explicit geometry lets tests model different OS page sizes.
 pub(crate) fn run_physical_purge_with_advisor<I, F>(
   runs: I,

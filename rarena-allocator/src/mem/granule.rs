@@ -651,6 +651,7 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
     })
   }
 
+  #[cfg(any(feature = "std", test))]
   pub(crate) fn free_runs(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
     self
       .bins
@@ -660,6 +661,7 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
       .flat_map(|&head| self.runs_from(head))
   }
 
+  #[cfg(any(feature = "std", test))]
   #[allow(
     dead_code,
     reason = "The current purge advisor consumes the iterator directly"

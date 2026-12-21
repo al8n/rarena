@@ -11,13 +11,15 @@ use core::{
 #[cfg(any(feature = "std", feature = "alloc"))]
 use std::{alloc::Global, rc::Rc};
 
+#[cfg(feature = "std")]
+use super::region::run_physical_purge_with_advisor;
 use super::{
   epoch::EpochCore,
   error::{ControlError, InitError, ResetError},
   granule::GranuleSpanPool,
   math::granule_size,
   options::{MetricsPolicy, NoMetrics, OomPolicy, Options, PurgeMode, ReturnError},
-  region::{Region, run_physical_purge_with_advisor},
+  region::Region,
   sealed,
   stats::{
     ArenaStats, DiagnosticsCounters, DiagnosticsSnapshot, MetricsTracker, PoolStats, PurgeReport,
@@ -241,6 +243,9 @@ impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy>
   fn purge(&mut self, mode: PurgeMode) -> PurgeReport {
     let returned = self.epoch.purge_to_pool(&mut self.pool);
     let mut report = PurgeReport::default();
+    #[cfg(not(feature = "std"))]
+    let _ = mode;
+    #[cfg(feature = "std")]
     if mode == PurgeMode::ReleasePhysical {
       let region = &self.region;
       let root = region.usable_base.addr().get();

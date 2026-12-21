@@ -9,18 +9,25 @@ use core::{
   cell::{Cell, RefCell},
   ptr::NonNull,
 };
-use std::alloc::System;
+use std::{
+  alloc::System,
+  sync::atomic::{AtomicUsize, Ordering},
+};
 
 use rarena_allocator::mem::{
   BackingKind, DetailedMetrics, EpochOptions, FallbackGlobal, LocalEpochArena,
   LocalEpochArenaHandle, MemoryOptions, Options, ReturnError,
 };
 
+const TWO_KEY_BACKING_BYTES: usize = 512 * 1024;
+static TWO_KEY_BACKING_DEALLOCS: AtomicUsize = AtomicUsize::new(0);
+
 struct LeakTestAllocator;
 
 thread_local! {
   static IN_HOOK: Cell<bool> = const { Cell::new(false) };
   static ON_ALLOC_HOOK: Cell<Option<fn()>> = const { Cell::new(None) };
+  static TRACK_TWO_KEY_BACKING_DEALLOCS: Cell<bool> = const { Cell::new(false) };
 }
 
 // SAFETY: delegates directly to System with a reentrancy-guarded test hook.
@@ -41,6 +48,13 @@ unsafe impl GlobalAlloc for LeakTestAllocator {
   }
 
   unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+    if layout.size() == TWO_KEY_BACKING_BYTES {
+      let _ = TRACK_TWO_KEY_BACKING_DEALLOCS.try_with(|track| {
+        if track.get() {
+          TWO_KEY_BACKING_DEALLOCS.fetch_add(1, Ordering::SeqCst);
+        }
+      });
+    }
     // SAFETY: delegated to System.
     unsafe { System.dealloc(ptr, layout) }
   }
@@ -248,4 +262,85 @@ fn c8_tls_retained_on_thread_teardown_with_live_alloc_and_late_free() {
   })
   .join()
   .expect("retained TLS teardown thread panicked");
+}
+
+#[cfg(all(
+  not(target_family = "wasm"),
+  any(
+    all(
+      target_os = "linux",
+      target_pointer_width = "64",
+      any(target_env = "gnu", target_env = "musl"),
+      any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+      )
+    ),
+    all(
+      target_os = "macos",
+      any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(
+      target_os = "windows",
+      target_env = "msvc",
+      target_vendor = "pc",
+      any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(
+      target_os = "freebsd",
+      target_pointer_width = "64",
+      any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(
+      target_os = "netbsd",
+      target_pointer_width = "64",
+      any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+  )
+))]
+#[test]
+fn c8_tls_two_initialized_empty_keys_retain_second_on_teardown() {
+  use rarena_allocator::mem::{LocalEpochInner, NoMetrics, tls::define_tls_arena};
+
+  define_tls_arena!(struct TlsTeardownFirst: LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>;);
+  define_tls_arena!(struct TlsTeardownSecond: LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>;);
+
+  TWO_KEY_BACKING_DEALLOCS.store(0, Ordering::SeqCst);
+
+  std::thread::spawn(|| {
+    let opts = Options::new()
+      .with_memory(
+        MemoryOptions::new()
+          .with_backing(BackingKind::AlignedHeap)
+          .with_virtual_capacity(TWO_KEY_BACKING_BYTES),
+      )
+      .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024));
+
+    TlsTeardownFirst::init(opts).expect("init first");
+    TlsTeardownSecond::init(opts).expect("init second");
+
+    let l64 = Layout::from_size_align(64, 8).unwrap();
+    let h1 = TlsTeardownFirst::new();
+    let p1 = h1.allocate(l64).expect("alloc first");
+    // SAFETY: p1 is live with l64.
+    unsafe { h1.deallocate(p1.cast(), l64) };
+
+    let h2 = TlsTeardownSecond::new();
+    let p2 = h2.allocate(l64).expect("alloc second");
+    // SAFETY: p2 is live with l64.
+    unsafe { h2.deallocate(p2.cast(), l64) };
+
+    // Both keys are Ready with 0 live allocs. On thread exit, only the first slot
+    // destructor may close its backend; the second observes termination and retains.
+    TRACK_TWO_KEY_BACKING_DEALLOCS.with(|track| track.set(true));
+  })
+  .join()
+  .expect("two-key teardown thread panicked");
+
+  assert_eq!(
+    TWO_KEY_BACKING_DEALLOCS.load(Ordering::SeqCst),
+    1,
+    "only the first TLS slot destructor may release its backing; subsequent destructors must retain"
+  );
 }

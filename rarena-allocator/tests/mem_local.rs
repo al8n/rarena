@@ -735,3 +735,67 @@ fn c9_serde_trait_bounds() {
   assert_ser::<DiagnosticsSnapshot>();
   assert_ser::<PurgeReport>();
 }
+
+#[cfg(not(feature = "std"))]
+#[test]
+fn c5_no_std_release_physical_skips_step2_scan() {
+  // Bare no_std slice backing: Step 1 returns cached chunks; Step 2 fields stay zero.
+  let mut backing = AlignedBacking::new(16, 0);
+  let opts = Options::new().with_epoch(
+    EpochOptions::new()
+      .with_chunk_size(4096)
+      .with_initial_chunks(2)
+      .with_release_excess_chunks(false),
+  );
+  let arena = LocalEpochArena::<12, true, true, ReturnError, NoMetrics>::try_from_slice(
+    backing.as_mut_slice(),
+    opts,
+  )
+  .expect("init no_std slice");
+  let l64 = Layout::from_size_align(64, 8).unwrap();
+  let p = arena.allocate(l64).expect("alloc");
+  // SAFETY: p is live with l64.
+  unsafe { arena.deallocate(p.cast(), l64) };
+  arena.advance_epoch().unwrap();
+
+  let rep = arena.purge(PurgeMode::ReleasePhysical).unwrap();
+  assert_eq!(rep.returned_to_pool_bytes, 2 * 4096);
+  assert_eq!(rep.scanned_free_bytes, 0);
+  assert_eq!(rep.advised_attempted_bytes, 0);
+  assert_eq!(rep.advised_succeeded_bytes, 0);
+  assert_eq!(rep.skipped_bytes, 0);
+  assert_eq!(rep.failed_bytes, 0);
+  assert_eq!(arena.take_diagnostics().unwrap().purge_calls, 1);
+
+  // Alloc-only (mem,alloc) owned heap backing: same Step 1 accounting, zero Step 2 scan.
+  #[cfg(feature = "alloc")]
+  {
+    let heap_opts = Options::new()
+      .with_memory(
+        MemoryOptions::new()
+          .with_backing(BackingKind::AlignedHeap)
+          .with_virtual_capacity(16 * 4096),
+      )
+      .with_epoch(
+        EpochOptions::new()
+          .with_chunk_size(4096)
+          .with_initial_chunks(2)
+          .with_release_excess_chunks(false),
+      );
+    let heap_arena = LocalEpochArena::<12, true, true, ReturnError, NoMetrics>::try_new(heap_opts)
+      .expect("init mem,alloc heap");
+    let q = heap_arena.allocate(l64).expect("alloc heap");
+    // SAFETY: q is live with l64.
+    unsafe { heap_arena.deallocate(q.cast(), l64) };
+    heap_arena.advance_epoch().unwrap();
+
+    let heap_rep = heap_arena.purge(PurgeMode::ReleasePhysical).unwrap();
+    assert_eq!(heap_rep.returned_to_pool_bytes, 2 * 4096);
+    assert_eq!(heap_rep.scanned_free_bytes, 0);
+    assert_eq!(heap_rep.advised_attempted_bytes, 0);
+    assert_eq!(heap_rep.advised_succeeded_bytes, 0);
+    assert_eq!(heap_rep.skipped_bytes, 0);
+    assert_eq!(heap_rep.failed_bytes, 0);
+    assert_eq!(heap_arena.take_diagnostics().unwrap().purge_calls, 1);
+  }
+}

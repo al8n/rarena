@@ -52,8 +52,9 @@ use super::{
   stats::{ArenaStats, DiagnosticsSnapshot, PurgeReport},
 };
 
-// This key has no destructor. Once a slot destructor starts, even a late TLS
-// destructor that could otherwise create a fresh slot must see a terminal thread.
+// This key has no destructor. Once a registered slot destructor starts, even a
+// late TLS destructor that could otherwise create a fresh slot must see a terminal
+// thread. Dropping an unregistered standalone slot leaves the thread usable.
 std::thread_local! {
   static TEARDOWN_TERMINATED: Cell<bool> = const { Cell::new(false) };
 }
@@ -64,8 +65,11 @@ fn is_terminated() -> bool {
 }
 
 #[inline]
-fn mark_terminated() {
-  let _ = TEARDOWN_TERMINATED.try_with(|flag| flag.set(true));
+fn mark_terminated() -> bool {
+  !matches!(
+    TEARDOWN_TERMINATED.try_with(|flag| flag.replace(true)),
+    Ok(false)
+  )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,6 +99,7 @@ impl From<LocalBorrowState> for TlsState {
 #[doc(hidden)]
 pub struct TlsSlot<A: LocalArenaBackend + 'static> {
   state: Cell<TlsState>,
+  registered: Cell<bool>,
   region_root_addr: Cell<usize>,
   region_usable_len: Cell<usize>,
   retained_region_frees: Cell<usize>,
@@ -103,22 +108,22 @@ pub struct TlsSlot<A: LocalArenaBackend + 'static> {
   arena: Cell<Option<NonNull<A>>>,
 }
 
-impl<A: LocalArenaBackend + 'static> Default for TlsSlot<A> {
-  fn default() -> Self {
-    Self::new()
-  }
-}
-
+#[allow(
+  clippy::new_without_default,
+  reason = "This constructor is a low-level helper for native TLS initialization"
+)]
 impl<A: LocalArenaBackend + 'static> TlsSlot<A> {
   /// Create an uninitialized slot without allocating or registering callbacks.
   ///
   /// This low-level macro helper is only for initializing a native TLS key.
-  /// **Dropping even an empty slot permanently disables all arena keys on this thread.**
-  /// Use the generated handle's `try_destroy()` to release an arena and allow
-  /// subsequent reinitialization.
+  /// Dropping a standalone slot that was never accessed through a `TlsKey` has
+  /// no effect on the thread. Dropping a registered slot permanently disables
+  /// all arena keys on that thread. Use the generated handle's `try_destroy()`
+  /// to release an arena and allow subsequent reinitialization.
   pub const fn new() -> Self {
     Self {
       state: Cell::new(TlsState::Uninitialized),
+      registered: Cell::new(false),
       region_root_addr: Cell::new(0),
       region_usable_len: Cell::new(0),
       retained_region_frees: Cell::new(0),
@@ -233,7 +238,15 @@ impl<A: LocalArenaBackend + 'static> TlsSlot<A> {
 
 impl<A: LocalArenaBackend + 'static> Drop for TlsSlot<A> {
   fn drop(&mut self) {
-    mark_terminated();
+    if !self.registered.get() {
+      return;
+    }
+    let already_terminated = mark_terminated();
+    if already_terminated {
+      // Retain this backend after termination has already begun (or the
+      // terminal flag is unavailable); dropping it could invoke external code.
+      return;
+    }
     match self.state.get() {
       TlsState::Ready => {
         if let Some(ptr) = self.arena.get()
@@ -309,6 +322,7 @@ impl<A: LocalArenaBackend + 'static> TlsKey<A> {
     // admission to access the backend. The pointer is neither cached nor sent
     // across threads, and f's result cannot borrow its short-lived argument.
     let slot = unsafe { ptr.as_ref() }.ok_or(TlsControlError::ThreadTeardown)?;
+    slot.registered.set(true);
     Ok(f(slot))
   }
 
