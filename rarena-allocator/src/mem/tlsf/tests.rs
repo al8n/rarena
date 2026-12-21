@@ -80,7 +80,9 @@ mod profile_tests {
       false,
     );
     let last = (P::FL_COUNT - 1, P::SL_LEN - 1);
-    assert!(index.set_head(last, 64));
+    assert_eq!(index.head_slot(last).unwrap().insert(64), Some(NONE));
+    assert_eq!(index.fl_bitmap, 1u64 << last.0);
+    assert_eq!(index.row_bits(last.0), 1u32 << last.1);
     let before = (index.fl_bitmap, index.sl_bitmap, index.blocks);
     for fl in [P::FL_COUNT, usize::MAX] {
       assert_eq!(index.row_bits(fl), 0);
@@ -93,12 +95,15 @@ mod profile_tests {
     ] {
       assert_eq!(index.head(bin), NONE);
       assert!(index.head_mut(bin).is_none());
-      assert!(!index.set_head(bin, 128));
-      assert!(!index.set_head(bin, NONE));
+      assert!(index.head_slot(bin).is_none());
       assert_eq!((index.fl_bitmap, index.sl_bitmap, index.blocks), before);
     }
     assert_eq!(index.head(last), 64);
-    assert!(index.set_head(last, NONE));
+    assert_eq!(index.head_slot(last).unwrap().insert(128), Some(64));
+    index.head_slot(last).unwrap().remove(64);
+    assert_eq!((index.fl_bitmap, index.sl_bitmap, index.blocks), before);
+    index.head_slot(last).unwrap().remove(NONE);
+    assert_eq!(index.head(last), NONE);
     assert_eq!(index.fl_bitmap, 0);
     assert_eq!(index.row_bits(last.0), 0);
   }
