@@ -474,7 +474,7 @@ impl<P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> Backend for LocalTlsfInner<
     PurgeReport::default()
   }
 
-  #[inline]
+  #[inline(always)]
   fn allocate_region(&mut self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
     let root = self.region.usable_base;
     // SAFETY: admission establishes a nonempty request and exclusive access
@@ -493,7 +493,7 @@ impl<P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> Backend for LocalTlsfInner<
     Ok(block)
   }
 
-  #[inline]
+  #[inline(always)]
   unsafe fn deallocate_region(&mut self, addr: usize, _old: Layout) -> DeallocOutcome {
     // SAFETY: addr identifies a live block in this one span. Its header
     // supplies the full returned length even for a smaller fitting layout.
@@ -509,7 +509,7 @@ impl<P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> Backend for LocalTlsfInner<
     }
   }
 
-  #[inline]
+  #[inline(always)]
   unsafe fn resize_in_place(
     &mut self,
     addr: usize,
@@ -662,7 +662,7 @@ pub(super) struct Access<'a, E: Entry + 'a> {
 }
 
 impl<E: Entry> Drop for Access<'_, E> {
-  #[inline]
+  #[inline(always)]
   fn drop(&mut self) {
     if E::NEED_STATE_GUARD {
       self.state.set(LocalBorrowState::Ready.into());
@@ -679,7 +679,7 @@ impl<'a, E: Entry> Access<'a, E> {
   /// The owner must be Ready and the pointer must remain valid throughout
   /// the operation. When the state guard is elided, the entire operation
   /// must exclude reentry by construction.
-  #[inline]
+  #[inline(always)]
   pub(super) unsafe fn borrow(
     inner: NonNull<E::Arena>,
     state: &'a Cell<E::State>,
@@ -697,7 +697,7 @@ impl<'a, E: Entry> Access<'a, E> {
     }
   }
 
-  #[inline]
+  #[inline(always)]
   pub(super) fn backend(&mut self) -> &mut E::Arena {
     // SAFETY: Admission excludes overlapping access through the state guard
     // or a callback-free local operation. The borrow prevents external()
@@ -741,7 +741,7 @@ impl<'a, E: Entry> Access<'a, E> {
     Err(AllocError)
   }
 
-  #[inline]
+  #[inline(always)]
   fn allocate(&mut self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
     if let Ok(block) = self.backend().allocate_region(layout, zeroed) {
       if Self::METRICS_ENABLED {
@@ -779,7 +779,7 @@ impl<'a, E: Entry> Access<'a, E> {
     Self::failed(self.backend().counts_mut())
   }
 
-  #[inline]
+  #[inline(always)]
   unsafe fn deallocate(&mut self, ptr: NonNull<u8>, old: Layout) {
     // Pass the absolute address. Only FallbackGlobal needs the region bounds.
     let off = ptr.addr().get();
@@ -810,7 +810,7 @@ impl<'a, E: Entry> Access<'a, E> {
     }
   }
 
-  #[inline]
+  #[inline(always)]
   unsafe fn resize(
     &mut self,
     ptr: NonNull<u8>,
@@ -866,7 +866,6 @@ impl<'a, E: Entry> Access<'a, E> {
   /// # Safety
   /// The exclusively owned region block at absolute address off fits old. Both layouts
   /// are nonzero and satisfy the size relation for kind.
-  #[cold]
   #[inline(never)]
   unsafe fn relocate(
     &mut self,
@@ -948,7 +947,7 @@ pub(super) trait Entry: Sized {
     f: impl FnOnce(&mut Access<'_, Self>) -> U,
   ) -> Result<U, Self::Error>;
 
-  #[inline]
+  #[inline(always)]
   fn allocate_impl(&self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
     if layout.size() == 0 {
       return Ok(NonNull::slice_from_raw_parts(layout.dangling_ptr(), 0));
@@ -958,7 +957,7 @@ pub(super) trait Entry: Sized {
       .map_err(|_| AllocError)?
   }
 
-  #[inline]
+  #[inline(always)]
   unsafe fn deallocate_impl(&self, ptr: NonNull<u8>, old: Layout) {
     if old.size() != 0 {
       // SAFETY: the caller supplied a live allocation with a fitting layout.
@@ -966,7 +965,7 @@ pub(super) trait Entry: Sized {
     }
   }
 
-  #[inline]
+  #[inline(always)]
   unsafe fn resize_impl(
     &self,
     ptr: NonNull<u8>,
@@ -992,20 +991,20 @@ pub(super) trait Entry: Sized {
 // Keep every Allocator implementation on the same six entry points.
 macro_rules! allocator_methods {
   () => {
-    #[inline]
+    #[inline(always)]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
       self.allocate_impl(layout, false)
     }
-    #[inline]
+    #[inline(always)]
     fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
       self.allocate_impl(layout, true)
     }
-    #[inline]
+    #[inline(always)]
     unsafe fn deallocate(&self, ptr: NonNull<u8>, old: Layout) {
       // SAFETY: forwarded unchanged under the Allocator contract.
       unsafe { self.deallocate_impl(ptr, old) }
     }
-    #[inline]
+    #[inline(always)]
     unsafe fn grow(
       &self,
       ptr: NonNull<u8>,
@@ -1015,7 +1014,7 @@ macro_rules! allocator_methods {
       // SAFETY: the caller satisfies the grow contract.
       unsafe { self.resize_impl(ptr, old, new, $crate::mem::local::Resize::Grow) }
     }
-    #[inline]
+    #[inline(always)]
     unsafe fn grow_zeroed(
       &self,
       ptr: NonNull<u8>,
@@ -1025,7 +1024,7 @@ macro_rules! allocator_methods {
       // SAFETY: the caller satisfies the grow_zeroed contract.
       unsafe { self.resize_impl(ptr, old, new, $crate::mem::local::Resize::GrowZeroed) }
     }
-    #[inline]
+    #[inline(always)]
     unsafe fn shrink(
       &self,
       ptr: NonNull<u8>,
@@ -1197,9 +1196,9 @@ impl<'a, const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPol
     = ()
   where
     Self: 'b;
-  #[inline]
+  #[inline(always)]
   fn access_owner(&self) {}
-  #[inline]
+  #[inline(always)]
   fn cell(&self) -> &LocalCell<Self::Target> {
     &self.cell
   }
@@ -1277,9 +1276,9 @@ impl<'a, P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> LocalOwner
     = ()
   where
     Self: 'b;
-  #[inline]
+  #[inline(always)]
   fn access_owner(&self) {}
-  #[inline]
+  #[inline(always)]
   fn cell(&self) -> &LocalCell<Self::Target> {
     &self.cell
   }
@@ -1317,9 +1316,9 @@ impl<A: LocalEpochBackend> LocalOwner for LocalEpochRef<'_, A> {
     = ()
   where
     Self: 'a;
-  #[inline]
+  #[inline(always)]
   fn access_owner(&self) {}
-  #[inline]
+  #[inline(always)]
   fn cell(&self) -> &LocalCell<A> {
     self.cell
   }
@@ -1371,11 +1370,11 @@ mod handles {
           = SharedOwner<'a, A>
         where
           Self: 'a;
-        #[inline]
+        #[inline(always)]
         fn cell(&self) -> &LocalCell<A> {
           &self.cell
         }
-        #[inline]
+        #[inline(always)]
         fn access_owner(&self) -> SharedOwner<'_, A> {
           SharedOwner {
             shared: &self.cell,

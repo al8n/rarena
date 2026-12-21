@@ -417,6 +417,27 @@ impl<P: TlsfProfile> TlsfCore<P> {
   }
 
   /// # Safety
+  /// The caller owns the free extent `[hdr, hdr + size)` of at least M
+  /// bytes. The flags and both links belong to this block.
+  #[inline(always)]
+  unsafe fn write_free(
+    root: NonNull<u8>,
+    hdr: usize,
+    size: usize,
+    flags: usize,
+    next: usize,
+    prev: usize,
+  ) {
+    // SAFETY: Even a minimum block holds four disjoint metadata words.
+    unsafe {
+      write_word(root, hdr, size | flags | FREE_BIT);
+      write_word(root, hdr + W, next);
+      write_word(root, hdr + 2 * W, prev);
+      write_word(root, hdr + size - W, hdr);
+    }
+  }
+
+  /// # Safety
   /// The block meets insert's requirements, and bin is its mapped size class.
   #[inline]
   unsafe fn insert_in_bin(
@@ -427,14 +448,10 @@ impl<P: TlsfProfile> TlsfCore<P> {
     flags: usize,
     bin: Bin,
   ) {
-    // SAFETY: A minimum block has four disjoint word slots. Every linked
-    // node is another free block in this same region.
+    // SAFETY: The block is detached. Any old head is a distinct free block.
     unsafe {
       let head = self.head(bin);
-      write_word(root, hdr, size | flags | FREE_BIT);
-      write_word(root, hdr + W, head);
-      write_word(root, hdr + 2 * W, NONE);
-      write_word(root, hdr + size - W, hdr);
+      Self::write_free(root, hdr, size, flags, head, NONE);
       if head != NONE {
         write_word(root, head + 2 * W, hdr);
       }
@@ -486,6 +503,37 @@ impl<P: TlsfProfile> TlsfCore<P> {
     }
   }
 
+  /// Redirect incoming links when a free block grows to the left in its bin.
+  /// Return the outgoing links in physical storage order.
+  ///
+  /// # Safety
+  /// old belongs to bin. The caller owns at least M detached bytes from
+  /// new to old and must install the expanded block with these links.
+  #[inline(always)]
+  unsafe fn redirect_links(
+    &mut self,
+    root: NonNull<u8>,
+    old: usize,
+    new: usize,
+    bin: Bin,
+  ) -> (usize, usize) {
+    // SAFETY: Both neighbors, if present, lie outside the expanded block.
+    // The bin stays occupied even when its sole node moves.
+    unsafe {
+      let next = read_word(root, old + W);
+      let prev = read_word(root, old + 2 * W);
+      if prev == NONE {
+        *self.head_mut(bin) = new;
+      } else {
+        write_word(root, prev + W, new);
+      }
+      if next != NONE {
+        write_word(root, next + 2 * W, new);
+      }
+      (next, prev)
+    }
+  }
+
   #[inline]
   fn guaranteed_candidate(&self, search: usize) -> Option<Bin> {
     let (fl, sl) = mapping_search::<P>(search)?;
@@ -530,9 +578,26 @@ impl<P: TlsfProfile> TlsfCore<P> {
       }
     }
 
-    // Step B is reached on every miss, including rounding overflow and an
-    // empty higher mask. A fortuitously aligned fit in an intermediate bucket
-    // can be missed. The search inspects at most two partial buckets.
+    // SAFETY: The index is unchanged on every miss, including rounding
+    // overflow and an empty higher mask.
+    unsafe { self.find_partial(root, required, align, search) }
+  }
+
+  /// Step B inspects at most two partial buckets. A fortuitously aligned
+  /// fit in an intermediate bucket can be missed.
+  ///
+  /// # Safety
+  /// The root and index meet find_candidate's requirements. Both sizes
+  /// are representable, or search is absent for an oversized search key.
+  #[cold]
+  #[inline(never)]
+  unsafe fn find_partial(
+    &self,
+    root: NonNull<u8>,
+    required: usize,
+    align: usize,
+    search: Option<usize>,
+  ) -> Option<Carve> {
     let bin = mapping_insert::<P>(required);
     // SAFETY: Both scans follow only the initialized links of free blocks.
     unsafe {
@@ -650,6 +715,27 @@ impl<P: TlsfProfile> TlsfCore<P> {
   }
 
   /// # Safety
+  /// The caller owns the detached prefix and will initialize the following
+  /// allocation at aligned_hdr. Any nonempty prefix is at least M bytes.
+  #[inline(always)]
+  unsafe fn install_prefix(
+    &mut self,
+    root: NonNull<u8>,
+    hdr: usize,
+    aligned_hdr: usize,
+    flags: usize,
+  ) -> usize {
+    if hdr == aligned_hdr {
+      flags
+    } else {
+      // SAFETY: The prefix inherits the original block's physical flags.
+      // The allocation follows that free prefix and cannot be span-first.
+      unsafe { self.insert(root, hdr, aligned_hdr - hdr, flags) };
+      PREV_FREE_BIT
+    }
+  }
+
+  /// # Safety
   /// plan describes an exclusively owned, detached extent. The word at
   /// plan.end has PREV_FREE_BIT set, even for a newly acquired span.
   #[inline]
@@ -661,14 +747,8 @@ impl<P: TlsfProfile> TlsfCore<P> {
     zeroed: bool,
   ) -> NonNull<[u8]> {
     let hdr = plan.aligned_hdr;
-    let flags = if hdr == plan.hdr {
-      plan.flags
-    } else {
-      // SAFETY: check_fit guarantees this nonempty prefix is at least M.
-      // The new allocated header immediately following it inherits PREV_FREE.
-      unsafe { self.insert(root, plan.hdr, hdr - plan.hdr, plan.flags) };
-      PREV_FREE_BIT
-    };
+    // SAFETY: check_fit validated the prefix before detaching the extent.
+    let flags = unsafe { self.install_prefix(root, plan.hdr, hdr, plan.flags) };
     // SAFETY: check_fit proved hdr + required <= end before any mutation.
     let usable = unsafe { self.finish(root, hdr, plan.end, flags, plan.required, split_threshold) };
     // SAFETY: The allocation owns exactly these bytes up to the next header.
@@ -720,19 +800,19 @@ impl<P: TlsfProfile> TlsfCore<P> {
   }
 
   /// # Safety
-  /// bin is a nonempty guaranteed-fit class for required, and the requested
-  /// alignment is at most MIN_ALIGN. The index and root are paired.
+  /// bin is a nonempty guaranteed-fit class for search_size(required, align).
+  /// The index and root are paired, and align is a power of two.
   #[inline(always)]
   unsafe fn allocate_head(
     &mut self,
     root: NonNull<u8>,
     bin: Bin,
     required: usize,
+    align: usize,
     split_threshold: usize,
     zeroed: bool,
   ) -> NonNull<[u8]> {
-    // SAFETY: The selected size class starts at or above required. All
-    // physical payloads already satisfy this alignment without a prefix.
+    // SAFETY: The selected bin has a linked head with an initialized header.
     let (hdr, header) = unsafe {
       let hdr = self.head(bin);
       (hdr, read_word(root, hdr))
@@ -740,83 +820,92 @@ impl<P: TlsfProfile> TlsfCore<P> {
     let size = header & SIZE_MASK;
     let end = hdr + size;
     debug_assert!(size >= required);
-    let rem = size - required;
-    let min_split = split_threshold.max(tlsf_min_block_size::<P>());
+    let min = tlsf_min_block_size::<P>();
+    let aligned_hdr = if align <= P::MIN_ALIGN {
+      hdr
+    } else {
+      // Only the low address bits matter. Since M <= 2 * MIN_ALIGN,
+      // one extra alignment interval always makes a short prefix usable.
+      // The payload is MIN_ALIGN-aligned, so search_size covers both pads.
+      let payload = hdr + W;
+      let pad = root.addr().get().wrapping_add(payload).wrapping_neg() & (align - 1);
+      let prefix = if pad == 0 || pad >= min {
+        pad
+      } else {
+        pad + align
+      };
+      let aligned_hdr = hdr + prefix;
+      debug_assert!(align >= min && aligned_hdr + required <= end);
+      aligned_hdr
+    };
+    let tail = aligned_hdr + required;
+    let rem = end - tail;
+    let min_split = split_threshold.max(min);
+    let inherited = header & INHERITED;
     let usable = if rem >= min_split {
-      let tail = hdr + required;
       let new_bin = mapping_insert::<P>(rem);
-      // SAFETY: The suffix holds all four metadata words. Its successor
-      // already follows free storage, even if it is the span sentinel.
+      // SAFETY: The suffix and any prefix each hold a full free block.
+      // Detach the head before a prefix can overwrite its links. The
+      // successor still follows free storage, even at the sentinel.
       unsafe {
         if new_bin == bin {
           // The suffix takes the old head's place without changing occupancy.
           let next = read_word(root, hdr + W);
           *self.head_mut(bin) = tail;
-          write_word(root, hdr, required | (header & INHERITED));
-          write_word(root, tail, rem | FREE_BIT);
-          write_word(root, tail + W, next);
-          write_word(root, tail + 2 * W, NONE);
-          write_word(root, end - W, tail);
+          Self::write_free(root, tail, rem, 0, next, NONE);
           if next != NONE {
             write_word(root, next + 2 * W, tail);
           }
+          let flags = self.install_prefix(root, hdr, aligned_hdr, inherited);
+          write_word(root, aligned_hdr, required | flags);
         } else {
           self.pop_head(root, hdr, bin);
-          write_word(root, hdr, required | (header & INHERITED));
+          let flags = self.install_prefix(root, hdr, aligned_hdr, inherited);
+          write_word(root, aligned_hdr, required | flags);
           self.insert_in_bin(root, tail, rem, 0, new_bin);
         }
       }
       required - W
     } else {
-      // SAFETY: The entire head becomes allocated. Its initialized successor
-      // can no longer use the old footer.
+      let allocated = end - aligned_hdr;
+      // SAFETY: The allocation absorbs the remainder. The initialized
+      // successor can no longer use the old footer.
       unsafe {
         self.pop_head(root, hdr, bin);
-        write_word(root, hdr, size | (header & INHERITED));
+        let flags = self.install_prefix(root, hdr, aligned_hdr, inherited);
+        write_word(root, aligned_hdr, allocated | flags);
         let successor = read_word(root, end);
         write_word(root, end, successor & !PREV_FREE_BIT);
       }
-      size - W
+      allocated - W
     };
-    // SAFETY: The chosen block has been detached and its extent committed.
-    unsafe { Self::payload(root, hdr, usable, zeroed) }
+    // SAFETY: The allocation excludes the prefix and any free suffix.
+    unsafe { Self::payload(root, aligned_hdr, usable, zeroed) }
   }
 
   /// # Safety
-  /// The paired, nonempty request needs an alignment plan or missed the
-  /// guaranteed-fit search at the default alignment.
+  /// The standalone index missed the guaranteed-fit search. The root
+  /// and sizes meet find_partial's requirements.
+  #[cold]
   #[inline(never)]
-  unsafe fn allocate_planned(
+  unsafe fn allocate_partial(
     &mut self,
     root: NonNull<u8>,
-    layout: Layout,
+    required: usize,
+    align: usize,
+    search: Option<usize>,
     split_threshold: usize,
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, AllocError> {
-    let plan = if layout.align() <= P::MIN_ALIGN {
-      let required = req_block_size::<P>(layout.size()).ok_or(AllocError)?;
-      // SAFETY: With no alignment prefix only the original partial bin
-      // remains, including when rounding carried past the last row.
-      unsafe {
-        self.scan_bin(
-          root,
-          mapping_insert::<P>(required),
-          required,
-          layout.align(),
-        )
-      }
-    } else {
-      // SAFETY: The candidate remains linked until the alignment plan fits.
-      unsafe { self.find_candidate(root, layout) }
-    }
-    .ok_or(AllocError)?;
+    // SAFETY: Both partial bins remain linked until a fit is proven.
+    let plan = unsafe { self.find_partial(root, required, align, search) }.ok_or(AllocError)?;
     // SAFETY: The index and root stayed paired and unchanged through search.
     Ok(unsafe { self.allocate_from_block(root, plan, split_threshold, zeroed) })
   }
 
   /// # Safety
   /// root belongs to this standalone index. The layout is nonempty.
-  #[inline]
+  #[inline(always)]
   unsafe fn allocate_inner(
     &mut self,
     root: NonNull<u8>,
@@ -824,20 +913,35 @@ impl<P: TlsfProfile> TlsfCore<P> {
     split_threshold: usize,
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, AllocError> {
-    if layout.align() <= P::MIN_ALIGN {
-      let required = req_block_size::<P>(layout.size()).ok_or(AllocError)?;
+    let required = req_block_size::<P>(layout.size()).ok_or(AllocError)?;
+    let align = layout.align();
+    let search = if align <= P::MIN_ALIGN {
       if let Some(bin) = self.guaranteed_candidate(required) {
-        // SAFETY: The search found a nonempty bin whose smallest block fits.
-        return Ok(unsafe { self.allocate_head(root, bin, required, split_threshold, zeroed) });
+        // SAFETY: Every payload already meets MIN_ALIGN, so required suffices.
+        return Ok(unsafe {
+          self.allocate_head(root, bin, required, P::MIN_ALIGN, split_threshold, zeroed)
+        });
       }
-    }
-    // SAFETY: The index is unchanged. Only these cases require a carve plan.
-    unsafe { self.allocate_planned(root, layout, split_threshold, zeroed) }
+      Some(required)
+    } else {
+      let search = search_size::<P>(required, align).filter(|&s| s <= tlsf_max_block_size::<P>());
+      if let Some(size) = search
+        && let Some(bin) = self.guaranteed_candidate(size)
+      {
+        // SAFETY: The smallest block in this bin fits even the longest prefix.
+        return Ok(unsafe {
+          self.allocate_head(root, bin, required, align, split_threshold, zeroed)
+        });
+      }
+      search
+    };
+    // SAFETY: No mutation occurred, even for an unrepresentable search key.
+    unsafe { self.allocate_partial(root, required, align, search, split_threshold, zeroed) }
   }
 
   /// # Safety
   /// root belongs to this standalone index. The layout is nonempty.
-  #[inline]
+  #[inline(always)]
   pub(crate) unsafe fn allocate(
     &mut self,
     root: NonNull<u8>,
@@ -850,7 +954,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
 
   /// # Safety
   /// The same standalone region and layout requirements as allocate apply.
-  #[inline]
+  #[inline(always)]
   pub(crate) unsafe fn allocate_zeroed(
     &mut self,
     root: NonNull<u8>,
@@ -953,7 +1057,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
       read_word(root, end)
     };
 
-    let (start, mut total, flags) = if header & INHERITED == PREV_FREE_BIT {
+    let (start, total, flags) = if header & INHERITED == PREV_FREE_BIT {
       // SAFETY: PREV_FREE in a non-first block grants a footer read. Its
       // value names the linked free block ending exactly at this header.
       unsafe {
@@ -984,12 +1088,22 @@ impl<P: TlsfProfile> TlsfCore<P> {
     unsafe {
       if next & FREE_BIT != 0 {
         let next_size = next & SIZE_MASK;
-        self.unlink(root, end, next_size);
-        total += next_size;
+        let next_bin = mapping_insert::<P>(next_size);
+        let merged_total = total + next_size;
+        let merged_bin = mapping_insert::<P>(merged_total);
+        if merged_bin == next_bin {
+          // The detached run before end holds at least one full block.
+          // Read the successor's links after unlinking any predecessor.
+          let (forward, back) = self.redirect_links(root, end, start, next_bin);
+          Self::write_free(root, start, merged_total, flags, forward, back);
+        } else {
+          self.unlink_in_bin(root, end, next_bin);
+          self.insert_in_bin(root, start, merged_total, flags, merged_bin);
+        }
       } else {
         write_word(root, end, next | PREV_FREE_BIT);
+        self.insert(root, start, total, flags);
       }
-      self.insert(root, start, total, flags);
     }
     prev_phys
   }
@@ -1034,23 +1148,37 @@ impl<P: TlsfProfile> TlsfCore<P> {
         let next = hdr.checked_add(size)?;
         // SAFETY: next can be the span's sentinel, which is never free.
         let successor = unsafe { read_word(root, next) };
+        let next_size = successor & SIZE_MASK;
         let free = successor & FREE_BIT != 0;
         let end = if free {
-          next.checked_add(successor & SIZE_MASK)?
+          next.checked_add(next_size)?
         } else {
           next
         };
         // SAFETY: The retained range ends at tail. Scrub only the discarded
         // bytes, while they are still accessible and before writing metadata.
-        // Unlink a free successor before inserting the joined suffix.
+        // A free successor's own successor already follows free storage.
         unsafe {
           release_payload(root, tail, rem, zero_on_free);
           if free {
-            self.unlink(root, next, successor & SIZE_MASK);
+            let next_bin = mapping_insert::<P>(next_size);
+            let new_size = end - tail;
+            let new_bin = mapping_insert::<P>(new_size);
+            if new_bin == next_bin {
+              // rem >= M keeps the new header and links entirely before next.
+              let (forward, back) = self.redirect_links(root, next, tail, next_bin);
+              write_word(root, hdr, required | (header & INHERITED));
+              Self::write_free(root, tail, new_size, 0, forward, back);
+            } else {
+              self.unlink_in_bin(root, next, next_bin);
+              write_word(root, hdr, required | (header & INHERITED));
+              self.insert_in_bin(root, tail, new_size, 0, new_bin);
+            }
+            usable = required - W;
           } else {
             write_word(root, next, successor | PREV_FREE_BIT);
+            usable = self.split(root, hdr, next, header & INHERITED, required);
           }
-          usable = self.split(root, hdr, end, header & INHERITED, required);
         }
       }
     } else if new.size() > prev_phys {
