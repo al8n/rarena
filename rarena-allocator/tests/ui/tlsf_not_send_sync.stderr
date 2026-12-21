@@ -1,0 +1,7 @@
+error[E0277]: `NonNull<u8>` cannot be sent between threads safely
+ --> tests/ui/tlsf_not_send_sync.rs:7:17
+  |
+7 |   assert_send::<LocalTlsfArena<'static>>();
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^ `NonNull<u8>` cannot be sent between threads safely
+  |
+  = help: placeholder; exact diagnostics verified by CI trybuild

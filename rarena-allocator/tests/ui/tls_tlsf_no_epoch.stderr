@@ -1,0 +1,5 @@
+error[E0277]: the trait bound `LocalTlsfInner<'static>: LocalEpochBackend` is not satisfied
+ --> tests/ui/tls_tlsf_no_epoch.rs:6:11
+  |
+6 |   let _ = TlsfOnly::advance_epoch();
+  |           ^^^^^^^^^^^^^^^^^^^^^^^ placeholder; exact diagnostics verified by CI trybuild

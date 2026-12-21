@@ -9,7 +9,8 @@ use core::{
 };
 
 use rarena_allocator::mem::{
-  EpochOptions, LocalEpochArena, NoMetrics, Options, PurgeMode, ReturnError,
+  DefaultTlsfProfile, EpochOptions, LocalEpochArena, LocalTlsfArena, NoMetrics, Options, PurgeMode,
+  ReturnError,
 };
 
 #[panic_handler]
@@ -39,6 +40,20 @@ pub extern "C" fn _start() -> ! {
     let _ = black_box(arena.try_reset_all());
     let _ = black_box(arena.stats());
     let _ = black_box(arena.purge(PurgeMode::ToPool));
+  }
+  if let Ok(tlsf) = LocalTlsfArena::<DefaultTlsfProfile, ReturnError, NoMetrics>::try_from_slice(
+    black_box(&mut backing),
+    Options::new(),
+  ) {
+    if let Ok(layout) = Layout::from_size_align(64, 16)
+      && let Ok(block) = tlsf.allocate(layout)
+    {
+      let _ = black_box(block.len());
+      // SAFETY: block is live and matches layout.
+      unsafe { tlsf.deallocate(block.cast(), layout) };
+    }
+    let _ = black_box(tlsf.stats());
+    let _ = black_box(tlsf.purge(PurgeMode::ToPool));
   }
   loop {
     core::hint::spin_loop();

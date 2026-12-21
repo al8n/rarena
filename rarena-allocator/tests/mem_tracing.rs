@@ -13,8 +13,8 @@ use core::{
 use std::sync::{Arc, Mutex};
 
 use rarena_allocator::mem::{
-  BackingKind, DetailedMetrics, EpochOptions, FallbackGlobal, LocalEpochArena, MemoryOptions,
-  NoMetrics, Options, PurgeMode, ReturnError,
+  BackingKind, DefaultTlsfProfile, DetailedMetrics, EpochOptions, FallbackGlobal, LocalEpochArena,
+  LocalTlsfArena, MemoryOptions, NoMetrics, Options, PurgeMode, ReturnError,
 };
 use tracing::{Event, Id, Metadata, Subscriber, span};
 
@@ -128,12 +128,28 @@ fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
     drop(h);
     drop(arena1);
 
+    // Also exercise LocalTlsfArena while subscriber panics on ANY trace call!
+    let tlsf_arena =
+      LocalTlsfArena::<DefaultTlsfProfile, ReturnError, DetailedMetrics>::try_new(opts1).unwrap();
+    let pt = tlsf_arena.allocate(l64).unwrap();
+    // SAFETY: pt is live with l64.
+    let pt = unsafe { tlsf_arena.grow_zeroed(pt.cast(), l64, l128) }.unwrap();
+    // SAFETY: pt is live with l128.
+    let pt = unsafe { tlsf_arena.shrink(pt.cast(), l128, l32) }.unwrap();
+    // SAFETY: pt is live with l32.
+    unsafe { tlsf_arena.deallocate(pt.cast(), l32) };
+    let tlsf_stats = tlsf_arena.stats().unwrap();
+    let _ = tlsf_arena.purge(PurgeMode::ToPool).unwrap();
+    let _ = tlsf_arena.take_diagnostics().unwrap();
+    drop(tlsf_arena);
+
     // Zero events emitted during all library-controlled mem calls!
     assert!(targets.lock().unwrap().is_empty());
 
     // Now caller explicitly invokes emit_* outside allocator call stacks!
     forbid.store(false, Ordering::SeqCst);
     rarena_allocator::tracing::emit_stats(&stats);
+    rarena_allocator::tracing::emit_stats(&tlsf_stats);
     rarena_allocator::tracing::emit_purge(&report);
     rarena_allocator::tracing::emit_diagnostics(&diag);
 
@@ -141,6 +157,7 @@ fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
     assert_eq!(
       recorded,
       vec![
+        "rarena::stats".to_string(),
         "rarena::stats".to_string(),
         "rarena::purge".to_string(),
         "rarena::diagnostics".to_string(),

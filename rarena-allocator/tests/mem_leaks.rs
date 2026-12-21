@@ -15,8 +15,8 @@ use std::{
 };
 
 use rarena_allocator::mem::{
-  BackingKind, DetailedMetrics, EpochOptions, FallbackGlobal, LocalEpochArena,
-  LocalEpochArenaHandle, MemoryOptions, Options, ReturnError,
+  BackingKind, DefaultTlsfProfile, DetailedMetrics, EpochOptions, FallbackGlobal, LocalEpochArena,
+  LocalEpochArenaHandle, LocalTlsfArena, LocalTlsfArenaHandle, MemoryOptions, Options, ReturnError,
 };
 
 const TWO_KEY_BACKING_BYTES: usize = 512 * 1024;
@@ -172,6 +172,104 @@ fn c3_r64_retained_region_and_fallback_frees_and_shrink_to_zero() {
   assert_eq!(diag.reentry_rejected_events, 3);
 
   // Free fb2 normally; retained blocks keep backing safely leaked on drop.
+  // SAFETY: fb2 is live on Global with l8k.
+  unsafe { handle.deallocate(fb2.cast(), l8k) };
+  drop(handle);
+}
+
+#[test]
+fn c3_tlsf_forgotten_owned_heap_allocation_leaks_backing_safely() {
+  let opts = Options::new().with_memory(
+    MemoryOptions::new()
+      .with_backing(BackingKind::AlignedHeap)
+      .with_virtual_capacity(4 * 4096),
+  );
+  let arena = LocalTlsfArena::<DefaultTlsfProfile, ReturnError, DetailedMetrics>::try_new(opts)
+    .expect("try_new");
+  let l64 = Layout::from_size_align(64, 16).unwrap();
+  let p = arena.allocate(l64).expect("alloc");
+  // SAFETY: p is live with 64 bytes.
+  unsafe { p.cast::<u8>().as_ptr().write_bytes(0xE8, 64) };
+
+  drop(arena);
+  // SAFETY: backing was intentionally leaked by LocalCell::drop when !can_destroy().
+  unsafe {
+    let bytes = core::slice::from_raw_parts(p.cast::<u8>().as_ptr(), 64);
+    assert!(bytes.iter().all(|&b| b == 0xE8));
+  }
+}
+
+#[test]
+fn c3_r64_tlsf_retained_region_and_fallback_frees() {
+  type Handle = LocalTlsfArenaHandle<'static, DefaultTlsfProfile, FallbackGlobal, DetailedMetrics>;
+
+  struct Ctx {
+    handle: Handle,
+    reg1: NonNull<u8>,
+    reg2: NonNull<u8>,
+    fb1: NonNull<u8>,
+  }
+
+  thread_local! {
+    static TLSF_CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
+  }
+
+  let opts = Options::new().with_memory(
+    MemoryOptions::new()
+      .with_backing(BackingKind::AlignedHeap)
+      .with_virtual_capacity(4096),
+  );
+  let handle = LocalTlsfArena::<DefaultTlsfProfile, FallbackGlobal, DetailedMetrics>::try_new(opts)
+    .unwrap()
+    .into_handle();
+
+  let l64 = Layout::from_size_align(64, 8).unwrap();
+  let l8k = Layout::from_size_align(8192, 8).unwrap();
+
+  let reg1 = handle.allocate(l64).unwrap();
+  let reg2 = handle.allocate(l64).unwrap();
+  let fb1 = handle.allocate(l8k).unwrap();
+
+  TLSF_CTX.with(|c| {
+    *c.borrow_mut() = Some(Ctx {
+      handle: handle.clone(),
+      reg1: reg1.cast(),
+      reg2: reg2.cast(),
+      fb1: fb1.cast(),
+    });
+  });
+
+  fn tlsf_retain_hook() {
+    TLSF_CTX.with(|c| {
+      let ctx = c.borrow_mut().take().unwrap();
+      let l64 = Layout::from_size_align(64, 8).unwrap();
+      let l8k = Layout::from_size_align(8192, 8).unwrap();
+      let z0 = Layout::from_size_align(0, 8).unwrap();
+
+      // SAFETY: reg1, reg2, fb1 are live; reentrant frees are retained safely without touching metrics.
+      unsafe {
+        ctx.handle.deallocate(ctx.reg1, l64);
+        assert_eq!(ctx.handle.shrink(ctx.reg2, l64, z0).unwrap().len(), 0);
+        ctx.handle.deallocate(ctx.fb1, l8k);
+      }
+    });
+  }
+
+  ON_ALLOC_HOOK.with(|h| h.set(Some(tlsf_retain_hook)));
+  let fb2 = handle.allocate(l8k).expect("trigger PinnedExternal");
+
+  let st = handle.stats().unwrap();
+  let m = st.metrics.unwrap();
+  assert_eq!(st.region_live_allocs, 2);
+  assert_eq!(st.fallback_live_allocs, 2);
+  assert_eq!(st.retained_region_frees, 2);
+  assert_eq!(st.retained_fallback_frees, 1);
+  assert_eq!(m.dealloc_count, 0);
+  assert_eq!(
+    handle.take_diagnostics().unwrap().reentry_rejected_events,
+    3
+  );
+
   // SAFETY: fb2 is live on Global with l8k.
   unsafe { handle.deallocate(fb2.cast(), l8k) };
   drop(handle);

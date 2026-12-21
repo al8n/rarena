@@ -43,9 +43,9 @@ use std::sync::{
 };
 
 use rarena_allocator::mem::{
-  BackingKind, DestroyError, DetailedMetrics, EpochOptions, InitError, LocalEpochInner,
-  MemoryOptions, NoMetrics, Options, PurgeMode, ReturnError, TlsControlError, TlsResetError,
-  tls::define_tls_arena,
+  BackingKind, DefaultTlsfProfile, DestroyError, DetailedMetrics, EpochOptions, InitError,
+  LocalEpochInner, LocalTlsfInner, MemoryOptions, NoMetrics, Options, PurgeMode, ReturnError,
+  TlsControlError, TlsResetError, tls::define_tls_arena,
 };
 
 fn small_heap_opts() -> Options {
@@ -280,4 +280,84 @@ fn c8_unregistered_tls_slot_drop_leaves_live_keys_usable() {
   })
   .join()
   .expect("unregistered slot isolation thread panicked");
+}
+
+#[test]
+fn c8_c9_tls_tlsf_lifecycle_reinit_and_detailed_metrics() {
+  define_tls_arena!(struct TlsTlsfLifecycle: LocalTlsfInner<'static, DefaultTlsfProfile, ReturnError, DetailedMetrics>;);
+
+  assert_eq!(core::mem::size_of::<TlsTlsfLifecycle>(), 0);
+
+  std::thread::spawn(|| {
+    let h = TlsTlsfLifecycle::new();
+    let zst = Layout::from_size_align(0, 8).unwrap();
+    let l64 = Layout::from_size_align(64, 16).unwrap();
+    let l128 = Layout::from_size_align(128, 64).unwrap();
+
+    // Uninitialized state: pure ZST succeeds; nonzero fails / no-ops.
+    assert_eq!(h.allocate(zst).unwrap().len(), 0);
+    // SAFETY: zst has size 0.
+    unsafe { h.deallocate(zst.dangling_ptr(), zst) };
+    assert!(h.allocate(l64).is_err());
+    // SAFETY: uninitialized deallocate is a safe no-op.
+    unsafe { h.deallocate(l64.dangling_ptr(), l64) };
+    assert_eq!(
+      TlsTlsfLifecycle::try_destroy(),
+      Err(DestroyError::NotInitialized)
+    );
+    assert_eq!(
+      TlsTlsfLifecycle::stats(),
+      Err(TlsControlError::NotInitialized)
+    );
+
+    TlsTlsfLifecycle::init(small_heap_opts()).expect("init tlsf");
+    assert_eq!(
+      TlsTlsfLifecycle::init(small_heap_opts()),
+      Err(InitError::AlreadyInitialized)
+    );
+
+    let p = h.allocate(l64).expect("alloc");
+    // SAFETY: p is live over 0..64.
+    unsafe { p.cast::<u8>().as_ptr().write_bytes(0x3B, 64) };
+    assert_eq!(
+      TlsTlsfLifecycle::try_destroy(),
+      Err(DestroyError::Busy { live_allocs: 1 })
+    );
+
+    // SAFETY: p is live with l64.
+    let p = unsafe { h.grow_zeroed(p.cast(), l64, l128) }.expect("grow_zeroed");
+    assert!(p.cast::<u8>().addr().get().is_multiple_of(64));
+    // SAFETY: p preserves 0..64 and zeroes 64..p.len().
+    unsafe {
+      let s = core::slice::from_raw_parts(p.cast::<u8>().as_ptr(), p.len());
+      assert!(s[..64].iter().all(|&b| b == 0x3B));
+      assert!(s[64..].iter().all(|&b| b == 0));
+    }
+    let st = TlsTlsfLifecycle::stats().unwrap();
+    assert!(st.tlsf.is_some() && st.epoch.is_none());
+    let m = st.metrics.unwrap();
+    assert_eq!(m.alloc_count, 1);
+    assert_eq!(m.realloc_count, 1);
+    assert_eq!(m.tail_lifo_hits, 0);
+
+    // SAFETY: p is live with l128.
+    unsafe { h.deallocate(p.cast(), l128) };
+    let rep = TlsTlsfLifecycle::purge(PurgeMode::ReleasePhysical).unwrap();
+    assert_eq!(rep.scanned_free_bytes, 0);
+    assert_eq!(TlsTlsfLifecycle::take_diagnostics().unwrap().purge_calls, 1);
+
+    TlsTlsfLifecycle::try_destroy().expect("destroy cleanly");
+    assert_eq!(
+      TlsTlsfLifecycle::stats(),
+      Err(TlsControlError::NotInitialized)
+    );
+
+    // Re-init on the same live thread.
+    TlsTlsfLifecycle::init(small_heap_opts()).expect("re-init tlsf");
+    let q = h.allocate_zeroed(l64).expect("alloc after re-init");
+    // SAFETY: q is live with l64.
+    unsafe { h.deallocate(q.cast(), l64) };
+  })
+  .join()
+  .expect("TLS TLSF lifecycle thread panicked");
 }
