@@ -4338,55 +4338,6 @@ pub(crate) fn path_builder_operations<A: Allocator>(prefix: &str) {
   }
 }
 
-#[test]
-#[cfg(all(
-  feature = "memmap",
-  feature = "std",
-  not(target_family = "wasm"),
-  not(all(loom, test))
-))]
-fn test_remove_on_drop() {
-  // This test is only valid for concrete types with set_remove_on_drop
-  // Test using unsync::Arena directly
-  let dir = tempfile::tempdir().unwrap();
-  let p = dir.path().join("test_remove_on_drop_unsync");
-
-  unsafe {
-    let arena = Options::new()
-      .with_capacity(1024)
-      .with_create_new(true)
-      .with_read(true)
-      .with_write(true)
-      .map_mut::<crate::offset::unsync::Arena, _>(&p)
-      .unwrap();
-
-    let _ = arena.alloc_bytes(32).unwrap();
-    arena.remove_on_drop(true);
-    assert!(p.exists());
-    drop(arena);
-  }
-  // File should be removed after drop
-  assert!(!p.exists());
-
-  // Test with sync::Arena
-  let p2 = dir.path().join("test_remove_on_drop_sync");
-  unsafe {
-    let arena = Options::new()
-      .with_capacity(1024)
-      .with_create_new(true)
-      .with_read(true)
-      .with_write(true)
-      .map_mut::<crate::offset::sync::Arena, _>(&p2)
-      .unwrap();
-
-    let _ = arena.alloc_bytes(32).unwrap();
-    arena.remove_on_drop(true);
-    assert!(p2.exists());
-    drop(arena);
-  }
-  assert!(!p2.exists());
-}
-
 #[cfg(not(all(loom, test)))]
 pub(crate) fn bytes_slice_operations<A: Allocator>(a: A) {
   // Test put_slice

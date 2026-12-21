@@ -1,0 +1,7 @@
+error: lifetime may not live long enough
+ --> tests/ui/tls_non_static.rs:5:14
+  |
+4 | fn reject<'a>(_buf: &'a mut [MaybeUninit<u8>]) {
+  |           -- lifetime `'a` defined here
+5 |   let _slot: TlsSlot<LocalEpochInner<'a>> = TlsSlot::new();
+  |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ requires that `'a` must outlive `'static`

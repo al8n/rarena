@@ -4,4 +4,8 @@
 #![cfg_attr(docsrs, allow(unused_attributes))]
 #![deny(missing_docs)]
 
+#[cfg(any(
+  feature = "mem",
+  all(feature = "offset", any(feature = "std", feature = "alloc"))
+))]
 pub use rarena_allocator::*;
