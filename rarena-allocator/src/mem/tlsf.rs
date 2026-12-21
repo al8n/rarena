@@ -503,48 +503,40 @@ impl<P: TlsfProfile> TlsfCore<P> {
     }
   }
 
-  /// Publish an enlarged block at the head of its original bin so the
-  /// bounded partial-bin scan can find it. Occupancy does not change.
+  /// Move an enlarged interior node to the front of its bin so the bounded
+  /// partial-bin scan can find it. Occupancy does not change.
   ///
   /// # Safety
-  /// old is linked in bin. The extent `[hdr, hdr + size)` contains old
-  /// plus exclusively owned storage and still maps to bin. Flags belong to hdr.
-  #[inline(always)]
-  unsafe fn promote_merged(
+  /// old is linked in bin with predecessor old_prev != NONE. The extent
+  /// `[hdr, hdr + size)` contains old plus exclusively owned storage and
+  /// still maps to bin. Flags belong to hdr.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "The caller supplies the known predecessor and the merged block metadata"
+  )]
+  #[cold]
+  #[inline(never)]
+  unsafe fn promote_interior(
     &mut self,
     root: NonNull<u8>,
     old: usize,
+    old_prev: usize,
     hdr: usize,
     size: usize,
     flags: usize,
     bin: Bin,
   ) {
-    // SAFETY: Every other node lies outside the merged extent. Consume
-    // the old links before writing any new metadata over the block.
+    // SAFETY: Consume the old links before overwriting the merged extent.
+    // Removing an interior node leaves a distinct head outside that extent.
     unsafe {
-      let head = self.head_mut(bin);
-      let next = if *head == old {
-        if hdr == old {
-          // A stationary head retains both links.
-          write_word(root, hdr, size | flags | FREE_BIT);
-          write_word(root, hdr + size - W, hdr);
-          return;
-        }
-        read_word(root, old + W)
-      } else {
-        // A non-head node always has a predecessor.
-        let prev = read_word(root, old + 2 * W);
-        let next = read_word(root, old + W);
-        write_word(root, prev + W, next);
-        if next != NONE {
-          write_word(root, next + 2 * W, prev);
-        }
-        *head
-      };
-      Self::write_free(root, hdr, size, flags, next, NONE);
-      if next != NONE {
-        write_word(root, next + 2 * W, hdr);
+      let old_next = read_word(root, old + W);
+      write_word(root, old_prev + W, old_next);
+      if old_next != NONE {
+        write_word(root, old_next + 2 * W, old_prev);
       }
+      let head = self.head_mut(bin);
+      Self::write_free(root, hdr, size, flags, *head, NONE);
+      write_word(root, *head + 2 * W, hdr);
       *head = hdr;
     }
   }
@@ -1089,7 +1081,14 @@ impl<P: TlsfProfile> TlsfCore<P> {
         let combined = prev_size + size;
         let flags = prev_word & INHERITED;
         if next & FREE_BIT == 0 && mapping_insert::<P>(combined) == prev_bin {
-          self.promote_merged(root, prev, prev, combined, flags, prev_bin);
+          let prev_back = read_word(root, prev + 2 * W);
+          if prev_back == NONE {
+            // A stationary head retains both links.
+            write_word(root, prev, combined | flags | FREE_BIT);
+            write_word(root, end - W, prev);
+          } else {
+            self.promote_interior(root, prev, prev_back, prev, combined, flags, prev_bin);
+          }
           write_word(root, end, next | PREV_FREE_BIT);
           return;
         }
@@ -1110,7 +1109,17 @@ impl<P: TlsfProfile> TlsfCore<P> {
         let merged_total = total + next_size;
         let merged_bin = mapping_insert::<P>(merged_total);
         if merged_bin == next_bin {
-          self.promote_merged(root, end, start, merged_total, flags, next_bin);
+          let old_prev = read_word(root, end + 2 * W);
+          if old_prev == NONE {
+            let old_next = read_word(root, end + W);
+            *self.head_mut(next_bin) = start;
+            Self::write_free(root, start, merged_total, flags, old_next, NONE);
+            if old_next != NONE {
+              write_word(root, old_next + 2 * W, start);
+            }
+          } else {
+            self.promote_interior(root, end, old_prev, start, merged_total, flags, next_bin);
+          }
         } else {
           self.unlink_in_bin(root, end, next_bin);
           self.insert_in_bin(root, start, merged_total, flags, merged_bin);
@@ -1179,7 +1188,17 @@ impl<P: TlsfProfile> TlsfCore<P> {
             let new_bin = mapping_insert::<P>(new_size);
             if new_bin == next_bin {
               write_word(root, hdr, required | (header & INHERITED));
-              self.promote_merged(root, next, tail, new_size, 0, next_bin);
+              let old_prev = read_word(root, next + 2 * W);
+              if old_prev == NONE {
+                let old_next = read_word(root, next + W);
+                *self.head_mut(next_bin) = tail;
+                Self::write_free(root, tail, new_size, 0, old_next, NONE);
+                if old_next != NONE {
+                  write_word(root, old_next + 2 * W, tail);
+                }
+              } else {
+                self.promote_interior(root, next, old_prev, tail, new_size, 0, next_bin);
+              }
             } else {
               self.unlink_in_bin(root, next, next_bin);
               write_word(root, hdr, required | (header & INHERITED));
