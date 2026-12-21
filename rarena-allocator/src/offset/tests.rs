@@ -683,26 +683,36 @@ macro_rules! common_unit_tests {
           drop(pad);
 
           let block = arena.alloc_bytes(100).unwrap();
+          let block_off = block.buffer_offset() as u32;
           let mut fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
           // SAFETY: keep the trailing bump region permanently allocated.
           unsafe { fill.detach() };
           drop(fill);
 
-          assert_eq!(arena.discarded(), 0);
-          // Unaligned 100-byte release at offset 33: 7 bytes alignment padding + 8 bytes node = 15 bytes.
-          drop(block);
-          assert_eq!(arena.discarded(), 15);
+          let node_size = core::mem::size_of::<$segment_node>() as u32;
+          let aligned1 = $crate::offset::align_offset::<$segment_node>(block_off);
+          let overhead1 = aligned1 - block_off + node_size;
+          let data1_off = aligned1 + node_size;
+          let data1_size = 100 - overhead1;
+          assert!(aligned1 > block_off, "initial block must be unaligned");
 
-          // 13-byte allocation splits off a 72-byte unaligned remainder at offset 61:
-          // 3 bytes alignment padding + 8 bytes node = 11 bytes, leaving 61 bytes on the freelist.
+          assert_eq!(arena.discarded(), 0);
+          drop(block);
+          assert_eq!(arena.discarded(), overhead1);
+
           let sub = arena.alloc_bytes(13).unwrap();
-          assert_eq!(arena.discarded(), 26);
+          let rem_off = data1_off + 13;
+          let rem_size = data1_size - 13;
+          let aligned2 = $crate::offset::align_offset::<$segment_node>(rem_off);
+          let overhead2 = aligned2 - rem_off + node_size;
+          let expected_flushed = rem_size - overhead2;
+          assert!(aligned2 > rem_off, "split remainder must be unaligned");
+          assert_eq!(arena.discarded(), overhead1 + overhead2);
 
           let flushed = arena.discard_freelist().unwrap();
-          assert_eq!(flushed, 61);
+          assert_eq!(flushed, expected_flushed);
           assert_eq!(arena.discarded() + 13, 100);
 
-          // Dropping the 13-byte block discards it (too small for a new segment), conserving all 100 bytes.
           drop(sub);
           assert_eq!(arena.discard_freelist().unwrap(), 0);
           assert_eq!(arena.discarded(), 100);
