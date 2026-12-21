@@ -60,6 +60,11 @@ impl PageMapEntry {
   }
 
   #[inline]
+  fn tlsf_span_id(self) -> Option<u32> {
+    (self.0 >> 29 == 4).then_some(self.0 & 0x1fff_ffff)
+  }
+
+  #[inline]
   fn huge_len(self) -> Option<u32> {
     let count = self.0 & MAX_GRANULES;
     (self.0 >> 28 == 10 && count != 0).then_some(count)
@@ -77,7 +82,6 @@ pub(crate) enum TagMode {
   InternalMeta,
   #[allow(dead_code, reason = "Reserved for the slab engine")]
   SmallSlab(u32),
-  #[allow(dead_code, reason = "Reserved for the composite TLSF engine")]
   TlsfSpan(u32),
   #[allow(
     dead_code,
@@ -398,6 +402,13 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
   pub(crate) fn epoch_id(&self, off: usize) -> Option<u32> {
     let g = off.checked_sub(self.metadata_reserved_bytes())? >> PAGE_SHIFT;
     self.page(u32::try_from(g).ok()?).epoch_id()
+  }
+
+  /// Look up an active or cached TLSF span by its usable-root-relative byte offset.
+  #[inline]
+  pub(crate) fn tlsf_span_id(&self, off: usize) -> Option<u32> {
+    let g = off.checked_sub(self.metadata_reserved_bytes())? >> PAGE_SHIFT;
+    self.page(u32::try_from(g).ok()?).tlsf_span_id()
   }
 
   #[inline]
@@ -1160,7 +1171,7 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
           if len > 1 {
             assert_eq!(self.page(end - 1), PageMapEntry::HUGE_TAIL);
           }
-        } else if tag.epoch_id().is_some() || tag.0 >> 29 == 4 {
+        } else if tag.epoch_id().is_some() || tag.tlsf_span_id().is_some() {
           assert!(
             descriptor_spans.insert(tag.0),
             "discontiguous descriptor span"

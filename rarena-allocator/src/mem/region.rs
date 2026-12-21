@@ -311,7 +311,14 @@ impl<'a> Region<'a> {
   }
 
   pub(crate) fn leak_backing(&mut self) {
-    self.leak_on_drop = true;
+    // A forgotten allocation keeps an owned backing alive. Borrowed storage
+    // always returns to its caller, including its full ASan accessibility.
+    self.leak_on_drop = !matches!(self.backing, RegionBacking::ExternalSlice);
+  }
+
+  #[cfg(rarena_asan_poison)]
+  pub(crate) fn is_leaked(&self) -> bool {
+    self.leak_on_drop
   }
 
   #[cfg(feature = "std")]

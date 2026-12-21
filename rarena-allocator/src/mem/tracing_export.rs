@@ -13,6 +13,9 @@ pub fn emit_stats(stats: &ArenaStats) {
   let epoch_live = stats.epoch.map_or(0, |e| e.epoch_region_live_allocs);
   let epoch_ordinary = stats.epoch.map_or(0, |e| e.owned_ordinary_chunks);
   let epoch_oversize = stats.epoch.map_or(0, |e| e.owned_oversize_chunks);
+  let tlsf_free_blocks = stats.tlsf.map_or(0, |t| t.free_blocks);
+  let tlsf_free_bytes = stats.tlsf.map_or(0, |t| t.free_bytes);
+  let tlsf_largest_free_block_bytes = stats.tlsf.map_or(0, |t| t.largest_free_block_bytes);
   tracing::info!(
     target: "rarena::stats",
     requested_capacity = stats.pool.requested_capacity,
@@ -33,6 +36,9 @@ pub fn emit_stats(stats: &ArenaStats) {
     epoch_region_live_allocs = epoch_live,
     epoch_ordinary_chunks = epoch_ordinary,
     epoch_oversize_chunks = epoch_oversize,
+    tlsf_free_blocks = tlsf_free_blocks,
+    tlsf_free_bytes = tlsf_free_bytes,
+    tlsf_largest_free_block_bytes = tlsf_largest_free_block_bytes,
     detailed_metrics = has_metrics,
     live_returned_bytes = m.live_returned_bytes,
     peak_live_returned_bytes = m.peak_live_returned_bytes,

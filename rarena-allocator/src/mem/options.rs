@@ -1,8 +1,9 @@
 //! Configuration types and sealed policy traits for `mem` arenas.
 
 use super::{
+  config::{TlsfProfile, tlsf_max_block_size, tlsf_max_span_bytes, tlsf_min_block_size},
   error::InitError,
-  math::{bytes_to_granules_ceil, is_valid_page_shift},
+  math::{bytes_to_granules_ceil, granule_size, granules_to_bytes, is_valid_page_shift},
   sealed,
   stats::{DetailedMetricsStorage, MetricsTracker, NoMetricsStorage},
 };
@@ -299,6 +300,120 @@ impl Default for EpochOptions {
   }
 }
 
+/// Configuration for the TLSF engine (`TlsfCore` / `LocalTlsfArena` and composite TLSF views).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TlsfOptions {
+  /// Target size in bytes of each fresh composite TLSF span (rounded up to a multiple of granule
+  /// size). Ignored by standalone `LocalTlsfArena`.
+  pub span_size: usize,
+  /// Size threshold in bytes at or above which composite arenas route directly to `HugeSpan`
+  /// (rounded up to a multiple of granule size; defaults to `1 MiB`).
+  pub huge_direct_threshold: usize,
+  /// Minimum remainder size in bytes required to split a carved or grown/shrunk block. The
+  /// effective threshold is `max(M, split_threshold)`.
+  pub split_threshold: usize,
+  /// Whether `grow` / `grow_zeroed` attempts to expand in place into a free physical successor.
+  pub in_place_grow: bool,
+  /// Maximum number of empty composite TLSF spans cached before retiring directly to the pool.
+  pub empty_span_cache_limit: usize,
+}
+
+impl TlsfOptions {
+  /// Creates default TLSF options (`4 MiB` composite spans, `1 MiB` huge-direct threshold,
+  /// minimum-block split threshold, in-place grow enabled, cache limit `2`).
+  #[inline]
+  pub const fn new() -> Self {
+    Self {
+      span_size: 4 * 1024 * 1024,
+      huge_direct_threshold: 1024 * 1024,
+      split_threshold: 0,
+      in_place_grow: true,
+      empty_span_cache_limit: 2,
+    }
+  }
+
+  /// Sets the target composite TLSF span size in bytes.
+  #[must_use]
+  #[inline]
+  pub const fn with_span_size(mut self, bytes: usize) -> Self {
+    self.span_size = bytes;
+    self
+  }
+
+  /// Sets the composite direct huge-span threshold in bytes.
+  #[must_use]
+  #[inline]
+  pub const fn with_huge_direct_threshold(mut self, bytes: usize) -> Self {
+    self.huge_direct_threshold = bytes;
+    self
+  }
+
+  /// Sets the minimum remainder size in bytes required to split a block.
+  #[must_use]
+  #[inline]
+  pub const fn with_split_threshold(mut self, bytes: usize) -> Self {
+    self.split_threshold = bytes;
+    self
+  }
+
+  /// Enables or disables in-place growth into a free physical successor block.
+  #[must_use]
+  #[inline]
+  pub const fn with_in_place_grow(mut self, enabled: bool) -> Self {
+    self.in_place_grow = enabled;
+    self
+  }
+
+  /// Sets the maximum number of empty composite TLSF spans retained in the span cache.
+  #[must_use]
+  #[inline]
+  pub const fn with_empty_span_cache_limit(mut self, limit: usize) -> Self {
+    self.empty_span_cache_limit = limit;
+    self
+  }
+
+  /// Validates post-rounding composite physical TLSF span geometry against `PAGE_SHIFT` and `P`.
+  ///
+  /// Returns the rounded span length in granules on success.
+  pub const fn validate_composite_span<const PAGE_SHIFT: u32, P: TlsfProfile>(
+    &self,
+  ) -> Result<u32, InitError> {
+    if !is_valid_page_shift(PAGE_SHIFT) {
+      return Err(InitError::InvalidOptions);
+    }
+    if P::MIN_ALIGN > granule_size(PAGE_SHIFT) {
+      return Err(InitError::InvalidOptions);
+    }
+    if self.span_size == 0 || self.huge_direct_threshold == 0 {
+      return Err(InitError::InvalidOptions);
+    }
+    let Some(span_granules) = bytes_to_granules_ceil(self.span_size, PAGE_SHIFT) else {
+      return Err(InitError::ExceedsProfileLimit);
+    };
+    let Some(physical_span_bytes) = granules_to_bytes(span_granules, PAGE_SHIFT) else {
+      return Err(InitError::ExceedsProfileLimit);
+    };
+    let Some(physical_initial_size) = physical_span_bytes.checked_sub(P::MIN_ALIGN) else {
+      return Err(InitError::CapacityTooSmall);
+    };
+    if physical_initial_size < tlsf_min_block_size::<P>() {
+      return Err(InitError::CapacityTooSmall);
+    }
+    if physical_initial_size > tlsf_max_block_size::<P>() {
+      return Err(InitError::ExceedsProfileLimit);
+    }
+    Ok(span_granules)
+  }
+}
+
+impl Default for TlsfOptions {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
 /// Top-level configuration for `mem` arenas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -307,6 +422,8 @@ pub struct Options {
   pub memory: MemoryOptions,
   /// Epoch engine configuration.
   pub epoch: EpochOptions,
+  /// TLSF engine configuration.
+  pub tlsf: TlsfOptions,
 }
 
 impl Options {
@@ -316,6 +433,7 @@ impl Options {
     Self {
       memory: MemoryOptions::new(),
       epoch: EpochOptions::new(),
+      tlsf: TlsfOptions::new(),
     }
   }
 
@@ -335,11 +453,75 @@ impl Options {
     self
   }
 
+  /// Replaces the TLSF options.
+  #[must_use]
+  #[inline]
+  pub const fn with_tlsf(mut self, tlsf: TlsfOptions) -> Self {
+    self.tlsf = tlsf;
+    self
+  }
+
   /// Validates common option invariants for the given `PAGE_SHIFT` (`12..=20`) for an owned backing.
   pub const fn validate<const PAGE_SHIFT: u32>(&self) -> Result<(), InitError> {
     if !is_valid_page_shift(PAGE_SHIFT) {
       return Err(InitError::InvalidOptions);
     }
+    if let Err(err) = self.validate_owned_backing() {
+      return Err(err);
+    }
+    self.validate_epoch_common::<PAGE_SHIFT>()
+  }
+
+  /// Validates option invariants for a caller-supplied external slice backing (`try_from_slice`).
+  pub const fn validate_external_slice<const PAGE_SHIFT: u32>(&self) -> Result<(), InitError> {
+    if !is_valid_page_shift(PAGE_SHIFT) {
+      return Err(InitError::InvalidOptions);
+    }
+    if let Err(err) = self.validate_external_backing() {
+      return Err(err);
+    }
+    self.validate_epoch_common::<PAGE_SHIFT>()
+  }
+
+  /// Validates option invariants for a standalone `LocalTlsfArena` with an owned backing.
+  pub const fn validate_tlsf_standalone<P: TlsfProfile>(&self) -> Result<(), InitError> {
+    if let Err(err) = self.validate_owned_backing() {
+      return Err(err);
+    }
+    if self.memory.virtual_capacity > tlsf_max_span_bytes::<P>() {
+      return Err(InitError::ExceedsProfileLimit);
+    }
+    Ok(())
+  }
+
+  /// Validates option invariants for a standalone `LocalTlsfArena` backed by an external slice.
+  pub const fn validate_tlsf_standalone_external_slice(&self) -> Result<(), InitError> {
+    self.validate_external_backing()
+  }
+
+  /// Validates option invariants and post-rounding TLSF span geometry for a composite arena with
+  /// an owned backing, returning the rounded span length in granules.
+  pub const fn validate_tlsf_composite<const PAGE_SHIFT: u32, P: TlsfProfile>(
+    &self,
+  ) -> Result<u32, InitError> {
+    if let Err(err) = self.validate_owned_backing() {
+      return Err(err);
+    }
+    self.tlsf.validate_composite_span::<PAGE_SHIFT, P>()
+  }
+
+  /// Validates option invariants and post-rounding TLSF span geometry for a composite arena backed
+  /// by an external slice, returning the rounded span length in granules.
+  pub const fn validate_tlsf_composite_external_slice<const PAGE_SHIFT: u32, P: TlsfProfile>(
+    &self,
+  ) -> Result<u32, InitError> {
+    if let Err(err) = self.validate_external_backing() {
+      return Err(err);
+    }
+    self.tlsf.validate_composite_span::<PAGE_SHIFT, P>()
+  }
+
+  const fn validate_owned_backing(&self) -> Result<(), InitError> {
     if self.memory.virtual_capacity == 0 {
       return Err(InitError::CapacityTooSmall);
     }
@@ -365,22 +547,18 @@ impl Options {
           }
         }
       }
-      self.validate_epoch_common::<PAGE_SHIFT>()
+      Ok(())
     }
   }
 
-  /// Validates option invariants for a caller-supplied external slice backing (`try_from_slice`).
-  pub const fn validate_external_slice<const PAGE_SHIFT: u32>(&self) -> Result<(), InitError> {
-    if !is_valid_page_shift(PAGE_SHIFT) {
-      return Err(InitError::InvalidOptions);
-    }
+  const fn validate_external_backing(&self) -> Result<(), InitError> {
     if self.memory.mlock {
       return Err(InitError::UnsupportedOption);
     }
     if !matches!(self.memory.huge_pages, HugePagePolicy::None) {
       return Err(InitError::UnsupportedOption);
     }
-    self.validate_epoch_common::<PAGE_SHIFT>()
+    Ok(())
   }
 
   const fn validate_epoch_common<const PAGE_SHIFT: u32>(&self) -> Result<(), InitError> {

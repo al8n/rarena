@@ -24,8 +24,13 @@ from typing import Sequence
 def strip_metrics_from_local_rs(source: str) -> str:
     """Produce a genuinely uninstrumented local.rs with zero MetricsTracker field or calls."""
     out = source
+    if out.count("  metrics: M,\n") != 1:
+        raise ValueError("Expected exactly one Accounting metrics field")
     out = out.replace("  metrics: M,\n", "  _metrics: PhantomData<M>,\n", 1)
-    out = out.replace("      metrics: self.counts.metrics.snapshot(),\n", "      metrics: None,\n", 1)
+    snapshot = "      metrics: self.counts.metrics.snapshot(),\n"
+    if snapshot not in out:
+        raise ValueError("Expected at least one metrics snapshot")
+    out = out.replace(snapshot, "      metrics: None,\n")
 
     # Remove every metrics.record_* statement and empty conditional guard around them.
     patterns = [
@@ -33,13 +38,15 @@ def strip_metrics_from_local_rs(source: str) -> str:
         r"\n[ \t]*counts\s*\n?[ \t]*\.metrics\s*\n?[ \t]*\.record_region_alloc\([^;]*\);",
         r"\n[ \t]*counts\.metrics\.record_fallback_alloc\([^;]*\);",
         r"\n[ \t]*counts\.metrics\.record_region_dealloc\([^;]*\);",
-        r"\n[ \t]*if tail \{\s*\n[ \t]*counts\.metrics\.record_tail_lifo_hit\(\);\s*\n[ \t]*\}",
+        r"\n[ \t]*if outcome\.tail_lifo_hit \{\s*\n[ \t]*counts\.metrics\.record_tail_lifo_hit\(\);\s*\n[ \t]*\}",
         r"\n[ \t]*counts\.metrics\.record_fallback_dealloc\(\);",
         r"\n[ \t]*self\s*\n?[ \t]*\.backend\(\)\s*\n?[ \t]*\.counts_mut\(\)\s*\n?[ \t]*\.metrics\s*\n?[ \t]*\.record_global_to_global_realloc\([^;]*\);",
         (
             r"\n[ \t]*let metrics = &mut self\.backend\(\)\.counts_mut\(\)\.metrics;\s*"
             r"\n[ \t]*metrics\.record_region_to_region_realloc\([^;]*\);\s*"
+            r"\n[ \t]*if outcome\.tail_lifo_hit \{\s*"
             r"\n[ \t]*metrics\.record_tail_lifo_hit\(\);\s*"
+            r"\n[ \t]*\}\s*"
             r"\n[ \t]*if new\.size\(\) > old\.size\(\) \{\s*"
             r"\n[ \t]*metrics\.record_in_place_grow_hit\(\);\s*"
             r"\n[ \t]*\}"
@@ -52,15 +59,16 @@ def strip_metrics_from_local_rs(source: str) -> str:
         if n == 0:
             raise ValueError(f"Expected to strip metrics pattern, matched 0 times:\n{pat}")
 
-    # Replace unused `let tail = ...` bindings with `let _ = ...` so -D warnings stays clean.
-    out = out.replace(
-        "let tail = unsafe { self.backend().deallocate_region(off, old) };",
-        "let _ = unsafe { self.backend().deallocate_region(off, old) };",
-    )
-    out = out.replace(
-        "if let Ok(block) = result {\n          return Ok(block);",
-        "if let Ok(block) = result {\n          return Ok(block);",
-    )
+    # These results and fields are needed only for the removed accounting.
+    outcome = "let outcome = unsafe { self.backend().deallocate_region(off, old) };"
+    if out.count(outcome) != 2:
+        raise ValueError("Expected two region deallocation outcomes")
+    out = out.replace(outcome, "let _ = unsafe { self.backend().deallocate_region(off, old) };")
+    for name in ("DeallocOutcome", "InPlaceResize"):
+        declaration = f"pub struct {name} {{"
+        if out.count(declaration) != 1:
+            raise ValueError(f"Expected exactly one {name} declaration")
+        out = out.replace(declaration, f"#[allow(dead_code)]\n{declaration}", 1)
 
     if ".metrics" in out or "record_region_alloc" in out or "record_tail_lifo_hit" in out:
         raise ValueError("Residual metrics instrumentation remained after stripping local.rs")

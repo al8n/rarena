@@ -74,6 +74,24 @@ pub struct EpochStats {
   pub epoch_region_live_allocs: usize,
 }
 
+/// TLSF engine occupancy and span-cache statistics snapshot.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct TlsfStats {
+  /// Number of free physical blocks currently indexed in TLSF segregated buckets.
+  pub free_blocks: usize,
+  /// Sum of physical block sizes (including block headers) across all free TLSF blocks.
+  pub free_bytes: usize,
+  /// Largest free physical block size (in bytes) currently indexed in TLSF buckets.
+  pub largest_free_block_bytes: usize,
+  /// Number of currently active spans owned by the TLSF engine (`1` for standalone arenas).
+  pub active_spans: usize,
+  /// Number of empty spans currently held in the composite TLSF empty-span cache.
+  pub empty_cached_spans: usize,
+  /// Configured maximum number of cached empty spans (`0` for standalone arenas).
+  pub empty_span_cache_limit: usize,
+}
+
 /// Optional detailed hot-path metrics snapshot (present only when `MetricsPolicy = DetailedMetrics`).
 ///
 /// These counters are never reset by `take_diagnostics()`.
@@ -128,6 +146,8 @@ pub struct ArenaStats {
   pub pool: PoolStats,
   /// Epoch engine statistics (when the arena includes an epoch engine).
   pub epoch: Option<EpochStats>,
+  /// TLSF engine statistics (when the arena includes a TLSF engine).
+  pub tlsf: Option<TlsfStats>,
   /// Mandatory non-resettable count of currently live in-region allocations.
   pub region_live_allocs: usize,
   /// Mandatory non-resettable count of currently live `FallbackGlobal` allocations.
