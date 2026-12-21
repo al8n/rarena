@@ -666,16 +666,19 @@ macro_rules! common_unit_tests {
     #[cfg(not(all(loom, test)))]
     fn freelist_discarded_accounts_for_alignment_padding_and_split() {
       $crate::offset::tests::run(|| {
-        for freelist in [
-          $crate::offset::Freelist::Optimistic,
-          $crate::offset::Freelist::Pessimistic,
+        for (unify, freelist) in [
+          (false, $crate::offset::Freelist::Optimistic),
+          (false, $crate::offset::Freelist::Pessimistic),
+          (true, $crate::offset::Freelist::Optimistic),
+          (true, $crate::offset::Freelist::Pessimistic),
         ] {
           let arena = $crate::offset::Options::new()
             .with_capacity(512)
-            .with_unify(true)
+            .with_unify(unify)
             .with_freelist(freelist)
             .alloc::<$ty>()
             .unwrap();
+          assert_eq!(arena.data_offset(), if unify { 32 } else { 1 });
 
           let mut pad = arena.alloc_bytes(1).unwrap();
           // SAFETY: keep the 1-byte bump prefix permanently allocated so the next block is unaligned.
@@ -3124,6 +3127,207 @@ pub(crate) fn discard_freelist<A: Allocator>(l: A) {
   drop(allocated);
 
   l.discard_freelist().unwrap();
+}
+
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(miri),
+  not(loom)
+))]
+mod persisted_freelist {
+  use super::*;
+  use std::{fs, io::ErrorKind, path::Path};
+
+  const OPTIONS: Options = Options::new()
+    .with_capacity(256)
+    .with_read(true)
+    .with_write(true);
+
+  #[test]
+  #[cfg(target_has_atomic = "64")]
+  fn split_reopens_in_the_other_arena() {
+    fn check<Writer: Allocator, Reader: Allocator>(freelist: Freelist) {
+      let dir = tempfile::tempdir().unwrap();
+      let path = dir.path().join("split");
+      let opts = OPTIONS.with_reserved(5).with_freelist(freelist);
+      let data = opts.data_offset_unify::<Writer>();
+      {
+        // SAFETY: This test exclusively owns the file and closes each mapping before reopening.
+        let arena = unsafe { opts.with_create_new(true).map_mut::<Writer, _>(&path) }.unwrap();
+        let mut pad = arena.alloc_bytes(4).unwrap();
+        let block = arena.alloc_bytes(132).unwrap();
+        let mut fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+        assert_eq!(block.buffer_offset(), data + 4);
+        drop(block);
+
+        // Both the original block and its split suffix start four bytes
+        // short of an eight-byte boundary, exposing i686 u64 alignment.
+        assert_eq!(arena.discarded(), 12);
+        let mut part = arena.alloc_bytes(12).unwrap();
+        assert_eq!(part.buffer_offset(), data + 8);
+        assert_eq!(part.offset() + part.capacity(), data + 28);
+        assert_eq!(arena.discarded(), 24);
+        // SAFETY: Keep the bump region full and only the split suffix reusable.
+        unsafe {
+          pad.detach();
+          fill.detach();
+          part.detach();
+        }
+        arena.flush().unwrap();
+      }
+
+      // SAFETY: The writer has been dropped and there are no external accesses.
+      let arena = unsafe { opts.map_mut::<Reader, _>(&path) }.unwrap();
+      assert_eq!(arena.remaining(), 0);
+      let reused = arena.alloc_bytes(16).unwrap();
+      assert_eq!(reused.buffer_offset(), data + 32);
+      assert_eq!(reused.offset(), data + 40);
+      assert_eq!(arena.discard_freelist().unwrap(), 72);
+      assert_eq!(arena.discarded() + 12 + 16, 132);
+    }
+
+    for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+      check::<unsync::Arena, sync::Arena>(freelist);
+      check::<sync::Arena, unsync::Arena>(freelist);
+    }
+  }
+
+  // With no reserved bytes the sentinel starts at 8, allocated at 16,
+  // and the data at 32. Leave a nonzero tail to detect premature clearing.
+  const SENTINEL: usize = 8;
+  const ALLOCATED: usize = 16;
+  const END: u32 = SENTINEL_SEGMENT_NODE_OFFSET;
+
+  fn image(opts: Options) -> Vec<u8> {
+    let arena = opts.with_unify(true).alloc::<unsync::Arena>().unwrap();
+    let _live = arena.alloc_bytes(92).unwrap();
+    assert_eq!(arena.allocated(), 124);
+    let mut bytes = arena.memory().to_vec();
+    bytes[124..].fill(0xa5);
+    bytes
+  }
+
+  fn link(bytes: &mut [u8], offset: usize, size: u32, next: u32) {
+    bytes[offset..offset + 8].copy_from_slice(&encode_segment_node(size, next).to_ne_bytes());
+  }
+
+  fn reject(path: &Path, opts: Options, bytes: &[u8]) {
+    fn check<A: Allocator + Debug>(path: &Path, opts: Options) {
+      // SAFETY: This private file is never modified while mapped.
+      let err = unsafe { opts.map_mut::<A, _>(path) }.unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::InvalidData);
+      // SAFETY: No mapping survived the failed open.
+      let err = unsafe { opts.map_copy::<A, _>(path) }.unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    fs::write(path, bytes).unwrap();
+    check::<unsync::Arena>(path, opts);
+    #[cfg(target_has_atomic = "64")]
+    check::<sync::Arena>(path, opts);
+    assert_eq!(fs::read(path).unwrap(), bytes);
+  }
+
+  #[test]
+  fn rejects_invalid_headers_before_clearing_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("header");
+    for policy in [
+      Freelist::None,
+      Freelist::Discard,
+      Freelist::Optimistic,
+      Freelist::Pessimistic,
+    ] {
+      let opts = OPTIONS.with_freelist(policy);
+      for allocated in [31u32, 257] {
+        let mut bytes = image(opts);
+        bytes[ALLOCATED..ALLOCATED + 4].copy_from_slice(&allocated.to_ne_bytes());
+        reject(&path, opts, &bytes);
+      }
+    }
+    let mut bytes = image(OPTIONS);
+    reject(&path, OPTIONS.with_freelist(Freelist::Pessimistic), &bytes);
+    bytes[MAGIC_TEXT_OFFSET] ^= 1;
+    reject(&path, OPTIONS, &bytes);
+  }
+
+  #[test]
+  fn rejects_invalid_links_and_cycles_before_clearing_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("links");
+    for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
+      let opts = OPTIONS.with_freelist(policy);
+      let mut bytes = image(opts);
+      link(&mut bytes, SENTINEL, 0, END);
+      reject(&path, opts, &bytes);
+      link(
+        &mut bytes,
+        SENTINEL,
+        SENTINEL_SEGMENT_NODE_SIZE,
+        u32::MAX - 7,
+      );
+      reject(&path, opts, &bytes);
+
+      for (head, size, next) in [
+        (24, 8, END),        // inside header
+        (36, 32, END),       // legacy four-byte alignment
+        (120, 0, END),       // node straddles allocated
+        (128, 0, END),       // in capacity but beyond allocated
+        (32, 85, END),       // payload reaches 125
+        (32, u32::MAX, END), // payload end overflows usize on i686
+        (32, 0, 32),         // self-cycle
+      ] {
+        let mut bytes = image(opts);
+        link(&mut bytes, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, head);
+        link(&mut bytes, head as usize, size, next);
+        reject(&path, opts, &bytes);
+      }
+
+      let mut bytes = image(opts);
+      link(&mut bytes, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
+      link(&mut bytes, 32, 0, 60);
+      link(&mut bytes, 60, 24, END);
+      reject(&path, opts, &bytes);
+
+      // A tombstone followed by a two-node cycle. Breaking the cycle
+      // leaves a valid list whose live segments must still be reachable.
+      link(&mut bytes, 32, 0, 56);
+      link(&mut bytes, 56, 24, 88);
+      link(&mut bytes, 88, 24, 56);
+      reject(&path, opts, &bytes);
+      link(&mut bytes, 88, 24, END);
+      fs::write(&path, &bytes).unwrap();
+      // SAFETY: The file is private and no other mapping exists.
+      let arena = unsafe { opts.map_mut::<unsync::Arena, _>(&path) }.unwrap();
+      assert_eq!(arena.discard_freelist().unwrap(), 48);
+      assert!(arena.memory()[124..].iter().all(|&b| b == 0));
+    }
+  }
+
+  #[test]
+  fn read_only_reopen_never_follows_legacy_links() {
+    fn check<A: Allocator>(path: &Path) {
+      // SAFETY: The file remains unchanged for the lifetime of this mapping.
+      let arena = unsafe { OPTIONS.map::<A, _>(path) }.unwrap();
+      // SAFETY: The live range is inside the allocated prefix and disjoint
+      // from the persisted free segment. A read-only arena must reject it.
+      assert!(!unsafe { arena.dealloc(88, 24) });
+      assert!(matches!(arena.discard_freelist(), Err(Error::ReadOnly)));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read_only");
+    let mut bytes = image(OPTIONS);
+    link(&mut bytes, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 36);
+    link(&mut bytes, 36, 32, END);
+    fs::write(&path, &bytes).unwrap();
+    check::<unsync::Arena>(&path);
+    #[cfg(target_has_atomic = "64")]
+    check::<sync::Arena>(&path);
+    assert_eq!(fs::read(path).unwrap(), bytes);
+  }
 }
 
 #[cfg(all(

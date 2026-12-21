@@ -37,6 +37,8 @@ mod sealed {
 
   #[cfg(not(all(loom, test)))]
   const _: () = {
+    assert!(mem::size_of::<SegmentNode>() == 8);
+    assert!(mem::align_of::<SegmentNode>() == 8);
     assert!(mem::size_of::<Header>() == 24);
     assert!(mem::align_of::<Header>() == 8);
     assert!(mem::offset_of!(Header, sentinel) == 0);
@@ -63,6 +65,12 @@ mod sealed {
     #[inline]
     fn load_allocated(&self) -> u32 {
       self.allocated.load(Ordering::Acquire)
+    }
+
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+    #[inline]
+    fn load_sentinel(&self) -> u64 {
+      self.sentinel.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -103,7 +111,7 @@ impl SegmentNode {
   fn sentinel() -> Self {
     Self {
       size_and_next: AtomicU64::new(encode_segment_node(
-        SENTINEL_SEGMENT_NODE_OFFSET,
+        SENTINEL_SEGMENT_NODE_SIZE,
         SENTINEL_SEGMENT_NODE_OFFSET,
       )),
     }
@@ -429,6 +437,10 @@ impl Allocator for Arena {
 
   #[inline]
   unsafe fn dealloc(&self, offset: u32, size: u32) -> bool {
+    if self.ro {
+      return false;
+    }
+
     // first try to deallocate the memory back to the main memory.
     let header = self.header();
     // if the offset + size is the current allocated size, then we can deallocate the memory back to the main memory.
@@ -621,9 +633,17 @@ impl Arena {
 impl FreelistGuard<'_> {
   #[inline]
   fn link(&self, offset: u32) -> Link<'_> {
+    let offset = offset as usize;
+    assert!(
+      offset >= self.arena.data_offset as usize
+        && offset.is_multiple_of(mem::align_of::<SegmentNode>())
+        && offset
+          .checked_add(SEGMENT_NODE_SIZE)
+          .is_some_and(|end| end <= self.arena.cap as usize)
+    );
     // SAFETY: Only follow a non-sentinel offset published after initializing
     // an aligned node. The guard prevents its storage from being reused.
-    let node = unsafe { &*self.arena.ptr.add(offset as usize).cast::<SegmentNode>() };
+    let node = unsafe { &*self.arena.ptr.add(offset).cast::<SegmentNode>() };
     Link::load(node)
   }
 

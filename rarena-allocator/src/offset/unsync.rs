@@ -35,6 +35,8 @@ mod sealed {
 
   #[cfg(not(all(loom, test)))]
   const _: () = {
+    assert!(mem::size_of::<SegmentNode>() == 8);
+    assert!(mem::align_of::<SegmentNode>() == 8);
     assert!(mem::size_of::<Header>() == 24);
     assert!(mem::align_of::<Header>() == 8);
     assert!(mem::offset_of!(Header, sentinel) == 0);
@@ -62,6 +64,12 @@ mod sealed {
       self.allocated
     }
 
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+    #[inline]
+    fn load_sentinel(&self) -> u64 {
+      *self.sentinel.as_inner_ref()
+    }
+
     #[inline]
     fn load_min_segment_size(&self) -> u32 {
       self.min_segment_size
@@ -69,7 +77,9 @@ mod sealed {
   }
 }
 
-#[repr(transparent)]
+// The persisted node must also be aligned for sync's AtomicU64, even on
+// targets such as i686 where a plain u64 only requires four-byte alignment.
+#[repr(C, align(8))]
 struct SegmentNode(
   /// The first 32 bits are the size of the memory,
   /// the last 32 bits are the offset of the next segment node.
@@ -99,7 +109,7 @@ impl SegmentNode {
   #[inline]
   fn sentinel() -> Self {
     Self(UnsafeCell::new(encode_segment_node(
-      SENTINEL_SEGMENT_NODE_OFFSET,
+      SENTINEL_SEGMENT_NODE_SIZE,
       SENTINEL_SEGMENT_NODE_OFFSET,
     )))
   }
@@ -111,21 +121,20 @@ impl SegmentNode {
   }
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-struct Segment {
-  ptr: *mut u8,
+struct Segment<'a> {
+  arena: &'a Arena,
   ptr_offset: u32,
   data_offset: u32,
   data_size: u32,
 }
 
-impl Segment {
+impl<'a> Segment<'a> {
   /// ## Safety
-  /// - offset must be a well-aligned and in-bounds `u64` pointer.
+  /// - `offset` must identify an in-bounds, eight-byte aligned `SegmentNode`.
   #[inline]
-  unsafe fn from_offset(arena: &Arena, offset: u32, data_size: u32) -> Self {
+  unsafe fn from_offset(arena: &'a Arena, offset: u32, data_size: u32) -> Self {
     Self {
-      ptr: arena.ptr,
+      arena,
       ptr_offset: offset,
       data_offset: offset + SEGMENT_NODE_SIZE as u32,
       data_size,
@@ -134,11 +143,8 @@ impl Segment {
 
   #[inline]
   fn as_mut(&mut self) -> &mut SegmentNode {
-    // Safety: when constructing the Segment, we have checked the ptr_offset is in bounds and well-aligned.
-    unsafe {
-      let ptr = self.ptr.add(self.ptr_offset as usize);
-      &mut *ptr.cast::<SegmentNode>()
-    }
+    // SAFETY: The deallocated range is exclusive until the node is published.
+    unsafe { &mut *self.arena.segment_node_ptr(self.ptr_offset) }
   }
 
   #[inline]
@@ -427,6 +433,10 @@ impl Allocator for Arena {
 
   #[inline]
   unsafe fn dealloc(&self, offset: u32, size: u32) -> bool {
+    if self.ro {
+      return false;
+    }
+
     // first try to deallocate the memory back to the main memory.
     let header = self.header_mut();
     // if the offset + size is the current allocated size, then we can deallocate the memory back to the main memory.
@@ -1289,7 +1299,7 @@ impl Arena {
       return false;
     }
 
-    let aligned_offset = align_offset::<u64>(offset) as usize;
+    let aligned_offset = align_offset::<SegmentNode>(offset) as usize;
     let padding = aligned_offset - offset as usize;
     let segmented_node_size = padding + SEGMENT_NODE_SIZE;
     if segmented_node_size >= size as usize {
@@ -1301,12 +1311,12 @@ impl Arena {
   }
 
   #[inline]
-  fn try_new_segment(&self, offset: u32, size: u32) -> Option<Segment> {
+  fn try_new_segment(&self, offset: u32, size: u32) -> Option<Segment<'_>> {
     if offset == 0 || size == 0 {
       return None;
     }
 
-    let aligned_offset = align_offset::<u64>(offset) as usize;
+    let aligned_offset = align_offset::<SegmentNode>(offset) as usize;
     let padding = aligned_offset - offset as usize;
     let segmented_node_size = padding + SEGMENT_NODE_SIZE;
     if segmented_node_size >= size as usize {
@@ -1321,7 +1331,7 @@ impl Arena {
     }
 
     Some(Segment {
-      ptr: self.ptr,
+      arena: self,
       ptr_offset: aligned_offset as u32,
       data_offset: (aligned_offset + SEGMENT_NODE_SIZE) as u32,
       data_size: available_bytes,
@@ -1329,12 +1339,23 @@ impl Arena {
   }
 
   #[inline]
+  fn segment_node_ptr(&self, offset: u32) -> *mut SegmentNode {
+    let offset = offset as usize;
+    assert!(
+      offset >= self.data_offset as usize
+        && offset.is_multiple_of(mem::align_of::<SegmentNode>())
+        && offset
+          .checked_add(SEGMENT_NODE_SIZE)
+          .is_some_and(|end| end <= self.cap as usize)
+    );
+    // SAFETY: The complete aligned node lies inside the arena.
+    unsafe { self.ptr.add(offset).cast::<SegmentNode>() }
+  }
+
+  #[inline]
   fn get_segment_node(&self, offset: u32) -> &UnsafeCell<u64> {
-    // Safety: the offset is in bounds and well aligned.
-    unsafe {
-      let ptr = self.ptr.add(offset as usize);
-      &*(ptr as *const _)
-    }
+    // SAFETY: The checked offset comes from an initialized free-list link.
+    unsafe { &*self.segment_node_ptr(offset) }
   }
 
   #[inline]

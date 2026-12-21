@@ -90,6 +90,58 @@ fn mmap_copy_read_only(
   unsafe { mmap_options.map_copy_read_only(file) }
 }
 
+// On mutable reopen, inspect the allocated prefix as bytes before either arena
+// can turn persisted links into references. Older unsync files may contain
+// nodes aligned to only four bytes.
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+fn validate_freelist(allocated: &[u8], data_offset: usize, sentinel: u64) -> std::io::Result<()> {
+  use std::io::{Error, ErrorKind};
+
+  let (size, head) = decode_segment_node(sentinel);
+  if size != SENTINEL_SEGMENT_NODE_SIZE {
+    return Err(Error::new(
+      ErrorKind::InvalidData,
+      "invalid freelist sentinel",
+    ));
+  }
+
+  let next = |offset: u32| -> std::io::Result<u32> {
+    let invalid_node = || Error::new(ErrorKind::InvalidData, "invalid freelist node");
+    let offset = offset as usize;
+    let end = offset.checked_add(8).ok_or_else(invalid_node)?;
+    if offset < data_offset || !offset.is_multiple_of(8) || end > allocated.len() {
+      return Err(invalid_node());
+    }
+
+    let word = u64::from_ne_bytes(allocated[offset..end].try_into().unwrap());
+    let (size, next) = decode_segment_node(word);
+    // A zero-sized tombstone still has a link that must be validated.
+    if end
+      .checked_add(size as usize)
+      .is_none_or(|end| end > allocated.len())
+    {
+      return Err(invalid_node());
+    }
+    Ok(next)
+  };
+
+  // Floyd's two cursors detect cycles without allocating a visited set.
+  let mut slow = head;
+  let mut fast = head;
+  while fast != SENTINEL_SEGMENT_NODE_OFFSET {
+    fast = next(fast)?;
+    if fast == SENTINEL_SEGMENT_NODE_OFFSET {
+      break;
+    }
+    fast = next(fast)?;
+    slow = next(slow)?;
+    if slow == fast {
+      return Err(Error::new(ErrorKind::InvalidData, "cycle in freelist"));
+    }
+  }
+  Ok(())
+}
+
 impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   #[inline]
   pub(crate) const fn freelist(&self) -> Freelist {
@@ -404,6 +456,10 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
 
         let data_offset = header_ptr_offset + mem::size_of::<H>();
         let header_ptr = ptr.add(header_ptr_offset).cast::<H>();
+        // A non-page-aligned file offset can also shift the mapping's base.
+        if !header_ptr.is_aligned() {
+          return Err(invalid_input("unaligned arena header"));
+        }
 
         let (version, magic_version) = if create_new {
           // initialize the memory with 0
@@ -420,17 +476,28 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
 
           (CURRENT_VERSION, magic_version)
         } else {
-          let allocated = (*header_ptr).load_allocated() as usize;
-
-          if cap > allocated {
-            ptr::write_bytes(ptr.add(allocated), 0, cap - allocated);
-          }
-
           super::sanity_check(
             Some(freelist),
             magic_version,
             &mmap[reserved..reserved + mem::align_of::<H>()],
           )?;
+          let allocated = (*header_ptr).load_allocated() as usize;
+          if !(data_offset..=cap).contains(&allocated) {
+            return Err(std::io::Error::new(
+              std::io::ErrorKind::InvalidData,
+              "invalid arena allocation boundary",
+            ));
+          }
+          if matches!(freelist, Freelist::Optimistic | Freelist::Pessimistic) {
+            validate_freelist(
+              &mmap[..allocated],
+              data_offset,
+              (*header_ptr).load_sentinel(),
+            )?;
+          }
+          if cap > allocated {
+            ptr::write_bytes(ptr.add(allocated), 0, cap - allocated);
+          }
           (CURRENT_VERSION, magic_version)
         };
 
