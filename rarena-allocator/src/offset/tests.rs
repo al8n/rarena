@@ -3537,7 +3537,7 @@ pub(crate) mod reuse {
     }
   }
 
-  pub(crate) fn rejects_overflowing_reserved_prefix<A: Allocator>() {
+  pub(crate) fn rejects_overflowing_reserved_prefix<A: Allocator + core::fmt::Debug>() {
     for unify in [false, true] {
       for reserved in [u32::MAX, u32::MAX - 8, u32::MAX - 24] {
         let err = Options::new()

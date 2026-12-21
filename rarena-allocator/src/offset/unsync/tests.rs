@@ -135,7 +135,7 @@ fn tiny_tail_is_rejected_before_node_alignment() {
     let before = arena.discarded();
     assert!(!arena.validate_segment(offset, size));
     assert_eq!(arena.discarded(), before);
-    assert!(arena.try_new_segment(offset, size).is_none());
+    assert!(matches!(arena.try_new_segment(offset, size), Err(c) if c == charge));
     assert_eq!(arena.discarded(), before + charge);
   }
 }

@@ -598,6 +598,15 @@ impl Allocator for Arena {
   }
 }
 
+struct SegmentTrace {
+  #[cfg(feature = "tracing")]
+  data_size: u32,
+  #[cfg(feature = "tracing")]
+  ptr_offset: u32,
+  #[cfg(feature = "tracing")]
+  next_node_offset: u32,
+}
+
 impl Arena {
   /// Truncate the ARENA to a new capacity.
   ///
@@ -743,7 +752,7 @@ impl Arena {
   }
 
   #[inline]
-  fn try_insert_segment_optimistic(&self, offset: u32, size: u32) -> Result<(u32, u32, u32), u32> {
+  fn try_insert_segment_optimistic(&self, offset: u32, size: u32) -> Result<SegmentTrace, u32> {
     // check if we have enough space to allocate a new segment in this segment.
     let mut segment_node = self.try_new_segment(offset, size)?;
 
@@ -765,24 +774,30 @@ impl Arena {
 
       self.add_discarded(segment_node.data_offset - offset);
 
-      return Ok((
-        segment_node.data_size,
-        segment_node.ptr_offset,
+      return Ok(SegmentTrace {
+        #[cfg(feature = "tracing")]
+        data_size: segment_node.data_size,
+        #[cfg(feature = "tracing")]
+        ptr_offset: segment_node.ptr_offset,
+        #[cfg(feature = "tracing")]
         next_node_offset,
-      ));
+      });
     }
   }
 
   #[inline]
   fn optimistic_dealloc(&self, offset: u32, size: u32) -> bool {
     match self.try_insert_segment_optimistic(offset, size) {
-      Ok((data_size, ptr_offset, next_node_offset)) => {
+      Ok(trace) => {
         #[cfg(feature = "tracing")]
         tracing::debug!(
-          "create segment node ({data_size} bytes) at {ptr_offset}, next segment {next_node_offset}"
+          "create segment node ({} bytes) at {}, next segment {}",
+          trace.data_size,
+          trace.ptr_offset,
+          trace.next_node_offset
         );
         #[cfg(not(feature = "tracing"))]
-        let _ = (data_size, ptr_offset, next_node_offset);
+        let _ = trace;
         true
       }
       Err(discarded) => {
@@ -798,7 +813,7 @@ impl Arena {
   }
 
   #[inline]
-  fn try_insert_segment_pessimistic(&self, offset: u32, size: u32) -> Result<(u32, u32, u32), u32> {
+  fn try_insert_segment_pessimistic(&self, offset: u32, size: u32) -> Result<SegmentTrace, u32> {
     // check if we have enough space to allocate a new segment in this segment.
     let mut segment_node = self.try_new_segment(offset, size)?;
 
@@ -814,23 +829,29 @@ impl Arena {
 
     self.add_discarded(segment_node.data_offset - offset);
 
-    Ok((
-      segment_node.data_size,
-      segment_node.ptr_offset,
+    Ok(SegmentTrace {
+      #[cfg(feature = "tracing")]
+      data_size: segment_node.data_size,
+      #[cfg(feature = "tracing")]
+      ptr_offset: segment_node.ptr_offset,
+      #[cfg(feature = "tracing")]
       next_node_offset,
-    ))
+    })
   }
 
   #[inline]
   fn pessimistic_dealloc(&self, offset: u32, size: u32) -> bool {
     match self.try_insert_segment_pessimistic(offset, size) {
-      Ok((data_size, ptr_offset, next_node_offset)) => {
+      Ok(trace) => {
         #[cfg(feature = "tracing")]
         tracing::debug!(
-          "create segment node ({data_size} bytes) at {ptr_offset}, next segment {next_node_offset}"
+          "create segment node ({} bytes) at {}, next segment {}",
+          trace.data_size,
+          trace.ptr_offset,
+          trace.next_node_offset
         );
         #[cfg(not(feature = "tracing"))]
-        let _ = (data_size, ptr_offset, next_node_offset);
+        let _ = trace;
         true
       }
       Err(discarded) => {
@@ -1150,9 +1171,12 @@ impl Arena {
     }
     #[cfg(feature = "tracing")]
     {
-      if let Some((data_size, ptr_offset, next_node_offset)) = remainder_event {
+      if let Some(trace) = remainder_event {
         tracing::debug!(
-          "create segment node ({data_size} bytes) at {ptr_offset}, next segment {next_node_offset}"
+          "create segment node ({} bytes) at {}, next segment {}",
+          trace.data_size,
+          trace.ptr_offset,
+          trace.next_node_offset
         );
       }
       tracing::debug!(
@@ -1170,7 +1194,7 @@ impl Arena {
   fn alloc_slow_path_pessimistic<T>(
     &self,
     requested: u32,
-  ) -> Result<(Meta, Option<(u32, u32, u32)>), Error> {
+  ) -> Result<(Meta, Option<SegmentTrace>), Error> {
     if self.ro {
       return Err(Error::ReadOnly);
     }
@@ -1225,7 +1249,7 @@ impl Arena {
   fn alloc_slow_path_optimistic<T>(
     &self,
     requested: u32,
-  ) -> Result<(Meta, Option<(u32, u32, u32)>), Error> {
+  ) -> Result<(Meta, Option<SegmentTrace>), Error> {
     if self.ro {
       return Err(Error::ReadOnly);
     }
