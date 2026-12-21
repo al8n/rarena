@@ -1,9 +1,15 @@
 //! Virtual-memory and local/TLS arena allocators implementing Rust 1.100 `core::alloc::Allocator`.
 
+pub(crate) mod epoch;
 pub(crate) mod error;
+pub(crate) mod granule;
+pub(crate) mod local;
 pub(crate) mod math;
 pub(crate) mod options;
+pub(crate) mod region;
 pub(crate) mod stats;
+/// Native thread-local arena definitions for supported targets.
+pub mod tls;
 
 #[cfg(all(
   feature = "tracing",
@@ -19,6 +25,12 @@ pub(crate) mod sealed {
 pub use error::{
   ControlError, DestroyError, InitError, ResetError, TlsControlError, TlsResetError,
 };
+pub use local::{
+  LocalArenaBackend, LocalEpochArena, LocalEpochArenaRef, LocalEpochBackend, LocalEpochInner,
+  LocalEpochRef,
+};
+#[cfg(any(feature = "std", feature = "alloc"))]
+pub use local::{LocalEpochArenaEpochHandle, LocalEpochArenaHandle, LocalEpochHandle, LocalHandle};
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub use options::FallbackGlobal;
 pub use options::{
