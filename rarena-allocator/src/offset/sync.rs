@@ -113,6 +113,7 @@ impl SegmentNode {
 struct Segment {
   ptr_offset: u32,
   data_size: u32,
+  overhead: u32,
 }
 
 // A link borrowed from the guard. Only the sentinel or a live predecessor
@@ -675,7 +676,7 @@ impl FreelistGuard<'_> {
       .arena
       .header()
       .discarded
-      .fetch_add(SEGMENT_NODE_SIZE as u32, Ordering::Release);
+      .fetch_add(segment.overhead, Ordering::Release);
     true
   }
 
@@ -1155,6 +1156,7 @@ impl Arena {
     (data_size >= self.minimum_segment_size()).then_some(Segment {
       ptr_offset,
       data_size,
+      overhead,
     })
   }
 

@@ -663,6 +663,54 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
+    #[cfg(not(all(loom, test)))]
+    fn freelist_discarded_accounts_for_alignment_padding_and_split() {
+      $crate::offset::tests::run(|| {
+        for freelist in [
+          $crate::offset::Freelist::Optimistic,
+          $crate::offset::Freelist::Pessimistic,
+        ] {
+          let arena = $crate::offset::Options::new()
+            .with_capacity(512)
+            .with_unify(true)
+            .with_freelist(freelist)
+            .alloc::<$ty>()
+            .unwrap();
+
+          let mut pad = arena.alloc_bytes(1).unwrap();
+          // SAFETY: keep the 1-byte bump prefix permanently allocated so the next block is unaligned.
+          unsafe { pad.detach() };
+          drop(pad);
+
+          let block = arena.alloc_bytes(100).unwrap();
+          let mut fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+          // SAFETY: keep the trailing bump region permanently allocated.
+          unsafe { fill.detach() };
+          drop(fill);
+
+          assert_eq!(arena.discarded(), 0);
+          // Unaligned 100-byte release at offset 33: 7 bytes alignment padding + 8 bytes node = 15 bytes.
+          drop(block);
+          assert_eq!(arena.discarded(), 15);
+
+          // 13-byte allocation splits off a 72-byte unaligned remainder at offset 61:
+          // 3 bytes alignment padding + 8 bytes node = 11 bytes, leaving 61 bytes on the freelist.
+          let sub = arena.alloc_bytes(13).unwrap();
+          assert_eq!(arena.discarded(), 26);
+
+          let flushed = arena.discard_freelist().unwrap();
+          assert_eq!(flushed, 61);
+          assert_eq!(arena.discarded() + 13, 100);
+
+          // Dropping the 13-byte block discards it (too small for a new segment), conserving all 100 bytes.
+          drop(sub);
+          assert_eq!(arena.discard_freelist().unwrap(), 0);
+          assert_eq!(arena.discarded(), 100);
+        }
+      });
+    }
+
+    #[test]
     #[cfg_attr(miri, ignore)]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn recoverable() {

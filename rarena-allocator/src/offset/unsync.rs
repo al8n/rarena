@@ -736,7 +736,7 @@ impl Arena {
         segment_node.ptr_offset
       );
 
-      self.increase_discarded(segment_node.data_offset - segment_node.ptr_offset);
+      self.increase_discarded(segment_node.data_offset - offset);
       return true;
     }
   }
@@ -765,7 +765,7 @@ impl Arena {
       segment_node.ptr_offset
     );
 
-    self.increase_discarded(segment_node.data_offset - segment_node.ptr_offset);
+    self.increase_discarded(segment_node.data_offset - offset);
     true
   }
 
