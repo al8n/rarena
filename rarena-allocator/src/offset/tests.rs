@@ -613,14 +613,14 @@ macro_rules! common_unit_tests {
       not(target_family = "wasm"),
       not(all(loom, test))
     ))]
-    fn checksum_capped_readonly_mmap_panics() {
+    fn readonly_mmap_rejects_capped_capacity() {
       $crate::offset::tests::run(|| {
         use core::hash::BuildHasherDefault;
 
         let dir = tempfile::tempdir().unwrap();
         let p = dir
           .path()
-          .join(::std::format!("test_{}_checksum_capped_ro", $prefix));
+          .join(::std::format!("test_{}_readonly_capped_cap", $prefix));
 
         {
           // SAFETY: fresh exclusive temporary file for this test.
@@ -641,24 +641,37 @@ macro_rules! common_unit_tests {
         }
 
         // SAFETY: mapping the persisted file read-only with a smaller cap than `allocated`.
-        let ro = unsafe {
+        let err = unsafe {
           $crate::offset::Options::new()
             .with_read(true)
             .with_capacity(4096)
             .map::<$ty, _>(&p)
+            .unwrap_err()
+        };
+        assert_eq!(err.kind(), ::std::io::ErrorKind::InvalidData);
+
+        // SAFETY: copy-on-write read-only mapping must enforce the same allocation boundary.
+        let err = unsafe {
+          $crate::offset::Options::new()
+            .with_read(true)
+            .with_capacity(4096)
+            .map_copy_read_only::<$ty, _>(&p)
+            .unwrap_err()
+        };
+        assert_eq!(err.kind(), ::std::io::ErrorKind::InvalidData);
+
+        // SAFETY: full read-only mapping matches the persisted allocation boundary.
+        let ro = unsafe {
+          $crate::offset::Options::new()
+            .with_read(true)
+            .with_capacity(8192)
+            .map::<$ty, _>(&p)
             .unwrap()
         };
-        assert!(ro.allocated() > ro.capacity());
-
+        assert!(ro.allocated() <= ro.capacity());
         let cks = BuildHasherDefault::<crc32fast::Hasher>::default();
-        let res = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
-          // SAFETY: `ro` is read-only and uniquely held; bounds check panics before slicing.
-          unsafe { ro.checksum(&cks) }
-        }));
-        assert!(
-          res.is_err(),
-          "capped read-only mapping must fail bounds check"
-        );
+        // SAFETY: `ro` is read-only and uniquely held with all allocated bytes initialized.
+        let _ = unsafe { ro.checksum(&cks) };
       });
     }
 
@@ -3325,6 +3338,58 @@ pub(crate) mod reuse {
     assert_eq!(got.offset(), 80);
     assert!(got.as_ptr().cast::<Align16Zst>().is_aligned());
     assert_eq!(arena.discard_freelist().unwrap(), 32);
+
+    // Optimistic scans past an equal-size misaligned head (data_offset 40, needs 40B)
+    // to take the aligned second candidate (data_offset 80, needs 32B) and keeps the head intact.
+    let arena = Options::new()
+      .with_capacity(256)
+      .with_unify(true)
+      .with_maximum_alignment(16)
+      .with_minimum_segment_size(1)
+      .with_freelist(Freelist::Optimistic)
+      .alloc::<A>()
+      .unwrap();
+    let first_unaligned = arena.alloc_bytes(40).unwrap();
+    let second_aligned = arena.alloc_bytes(40).unwrap();
+    let _fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+    drop(second_aligned);
+    drop(first_unaligned);
+
+    let got = arena.alloc_aligned_bytes::<Align16Zst>(32).unwrap();
+    assert_eq!(got.offset(), 80);
+    assert_eq!(got.capacity(), 32);
+    assert!(got.as_ptr().cast::<Align16Zst>().is_aligned());
+    assert_eq!(arena.discard_freelist().unwrap(), 32);
+
+    // Optimistic also scans past a slightly larger misaligned head (36B at data_offset 40)
+    // to take a smaller aligned second node (32B at data_offset 96).
+    let arena = Options::new()
+      .with_capacity(256)
+      .with_unify(true)
+      .with_maximum_alignment(16)
+      .with_minimum_segment_size(1)
+      .with_freelist(Freelist::Optimistic)
+      .alloc::<A>()
+      .unwrap();
+    let larger_unaligned = arena.alloc_bytes(44).unwrap();
+    let _pad = arena.alloc_bytes(12).unwrap();
+    let smaller_aligned = arena.alloc_bytes(40).unwrap();
+    let _fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+    drop(larger_unaligned);
+    drop(smaller_aligned);
+
+    assert!(matches!(
+      arena.alloc_aligned_bytes::<Align16Zst>(36),
+      Err(Error::InsufficientSpace {
+        requested: 44,
+        available: 36,
+      })
+    ));
+    let got = arena.alloc_aligned_bytes::<Align16Zst>(32).unwrap();
+    assert_eq!(got.offset(), 96);
+    assert_eq!(got.capacity(), 32);
+    assert!(got.as_ptr().cast::<Align16Zst>().is_aligned());
+    assert_eq!(arena.discard_freelist().unwrap(), 36);
   }
 
   fn check_bump<A: Allocator, T: Copy + Default>(arena: &A, request: Request) {

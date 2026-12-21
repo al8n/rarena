@@ -1138,7 +1138,7 @@ impl Arena {
     Ok(allocated)
   }
 
-  /// It is like a pop operation, we will always allocate from the largest segment.
+  /// Allocates from the largest fitting segment in descending size order.
   #[inline]
   fn alloc_slow_path_optimistic<T>(&self, requested: u32) -> Result<Meta, Error> {
     if self.ro {
@@ -1146,51 +1146,60 @@ impl Arena {
     }
 
     let header = self.header();
-    let (sentinel_node_size, mut head_node_offset) =
-      decode_segment_node(*header.sentinel.as_inner_ref());
+    let mut current: &UnsafeCell<u64> = &header.sentinel;
+    let (mut current_node_size, mut next_offset) = decode_segment_node(*current.as_inner_ref());
+    let mut first_miss: Option<(u32, u32)> = None;
 
-    let (head_node_size, next_node_offset) = loop {
-      if head_node_offset == SENTINEL_SEGMENT_NODE_OFFSET {
-        return Err(Error::InsufficientSpace {
-          requested,
-          available: self.remaining() as u32,
+    let (node_offset, node_size, next_next_offset, needed) = loop {
+      if next_offset == SENTINEL_SEGMENT_NODE_OFFSET {
+        return Err(match first_miss {
+          Some((req, available)) => Error::InsufficientSpace {
+            requested: req,
+            available,
+          },
+          None => Error::InsufficientSpace {
+            requested,
+            available: self.remaining() as u32,
+          },
         });
       }
 
-      let head = self.get_segment_node(head_node_offset);
-      let (head_node_size, next_node_offset) = decode_segment_node(*head.as_inner_ref());
+      let next = self.get_segment_node(next_offset);
+      let (next_node_size, next_next_offset) = decode_segment_node(*next.as_inner_ref());
 
-      if head_node_size == REMOVED_SEGMENT_NODE {
-        *header.sentinel.as_inner_mut() = encode_segment_node(sentinel_node_size, next_node_offset);
-        head_node_offset = next_node_offset;
+      if next_node_size == REMOVED_SEGMENT_NODE {
+        *current.as_inner_ref_mut() = encode_segment_node(current_node_size, next_next_offset);
+        next_offset = next_next_offset;
         continue;
       }
 
-      break (head_node_size, next_node_offset);
+      let data_offset = next_offset + SEGMENT_NODE_SIZE as u32;
+      let needed = aligned_segment_size::<T>(self.ptr, data_offset, requested);
+      if next_node_size < requested {
+        let (req, available) = first_miss.unwrap_or((needed.unwrap_or(requested), next_node_size));
+        return Err(Error::InsufficientSpace {
+          requested: req,
+          available,
+        });
+      }
+      if let Some(needed) = needed
+        && needed <= next_node_size
+      {
+        break (next_offset, next_node_size, next_next_offset, needed);
+      }
+
+      first_miss.get_or_insert((needed.unwrap_or(requested), next_node_size));
+      current = next;
+      current_node_size = next_node_size;
+      next_offset = next_next_offset;
     };
 
-    let data_offset = head_node_offset + SEGMENT_NODE_SIZE as u32;
-    let Some(needed) = aligned_segment_size::<T>(self.ptr, data_offset, requested) else {
-      return Err(Error::InsufficientSpace {
-        requested,
-        available: head_node_size,
-      });
-    };
+    let remaining = node_size - needed;
 
-    // The largest segment does not have enough space to allocate, so just return err.
-    if needed > head_node_size {
-      return Err(Error::InsufficientSpace {
-        requested: needed,
-        available: head_node_size,
-      });
-    }
+    // Safety: the `node_offset` and `node_size` are valid, because they came from the freelist.
+    let segment_node = unsafe { Segment::from_offset(self, node_offset, node_size) };
 
-    let remaining = head_node_size - needed;
-
-    // Safety: the `next` and `node_size` are valid, because they just come from the sentinel.
-    let segment_node = unsafe { Segment::from_offset(self, head_node_offset, head_node_size) };
-
-    *header.sentinel.as_inner_mut() = encode_segment_node(sentinel_node_size, next_node_offset);
+    *current.as_inner_ref_mut() = encode_segment_node(current_node_size, next_next_offset);
 
     #[cfg(feature = "tracing")]
     tracing::debug!(
@@ -1199,16 +1208,15 @@ impl Arena {
       segment_node.data_offset
     );
 
-    let mut memory_size = head_node_size;
+    let mut memory_size = node_size;
     let data_end_offset = segment_node.data_offset + needed;
     // check if the remaining is enough to allocate a new segment.
     if self.validate_segment(data_end_offset, remaining) {
       memory_size -= remaining;
-      // We have successfully remove the head node from the list.
-      // Then we can allocate the memory.
-      // give back the remaining memory to the free list.
+      // We have successfully removed the node from the list.
+      // Give back the remaining memory to the free list.
 
-      // Safety: the `next + needed` is in bounds, and `node_size - needed` is also in bounds.
+      // Safety: the `data_end_offset` and `remaining` are in bounds.
       self.optimistic_dealloc(data_end_offset, remaining);
     }
 

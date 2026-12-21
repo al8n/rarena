@@ -704,36 +704,70 @@ impl FreelistGuard<'_> {
   }
 
   fn allocate<T>(&mut self, requested: u32) -> Result<Meta, Error> {
-    // Descending order selects the largest node. Ascending order selects
-    // the smallest node that fits requested bytes plus its alignment padding.
-    let optimistic = self.arena.freelist == Freelist::Optimistic;
-    let (mut prev, Some(node)) = self.find(|offset, available| {
-      optimistic
-        || aligned_segment_size::<T>(self.arena.ptr, offset + SEGMENT_NODE_SIZE as u32, requested)
+    let (mut prev, node, needed) = if self.arena.freelist == Freelist::Optimistic {
+      // Descending order: stop as soon as a live node is smaller than requested,
+      // while scanning past larger or equal nodes whose alignment padding exceeds node.size.
+      let mut prev = Link::load(&self.arena.header().sentinel);
+      let mut first_miss: Option<(u32, u32)> = None;
+      loop {
+        if prev.next == SENTINEL_SEGMENT_NODE_OFFSET {
+          return Err(match first_miss {
+            Some((req, available)) => Error::InsufficientSpace {
+              requested: req,
+              available,
+            },
+            None => Error::InsufficientSpace {
+              requested,
+              available: self.arena.remaining() as u32,
+            },
+          });
+        }
+
+        let offset = prev.next;
+        let node = self.link(offset);
+        if node.size == REMOVED_SEGMENT_NODE {
+          prev.set_next(node.next);
+          continue;
+        }
+
+        let data_offset = offset + SEGMENT_NODE_SIZE as u32;
+        let needed = aligned_segment_size::<T>(self.arena.ptr, data_offset, requested);
+        if node.size < requested {
+          let (req, available) = first_miss.unwrap_or((needed.unwrap_or(requested), node.size));
+          return Err(Error::InsufficientSpace {
+            requested: req,
+            available,
+          });
+        }
+        if let Some(needed) = needed
+          && needed <= node.size
+        {
+          break (prev, node, needed);
+        }
+
+        first_miss.get_or_insert((needed.unwrap_or(requested), node.size));
+        prev = node;
+      }
+    } else {
+      // Ascending order selects the smallest node that fits requested bytes
+      // plus its alignment padding.
+      let (prev, Some(node)) = self.find(|offset, available| {
+        aligned_segment_size::<T>(self.arena.ptr, offset + SEGMENT_NODE_SIZE as u32, requested)
           .is_some_and(|needed| needed <= available)
-    }) else {
-      return Err(Error::InsufficientSpace {
-        requested,
-        available: self.arena.remaining() as u32,
-      });
+      }) else {
+        return Err(Error::InsufficientSpace {
+          requested,
+          available: self.arena.remaining() as u32,
+        });
+      };
+      let data_offset = prev.next + SEGMENT_NODE_SIZE as u32;
+      let needed = aligned_segment_size::<T>(self.arena.ptr, data_offset, requested).unwrap();
+      (prev, node, needed)
     };
 
     let offset = prev.next;
     let available = node.size;
     let data_offset = offset + SEGMENT_NODE_SIZE as u32;
-    let Some(needed) = aligned_segment_size::<T>(self.arena.ptr, data_offset, requested) else {
-      return Err(Error::InsufficientSpace {
-        requested,
-        available,
-      });
-    };
-    if needed > available {
-      return Err(Error::InsufficientSpace {
-        requested: needed,
-        available,
-      });
-    }
-
     prev.set_next(node.next);
 
     // No references into the detached segment survive this point. Publish

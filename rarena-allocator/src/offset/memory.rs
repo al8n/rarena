@@ -768,6 +768,16 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
           &mmap[reserved..reserved + mem::align_of::<H>()],
         )?;
         let data_offset = header_ptr_offset + mem::size_of::<H>();
+        // SAFETY: The sealed headers contain only integer fields and the full
+        // aligned prefix is mapped. Load atomics from a writable local copy.
+        let header = header_ptr.read();
+        let allocated = header.load_allocated() as usize;
+        if !(data_offset..=len).contains(&allocated) {
+          return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid arena allocation boundary",
+          ));
+        }
 
         let this = Self {
           cap: len_u32,
