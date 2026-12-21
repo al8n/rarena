@@ -95,13 +95,13 @@ fn validate_existing<H: Header>(
   existing: &[u8],
   header: &H,
   data_offset: usize,
-  opts: &Options,
-) -> std::io::Result<usize> {
-  let reserved = opts.reserved() as usize;
-  let freelist = opts.freelist();
-  super::sanity_check(
-    Some(freelist),
-    opts.magic_version(),
+  reserved: usize,
+  expected_freelist: Option<Freelist>,
+  magic_version: u16,
+) -> std::io::Result<(Freelist, usize)> {
+  let freelist = super::sanity_check(
+    expected_freelist,
+    magic_version,
     &existing[reserved..reserved + mem::align_of::<H>()],
   )?;
   let allocated = header.load_allocated() as usize;
@@ -119,12 +119,12 @@ fn validate_existing<H: Header>(
       header.load_sentinel(),
     )?;
   }
-  Ok(allocated)
+  Ok((freelist, allocated))
 }
 
-// On mutable reopen, inspect the allocated prefix as bytes before either arena
-// can turn persisted links into references. Older unsync files may contain
-// nodes aligned to only four bytes.
+// On reopen, inspect the allocated prefix as bytes before either arena can
+// accept a persisted freelist. Older unsync files may contain nodes aligned
+// to only four bytes.
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 fn validate_freelist(
   allocated: &[u8],
@@ -565,7 +565,14 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
         // aligned prefix is mapped. Load atomics from a writable local copy.
         let header = unsafe { header_ptr.read() };
         let data_offset = header_offset + mem::size_of::<H>();
-        validate_existing(&existing, &header, data_offset, &opts)?;
+        validate_existing(
+          &existing,
+          &header,
+          data_offset,
+          reserved,
+          Some(freelist),
+          magic_version,
+        )?;
       }
       file.set_len(target_len)?;
     }
@@ -602,8 +609,14 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
           (CURRENT_VERSION, magic_version)
         } else {
           let existing_len = cap.min(usize::try_from(original_available).unwrap_or(usize::MAX));
-          let allocated =
-            validate_existing(&mmap[..existing_len], &*header_ptr, data_offset, &opts)?;
+          let (_, allocated) = validate_existing(
+            &mmap[..existing_len],
+            &*header_ptr,
+            data_offset,
+            reserved,
+            Some(freelist),
+            magic_version,
+          )?;
           if cap > allocated {
             ptr::write_bytes(ptr.add(allocated), 0, cap - allocated);
           }
@@ -759,22 +772,18 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
           return Err(invalid_input("unaligned arena header"));
         }
 
-        let freelist = super::sanity_check(
-          None,
-          magic_version,
-          &mmap[reserved..reserved + mem::align_of::<H>()],
-        )?;
         let data_offset = header_ptr_offset + mem::size_of::<H>();
         // SAFETY: The sealed headers contain only integer fields and the full
         // aligned prefix is mapped. Load atomics from a writable local copy.
         let header = header_ptr.read();
-        let allocated = header.load_allocated() as usize;
-        if !(data_offset..=len).contains(&allocated) {
-          return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid arena allocation boundary",
-          ));
-        }
+        let (freelist, _) = validate_existing(
+          &mmap[..len],
+          &header,
+          data_offset,
+          reserved,
+          None,
+          magic_version,
+        )?;
 
         let this = Self {
           cap: len_u32,

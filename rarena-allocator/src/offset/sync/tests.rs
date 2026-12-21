@@ -915,6 +915,45 @@ mod loom_freelist {
       });
     }
   }
+
+  #[test]
+  fn discarded_serializes_with_pending_dealloc_decision() {
+    for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+      loom::model(move || {
+        let arena = Options::new()
+          .with_capacity(512)
+          .with_unify(true)
+          .with_minimum_segment_size(64)
+          .with_maximum_retries(1)
+          .with_freelist(freelist)
+          .alloc::<Arena>()
+          .unwrap();
+        let x_start = arena.allocated();
+        // 4 bytes is smaller than `SegmentNode`, so non-tail deallocation must discard it.
+        let x = arena.alloc_bytes_owned(4).unwrap();
+        assert_eq!(x.buffer_offset(), x_start);
+        let y = arena.alloc_bytes_owned(8).unwrap();
+        assert_eq!(y.buffer_offset(), x_start + 4);
+
+        let other = arena.clone();
+        let worker = loom::thread::spawn(move || {
+          drop(y);
+          other.discarded()
+        });
+
+        drop(x);
+        let observed_discarded = worker.join().unwrap();
+        let final_allocated = arena.allocated();
+
+        // Every sequential ordering either rolls `x` back to `x_start` (`y` before `x`)
+        // or discards `x` before `worker`'s `discarded()` read (`x` before `y`).
+        assert!(
+          final_allocated == x_start || observed_discarded >= 4,
+          "impossible history for {freelist:?}: final_allocated={final_allocated}, x_start={x_start}, observed_discarded={observed_discarded}"
+        );
+      });
+    }
+  }
 }
 
 /// Test SegmentNode Debug impl for sync Arena

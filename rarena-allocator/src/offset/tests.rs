@@ -4877,26 +4877,93 @@ mod persisted_freelist {
   }
 
   #[test]
-  fn read_only_reopen_never_follows_legacy_links() {
-    fn check<A: Allocator>(path: &Path) {
-      // SAFETY: The file remains unchanged for the lifetime of this mapping.
-      let arena = unsafe { OPTIONS.map::<A, _>(path) }.unwrap();
-      // SAFETY: The live range is inside the allocated prefix and disjoint
-      // from the persisted free segment. A read-only arena must reject it.
-      assert!(!unsafe { arena.dealloc(88, 24) });
-      assert!(matches!(arena.discard_freelist(), Err(Error::ReadOnly)));
+  fn read_only_reopen_validates_freelist_and_rejects_mutators() {
+    fn reject_ro<A: Allocator + Debug>(path: &Path, bytes: &[u8]) {
+      fs::write(path, bytes).unwrap();
+      let ro_opts = Options::new().with_read(true);
+      // SAFETY: This private file is never modified while mapped.
+      let err = unsafe { ro_opts.map::<A, _>(path) }.unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::InvalidData);
+      // SAFETY: No mapping survived the failed open.
+      let err = unsafe { ro_opts.map_copy_read_only::<A, _>(path) }.unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::InvalidData);
+      assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    fn accept_ro<A: Allocator + Debug>(path: &Path, expected_policy: Freelist, bytes: &[u8]) {
+      fs::write(path, bytes).unwrap();
+      let ro_opts = Options::new().with_read(true);
+      for copy_ro in [false, true] {
+        // SAFETY: The file remains unchanged for the lifetime of this mapping.
+        let arena = unsafe {
+          if copy_ro {
+            ro_opts.map_copy_read_only::<A, _>(path)
+          } else {
+            ro_opts.map::<A, _>(path)
+          }
+        }
+        .unwrap();
+        assert_eq!(arena.freelist(), expected_policy);
+        // SAFETY: The live range is inside the allocated prefix and disjoint
+        // from the persisted free segment. A read-only arena must reject it.
+        assert!(!unsafe { arena.dealloc(72, 24) });
+        assert!(matches!(arena.discard_freelist(), Err(Error::ReadOnly)));
+      }
+      assert_eq!(fs::read(path).unwrap(), bytes);
     }
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read_only");
-    let mut bytes = image(OPTIONS);
-    link(&mut bytes, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 36);
-    link(&mut bytes, 36, 32, END);
-    fs::write(&path, &bytes).unwrap();
-    check::<unsync::Arena>(&path);
-    #[cfg(target_has_atomic = "64")]
-    check::<sync::Arena>(&path);
-    assert_eq!(fs::read(path).unwrap(), bytes);
+    for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
+      let opts = OPTIONS.with_freelist(policy);
+
+      // Sentinel pointing right at `allocated = 64` (out of bounds for the 8-byte node).
+      let mut oob = image(opts);
+      oob[ALLOCATED..ALLOCATED + 4].copy_from_slice(&64u32.to_ne_bytes());
+      link(&mut oob, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 64);
+
+      // Legacy four-byte aligned link.
+      let mut legacy = image(opts);
+      link(&mut legacy, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 36);
+      link(&mut legacy, 36, 32, END);
+
+      // Two-node cycle.
+      let mut cyclic = image(opts);
+      link(&mut cyclic, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
+      link(&mut cyclic, 32, 16, 56);
+      link(&mut cyclic, 56, 16, 32);
+
+      // Overlapping extents.
+      let mut overlapping = image(opts);
+      link(&mut overlapping, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
+      link(&mut overlapping, 32, 40, 48);
+      link(&mut overlapping, 48, 40, END);
+
+      // Misordered live nodes under the stored policy (even when Options uses default policy).
+      let mut misordered = image(opts);
+      link(&mut misordered, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
+      if policy == Freelist::Optimistic {
+        link(&mut misordered, 32, 16, 56);
+        link(&mut misordered, 56, 32, END);
+      } else {
+        link(&mut misordered, 32, 32, 72);
+        link(&mut misordered, 72, 16, END);
+      }
+
+      for bad in [&oob, &legacy, &cyclic, &overlapping, &misordered] {
+        reject_ro::<unsync::Arena>(&path, bad);
+        #[cfg(target_has_atomic = "64")]
+        reject_ro::<sync::Arena>(&path, bad);
+      }
+
+      // Valid persisted freelist opens cleanly under both `map` and `map_copy_read_only`.
+      let mut valid = image(opts);
+      link(&mut valid, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
+      link(&mut valid, 32, 32, END);
+      accept_ro::<unsync::Arena>(&path, policy, &valid);
+      #[cfg(target_has_atomic = "64")]
+      accept_ro::<sync::Arena>(&path, policy, &valid);
+    }
   }
 
   #[test]

@@ -188,12 +188,13 @@ impl fmt::Debug for Arena {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let header = self.header();
     let allocated = header.allocated.load(Ordering::Acquire);
+    let discarded = self.discarded();
 
     f.debug_struct("Arena")
       .field("cap", &self.cap)
       .field("data_offset", &self.data_offset)
       .field("allocated", &allocated)
-      .field("discarded", &header.discarded.load(Ordering::Acquire))
+      .field("discarded", &discarded)
       .field("freelist", &self.freelist)
       .field("page_size", &self.page_size)
       .field("reserved", &self.reserved)
@@ -505,7 +506,12 @@ impl Allocator for Arena {
 
   #[inline]
   fn discarded(&self) -> u32 {
-    self.header().discarded.load(Ordering::Acquire)
+    if !self.ro && matches!(self.freelist, Freelist::Optimistic | Freelist::Pessimistic) {
+      let _guard = self.lock_freelist();
+      self.header().discarded.load(Ordering::Acquire)
+    } else {
+      self.header().discarded.load(Ordering::Acquire)
+    }
   }
 
   #[inline]
