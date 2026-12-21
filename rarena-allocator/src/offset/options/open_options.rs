@@ -8,21 +8,21 @@ use std::{
 use super::{Allocator, Options};
 
 impl Options {
-  /// Set if lock the meta of the [`Allocator`](crate::Allocator) in the memory to prevent OS from swapping out the header of [`Allocator`](crate::Allocator).
-  /// When using memory map backed [`Allocator`](crate::Allocator), the meta of the [`Allocator`](crate::Allocator)
+  /// Set if lock the meta of the [`Allocator`](crate::offset::Allocator) in the memory to prevent OS from swapping out the header of [`Allocator`](crate::offset::Allocator).
+  /// When using memory map backed [`Allocator`](crate::offset::Allocator), the meta of the [`Allocator`](crate::offset::Allocator)
   /// is in the header, meta is frequently accessed,
   /// lock (`mlock` on the header) the meta can reduce the page fault,
-  /// but yes, this means that one [`Allocator`](crate::Allocator) will have one page are locked in memory,
+  /// but yes, this means that one [`Allocator`](crate::offset::Allocator) will have one page are locked in memory,
   /// and will not be swapped out. So, this is a trade-off between performance and memory usage.
   ///
   /// Default is `true`.
   ///
-  /// This configuration has no effect on windows and vec backed [`Allocator`](crate::Allocator).
+  /// This configuration has no effect on windows and vec backed [`Allocator`](crate::offset::Allocator).
   ///
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_lock_meta(false);
   /// ```
@@ -40,13 +40,16 @@ impl Options {
   /// ## Examples
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_read(true);
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub const fn with_read(mut self, read: bool) -> Self {
     self.read = read;
     self
@@ -63,13 +66,16 @@ impl Options {
   /// ## Examples
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_write(true);
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub const fn with_write(mut self, write: bool) -> Self {
     self.write = write;
     self
@@ -110,13 +116,16 @@ impl Options {
   /// ## Examples
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_append(true);
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub const fn with_append(mut self, append: bool) -> Self {
     self.write = true;
     self.append = append;
@@ -133,13 +142,16 @@ impl Options {
   /// ## Examples
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_write(true).with_truncate(true);
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub const fn with_truncate(mut self, truncate: bool) -> Self {
     self.truncate = truncate;
     self.write = true;
@@ -158,13 +170,16 @@ impl Options {
   /// ## Examples
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_write(true).with_create(true);
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub const fn with_create(mut self, val: bool) -> Self {
     self.create = val;
     self
@@ -188,15 +203,18 @@ impl Options {
   /// ## Examples
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let file = Options::new()
   ///   .with_write(true)
   ///   .with_create_new(true);
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub const fn with_create_new(mut self, val: bool) -> Self {
     self.create_new = val;
     self
@@ -204,20 +222,23 @@ impl Options {
 
   /// Configures the memory map to start at byte `offset` from the beginning of the file.
   ///
-  /// This option has no effect on anonymous memory maps or vec backed [`Allocator`](crate::Allocator).
+  /// This option has no effect on anonymous memory maps or vec backed [`Allocator`](crate::offset::Allocator).
   ///
   /// By default, the offset is 0.
   ///
   /// ## Example
   ///
   /// ```
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_offset(30);
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub const fn with_offset(mut self, offset: u64) -> Self {
     self.offset = offset;
     self
@@ -227,18 +248,21 @@ impl Options {
   ///
   /// This option corresponds to the `MAP_STACK` flag on Linux. It has no effect on Windows.
   ///
-  /// This option has no effect on file-backed memory maps and vec backed [`Allocator`](crate::Allocator).
+  /// This option has no effect on file-backed memory maps and vec backed [`Allocator`](crate::offset::Allocator).
   ///
   /// ## Example
   ///
   /// ```
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let stack = Options::new().with_stack(true);
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub const fn with_stack(mut self, stack: bool) -> Self {
     self.stack = stack;
     self
@@ -252,18 +276,21 @@ impl Options {
   /// default is requested. The requested length should be a multiple of this, or the mapping
   /// will fail.
   ///
-  /// This option has no effect on file-backed memory maps and vec backed [`Allocator`](crate::Allocator).
+  /// This option has no effect on file-backed memory maps and vec backed [`Allocator`](crate::offset::Allocator).
   ///
   /// ## Example
   ///
   /// ```
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let stack = Options::new().with_huge(Some(8));
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub const fn with_huge(mut self, page_bits: Option<u8>) -> Self {
     self.huge = page_bits;
     self
@@ -275,18 +302,21 @@ impl Options {
   ///
   /// This option corresponds to the `MAP_POPULATE` flag on Linux. It has no effect on Windows.
   ///
-  /// This option has no effect on vec backed [`Allocator`](crate::Allocator).
+  /// This option has no effect on vec backed [`Allocator`](crate::offset::Allocator).
   ///
   /// ## Example
   ///
   /// ```
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_populate(true);
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub const fn with_populate(mut self, populate: bool) -> Self {
     self.populate = populate;
     self
@@ -294,24 +324,27 @@ impl Options {
 }
 
 impl Options {
-  /// Get if lock the meta of the [`Allocator`](crate::Allocator) in the memory to prevent OS from swapping out the header of [`Allocator`](crate::Allocator).
-  /// When using memory map backed [`Allocator`](crate::Allocator), the meta of the [`Allocator`](crate::Allocator)
+  /// Get if lock the meta of the [`Allocator`](crate::offset::Allocator) in the memory to prevent OS from swapping out the header of [`Allocator`](crate::offset::Allocator).
+  /// When using memory map backed [`Allocator`](crate::offset::Allocator), the meta of the [`Allocator`](crate::offset::Allocator)
   /// is in the header, meta is frequently accessed,
   /// lock (`mlock` on the header) the meta can reduce the page fault,
-  /// but yes, this means that one [`Allocator`](crate::Allocator) will have one page are locked in memory,
+  /// but yes, this means that one [`Allocator`](crate::offset::Allocator) will have one page are locked in memory,
   /// and will not be swapped out. So, this is a trade-off between performance and memory usage.
   ///
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_lock_meta(false);
   /// assert_eq!(opts.lock_meta(), false);
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub const fn lock_meta(&self) -> bool {
     self.lock_meta
   }
@@ -321,14 +354,17 @@ impl Options {
   /// ## Examples
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_read(true);
   /// assert_eq!(opts.read(), true);
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub const fn read(&self) -> bool {
     self.read
   }
@@ -338,14 +374,17 @@ impl Options {
   /// ## Examples
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_write(true);
   /// assert_eq!(opts.write(), true);
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub const fn write(&self) -> bool {
     self.write
   }
@@ -355,14 +394,17 @@ impl Options {
   /// ## Examples
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_append(true);
   /// assert_eq!(opts.append(), true);
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub const fn append(&self) -> bool {
     self.append
   }
@@ -372,14 +414,17 @@ impl Options {
   /// ## Examples
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_truncate(true);
   /// assert_eq!(opts.truncate(), true);
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub const fn truncate(&self) -> bool {
     self.truncate
   }
@@ -389,14 +434,17 @@ impl Options {
   /// ## Examples
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_create(true);
   /// assert_eq!(opts.create(), true);
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub const fn create(&self) -> bool {
     self.create
   }
@@ -406,14 +454,17 @@ impl Options {
   /// ## Examples
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_create_new(true);
   /// assert_eq!(opts.create_new(), true);
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub const fn create_new(&self) -> bool {
     self.create_new
   }
@@ -423,14 +474,17 @@ impl Options {
   /// ## Examples
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_offset(30);
   /// assert_eq!(opts.offset(), 30);
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub const fn offset(&self) -> u64 {
     self.offset
   }
@@ -440,14 +494,17 @@ impl Options {
   /// ## Examples
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_stack(true);
   /// assert_eq!(opts.stack(), true);
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub const fn stack(&self) -> bool {
     self.stack
   }
@@ -457,14 +514,17 @@ impl Options {
   /// ## Examples
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_huge(Some(8));
   /// assert_eq!(opts.huge(), Some(8));
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub const fn huge(&self) -> Option<u8> {
     self.huge
   }
@@ -474,14 +534,17 @@ impl Options {
   /// ## Examples
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_populate(true);
   /// assert_eq!(opts.populate(), true);
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub const fn populate(&self) -> bool {
     self.populate
   }
@@ -493,12 +556,15 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).map_anon::<Arena>().unwrap();
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub fn map_anon<A: Allocator>(self) -> std::io::Result<A> {
     constructor!(self.map_anon())
   }
@@ -516,7 +582,7 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
   /// # std::fs::remove_file(&path);
@@ -532,8 +598,11 @@ impl Options {
   /// # std::fs::remove_file(path);
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub unsafe fn map<A: Allocator, P: AsRef<std::path::Path>>(self, p: P) -> std::io::Result<A> {
     constructor!(self.map(p))
   }
@@ -551,7 +620,7 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Allocator, Options};
+  /// use rarena_allocator::offset::{sync::Arena, Allocator, Options};
   ///
   /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
   /// # std::fs::remove_file(&path);
@@ -566,8 +635,11 @@ impl Options {
   ///
   /// # std::fs::remove_file(path);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub unsafe fn map_with_path_builder<A: Allocator, PB, E>(
     self,
     path_builder: PB,
@@ -593,7 +665,7 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
   /// # std::fs::remove_file(&path);
@@ -602,8 +674,11 @@ impl Options {
   ///
   /// # std::fs::remove_file(path);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   #[inline]
   pub unsafe fn map_copy<A: Allocator, P: AsRef<std::path::Path>>(
     self,
@@ -627,7 +702,7 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
   /// # std::fs::remove_file(&path);
@@ -636,8 +711,11 @@ impl Options {
   ///
   /// # std::fs::remove_file(path);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   #[inline]
   pub unsafe fn map_copy_with_path_builder<A: Allocator, PB, E>(
     self,
@@ -662,7 +740,7 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
   /// # std::fs::remove_file(&path);
@@ -677,8 +755,11 @@ impl Options {
   ///
   /// # std::fs::remove_file(path);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   #[inline]
   pub unsafe fn map_copy_read_only<A: Allocator, P: AsRef<std::path::Path>>(
     self,
@@ -700,7 +781,7 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
   /// # std::fs::remove_file(&path);
@@ -719,8 +800,11 @@ impl Options {
   ///
   /// # std::fs::remove_file(path);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub unsafe fn map_copy_read_only_with_path_builder<A: Allocator, PB, E>(
     self,
     path_builder: PB,
@@ -744,7 +828,7 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
   /// # std::fs::remove_file(&path);
@@ -760,8 +844,11 @@ impl Options {
   ///
   /// # std::fs::remove_file(path);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   #[inline]
   pub unsafe fn map_mut<A: Allocator, P: AsRef<std::path::Path>>(
     self,
@@ -783,7 +870,7 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
   /// # std::fs::remove_file(&path);
@@ -800,8 +887,11 @@ impl Options {
   /// # std::fs::remove_file(path);
   /// ```
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub unsafe fn map_mut_with_path_builder<A: Allocator, PB, E>(
     self,
     path_builder: PB,

@@ -3,7 +3,7 @@
 use super::*;
 
 common_unit_tests!("unsync": Arena {
-  type Header = crate::unsync::sealed::Header;
+  type Header = crate::offset::unsync::sealed::Header;
   type SegmentNode = super::SegmentNode;
 });
 
@@ -57,7 +57,7 @@ fn truncate(mut arena: Arena) {
 
 #[test]
 fn test_truncate_vec() {
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new().with_capacity(1024).alloc::<Arena>().unwrap();
     truncate(arena);
   });
@@ -65,7 +65,7 @@ fn test_truncate_vec() {
 
 #[test]
 fn test_truncate_vec_unify() {
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(1024)
       .with_unify(true)
@@ -76,9 +76,9 @@ fn test_truncate_vec_unify() {
 }
 
 #[test]
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 fn test_truncate_map_anon() {
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(1024)
       .map_anon::<Arena>()
@@ -88,9 +88,9 @@ fn test_truncate_map_anon() {
 }
 
 #[test]
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 fn test_truncate_map_anon_unify() {
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(1024)
       .with_unify(true)
@@ -101,12 +101,12 @@ fn test_truncate_map_anon_unify() {
 }
 
 #[test]
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 fn test_alloc_type_in_slow_path() {
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(2048)
-      .with_freelist(crate::Freelist::Optimistic)
+      .with_freelist(crate::offset::Freelist::Optimistic)
       .alloc::<Arena>()
       .unwrap();
 
@@ -125,12 +125,12 @@ fn test_alloc_type_in_slow_path() {
 }
 
 #[test]
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 fn test_alloc_type_in_slow_path_pessimistic() {
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(2048)
-      .with_freelist(crate::Freelist::Pessimistic)
+      .with_freelist(crate::offset::Freelist::Pessimistic)
       .alloc::<Arena>()
       .unwrap();
 
@@ -147,12 +147,12 @@ fn test_alloc_type_in_slow_path_pessimistic() {
 }
 
 #[test]
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 fn test_alloc_aligned_in_slow_path() {
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(2048)
-      .with_freelist(crate::Freelist::Optimistic)
+      .with_freelist(crate::offset::Freelist::Optimistic)
       .alloc::<Arena>()
       .unwrap();
 
@@ -169,12 +169,12 @@ fn test_alloc_aligned_in_slow_path() {
 }
 
 #[test]
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 fn test_alloc_aligned_in_slow_path_pessimistic() {
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(2048)
-      .with_freelist(crate::Freelist::Pessimistic)
+      .with_freelist(crate::offset::Freelist::Pessimistic)
       .alloc::<Arena>()
       .unwrap();
 
@@ -191,10 +191,10 @@ fn test_alloc_aligned_in_slow_path_pessimistic() {
 }
 
 #[test]
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 #[cfg_attr(miri, ignore)]
 fn test_truncate_map() {
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("test_unsync_truncate_map");
     let arena = unsafe {
@@ -211,12 +211,12 @@ fn test_truncate_map() {
 }
 
 #[test]
-#[cfg(all(feature = "std", not(feature = "loom")))]
+#[cfg(all(feature = "std", not(all(loom, test))))]
 fn test_print_segment_list_optimistic() {
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(4096)
-      .with_freelist(crate::Freelist::Optimistic)
+      .with_freelist(crate::offset::Freelist::Optimistic)
       .alloc::<Arena>()
       .unwrap();
 
@@ -246,12 +246,12 @@ fn test_print_segment_list_optimistic() {
 }
 
 #[test]
-#[cfg(all(feature = "std", not(feature = "loom")))]
+#[cfg(all(feature = "std", not(all(loom, test))))]
 fn test_print_segment_list_pessimistic() {
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(4096)
-      .with_freelist(crate::Freelist::Pessimistic)
+      .with_freelist(crate::offset::Freelist::Pessimistic)
       .alloc::<Arena>()
       .unwrap();
 
@@ -277,12 +277,12 @@ fn test_print_segment_list_pessimistic() {
 }
 
 #[test]
-#[cfg(all(feature = "std", not(feature = "loom")))]
+#[cfg(all(feature = "std", not(all(loom, test))))]
 fn test_print_segment_list_empty() {
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(4096)
-      .with_freelist(crate::Freelist::Optimistic)
+      .with_freelist(crate::offset::Freelist::Optimistic)
       .alloc::<Arena>()
       .unwrap();
 
@@ -293,7 +293,7 @@ fn test_print_segment_list_empty() {
 
 /// Test SegmentNode Debug impl for unsync Arena
 #[test]
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 fn test_unsync_segment_node_debug() {
   let node = SegmentNode(UnsafeCell::new(encode_segment_node(100, 200)));
   let debug_str = format!("{:?}", node);
@@ -303,12 +303,11 @@ fn test_unsync_segment_node_debug() {
 }
 
 #[test]
-#[cfg(feature = "allocator_api")]
 #[allow(unused_imports)]
 fn test_core_allocator_basic() {
   use core::alloc::Allocator as CoreAllocator;
 
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new().with_capacity(4096).alloc::<Arena>().unwrap();
 
     let b = Box::new_in(42u64, &arena);
@@ -325,11 +324,10 @@ fn test_core_allocator_basic() {
 }
 
 #[test]
-#[cfg(feature = "allocator_api")]
 fn test_core_allocator_zero_sized() {
   use core::alloc::{Allocator as CoreAllocator, Layout};
 
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new().with_capacity(4096).alloc::<Arena>().unwrap();
 
     let ptr = arena.allocate(Layout::new::<()>()).unwrap();
@@ -339,11 +337,10 @@ fn test_core_allocator_zero_sized() {
 }
 
 #[test]
-#[cfg(feature = "allocator_api")]
 fn test_core_allocator_aligned() {
   use core::alloc::{Allocator as CoreAllocator, Layout};
 
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new().with_capacity(8192).alloc::<Arena>().unwrap();
 
     for align in [1, 2, 4, 8, 16, 32, 64] {
@@ -356,9 +353,8 @@ fn test_core_allocator_aligned() {
 }
 
 #[test]
-#[cfg(feature = "allocator_api")]
 fn test_non_zero_offset() {
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new().with_capacity(4096).alloc::<Arena>().unwrap();
     let buf = arena.alloc_bytes(16).unwrap();
     let ptr = buf.as_ptr();
@@ -374,7 +370,7 @@ fn test_non_zero_offset() {
 fn test_allocator_api2_basic() {
   use allocator_api2::alloc::Allocator as Api2Allocator;
 
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new().with_capacity(4096).alloc::<Arena>().unwrap();
 
     let b = allocator_api2::boxed::Box::new_in(42u64, &arena);
@@ -396,7 +392,7 @@ fn test_allocator_api2_aligned() {
   use allocator_api2::alloc::Allocator as Api2Allocator;
   use core::alloc::Layout;
 
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new().with_capacity(8192).alloc::<Arena>().unwrap();
 
     for align in [1, 2, 4, 8, 16, 32, 64] {

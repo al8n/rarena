@@ -1,23 +1,23 @@
 use criterion::*;
-use rarena_allocator::{Allocator, Buffer, Freelist, Options};
+use rarena_allocator::offset::{self, Allocator, Buffer, Freelist, Options};
 use std::sync::{Arc, Mutex, atomic::*};
 use std::thread;
 
 // --- Helpers ---
 
-fn make_sync_arena(cap: u32, freelist: Freelist) -> rarena_allocator::sync::Arena {
+fn make_sync_arena(cap: u32, freelist: Freelist) -> offset::sync::Arena {
   Options::new()
     .with_capacity(cap)
     .with_freelist(freelist)
-    .alloc::<rarena_allocator::sync::Arena>()
+    .alloc::<offset::sync::Arena>()
     .unwrap()
 }
 
-fn make_unsync_arena(cap: u32, freelist: Freelist) -> rarena_allocator::unsync::Arena {
+fn make_unsync_arena(cap: u32, freelist: Freelist) -> offset::unsync::Arena {
   Options::new()
     .with_capacity(cap)
     .with_freelist(freelist)
-    .alloc::<rarena_allocator::unsync::Arena>()
+    .alloc::<offset::unsync::Arena>()
     .unwrap()
 }
 

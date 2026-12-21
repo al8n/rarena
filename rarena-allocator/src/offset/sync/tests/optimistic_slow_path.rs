@@ -1,16 +1,16 @@
-#[cfg(all(not(feature = "loom"), feature = "std"))]
+#[cfg(all(not(all(loom, test)), feature = "std"))]
 use super::*;
 
-#[cfg(all(not(feature = "loom"), feature = "std"))]
-use crate::tests::run;
+#[cfg(all(not(all(loom, test)), feature = "std"))]
+use crate::offset::tests::run;
 
-#[cfg(all(not(feature = "loom"), feature = "std"))]
+#[cfg(all(not(all(loom, test)), feature = "std"))]
 const OPTIONS: Options = Options::new()
   .with_capacity(1024)
   .with_freelist(Freelist::Optimistic);
 
 #[test]
-#[cfg(all(not(feature = "loom"), feature = "std"))]
+#[cfg(all(not(all(loom, test)), feature = "std"))]
 fn allocate_slow_path_optimistic_concurrent_create_segments_vec() {
   run(|| {
     allocate_slow_path_concurrent_create_segments(OPTIONS.alloc().unwrap());
@@ -18,7 +18,7 @@ fn allocate_slow_path_optimistic_concurrent_create_segments_vec() {
 }
 
 #[test]
-#[cfg(all(not(feature = "loom"), feature = "std"))]
+#[cfg(all(not(all(loom, test)), feature = "std"))]
 fn allocate_slow_path_optimistic_concurrent_create_segments_vec_unify() {
   run(|| {
     allocate_slow_path_concurrent_create_segments(OPTIONS.with_unify(true).alloc().unwrap());
@@ -27,7 +27,12 @@ fn allocate_slow_path_optimistic_concurrent_create_segments_vec_unify() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 fn allocate_slow_path_optimistic_concurrent_create_segments_mmap() {
   run(|| unsafe {
     let dir = tempfile::tempdir().unwrap();
@@ -46,7 +51,12 @@ fn allocate_slow_path_optimistic_concurrent_create_segments_mmap() {
 }
 
 #[test]
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 fn allocate_slow_path_optimistic_concurrent_create_segments_mmap_anon() {
   run(|| {
     allocate_slow_path_concurrent_create_segments(OPTIONS.map_anon().unwrap());
@@ -54,7 +64,12 @@ fn allocate_slow_path_optimistic_concurrent_create_segments_mmap_anon() {
 }
 
 #[test]
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 fn allocate_slow_path_optimistic_concurrent_create_segments_mmap_anon_unify() {
   run(|| {
     allocate_slow_path_concurrent_create_segments(OPTIONS.with_unify(true).map_anon().unwrap());
@@ -62,7 +77,7 @@ fn allocate_slow_path_optimistic_concurrent_create_segments_mmap_anon_unify() {
 }
 
 #[test]
-#[cfg(all(not(feature = "loom"), feature = "std"))]
+#[cfg(all(not(all(loom, test)), feature = "std"))]
 fn allocate_slow_path_optimistic_concurrent_acquire_from_segment_vec() {
   run(|| {
     allocate_slow_path_concurrent_acquire_from_segment(OPTIONS.alloc().unwrap());
@@ -70,7 +85,7 @@ fn allocate_slow_path_optimistic_concurrent_acquire_from_segment_vec() {
 }
 
 #[test]
-#[cfg(all(not(feature = "loom"), feature = "std"))]
+#[cfg(all(not(all(loom, test)), feature = "std"))]
 fn allocate_slow_path_optimistic_concurrent_acquire_from_segment_vec_unify() {
   run(|| {
     allocate_slow_path_concurrent_acquire_from_segment(OPTIONS.with_unify(true).alloc().unwrap());
@@ -79,7 +94,12 @@ fn allocate_slow_path_optimistic_concurrent_acquire_from_segment_vec_unify() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 fn allocate_slow_path_optimistic_concurrent_acquire_from_segment_mmap() {
   run(|| unsafe {
     let dir = tempfile::tempdir().unwrap();
@@ -97,7 +117,12 @@ fn allocate_slow_path_optimistic_concurrent_acquire_from_segment_mmap() {
 }
 
 #[test]
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 fn allocate_slow_path_optimistic_concurrent_acquire_from_segment_mmap_anon() {
   run(|| {
     allocate_slow_path_concurrent_acquire_from_segment(OPTIONS.map_anon().unwrap());
@@ -105,7 +130,12 @@ fn allocate_slow_path_optimistic_concurrent_acquire_from_segment_mmap_anon() {
 }
 
 #[test]
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 fn allocate_slow_path_optimistic_concurrent_acquire_from_segment_mmap_anon_unify() {
   run(|| {
     allocate_slow_path_concurrent_acquire_from_segment(
@@ -115,7 +145,7 @@ fn allocate_slow_path_optimistic_concurrent_acquire_from_segment_mmap_anon_unify
 }
 
 #[test]
-#[cfg(all(not(feature = "loom"), feature = "std"))]
+#[cfg(all(not(all(loom, test)), feature = "std"))]
 fn allocate_slow_path_optimistic_concurrent_create_segment_and_acquire_from_segment_vec() {
   run(|| {
     allocate_slow_path_concurrent_create_segment_and_acquire_from_segment(OPTIONS.alloc().unwrap());
@@ -123,7 +153,7 @@ fn allocate_slow_path_optimistic_concurrent_create_segment_and_acquire_from_segm
 }
 
 #[test]
-#[cfg(all(not(feature = "loom"), feature = "std"))]
+#[cfg(all(not(all(loom, test)), feature = "std"))]
 fn allocate_slow_path_optimistic_concurrent_create_segment_and_acquire_from_segment_vec_unify() {
   run(|| {
     allocate_slow_path_concurrent_create_segment_and_acquire_from_segment(
@@ -134,7 +164,12 @@ fn allocate_slow_path_optimistic_concurrent_create_segment_and_acquire_from_segm
 
 #[test]
 #[cfg_attr(miri, ignore)]
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 fn allocate_slow_path_optimistic_concurrent_create_segment_and_acquire_from_segment_mmap() {
   run(|| unsafe {
     let dir = tempfile::tempdir().unwrap();
@@ -152,7 +187,12 @@ fn allocate_slow_path_optimistic_concurrent_create_segment_and_acquire_from_segm
 }
 
 #[test]
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 fn allocate_slow_path_optimistic_concurrent_create_segment_and_acquire_from_segment_mmap_anon() {
   run(|| {
     allocate_slow_path_concurrent_create_segment_and_acquire_from_segment(
@@ -162,7 +202,12 @@ fn allocate_slow_path_optimistic_concurrent_create_segment_and_acquire_from_segm
 }
 
 #[test]
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 fn allocate_slow_path_optimistic_concurrent_create_segment_and_acquire_from_segment_mmap_anon_unify()
  {
   run(|| {

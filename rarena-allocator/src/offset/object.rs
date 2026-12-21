@@ -38,7 +38,7 @@ pub struct Owned<T, A: Allocator> {
 unsafe impl<A: Allocator + Send, T: Send> Send for Owned<T, A> {}
 unsafe impl<A: Allocator + Sync, T: Sync> Sync for Owned<T, A> {}
 
-impl<T, A: Allocator> crate::Buffer for Owned<T, A> {
+impl<T, A: Allocator> crate::offset::Buffer for Owned<T, A> {
   /// Returns how many bytes of `T` occupies.
   ///
   /// If this value is `0`, then the `T` is ZST (zero sized type).
@@ -76,7 +76,7 @@ impl<T, A: Allocator> crate::Buffer for Owned<T, A> {
     self.detached = true;
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   fn flush(&self) -> std::io::Result<()> {
     self.arena.flush_range(
       self.allocated.ptr_offset as usize,
@@ -85,7 +85,7 @@ impl<T, A: Allocator> crate::Buffer for Owned<T, A> {
   }
 
   /// Asynchronously flush the buffer to the disk.
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   fn flush_async(&self) -> std::io::Result<()> {
     self.arena.flush_async_range(
       self.allocated.memory_offset as usize,
@@ -202,7 +202,7 @@ pub struct RefMut<'a, T, A: Allocator> {
   pub(super) allocated: Meta,
 }
 
-impl<T, A: Allocator> crate::Buffer for RefMut<'_, T, A> {
+impl<T, A: Allocator> crate::offset::Buffer for RefMut<'_, T, A> {
   #[inline]
   fn capacity(&self) -> usize {
     self.allocated.ptr_size as usize
@@ -233,7 +233,7 @@ impl<T, A: Allocator> crate::Buffer for RefMut<'_, T, A> {
     self.detached = true;
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   fn flush(&self) -> std::io::Result<()> {
     self.arena.flush_range(
       self.allocated.ptr_offset as usize,
@@ -241,7 +241,7 @@ impl<T, A: Allocator> crate::Buffer for RefMut<'_, T, A> {
     )
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   fn flush_async(&self) -> std::io::Result<()> {
     self.arena.flush_async_range(
       self.allocated.ptr_offset as usize,

@@ -91,8 +91,11 @@ macro_rules! define_leb128_utils {
 /// A trait for easily interacting with the sync and unsync allocator allocators.
 pub trait Allocator: sealed::Sealed {
   /// The path type of the allocator.
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   type Path;
 
   /// Returns the number of bytes that are reserved by the allocator.
@@ -115,7 +118,7 @@ pub trait Allocator: sealed::Sealed {
   ///
   /// ## Safety
   ///
-  /// - If `T` needs to be dropped and callers invoke [`RefMut::detach`](crate::RefMut::detach),
+  /// - If `T` needs to be dropped and callers invoke [`RefMut::detach`](crate::offset::RefMut::detach),
   ///   then the caller must ensure that the `T` is dropped before the allocator is dropped.
   ///   Otherwise, it will lead to memory leaks.
   ///
@@ -273,8 +276,8 @@ pub trait Allocator: sealed::Sealed {
   // /// let mut bytes = arena.alloc_aligned_bytes_owned_within_page::<T>(extra).unwrap();
   // /// bytes.put(val).unwrap(); // write `T` to the byte slice.
   // /// ```
-  // #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))))]
   // fn alloc_aligned_bytes_owned_within_page<T>(&self, size: u32) -> Result<BytesMut<Self>, Error> {
   //   self
   //     .alloc_aligned_bytes_within_page::<T>(size)
@@ -295,15 +298,15 @@ pub trait Allocator: sealed::Sealed {
   // /// let mut bytes = arena.alloc_aligned_bytes_within_page::<T>(extra).unwrap();
   // /// bytes.put(val).unwrap(); // write `T` to the byte slice.
   // /// ```
-  // #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))))]
   // fn alloc_aligned_bytes_within_page<T>(&self, size: u32) -> Result<BytesRefMut<'_, Self>, Error>;
 
   /// Allocates a slice of memory in the allocator.
   ///
-  /// The [`BytesRefMut`](crate::BytesRefMut) is zeroed out.
+  /// The [`BytesRefMut`](crate::offset::BytesRefMut) is zeroed out.
   ///
-  /// If you want a [`BytesMut`](crate::BytesMut), see [`alloc_bytes_owned`](Allocator::alloc_bytes_owned).
+  /// If you want a [`BytesMut`](crate::offset::BytesMut), see [`alloc_bytes_owned`](Allocator::alloc_bytes_owned).
   fn alloc_bytes(&self, size: u32) -> Result<BytesRefMut<'_, Self>, Error>;
 
   /// Allocates an owned slice of memory in the allocator.
@@ -320,8 +323,8 @@ pub trait Allocator: sealed::Sealed {
   // /// this method will still return an error.
   // ///
   // /// The cost of this method is an extra atomic operation, compared to [`alloc_bytes_within_page`](Allocator::alloc_bytes_within_page).
-  // #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))))]
   // fn alloc_bytes_owned_within_page(&self, size: u32) -> Result<BytesMut<Self>, Error> {
   //   self.alloc_bytes_within_page(size).map(|mut b| b.to_owned())
   // }
@@ -332,11 +335,11 @@ pub trait Allocator: sealed::Sealed {
   // /// the it means that if main memory does not have enough space but the freelist has segments can hold the size,
   // /// this method will still return an error.
   // ///
-  // /// The [`BytesRefMut`](crate::BytesRefMut) is zeroed out.
+  // /// The [`BytesRefMut`](crate::offset::BytesRefMut) is zeroed out.
   // ///
-  // /// If you want a [`BytesMut`](crate::BytesMut), see [`alloc_bytes_owned_within_page`](Allocator::alloc_bytes_owned_within_page).
-  // #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  // /// If you want a [`BytesMut`](crate::offset::BytesMut), see [`alloc_bytes_owned_within_page`](Allocator::alloc_bytes_owned_within_page).
+  // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))))]
   // fn alloc_bytes_within_page(&self, size: u32) -> Result<BytesRefMut<'_, Self>, Error>;
 
   /// Allocates a `T` in the allocator. Like [`alloc`](Allocator::alloc), but returns an `Owned`.
@@ -350,7 +353,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   ///
@@ -369,8 +372,8 @@ pub trait Allocator: sealed::Sealed {
   // ///
   // /// ## Safety
   // /// - See [`alloc`](Allocator::alloc) for safety.
-  // #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))))]
   // unsafe fn alloc_owned_within_page<T>(&self) -> Result<Owned<T, Self>, Error> {
   //   self.alloc_within_page::<T>().map(|mut r| r.to_owned())
   // }
@@ -380,8 +383,8 @@ pub trait Allocator: sealed::Sealed {
   // /// ## Safety
   // ///
   // /// - See [`alloc`](Allocator::alloc) for safety.
-  // #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))))]
   // unsafe fn alloc_within_page<T>(&self) -> Result<RefMut<'_, T, Self>, Error>;
 
   /// Returns the number of bytes allocated by the allocator.
@@ -389,7 +392,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// let allocated = arena.allocated();
@@ -401,7 +404,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// let memory = arena.allocated_memory();
@@ -423,7 +426,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// let capacity = arena.capacity();
@@ -454,7 +457,7 @@ pub trait Allocator: sealed::Sealed {
   /// Good practice:
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   ///
@@ -473,7 +476,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// let data_offset = arena.data_offset();
@@ -488,7 +491,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// let data = arena.data();
@@ -519,7 +522,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// arena.discard_freelist();
@@ -531,7 +534,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// let discarded = arena.discarded();
@@ -543,7 +546,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
   /// # std::fs::remove_file(&path);
   ///
@@ -554,8 +557,11 @@ pub trait Allocator: sealed::Sealed {
   ///
   /// # std::fs::remove_file(path);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   #[inline]
   fn flush(&self) -> std::io::Result<()> {
     self.as_ref().flush()
@@ -566,7 +572,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
   /// # std::fs::remove_file(&path);
@@ -578,8 +584,11 @@ pub trait Allocator: sealed::Sealed {
   ///
   /// # std::fs::remove_file(path);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   #[inline]
   fn flush_async(&self) -> std::io::Result<()> {
     self.as_ref().flush_async()
@@ -590,7 +599,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
   /// # std::fs::remove_file(&path);
   ///
@@ -601,8 +610,11 @@ pub trait Allocator: sealed::Sealed {
   ///
   /// # std::fs::remove_file(path);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   #[inline]
   fn flush_range(&self, offset: usize, len: usize) -> std::io::Result<()> {
     self.as_ref().flush_range(offset, len)
@@ -613,7 +625,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
   /// # std::fs::remove_file(&path);
@@ -625,8 +637,11 @@ pub trait Allocator: sealed::Sealed {
   ///
   /// # std::fs::remove_file(path);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   #[inline]
   fn flush_async_range(&self, offset: usize, len: usize) -> std::io::Result<()> {
     self.as_ref().flush_async_range(offset, len)
@@ -637,7 +652,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
   /// # std::fs::remove_file(&path);
   ///
@@ -648,8 +663,11 @@ pub trait Allocator: sealed::Sealed {
   ///
   /// # std::fs::remove_file(path);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   #[inline]
   fn flush_header(&self) -> std::io::Result<()> {
     self.flush_header_and_range(0, 0)
@@ -660,7 +678,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
   /// # std::fs::remove_file(&path);
@@ -672,8 +690,11 @@ pub trait Allocator: sealed::Sealed {
   ///
   /// # std::fs::remove_file(path);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   #[inline]
   fn flush_async_header(&self) -> std::io::Result<()> {
     self.flush_async_header_and_range(0, 0)
@@ -684,7 +705,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
   /// # std::fs::remove_file(&path);
   ///
@@ -695,8 +716,11 @@ pub trait Allocator: sealed::Sealed {
   ///
   /// # std::fs::remove_file(path);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   #[inline]
   fn flush_header_and_range(&self, offset: usize, len: usize) -> std::io::Result<()> {
     self.as_ref().flush_header_and_range(offset, len)
@@ -707,7 +731,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
   /// # std::fs::remove_file(&path);
@@ -719,8 +743,11 @@ pub trait Allocator: sealed::Sealed {
   ///
   /// # std::fs::remove_file(path);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   #[inline]
   fn flush_async_header_and_range(&self, offset: usize, len: usize) -> std::io::Result<()> {
     self.as_ref().flush_async_header_and_range(offset, len)
@@ -914,7 +941,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// arena.increase_discarded(100);
@@ -926,14 +953,17 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Allocator, Options};
+  /// use rarena_allocator::offset::{sync::Arena, Allocator, Options};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// let is_map = arena.is_map();
   /// assert_eq!(is_map, false);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   #[inline]
   fn is_map(&self) -> bool {
     self.as_ref().flag.contains(MemoryFlags::MMAP)
@@ -944,7 +974,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// let is_ondisk = arena.is_ondisk();
@@ -960,7 +990,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// let is_inmemory = arena.is_inmemory();
@@ -976,14 +1006,17 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).map_anon::<Arena>().unwrap();
   /// let is_map_anon = arena.is_map_anon();
   /// assert_eq!(is_map_anon, true);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   fn is_map_anon(&self) -> bool {
     self.is_map() && !self.is_ondisk()
   }
@@ -993,14 +1026,17 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// let is_map_file = arena.is_map_file();
   /// assert_eq!(is_map_file, false);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   fn is_map_file(&self) -> bool {
     self.is_map() && self.is_ondisk()
   }
@@ -1010,7 +1046,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
   /// # std::fs::remove_file(&path);
   ///
@@ -1021,8 +1057,11 @@ pub trait Allocator: sealed::Sealed {
   ///
   /// # std::fs::remove_file(path);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   #[inline]
   fn lock_exclusive(&self) -> std::io::Result<()> {
     self.as_ref().lock_exclusive()
@@ -1033,7 +1072,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
   /// # std::fs::remove_file(&path);
   ///
@@ -1044,8 +1083,11 @@ pub trait Allocator: sealed::Sealed {
   ///
   /// # std::fs::remove_file(path);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   #[inline]
   fn lock_shared(&self) -> std::io::Result<()> {
     self.as_ref().lock_shared()
@@ -1057,7 +1099,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// let magic_version = arena.magic_version();
@@ -1069,7 +1111,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// let memory = arena.memory();
@@ -1117,7 +1159,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// let min_segment_size = arena.minimum_segment_size();
@@ -1129,7 +1171,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// arena.set_minimum_segment_size(100);
@@ -1141,7 +1183,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// assert_eq!(arena.unify(), false);
@@ -1159,13 +1201,16 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// # use rarena_allocator::{unsync::Arena, Allocator, Options};
+  /// # use rarena_allocator::offset::{unsync::Arena, Allocator, Options};
   ///
   /// # let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// let path = arena.path();
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   fn path(&self) -> Option<&Self::Path>;
 
   /// `mlock(ptr, len)`—Lock memory into RAM.
@@ -1202,8 +1247,11 @@ pub trait Allocator: sealed::Sealed {
   /// [DragonFly BSD]: https://man.dragonflybsd.org/?command=mlock&section=2
   /// [illumos]: https://illumos.org/man/3C/mlock
   /// [glibc]: https://www.gnu.org/software/libc/manual/html_node/Page-Lock-Functions.html#index-mlock
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   unsafe fn mlock(&self, offset: usize, len: usize) -> std::io::Result<()> {
     unsafe { self.as_ref().mlock(offset, len) }
   }
@@ -1240,8 +1288,11 @@ pub trait Allocator: sealed::Sealed {
   /// [DragonFly BSD]: https://man.dragonflybsd.org/?command=munlock&section=2
   /// [illumos]: https://illumos.org/man/3C/munlock
   /// [glibc]: https://www.gnu.org/software/libc/manual/html_node/Page-Lock-Functions.html#index-munlock
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   unsafe fn munlock(&self, offset: usize, len: usize) -> std::io::Result<()> {
     unsafe { self.as_ref().munlock(offset, len) }
   }
@@ -1271,7 +1322,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// let page_size = arena.page_size();
@@ -1283,7 +1334,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// let read_only = arena.read_only();
@@ -1303,7 +1354,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).with_zeroed(true).alloc::<Arena>().unwrap();
   /// assert!(arena.zeroed());
@@ -1318,7 +1369,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// let refs = arena.refs();
@@ -1330,7 +1381,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// let remaining = arena.remaining();
@@ -1347,13 +1398,16 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// # use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// # use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// # let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// arena.remove_on_drop(true);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   fn remove_on_drop(&self, remove_on_drop: bool) {
     self.as_ref().set_remove_on_drop(remove_on_drop);
   }
@@ -1373,7 +1427,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
   /// # std::fs::remove_file(&path);
   ///
@@ -1384,8 +1438,11 @@ pub trait Allocator: sealed::Sealed {
   ///
   /// # std::fs::remove_file(path);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   #[inline]
   fn try_lock_exclusive(&self) -> std::io::Result<bool> {
     self.as_ref().try_lock_exclusive()
@@ -1396,7 +1453,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
   /// # std::fs::remove_file(&path);
   ///
@@ -1407,8 +1464,11 @@ pub trait Allocator: sealed::Sealed {
   ///
   /// # std::fs::remove_file(path);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   #[inline]
   fn try_lock_shared(&self) -> std::io::Result<bool> {
     self.as_ref().try_lock_shared()
@@ -1419,7 +1479,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
   /// # std::fs::remove_file(&path);
   ///
@@ -1433,8 +1493,11 @@ pub trait Allocator: sealed::Sealed {
   ///
   /// # std::fs::remove_file(path);
   /// ```
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   #[inline]
   fn unlock(&self) -> std::io::Result<()> {
     self.as_ref().unlock()
@@ -1445,7 +1508,7 @@ pub trait Allocator: sealed::Sealed {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
   ///
   /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
   /// let version = arena.version();

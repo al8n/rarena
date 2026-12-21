@@ -46,7 +46,7 @@ mod sealed {
       }
     }
 
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     #[inline]
     fn load_allocated(&self) -> u32 {
       self.allocated.load(Ordering::Acquire)
@@ -249,8 +249,11 @@ impl AsRef<Memory> for Arena {
 }
 
 impl Allocator for Arena {
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   type Path = std::sync::Arc<std::path::PathBuf>;
 
   #[inline]
@@ -315,8 +318,8 @@ impl Allocator for Arena {
     })
   }
 
-  // #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))))]
   // #[inline]
   // fn alloc_aligned_bytes_within_page<T>(&self, size: u32) -> Result<BytesRefMut<'_, Self>, Error> {
   //   self
@@ -337,8 +340,8 @@ impl Allocator for Arena {
     })
   }
 
-  // #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))))]
   // #[inline]
   // fn alloc_bytes_within_page(&self, size: u32) -> Result<BytesRefMut<'_, Self>, Error> {
   //   self.alloc_bytes_within_page_in(size).map(|a| match a {
@@ -347,8 +350,8 @@ impl Allocator for Arena {
   //   })
   // }
 
-  // #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))))]
   // #[inline]
   // unsafe fn alloc_within_page<T>(&self) -> Result<RefMut<'_, T, Self>, Error> {
   //   if mem::size_of::<T>() == 0 {
@@ -465,8 +468,11 @@ impl Allocator for Arena {
       .store(size, Ordering::Release);
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   #[inline]
   fn path(&self) -> Option<&Self::Path> {
     // Safety: the inner is always non-null, we only deallocate it when the memory refs is 1.
@@ -542,8 +548,6 @@ impl Allocator for Arena {
 unsafe impl Send for Arena {}
 unsafe impl Sync for Arena {}
 
-#[cfg(feature = "allocator_api")]
-#[cfg_attr(docsrs, doc(cfg(feature = "allocator_api")))]
 unsafe impl core::alloc::Allocator for Arena {
   impl_core_allocator!(Arena, core::alloc);
 }
@@ -892,7 +896,7 @@ impl Arena {
     }
   }
 
-  // #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   // fn alloc_bytes_within_page_in(&self, size: u32) -> Result<Option<Meta>, Error> {
   //   if self.ro {
   //     return Err(Error::ReadOnly);
@@ -958,7 +962,7 @@ impl Arena {
   //   })
   // }
 
-  // #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   // #[inline]
   // fn nearest_page_boundary(&self, offset: u32) -> u32 {
   //   // Calculate the nearest page boundary after the offset
@@ -1053,7 +1057,7 @@ impl Arena {
     }
   }
 
-  // #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   // fn alloc_aligned_bytes_within_page_in<T>(&self, extra: u32) -> Result<Option<Meta>, Error> {
   //   if self.ro {
   //     return Err(Error::ReadOnly);
@@ -1208,7 +1212,7 @@ impl Arena {
     }
   }
 
-  // #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   // fn alloc_within_page_in<T>(&self) -> Result<Option<Meta>, Error> {
   //   if self.ro {
   //     return Err(Error::ReadOnly);
@@ -1685,7 +1689,7 @@ impl Arena {
   }
 
   // #[cfg(test)]
-  // #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   // #[inline]
   // fn check_page_boundary(&self, offset: u32, len: u32) {
   //   if len == 0 {

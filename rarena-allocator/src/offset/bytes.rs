@@ -65,7 +65,7 @@ impl<A: Allocator> AsMut<[u8]> for BytesMut<A> {
 
 impl_write!(BytesMut<A>);
 
-impl<A: Allocator> crate::Buffer for BytesMut<A> {
+impl<A: Allocator> crate::offset::Buffer for BytesMut<A> {
   #[inline]
   fn capacity(&self) -> usize {
     self.allocated.ptr_size as usize
@@ -91,7 +91,7 @@ impl<A: Allocator> crate::Buffer for BytesMut<A> {
     self.detach = true;
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   fn flush(&self) -> std::io::Result<()> {
     match self.arena.as_ref() {
       Either::Left(arena) => arena.flush_range(
@@ -102,7 +102,7 @@ impl<A: Allocator> crate::Buffer for BytesMut<A> {
     }
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   fn flush_async(&self) -> std::io::Result<()> {
     match self.arena.as_ref() {
       Either::Left(arena) => arena.flush_async_range(
@@ -251,7 +251,7 @@ impl<A: Allocator> AsMut<[u8]> for BytesRefMut<'_, A> {
 
 impl_write!(BytesRefMut<'a, A>);
 
-impl<A: Allocator> crate::Buffer for BytesRefMut<'_, A> {
+impl<A: Allocator> crate::offset::Buffer for BytesRefMut<'_, A> {
   #[inline]
   fn capacity(&self) -> usize {
     self.allocated.ptr_size as usize
@@ -277,7 +277,7 @@ impl<A: Allocator> crate::Buffer for BytesRefMut<'_, A> {
     self.detach = true;
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   fn flush(&self) -> std::io::Result<()> {
     self.arena.flush_range(
       self.allocated.ptr_offset as usize,
@@ -285,7 +285,7 @@ impl<A: Allocator> crate::Buffer for BytesRefMut<'_, A> {
     )
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   fn flush_async(&self) -> std::io::Result<()> {
     self.arena.flush_async_range(
       self.allocated.ptr_offset as usize,

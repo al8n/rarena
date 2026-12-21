@@ -43,10 +43,10 @@ impl RefCounter for UnsafeCell<usize> {
 }
 
 pub trait PathRefCounter: Clone {
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   fn new(path: std::path::PathBuf) -> Self;
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   fn as_path(&self) -> &std::path::Path;
 }
 
@@ -55,12 +55,12 @@ impl<T> PathRefCounter for std::sync::Arc<T> {}
 
 #[cfg(feature = "std")]
 impl PathRefCounter for std::sync::Arc<std::path::PathBuf> {
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   fn new(path: std::path::PathBuf) -> Self {
     std::sync::Arc::new(path)
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   fn as_path(&self) -> &std::path::Path {
     self
   }
@@ -68,12 +68,12 @@ impl PathRefCounter for std::sync::Arc<std::path::PathBuf> {
 
 #[cfg(feature = "std")]
 impl PathRefCounter for std::rc::Rc<std::path::PathBuf> {
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   fn new(path: std::path::PathBuf) -> Self {
     std::rc::Rc::new(path)
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   fn as_path(&self) -> &std::path::Path {
     self
   }
@@ -87,7 +87,7 @@ pub trait Header: Sized {
 
   fn load_min_segment_size(&self) -> u32;
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   fn load_allocated(&self) -> u32;
 }
 

@@ -6,11 +6,21 @@ pub(crate) const RESERVED: u32 = 5;
 pub(crate) const DEFAULT_ARENA_OPTIONS: Options = Options::new().with_capacity(1024);
 
 pub(crate) fn run(f: impl Fn() + Send + Sync + 'static) {
-  #[cfg(not(feature = "loom"))]
+  #[cfg(not(all(loom, test)))]
   f();
 
-  #[cfg(feature = "loom")]
+  #[cfg(all(loom, test))]
   loom::model(f);
+}
+
+#[cfg(all(loom, test))]
+#[test]
+fn loom_cfg_witness_active() {
+  loom::model(|| {
+    let flag = loom::sync::atomic::AtomicUsize::new(0);
+    flag.store(1, loom::sync::atomic::Ordering::Release);
+    assert_eq!(flag.load(loom::sync::atomic::Ordering::Acquire), 1);
+  });
 }
 
 macro_rules! common_unit_tests {
@@ -22,52 +32,56 @@ macro_rules! common_unit_tests {
 
     #[test]
     fn test_construct_with_small_capacity_vec() {
-      $crate::tests::run(|| $crate::tests::small_capacity_vec::<$ty>(false));
+      $crate::offset::tests::run(|| $crate::offset::tests::small_capacity_vec::<$ty>(false));
     }
 
     #[test]
     fn test_construct_with_small_capacity_vec_unify() {
-      $crate::tests::run(|| $crate::tests::small_capacity_vec::<$ty>(true));
+      $crate::offset::tests::run(|| $crate::offset::tests::small_capacity_vec::<$ty>(true));
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn test_construct_with_small_capacity_map_anon() {
-      $crate::tests::run(|| $crate::tests::small_capacity_map_anon::<$ty>(false));
+      $crate::offset::tests::run(|| $crate::offset::tests::small_capacity_map_anon::<$ty>(false));
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn test_construct_with_small_capacity_map_anon_unify() {
-      $crate::tests::run(|| $crate::tests::small_capacity_map_anon::<$ty>(true));
+      $crate::offset::tests::run(|| $crate::offset::tests::small_capacity_map_anon::<$ty>(true));
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     #[cfg_attr(miri, ignore)]
     fn test_construct_with_small_capacity_map_mut() {
-      $crate::tests::run(|| $crate::tests::small_capacity_map_mut::<$ty>($prefix));
+      $crate::offset::tests::run(|| $crate::offset::tests::small_capacity_map_mut::<$ty>($prefix));
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     #[cfg_attr(miri, ignore)]
     fn test_construct_with_small_capacity_map() {
-      $crate::tests::run(|| $crate::tests::small_capacity_map::<$ty>($prefix));
+      $crate::offset::tests::run(|| $crate::offset::tests::small_capacity_map::<$ty>($prefix));
     }
 
     #[test]
     fn alloc_bytes_vec() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_bytes($crate::tests::DEFAULT_ARENA_OPTIONS.alloc::<$ty>().unwrap())
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_bytes(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+            .alloc::<$ty>()
+            .unwrap(),
+        )
       });
     }
 
     #[test]
     fn alloc_bytes_vec_unify() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_bytes(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_bytes(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .alloc::<$ty>()
             .unwrap(),
@@ -76,11 +90,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_bytes_map_anon() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_bytes(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_bytes(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .map_anon::<$ty>()
             .unwrap(),
         )
@@ -88,11 +102,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_bytes_map_anon_unify() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_bytes(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_bytes(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .map_anon::<$ty>()
             .unwrap(),
@@ -102,39 +116,41 @@ macro_rules! common_unit_tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_bytes_mmap_mut() {
-      $crate::tests::run(|| unsafe {
+      $crate::offset::tests::run(|| unsafe {
         let dir = ::tempfile::tempdir().unwrap();
         let p = dir
           .path()
           .join(::std::format!("test_{}_bytes_mmap", $prefix));
-        let arena = $crate::tests::DEFAULT_ARENA_OPTIONS
+        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
           .map_mut::<$ty, _>(p)
           .unwrap();
-        $crate::tests::alloc_bytes(arena);
+        $crate::offset::tests::alloc_bytes(arena);
       });
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn alloc_offset_and_size_vec() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_offset_and_size(
-          $crate::tests::DEFAULT_ARENA_OPTIONS.alloc::<$ty>().unwrap(),
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_offset_and_size(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+            .alloc::<$ty>()
+            .unwrap(),
         );
       });
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn alloc_offset_and_size_vec_unify() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_offset_and_size(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_offset_and_size(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .alloc::<$ty>()
             .unwrap(),
@@ -144,28 +160,38 @@ macro_rules! common_unit_tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn alloc_offset_and_size_mmap() {
-      $crate::tests::run(|| unsafe {
+      $crate::offset::tests::run(|| unsafe {
         let dir = ::tempfile::tempdir().unwrap();
         let p = dir.path().join("test_alloc_offset_and_size_mmap");
 
-        let arena = $crate::tests::DEFAULT_ARENA_OPTIONS
+        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
           .map_mut::<$ty, _>(p)
           .unwrap();
-        $crate::tests::alloc_offset_and_size(arena);
+        $crate::offset::tests::alloc_offset_and_size(arena);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn alloc_offset_and_size_mmap_anon() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_offset_and_size(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_offset_and_size(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .map_anon::<$ty>()
             .unwrap(),
         );
@@ -173,11 +199,16 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn alloc_offset_and_size_mmap_anon_unify() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_offset_and_size(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_offset_and_size(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .map_anon::<$ty>()
             .unwrap(),
@@ -187,16 +218,20 @@ macro_rules! common_unit_tests {
 
     #[test]
     fn alloc_heap_vec() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_heap($crate::tests::DEFAULT_ARENA_OPTIONS.alloc::<$ty>().unwrap());
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_heap(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+            .alloc::<$ty>()
+            .unwrap(),
+        );
       });
     }
 
     #[test]
     fn alloc_heap_vec_unify() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_heap(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_heap(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .alloc::<$ty>()
             .unwrap(),
@@ -206,29 +241,29 @@ macro_rules! common_unit_tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_heap_mmap_mut() {
-      $crate::tests::run(|| unsafe {
+      $crate::offset::tests::run(|| unsafe {
         let dir = tempfile::tempdir().unwrap();
         let p = dir
           .path()
           .join(::std::format!("test_{}_alloc_heap_mmap_mut", $prefix));
-        let arena = $crate::tests::DEFAULT_ARENA_OPTIONS
+        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
           .map_mut::<$ty, _>(p)
           .unwrap();
-        $crate::tests::alloc_heap(arena);
+        $crate::offset::tests::alloc_heap(arena);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_heap_mmap_anon() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_heap(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_heap(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .map_anon::<$ty>()
             .unwrap(),
         );
@@ -236,11 +271,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_heap_mmap_anon_unify() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_heap(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_heap(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .map_anon::<$ty>()
             .unwrap(),
@@ -250,16 +285,20 @@ macro_rules! common_unit_tests {
 
     #[test]
     fn alloc_inlined_vec() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_inlined($crate::tests::DEFAULT_ARENA_OPTIONS.alloc::<$ty>().unwrap());
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_inlined(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+            .alloc::<$ty>()
+            .unwrap(),
+        );
       });
     }
 
     #[test]
     fn alloc_inlined_vec_unify() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_heap(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_heap(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .alloc::<$ty>()
             .unwrap(),
@@ -269,29 +308,29 @@ macro_rules! common_unit_tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_inlined_mmap_mut() {
-      $crate::tests::run(|| unsafe {
+      $crate::offset::tests::run(|| unsafe {
         let dir = tempfile::tempdir().unwrap();
         let p = dir
           .path()
           .join(::std::format!("test_{}_alloc_inlined_mmap", $prefix));
-        let arena = $crate::tests::DEFAULT_ARENA_OPTIONS
+        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
           .map_mut::<$ty, _>(p)
           .unwrap();
-        $crate::tests::alloc_inlined(arena);
+        $crate::offset::tests::alloc_inlined(arena);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_inlined_mmap_anon() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_inlined(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_inlined(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .map_anon::<$ty>()
             .unwrap(),
         );
@@ -299,11 +338,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_inlined_mmap_anon_unify() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_inlined(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_inlined(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .map_anon::<$ty>()
             .unwrap(),
@@ -313,16 +352,20 @@ macro_rules! common_unit_tests {
 
     #[test]
     fn alloc_zst_vec() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_zst($crate::tests::DEFAULT_ARENA_OPTIONS.alloc::<$ty>().unwrap());
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_zst(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+            .alloc::<$ty>()
+            .unwrap(),
+        );
       });
     }
 
     #[test]
     fn alloc_zst_vec_unify() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_zst(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_zst(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .alloc::<$ty>()
             .unwrap(),
@@ -332,29 +375,29 @@ macro_rules! common_unit_tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_zst_mmap() {
-      $crate::tests::run(|| unsafe {
+      $crate::offset::tests::run(|| unsafe {
         let dir = tempfile::tempdir().unwrap();
         let p = dir
           .path()
           .join(::std::format!("test_{}_alloc_zst_mmap", $prefix));
-        let arena = $crate::tests::DEFAULT_ARENA_OPTIONS
+        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
           .map_mut::<$ty, _>(p)
           .unwrap();
-        $crate::tests::alloc_zst(arena);
+        $crate::offset::tests::alloc_zst(arena);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_zst_mmap_anon() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_zst(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_zst(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .map_anon::<$ty>()
             .unwrap(),
         );
@@ -362,11 +405,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_zst_mmap_anon_unify() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_zst(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_zst(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .map_anon::<$ty>()
             .unwrap(),
@@ -376,18 +419,20 @@ macro_rules! common_unit_tests {
 
     #[test]
     fn carefully_alloc() {
-      $crate::tests::run(|| {
-        $crate::tests::carefully_alloc(
-          $crate::tests::DEFAULT_ARENA_OPTIONS.alloc::<$ty>().unwrap(),
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::carefully_alloc(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+            .alloc::<$ty>()
+            .unwrap(),
         );
       });
     }
 
     #[test]
     fn carefully_alloc_unify() {
-      $crate::tests::run(|| {
-        $crate::tests::carefully_alloc(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::carefully_alloc(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .alloc::<$ty>()
             .unwrap(),
@@ -397,29 +442,29 @@ macro_rules! common_unit_tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn carefully_alloc_mmap() {
-      $crate::tests::run(|| unsafe {
+      $crate::offset::tests::run(|| unsafe {
         let dir = tempfile::tempdir().unwrap();
         let p = dir
           .path()
           .join(::std::format!("test_{}_carefully_alloc_mmap", $prefix));
-        let arena = $crate::tests::DEFAULT_ARENA_OPTIONS
+        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
           .map_mut::<$ty, _>(p)
           .unwrap();
-        $crate::tests::carefully_alloc(arena);
+        $crate::offset::tests::carefully_alloc(arena);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn carefully_alloc_mmap_anon() {
-      $crate::tests::run(|| {
-        $crate::tests::carefully_alloc(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::carefully_alloc(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .map_anon::<$ty>()
             .unwrap(),
         );
@@ -427,11 +472,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn carefully_alloc_mmap_anon_unify() {
-      $crate::tests::run(|| {
-        $crate::tests::carefully_alloc(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::carefully_alloc(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .map_anon::<$ty>()
             .unwrap(),
@@ -440,14 +485,14 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     #[cfg_attr(miri, ignore)]
     fn checksum() {
-      $crate::tests::run(|| {
+      $crate::offset::tests::run(|| {
         use dbutils::checksum::{BuildChecksumer, Crc32};
         use rand::RngExt;
 
-        let arena = $crate::tests::DEFAULT_ARENA_OPTIONS
+        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
           .with_reserved(0)
           .with_capacity(1024 * 1024 * 10)
           .alloc::<$ty>()
@@ -467,14 +512,14 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     #[cfg_attr(miri, ignore)]
     fn checksum_with_reserved() {
-      $crate::tests::run(|| {
+      $crate::offset::tests::run(|| {
         use dbutils::checksum::{BuildChecksumer, Crc32};
         use rand::RngExt;
 
-        let arena = $crate::tests::DEFAULT_ARENA_OPTIONS
+        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
           .with_reserved(5)
           .with_capacity(1024 * 1024 * 10)
           .alloc::<$ty>()
@@ -496,94 +541,113 @@ macro_rules! common_unit_tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn recoverable() {
-      $crate::tests::run(|| {
-        $crate::tests::recoverable::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::recoverable::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn check_data_offset_vec() {
-      $crate::tests::run(|| {
-        let opts = $crate::tests::DEFAULT_ARENA_OPTIONS.with_reserved($crate::tests::RESERVED);
+      $crate::offset::tests::run(|| {
+        let opts = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          .with_reserved($crate::offset::tests::RESERVED);
         let data_offset = opts.data_offset::<$ty>();
-        $crate::tests::check_data_offset(opts.alloc::<$ty>().unwrap(), data_offset);
+        $crate::offset::tests::check_data_offset(opts.alloc::<$ty>().unwrap(), data_offset);
       });
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn check_data_offset_vec_unify() {
-      $crate::tests::run(|| {
-        let opts = $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        let opts = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
           .with_unify(true)
-          .with_reserved($crate::tests::RESERVED);
+          .with_reserved($crate::offset::tests::RESERVED);
         let data_offset = opts.data_offset_unify::<$ty>();
-        $crate::tests::check_data_offset(opts.alloc::<$ty>().unwrap(), data_offset);
+        $crate::offset::tests::check_data_offset(opts.alloc::<$ty>().unwrap(), data_offset);
       });
     }
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn check_data_offset_mmap() {
-      $crate::tests::run(|| unsafe {
+      $crate::offset::tests::run(|| unsafe {
         let dir = tempfile::tempdir().unwrap();
         let p = dir
           .path()
           .join(::std::format!("test_{}_check_data_offset_mmap", $prefix));
-        let opts = $crate::tests::DEFAULT_ARENA_OPTIONS
+        let opts = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
-          .with_reserved($crate::tests::RESERVED);
+          .with_reserved($crate::offset::tests::RESERVED);
         let data_offset = opts.data_offset_unify::<$ty>();
         let arena = opts.map_mut::<$ty, _>(p).unwrap();
-        $crate::tests::check_data_offset(arena, data_offset);
+        $crate::offset::tests::check_data_offset(arena, data_offset);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn check_data_offset_mmap_anon() {
-      $crate::tests::run(|| {
-        let opts = $crate::tests::DEFAULT_ARENA_OPTIONS.with_reserved($crate::tests::RESERVED);
+      $crate::offset::tests::run(|| {
+        let opts = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          .with_reserved($crate::offset::tests::RESERVED);
         let data_offset = opts.data_offset::<$ty>();
 
-        $crate::tests::check_data_offset(opts.alloc::<$ty>().unwrap(), data_offset);
+        $crate::offset::tests::check_data_offset(opts.alloc::<$ty>().unwrap(), data_offset);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn check_data_offset_mmap_anon_unify() {
-      $crate::tests::run(|| {
-        let opts = $crate::tests::DEFAULT_ARENA_OPTIONS
-          .with_reserved($crate::tests::RESERVED)
+      $crate::offset::tests::run(|| {
+        let opts = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          .with_reserved($crate::offset::tests::RESERVED)
           .with_unify(true);
         let data_offset = opts.data_offset_unify::<$ty>();
-        $crate::tests::check_data_offset(opts.alloc::<$ty>().unwrap(), data_offset);
+        $crate::offset::tests::check_data_offset(opts.alloc::<$ty>().unwrap(), data_offset);
       });
     }
 
-    #[cfg(all(not(feature = "loom"), feature = "std"))]
+    #[cfg(all(not(all(loom, test)), feature = "std"))]
     #[test]
     fn discard_freelist_vec() {
-      $crate::tests::run(|| {
-        $crate::tests::discard_freelist(
-          $crate::tests::DEFAULT_ARENA_OPTIONS.alloc::<$ty>().unwrap(),
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::discard_freelist(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+            .alloc::<$ty>()
+            .unwrap(),
         );
       });
     }
 
-    #[cfg(all(not(feature = "loom"), feature = "std"))]
+    #[cfg(all(not(all(loom, test)), feature = "std"))]
     #[test]
     fn discard_freelist_vec_unify() {
-      $crate::tests::run(|| {
-        $crate::tests::discard_freelist(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::discard_freelist(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .alloc::<$ty>()
             .unwrap(),
@@ -593,29 +657,39 @@ macro_rules! common_unit_tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn discard_freelist_mmap() {
-      $crate::tests::run(|| unsafe {
+      $crate::offset::tests::run(|| unsafe {
         let dir = tempfile::tempdir().unwrap();
         let p = dir
           .path()
           .join(::std::format!("test_{}_discard_freelist_mmap", $prefix));
-        let arena = $crate::tests::DEFAULT_ARENA_OPTIONS
+        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
           .map_mut::<$ty, _>(p)
           .unwrap();
-        $crate::tests::discard_freelist(arena);
+        $crate::offset::tests::discard_freelist(arena);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn discard_freelist_mmap_anon() {
-      $crate::tests::run(|| {
-        $crate::tests::discard_freelist(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::discard_freelist(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .map_anon::<$ty>()
             .unwrap(),
         );
@@ -623,11 +697,16 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn discard_freelist_mmap_anon_unify() {
-      $crate::tests::run(|| {
-        $crate::tests::discard_freelist(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::discard_freelist(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .map_anon::<$ty>()
             .unwrap(),
@@ -636,29 +715,39 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn reopen() {
-      $crate::tests::run(|| {
-        $crate::tests::reopen::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::reopen::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn reopen_with_reserved() {
-      $crate::tests::run(|| {
-        $crate::tests::reopen_with_reserved::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::reopen_with_reserved::<$ty>($prefix);
       });
     }
 
     #[test]
     fn with_reserved_vec() {
-      $crate::tests::run(|| {
-        $crate::tests::with_reserved(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
-            .with_reserved($crate::tests::RESERVED)
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::with_reserved(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+            .with_reserved($crate::offset::tests::RESERVED)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -667,10 +756,10 @@ macro_rules! common_unit_tests {
 
     #[test]
     fn with_reserved_vec_unify() {
-      $crate::tests::run(|| {
-        $crate::tests::with_reserved(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
-            .with_reserved($crate::tests::RESERVED)
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::with_reserved(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+            .with_reserved($crate::offset::tests::RESERVED)
             .with_unify(true)
             .alloc::<$ty>()
             .unwrap(),
@@ -680,31 +769,36 @@ macro_rules! common_unit_tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn with_reserved_map_mut() {
-      $crate::tests::run(|| unsafe {
+      $crate::offset::tests::run(|| unsafe {
         let dir = tempfile::tempdir().unwrap();
         let p = dir
           .path()
           .join(::std::format!("test_{}_with_reserved_mmap", $prefix));
-        let arena = $crate::tests::DEFAULT_ARENA_OPTIONS
+        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
-          .with_reserved($crate::tests::RESERVED)
+          .with_reserved($crate::offset::tests::RESERVED)
           .map_mut::<$ty, _>(p)
           .unwrap();
-        $crate::tests::with_reserved(arena);
+        $crate::offset::tests::with_reserved(arena);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn with_reserved_map_anon() {
-      $crate::tests::run(|| {
-        $crate::tests::with_reserved(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
-            .with_reserved($crate::tests::RESERVED)
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::with_reserved(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+            .with_reserved($crate::offset::tests::RESERVED)
             .map_anon::<$ty>()
             .unwrap(),
         );
@@ -712,12 +806,12 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn with_reserved_map_anon_unify() {
-      $crate::tests::run(|| {
-        $crate::tests::with_reserved(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
-            .with_reserved($crate::tests::RESERVED)
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::with_reserved(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+            .with_reserved($crate::offset::tests::RESERVED)
             .with_unify(true)
             .map_anon::<$ty>()
             .unwrap(),
@@ -726,12 +820,12 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn allocate_slow_path_optimistic_vec() {
-      $crate::tests::run(|| {
-        $crate::tests::allocate_slow_path(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
-            .with_freelist($crate::Freelist::Optimistic)
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::allocate_slow_path(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+            .with_freelist($crate::offset::Freelist::Optimistic)
             .alloc::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -740,13 +834,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn allocate_slow_path_optimistic_vec_unify() {
-      $crate::tests::run(|| {
-        $crate::tests::allocate_slow_path(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::allocate_slow_path(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
-            .with_freelist($crate::Freelist::Optimistic)
+            .with_freelist($crate::offset::Freelist::Optimistic)
             .alloc::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -756,32 +850,42 @@ macro_rules! common_unit_tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn allocate_slow_path_optimistic_mmap() {
-      $crate::tests::run(|| unsafe {
+      $crate::offset::tests::run(|| unsafe {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join(::std::format!(
           "test_{}_allocate_slow_path_optimistic_mmap",
           $prefix
         ));
-        let arena = $crate::tests::DEFAULT_ARENA_OPTIONS
+        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
-          .with_freelist($crate::Freelist::Optimistic)
+          .with_freelist($crate::offset::Freelist::Optimistic)
           .map_mut::<$ty, _>(p)
           .unwrap();
-        $crate::tests::allocate_slow_path(arena, MAX_SEGMENT_NODE_SIZE);
+        $crate::offset::tests::allocate_slow_path(arena, MAX_SEGMENT_NODE_SIZE);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn allocate_slow_path_optimistic_mmap_anon() {
-      $crate::tests::run(|| {
-        $crate::tests::allocate_slow_path(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
-            .with_freelist($crate::Freelist::Optimistic)
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::allocate_slow_path(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+            .with_freelist($crate::offset::Freelist::Optimistic)
             .map_anon::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -790,13 +894,18 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn allocate_slow_path_optimistic_mmap_anon_unify() {
-      $crate::tests::run(|| {
-        $crate::tests::allocate_slow_path(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::allocate_slow_path(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
-            .with_freelist($crate::Freelist::Optimistic)
+            .with_freelist($crate::offset::Freelist::Optimistic)
             .map_anon::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -805,19 +914,19 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_error_display() {
-      $crate::tests::run(|| {
-        $crate::tests::error_display();
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::error_display();
       });
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_bytes_read_write() {
-      $crate::tests::run(|| {
-        $crate::tests::bytes_read_write(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::bytes_read_write(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -826,11 +935,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_bytes_owned() {
-      $crate::tests::run(|| {
-        $crate::tests::bytes_owned(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::bytes_owned(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -839,11 +948,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_allocator_getters() {
-      $crate::tests::run(|| {
-        $crate::tests::allocator_getters(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::allocator_getters(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -852,11 +961,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_allocator_properties() {
-      $crate::tests::run(|| {
-        $crate::tests::allocator_properties(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::allocator_properties(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -865,11 +974,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_alloc_owned_bytes() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_owned_bytes(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_owned_bytes(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -878,11 +987,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_object_owned() {
-      $crate::tests::run(|| {
-        $crate::tests::object_owned(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::object_owned(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -891,11 +1000,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_arena_clear() {
-      $crate::tests::run(|| {
-        $crate::tests::arena_clear(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::arena_clear(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -904,11 +1013,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_arena_rewind() {
-      $crate::tests::run(|| {
-        $crate::tests::arena_rewind(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::arena_rewind(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -917,21 +1026,23 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_alloc_insufficient_space() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_insufficient_space(
-          $crate::tests::DEFAULT_ARENA_OPTIONS.alloc::<$ty>().unwrap(),
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_insufficient_space(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+            .alloc::<$ty>()
+            .unwrap(),
         );
       });
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_bytes_set_len() {
-      $crate::tests::run(|| {
-        $crate::tests::bytes_set_len(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::bytes_set_len(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -940,47 +1051,67 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn test_flush_operations() {
-      $crate::tests::run(|| {
-        $crate::tests::flush_operations::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::flush_operations::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn test_lock_operations() {
-      $crate::tests::run(|| {
-        $crate::tests::lock_operations::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::lock_operations::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn test_read_only() {
-      $crate::tests::run(|| {
-        $crate::tests::read_only::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::read_only::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn test_read_only_operations() {
-      $crate::tests::run(|| {
-        $crate::tests::read_only_operations::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::read_only_operations::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_dealloc_paths() {
-      $crate::tests::run(|| {
-        $crate::tests::dealloc_paths(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::dealloc_paths(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -989,13 +1120,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_dealloc_with_freelist_optimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::dealloc_with_freelist(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::dealloc_with_freelist(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
-            .with_freelist($crate::Freelist::Optimistic)
+            .with_freelist($crate::offset::Freelist::Optimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -1003,13 +1134,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_dealloc_with_freelist_pessimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::dealloc_with_freelist(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::dealloc_with_freelist(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
-            .with_freelist($crate::Freelist::Pessimistic)
+            .with_freelist($crate::offset::Freelist::Pessimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -1017,11 +1148,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_rewind_all_positions() {
-      $crate::tests::run(|| {
-        $crate::tests::rewind_all_positions(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::rewind_all_positions(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1030,11 +1161,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_aligned(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_aligned(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1043,11 +1174,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(not(feature = "loom"), feature = "std"))]
+    #[cfg(all(not(all(loom, test)), feature = "std"))]
     fn test_bytes_write_io() {
-      $crate::tests::run(|| {
-        $crate::tests::bytes_write_io(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::bytes_write_io(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1056,13 +1187,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_dealloc_freelist_none() {
-      $crate::tests::run(|| {
-        $crate::tests::dealloc_freelist_none(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::dealloc_freelist_none(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
-            .with_freelist($crate::Freelist::None)
+            .with_freelist($crate::offset::Freelist::None)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -1070,29 +1201,39 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn test_sanity_check_errors() {
-      $crate::tests::run(|| {
-        $crate::tests::sanity_check_errors::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::sanity_check_errors::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn test_map_copy() {
-      $crate::tests::run(|| {
-        $crate::tests::map_copy::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::map_copy::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_bytes_write_methods() {
-      $crate::tests::run(|| {
-        $crate::tests::bytes_write_methods(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::bytes_write_methods(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1101,11 +1242,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_allocator_leb128() {
-      $crate::tests::run(|| {
-        $crate::tests::allocator_leb128(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::allocator_leb128(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1114,22 +1255,27 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn test_memmap_anon_operations() {
-      $crate::tests::run(|| {
-        $crate::tests::memmap_anon_operations::<$ty>();
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::memmap_anon_operations::<$ty>();
       });
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_dealloc_interleaved_optimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::dealloc_interleaved(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::dealloc_interleaved(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(8192)
-            .with_freelist($crate::Freelist::Optimistic)
+            .with_freelist($crate::offset::Freelist::Optimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -1137,13 +1283,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_dealloc_interleaved_pessimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::dealloc_interleaved(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::dealloc_interleaved(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(8192)
-            .with_freelist($crate::Freelist::Pessimistic)
+            .with_freelist($crate::offset::Freelist::Pessimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -1151,13 +1297,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned_slow_path_optimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_aligned_slow_path(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_aligned_slow_path(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(1024)
-            .with_freelist($crate::Freelist::Optimistic)
+            .with_freelist($crate::offset::Freelist::Optimistic)
             .alloc::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1166,13 +1312,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned_slow_path_pessimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_aligned_slow_path(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_aligned_slow_path(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(1024)
-            .with_freelist($crate::Freelist::Pessimistic)
+            .with_freelist($crate::offset::Freelist::Pessimistic)
             .alloc::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1181,20 +1327,25 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn test_flush_header_operations() {
-      $crate::tests::run(|| {
-        $crate::tests::flush_header_operations::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::flush_header_operations::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_debug_and_clone() {
-      $crate::tests::run(|| {
-        $crate::tests::debug_and_clone(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::debug_and_clone(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1203,19 +1354,19 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_error_variants() {
-      $crate::tests::run(|| {
-        $crate::tests::error_variants::<$ty>();
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::error_variants::<$ty>();
       });
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_bytes_owned_detach_and_drop() {
-      $crate::tests::run(|| {
-        $crate::tests::bytes_owned_detach_and_drop(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::bytes_owned_detach_and_drop(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1224,11 +1375,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_reserved_bytes_zero() {
-      $crate::tests::run(|| {
-        $crate::tests::reserved_bytes_zero(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::reserved_bytes_zero(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .with_reserved(0)
             .alloc::<$ty>()
@@ -1238,11 +1389,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_get_bytes_and_pointers() {
-      $crate::tests::run(|| {
-        $crate::tests::get_bytes_and_pointers(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::get_bytes_and_pointers(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1251,11 +1402,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_set_minimum_segment_size() {
-      $crate::tests::run(|| {
-        $crate::tests::set_minimum_segment_size(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::set_minimum_segment_size(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1264,13 +1415,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_alloc_in_slow_path_optimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_in_slow_path(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_in_slow_path(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(1024)
-            .with_freelist($crate::Freelist::Optimistic)
+            .with_freelist($crate::offset::Freelist::Optimistic)
             .alloc::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1279,13 +1430,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_alloc_in_slow_path_pessimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_in_slow_path(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_in_slow_path(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(1024)
-            .with_freelist($crate::Freelist::Pessimistic)
+            .with_freelist($crate::offset::Freelist::Pessimistic)
             .alloc::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1294,19 +1445,24 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn test_path_builder_operations() {
-      $crate::tests::run(|| {
-        $crate::tests::path_builder_operations::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::path_builder_operations::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_arena_clear_unify() {
-      $crate::tests::run(|| {
-        $crate::tests::arena_clear(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::arena_clear(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .with_unify(true)
             .alloc::<$ty>()
@@ -1316,11 +1472,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_bytes_slice_operations() {
-      $crate::tests::run(|| {
-        $crate::tests::bytes_slice_operations(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::bytes_slice_operations(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1329,11 +1485,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_bytes_align_and_put() {
-      $crate::tests::run(|| {
-        $crate::tests::bytes_align_and_put(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::bytes_align_and_put(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1342,11 +1498,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_refmut_write_read() {
-      $crate::tests::run(|| {
-        $crate::tests::refmut_write_read(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::refmut_write_read(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1355,11 +1511,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_bytes_leb128() {
-      $crate::tests::run(|| {
-        $crate::tests::bytes_leb128(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::bytes_leb128(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1368,26 +1524,26 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_options_getters() {
-      $crate::tests::run(|| {
-        $crate::tests::options_getters();
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::options_getters();
       });
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_freelist_try_from() {
-      $crate::tests::run(|| {
-        $crate::tests::freelist_try_from();
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::freelist_try_from();
       });
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_reserved_slice_operations() {
-      $crate::tests::run(|| {
-        $crate::tests::reserved_slice_operations(
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::reserved_slice_operations(
           Options::new()
             .with_capacity(4096)
             .with_reserved(16)
@@ -1398,11 +1554,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_bytes_owned_write_io() {
-      $crate::tests::run(|| {
-        $crate::tests::bytes_owned_write_io(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::bytes_owned_write_io(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1411,19 +1567,24 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn test_mlock_operations() {
-      $crate::tests::run(|| {
-        $crate::tests::mlock_operations::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::mlock_operations::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_bytes_read_write_more() {
-      $crate::tests::run(|| {
-        $crate::tests::bytes_read_write_more(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::bytes_read_write_more(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1432,19 +1593,24 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn test_truncate_anon_mmap() {
-      $crate::tests::run(|| {
-        $crate::tests::truncate_anon_mmap::<$ty>();
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::truncate_anon_mmap::<$ty>();
       });
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_arena_remaining_and_data() {
-      $crate::tests::run(|| {
-        $crate::tests::arena_remaining_and_data(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::arena_remaining_and_data(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1453,11 +1619,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_object_ref_mut() {
-      $crate::tests::run(|| {
-        $crate::tests::object_ref_mut(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::object_ref_mut(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1466,13 +1632,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_allocate_slow_path_multiple_rounds() {
-      $crate::tests::run(|| {
-        $crate::tests::allocate_slow_path_multiple_rounds(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::allocate_slow_path_multiple_rounds(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(2048)
-            .with_freelist($crate::Freelist::Optimistic)
+            .with_freelist($crate::offset::Freelist::Optimistic)
             .alloc::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1481,13 +1647,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_allocate_slow_path_multiple_rounds_pessimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::allocate_slow_path_multiple_rounds(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::allocate_slow_path_multiple_rounds(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(2048)
-            .with_freelist($crate::Freelist::Pessimistic)
+            .with_freelist($crate::offset::Freelist::Pessimistic)
             .alloc::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1496,21 +1662,26 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn test_flush_range_out_of_bounds() {
-      $crate::tests::run(|| {
-        $crate::tests::flush_range_out_of_bounds::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::flush_range_out_of_bounds::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_dealloc_many_segments() {
-      $crate::tests::run(|| {
-        $crate::tests::dealloc_many_segments(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::dealloc_many_segments(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(8192)
-            .with_freelist($crate::Freelist::Optimistic)
+            .with_freelist($crate::offset::Freelist::Optimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -1518,13 +1689,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_dealloc_many_segments_pessimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::dealloc_many_segments(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::dealloc_many_segments(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(8192)
-            .with_freelist($crate::Freelist::Pessimistic)
+            .with_freelist($crate::offset::Freelist::Pessimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -1532,11 +1703,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_bytes_i8_operations() {
-      $crate::tests::run(|| {
-        $crate::tests::bytes_i8_operations(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::bytes_i8_operations(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1545,11 +1716,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_bytes_set_len_edge_cases() {
-      $crate::tests::run(|| {
-        $crate::tests::bytes_set_len_edge_cases(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::bytes_set_len_edge_cases(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1558,31 +1729,41 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn test_flush_header_overlap_cases() {
-      $crate::tests::run(|| {
-        $crate::tests::flush_header_overlap_cases::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::flush_header_overlap_cases::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn test_lock_on_mmap_file() {
-      $crate::tests::run(|| {
-        $crate::tests::lock_on_mmap_file::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::lock_on_mmap_file::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned_in_slow_path_opt() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_aligned_in_slow_path(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_aligned_in_slow_path(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(2048)
-            .with_freelist($crate::Freelist::Optimistic)
+            .with_freelist($crate::offset::Freelist::Optimistic)
             .alloc::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1591,13 +1772,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned_in_slow_path_pes() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_aligned_in_slow_path(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_aligned_in_slow_path(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(2048)
-            .with_freelist($crate::Freelist::Pessimistic)
+            .with_freelist($crate::offset::Freelist::Pessimistic)
             .alloc::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1606,13 +1787,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_alloc_type_in_slow_path_opt() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_type_in_slow_path(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_type_in_slow_path(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(2048)
-            .with_freelist($crate::Freelist::Optimistic)
+            .with_freelist($crate::offset::Freelist::Optimistic)
             .alloc::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1621,13 +1802,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_alloc_type_in_slow_path_pes() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_type_in_slow_path(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_type_in_slow_path(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(2048)
-            .with_freelist($crate::Freelist::Pessimistic)
+            .with_freelist($crate::offset::Freelist::Pessimistic)
             .alloc::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1636,13 +1817,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_discard_freelist_operations_optimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::discard_freelist_operations(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::discard_freelist_operations(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(8192)
-            .with_freelist($crate::Freelist::Optimistic)
+            .with_freelist($crate::offset::Freelist::Optimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -1650,13 +1831,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_discard_freelist_operations_pessimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::discard_freelist_operations(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::discard_freelist_operations(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(8192)
-            .with_freelist($crate::Freelist::Pessimistic)
+            .with_freelist($crate::offset::Freelist::Pessimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -1664,13 +1845,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned_bytes_error_path() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_aligned_bytes_error_path(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_aligned_bytes_error_path(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
-            .with_freelist($crate::Freelist::None)
+            .with_freelist($crate::offset::Freelist::None)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -1678,12 +1859,12 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn allocate_slow_path_pessimistic_vec() {
-      $crate::tests::run(|| {
-        $crate::tests::allocate_slow_path(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
-            .with_freelist($crate::Freelist::Pessimistic)
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::allocate_slow_path(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+            .with_freelist($crate::offset::Freelist::Pessimistic)
             .alloc::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1692,13 +1873,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn allocate_slow_path_pessimistic_vec_unify() {
-      $crate::tests::run(|| {
-        $crate::tests::allocate_slow_path(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::allocate_slow_path(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
-            .with_freelist($crate::Freelist::Pessimistic)
+            .with_freelist($crate::offset::Freelist::Pessimistic)
             .alloc::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1708,32 +1889,42 @@ macro_rules! common_unit_tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn allocate_slow_path_pessimistic_mmap() {
-      $crate::tests::run(|| unsafe {
+      $crate::offset::tests::run(|| unsafe {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join(::std::format!(
           "test_{}_allocate_slow_path_pessimistic_mmap",
           $prefix
         ));
-        let arena = $crate::tests::DEFAULT_ARENA_OPTIONS
+        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
-          .with_freelist($crate::Freelist::Pessimistic)
+          .with_freelist($crate::offset::Freelist::Pessimistic)
           .map_mut::<$ty, _>(p)
           .unwrap();
-        $crate::tests::allocate_slow_path(arena, MAX_SEGMENT_NODE_SIZE);
+        $crate::offset::tests::allocate_slow_path(arena, MAX_SEGMENT_NODE_SIZE);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn allocate_slow_path_pessimistic_mmap_anon() {
-      $crate::tests::run(|| {
-        $crate::tests::allocate_slow_path(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
-            .with_freelist($crate::Freelist::Pessimistic)
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::allocate_slow_path(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+            .with_freelist($crate::offset::Freelist::Pessimistic)
             .map_anon::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1742,13 +1933,18 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn allocate_slow_path_pessimistic_mmap_anon_unify() {
-      $crate::tests::run(|| {
-        $crate::tests::allocate_slow_path(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::allocate_slow_path(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
-            .with_freelist($crate::Freelist::Pessimistic)
+            .with_freelist($crate::offset::Freelist::Pessimistic)
             .map_anon::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1757,13 +1953,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_slow_path_with_remainder_optimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::slow_path_with_remainder(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::slow_path_with_remainder(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(8192)
-            .with_freelist($crate::Freelist::Optimistic)
+            .with_freelist($crate::offset::Freelist::Optimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -1771,13 +1967,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_slow_path_with_remainder_pessimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::slow_path_with_remainder(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::slow_path_with_remainder(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(8192)
-            .with_freelist($crate::Freelist::Pessimistic)
+            .with_freelist($crate::offset::Freelist::Pessimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -1785,13 +1981,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_dealloc_tiny_segments_optimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::dealloc_tiny_segments(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::dealloc_tiny_segments(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
-            .with_freelist($crate::Freelist::Optimistic)
+            .with_freelist($crate::offset::Freelist::Optimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -1799,13 +1995,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_dealloc_tiny_segments_pessimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::dealloc_tiny_segments(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::dealloc_tiny_segments(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
-            .with_freelist($crate::Freelist::Pessimistic)
+            .with_freelist($crate::offset::Freelist::Pessimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -1813,13 +2009,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_alloc_type_slow_path_with_freelist_optimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_type_slow_path_with_freelist(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_type_slow_path_with_freelist(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(8192)
-            .with_freelist($crate::Freelist::Optimistic)
+            .with_freelist($crate::offset::Freelist::Optimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -1827,13 +2023,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_alloc_type_slow_path_with_freelist_pessimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_type_slow_path_with_freelist(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_type_slow_path_with_freelist(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(8192)
-            .with_freelist($crate::Freelist::Pessimistic)
+            .with_freelist($crate::offset::Freelist::Pessimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -1841,11 +2037,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(not(feature = "loom"), feature = "std"))]
+    #[cfg(all(not(all(loom, test)), feature = "std"))]
     fn test_error_display_formats() {
-      $crate::tests::run(|| {
-        $crate::tests::error_display_formats::<$ty>(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::error_display_formats::<$ty>(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1854,11 +2050,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_alloc_zst_operations() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_zst_operations(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_zst_operations(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1867,13 +2063,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_segment_debug_and_list_ops_optimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::segment_debug_and_list_ops(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::segment_debug_and_list_ops(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(8192)
-            .with_freelist($crate::Freelist::Optimistic)
+            .with_freelist($crate::offset::Freelist::Optimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -1881,13 +2077,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_segment_debug_and_list_ops_pessimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::segment_debug_and_list_ops(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::segment_debug_and_list_ops(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(8192)
-            .with_freelist($crate::Freelist::Pessimistic)
+            .with_freelist($crate::offset::Freelist::Pessimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -1895,11 +2091,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_bytes_leb128_unchecked() {
-      $crate::tests::run(|| {
-        $crate::tests::bytes_leb128_unchecked(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::bytes_leb128_unchecked(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1908,11 +2104,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_bytes_align_to_error() {
-      $crate::tests::run(|| {
-        $crate::tests::bytes_align_to_error(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::bytes_align_to_error(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1921,11 +2117,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_bytes_owned_operations() {
-      $crate::tests::run(|| {
-        $crate::tests::bytes_owned_operations(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::bytes_owned_operations(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1935,19 +2131,24 @@ macro_rules! common_unit_tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn test_bytes_owned_flush_mmap() {
-      $crate::tests::run(|| {
-        $crate::tests::bytes_owned_flush_mmap::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::bytes_owned_flush_mmap::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_object_zst_alloc() {
-      $crate::tests::run(|| {
-        $crate::tests::object_zst_alloc(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::object_zst_alloc(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1956,11 +2157,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_object_owned_detach() {
-      $crate::tests::run(|| {
-        $crate::tests::object_owned_detach(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::object_owned_detach(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1969,11 +2170,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_allocator_is_methods() {
-      $crate::tests::run(|| {
-        $crate::tests::allocator_is_methods(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::allocator_is_methods(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -1982,11 +2183,16 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn test_allocator_mmap_checks() {
-      $crate::tests::run(|| {
-        $crate::tests::allocator_mmap_checks(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::allocator_mmap_checks(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .map_anon::<$ty>()
             .unwrap(),
         );
@@ -1994,47 +2200,62 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn test_error_mmap_display() {
-      $crate::tests::run(|| {
-        $crate::tests::error_mmap_display();
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::error_mmap_display();
       });
     }
 
     #[test]
-    #[cfg(all(not(feature = "loom"), feature = "std"))]
+    #[cfg(all(not(all(loom, test)), feature = "std"))]
     fn test_error_varint_display() {
-      $crate::tests::run(|| {
-        $crate::tests::error_varint_display();
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::error_varint_display();
       });
     }
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn test_mmap_set_remove_on_drop() {
-      $crate::tests::run(|| {
-        $crate::tests::mmap_set_remove_on_drop::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::mmap_set_remove_on_drop::<$ty>($prefix);
       });
     }
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn test_mmap_read_only() {
-      $crate::tests::run(|| {
-        $crate::tests::mmap_read_only::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::mmap_read_only::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned_freelist_slow_path_optimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_aligned_freelist_slow_path(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_aligned_freelist_slow_path(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(8192)
-            .with_freelist($crate::Freelist::Optimistic)
+            .with_freelist($crate::offset::Freelist::Optimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -2042,13 +2263,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned_freelist_slow_path_pessimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_aligned_freelist_slow_path(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_aligned_freelist_slow_path(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(8192)
-            .with_freelist($crate::Freelist::Pessimistic)
+            .with_freelist($crate::offset::Freelist::Pessimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -2056,13 +2277,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_alloc_typed_slow_path_optimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_typed_slow_path(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_typed_slow_path(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(8192)
-            .with_freelist($crate::Freelist::Optimistic)
+            .with_freelist($crate::offset::Freelist::Optimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -2070,13 +2291,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_alloc_typed_slow_path_pessimistic() {
-      $crate::tests::run(|| {
-        $crate::tests::alloc_typed_slow_path(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::alloc_typed_slow_path(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(8192)
-            .with_freelist($crate::Freelist::Pessimistic)
+            .with_freelist($crate::offset::Freelist::Pessimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -2084,13 +2305,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_segment_node_debug() {
-      $crate::tests::run(|| {
-        $crate::tests::segment_node_debug(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::segment_node_debug(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
-            .with_freelist($crate::Freelist::Optimistic)
+            .with_freelist($crate::offset::Freelist::Optimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -2099,19 +2320,24 @@ macro_rules! common_unit_tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn test_flush_header_and_range_aligned() {
-      $crate::tests::run(|| {
-        $crate::tests::flush_header_and_range_aligned::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::flush_header_and_range_aligned::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_rewind_operations() {
-      $crate::tests::run(|| {
-        $crate::tests::rewind_operations(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::rewind_operations(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -2120,11 +2346,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_allocator_offset_method() {
-      $crate::tests::run(|| {
-        $crate::tests::allocator_offset_method(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::allocator_offset_method(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -2133,11 +2359,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_reserved_and_clear_ops() {
-      $crate::tests::run(|| {
-        $crate::tests::reserved_and_clear_ops(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::reserved_and_clear_ops(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .with_reserved(16)
             .alloc::<$ty>()
@@ -2147,13 +2373,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_dealloc_no_freelist() {
-      $crate::tests::run(|| {
-        $crate::tests::dealloc_no_freelist(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::dealloc_no_freelist(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
-            .with_freelist($crate::Freelist::None)
+            .with_freelist($crate::offset::Freelist::None)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -2162,28 +2388,38 @@ macro_rules! common_unit_tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn test_allocator_map_type_checks() {
-      $crate::tests::run(|| {
-        $crate::tests::allocator_map_type_checks::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::allocator_map_type_checks::<$ty>($prefix);
       });
     }
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     fn test_mmap_mlock_munlock() {
-      $crate::tests::run(|| {
-        $crate::tests::mmap_mlock_munlock::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::mmap_mlock_munlock::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "std", not(feature = "loom")))]
+    #[cfg(all(feature = "std", not(all(loom, test))))]
     fn test_bytes_write_trait_flush() {
-      $crate::tests::run(|| {
-        $crate::tests::bytes_write_trait_flush(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::bytes_write_trait_flush(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -2192,11 +2428,11 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_allocator_unify_check() {
-      $crate::tests::run(|| {
-        $crate::tests::allocator_unify_check(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::allocator_unify_check(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .with_unify(true)
             .alloc::<$ty>()
@@ -2206,68 +2442,95 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_bytes_owned_zst_vec() {
-      $crate::tests::run(|| {
-        $crate::tests::bytes_owned_zst(
-          $crate::tests::DEFAULT_ARENA_OPTIONS.alloc::<$ty>().unwrap(),
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::bytes_owned_zst(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+            .alloc::<$ty>()
+            .unwrap(),
         );
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn test_mmap_corrupt_magic_version() {
-      $crate::tests::run(|| {
-        $crate::tests::mmap_corrupt_magic_version::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::mmap_corrupt_magic_version::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn test_mmap_corrupt_version() {
-      $crate::tests::run(|| {
-        $crate::tests::mmap_corrupt_version::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::mmap_corrupt_version::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn test_mmap_corrupt_magic_text() {
-      $crate::tests::run(|| {
-        $crate::tests::mmap_corrupt_magic_text::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::mmap_corrupt_magic_text::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn test_mmap_corrupt_freelist() {
-      $crate::tests::run(|| {
-        $crate::tests::mmap_corrupt_freelist::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::mmap_corrupt_freelist::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn test_mmap_flush_out_of_bounds() {
-      $crate::tests::run(|| {
-        $crate::tests::mmap_flush_out_of_bounds::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::mmap_flush_out_of_bounds::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_slow_path_pessimistic_multi_segment() {
-      $crate::tests::run(|| {
-        $crate::tests::slow_path_pessimistic_multi_segment(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::slow_path_pessimistic_multi_segment(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(8192)
-            .with_freelist(crate::Freelist::Pessimistic)
+            .with_freelist(crate::offset::Freelist::Pessimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -2275,13 +2538,13 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(not(feature = "loom"))]
+    #[cfg(not(all(loom, test)))]
     fn test_slow_path_optimistic_split_segment() {
-      $crate::tests::run(|| {
-        $crate::tests::slow_path_optimistic_split_segment(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::slow_path_optimistic_split_segment(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(8192)
-            .with_freelist(crate::Freelist::Optimistic)
+            .with_freelist(crate::offset::Freelist::Optimistic)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -2289,29 +2552,39 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn test_mmap_file_locking_readonly() {
-      $crate::tests::run(|| {
-        $crate::tests::mmap_file_locking_readonly::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::mmap_file_locking_readonly::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn test_mmap_flush_separate_pages() {
-      $crate::tests::run(|| {
-        $crate::tests::mmap_flush_separate_pages::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::mmap_flush_separate_pages::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "std", not(feature = "loom")))]
+    #[cfg(all(feature = "std", not(all(loom, test))))]
     fn test_bytes_owned_write_flush() {
-      $crate::tests::run(|| {
-        $crate::tests::bytes_owned_write_flush(
-          $crate::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::bytes_owned_write_flush(
+          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .alloc::<$ty>()
             .unwrap(),
@@ -2320,38 +2593,58 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn test_mmap_lock_meta() {
-      $crate::tests::run(|| {
-        $crate::tests::mmap_lock_meta::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::mmap_lock_meta::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn test_mmap_mlock_munlock_anon() {
-      $crate::tests::run(|| {
-        $crate::tests::mmap_mlock_munlock_anon::<$ty>();
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::mmap_mlock_munlock_anon::<$ty>();
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn test_mmap_file_locking_exclusive() {
-      $crate::tests::run(|| {
-        $crate::tests::mmap_file_locking_exclusive::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::mmap_file_locking_exclusive::<$ty>($prefix);
       });
     }
 
     #[test]
-    #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+    #[cfg(all(
+      feature = "memmap",
+      feature = "std",
+      not(target_family = "wasm"),
+      not(all(loom, test))
+    ))]
     #[cfg_attr(miri, ignore)]
     fn test_mmap_flush_async_header_and_range() {
-      $crate::tests::run(|| {
-        $crate::tests::mmap_flush_async_header_and_range::<$ty>($prefix);
+      $crate::offset::tests::run(|| {
+        $crate::offset::tests::mmap_flush_async_header_and_range::<$ty>($prefix);
       });
     }
   };
@@ -2399,7 +2692,7 @@ pub(crate) fn small_capacity_vec<A: Allocator + Debug>(unify: bool) {
   }
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 pub(crate) fn small_capacity_map_anon<A: Allocator + Debug>(unify: bool) {
   if !unify {
     let e = Options::new()
@@ -2432,7 +2725,7 @@ pub(crate) fn small_capacity_map_anon<A: Allocator + Debug>(unify: bool) {
   }
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 pub(crate) fn small_capacity_map_mut<A: Allocator + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir.path().join(format!(
@@ -2450,7 +2743,7 @@ pub(crate) fn small_capacity_map_mut<A: Allocator + Debug>(prefix: &str) {
   assert!(matches!(e.kind(), std::io::ErrorKind::InvalidInput));
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 pub(crate) fn small_capacity_map<A: Allocator + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
@@ -2478,7 +2771,7 @@ pub(crate) fn alloc_bytes<A: Allocator>(a: A) {
   assert_eq!(b.capacity(), 10);
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn alloc_offset_and_size<A: Allocator>(a: A) {
   use core::marker::PhantomData;
 
@@ -2582,9 +2875,9 @@ pub(crate) fn carefully_alloc<A: Allocator>(a: A) {
   }
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 pub(crate) fn recoverable<A: Allocator>(prefix: &str) {
-  use crate::common::{AtomicU32, Ordering};
+  use crate::offset::common::{AtomicU32, Ordering};
 
   struct Recoverable {
     field1: u64,
@@ -2623,7 +2916,7 @@ pub(crate) fn recoverable<A: Allocator>(prefix: &str) {
   }
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn check_data_offset<A: Allocator>(l: A, offset: usize) {
   let data_offset = l.data_offset();
   assert_eq!(data_offset, offset);
@@ -2632,7 +2925,7 @@ pub(crate) fn check_data_offset<A: Allocator>(l: A, offset: usize) {
   assert_eq!(b, &[] as &[u8]);
 }
 
-#[cfg(all(not(feature = "loom"), feature = "std"))]
+#[cfg(all(not(all(loom, test)), feature = "std"))]
 pub(crate) fn discard_freelist<A: Allocator>(l: A) {
   let mut allocated = ::std::vec::Vec::new();
 
@@ -2652,7 +2945,12 @@ pub(crate) fn discard_freelist<A: Allocator>(l: A) {
   l.discard_freelist().unwrap();
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn reopen<A: Allocator>(prefix: &str) {
   unsafe {
     let dir = tempfile::tempdir().unwrap();
@@ -2687,7 +2985,12 @@ pub(crate) fn reopen<A: Allocator>(prefix: &str) {
   }
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn reopen_with_reserved<A: Allocator>(prefix: &str) {
   unsafe {
     let dir = ::tempfile::tempdir().unwrap();
@@ -2795,7 +3098,7 @@ pub(crate) fn error_display() {
   let _ = std::format!("{e:?}");
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn bytes_read_write<A: Allocator>(a: A) {
   let mut buf = a.alloc_bytes(128).unwrap();
   assert_eq!(buf.capacity(), 128);
@@ -2858,7 +3161,7 @@ pub(crate) fn bytes_read_write<A: Allocator>(a: A) {
   assert!(buf.remaining() <= 128 - buf.len());
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn bytes_owned<A: Allocator>(a: A) {
   let b = a.alloc_bytes_owned(64).unwrap();
   assert_eq!(b.capacity(), 64);
@@ -2876,7 +3179,7 @@ pub(crate) fn bytes_owned<A: Allocator>(a: A) {
   let _ = std::format!("{b:?}");
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn allocator_getters<A: Allocator>(a: A) {
   // Write some data first
   let mut buf = a.alloc_bytes(64).unwrap();
@@ -2927,7 +3230,7 @@ pub(crate) fn allocator_getters<A: Allocator>(a: A) {
   }
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn allocator_properties<A: Allocator>(a: A) {
   // Test is_inmemory / is_ondisk / is_map
   assert!(a.is_inmemory());
@@ -2986,7 +3289,7 @@ pub(crate) fn allocator_properties<A: Allocator>(a: A) {
   assert_eq!(a.discarded(), 10);
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn alloc_owned_bytes<A: Allocator>(a: A) {
   // Test alloc_bytes_owned
   let mut b = a.alloc_bytes_owned(32).unwrap();
@@ -3010,7 +3313,7 @@ pub(crate) fn alloc_owned_bytes<A: Allocator>(a: A) {
   assert!(b.is_ok());
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn object_owned<A: Allocator>(a: A) {
   // Test alloc_owned for a type that doesn't need drop (inline)
   let mut owned = unsafe { a.alloc_owned::<u64>().unwrap() };
@@ -3058,7 +3361,7 @@ pub(crate) fn object_owned<A: Allocator>(a: A) {
   drop(owned);
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn arena_clear<A: Allocator>(a: A) {
   let mut b = a.alloc_bytes(100).unwrap();
   unsafe { b.detach() };
@@ -3070,7 +3373,7 @@ pub(crate) fn arena_clear<A: Allocator>(a: A) {
   }
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn arena_rewind<A: Allocator>(a: A) {
   let _ = a.alloc_bytes(100).unwrap();
 
@@ -3085,7 +3388,7 @@ pub(crate) fn arena_rewind<A: Allocator>(a: A) {
   }
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn alloc_insufficient_space<A: Allocator>(a: A) {
   // Try to allocate more than available
   let remaining = a.remaining();
@@ -3093,7 +3396,7 @@ pub(crate) fn alloc_insufficient_space<A: Allocator>(a: A) {
   assert!(result.is_err());
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn bytes_set_len<A: Allocator>(a: A) {
   let mut buf = a.alloc_bytes(100).unwrap();
   assert_eq!(buf.len(), 0);
@@ -3109,7 +3412,12 @@ pub(crate) fn bytes_set_len<A: Allocator>(a: A) {
   assert_eq!(buf.remaining(), 0);
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn flush_operations<A: Allocator>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
@@ -3159,7 +3467,12 @@ pub(crate) fn flush_operations<A: Allocator>(prefix: &str) {
   }
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn lock_operations<A: Allocator>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
@@ -3191,7 +3504,12 @@ pub(crate) fn lock_operations<A: Allocator>(prefix: &str) {
   }
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn read_only<A: Allocator>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir.path().join(std::format!("test_{prefix}_read_only"));
@@ -3225,7 +3543,7 @@ pub(crate) fn read_only<A: Allocator>(prefix: &str) {
   }
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn dealloc_paths<A: Allocator>(a: A) {
   // Test the fast dealloc path: deallocating the most recently allocated block
   // (offset + size == allocated)
@@ -3239,7 +3557,7 @@ pub(crate) fn dealloc_paths<A: Allocator>(a: A) {
   let _ = a.alloc_bytes(32).unwrap(); // Should succeed reusing freed space
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn dealloc_with_freelist<A: Allocator>(a: A) {
   // Allocate multiple blocks, then free non-most-recent ones
   // This forces the freelist slow path
@@ -3267,7 +3585,7 @@ pub(crate) fn dealloc_with_freelist<A: Allocator>(a: A) {
   let _ = a.alloc_bytes(64).unwrap();
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn dealloc_freelist_none<A: Allocator>(a: A) {
   // With Freelist::None, non-recent deallocs go to discarded
   let mut b1 = a.alloc_bytes(64).unwrap();
@@ -3284,7 +3602,7 @@ pub(crate) fn dealloc_freelist_none<A: Allocator>(a: A) {
   assert!(a.discarded() > 0);
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn rewind_all_positions<A: Allocator>(a: A) {
   // Allocate some data
   let mut buf = a.alloc_bytes(100).unwrap();
@@ -3350,7 +3668,7 @@ pub(crate) fn rewind_all_positions<A: Allocator>(a: A) {
   assert_eq!(a.allocated(), data_offset as usize);
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn alloc_aligned<A: Allocator>(a: A) {
   // Test alloc_aligned_bytes with various types
   let b = a.alloc_aligned_bytes::<u64>(32).unwrap();
@@ -3370,7 +3688,7 @@ pub(crate) fn alloc_aligned<A: Allocator>(a: A) {
   assert!(b.capacity() >= 16);
 }
 
-#[cfg(all(not(feature = "loom"), feature = "std"))]
+#[cfg(all(not(all(loom, test)), feature = "std"))]
 pub(crate) fn bytes_write_io<A: Allocator>(a: A) {
   use std::io::Write;
 
@@ -3388,7 +3706,12 @@ pub(crate) fn bytes_write_io<A: Allocator>(a: A) {
   buf.flush().unwrap();
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn sanity_check_errors<A: Allocator>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
 
@@ -3442,7 +3765,12 @@ pub(crate) fn sanity_check_errors<A: Allocator>(prefix: &str) {
   assert!(result.is_err());
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn map_copy<A: Allocator>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir.path().join(std::format!("test_{prefix}_map_copy"));
@@ -3483,7 +3811,7 @@ pub(crate) fn map_copy<A: Allocator>(prefix: &str) {
   assert!(a.read_only());
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn alloc_in_slow_path<A: Allocator>(l: A, max_segment_node_size: u32) {
   // Exercise alloc_in (generic T allocation) through slow paths
   // First fill up the main memory
@@ -3504,7 +3832,7 @@ pub(crate) fn alloc_in_slow_path<A: Allocator>(l: A, max_segment_node_size: u32)
   }
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn error_variants<A: Allocator>() {
   // Test all Error Display variants
   let e = Error::InsufficientSpace {
@@ -3559,7 +3887,7 @@ pub(crate) fn error_variants<A: Allocator>() {
   let _ = std::format!("{e:?}");
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn bytes_owned_detach_and_drop<A: Allocator>(a: A) {
   // Test BytesMut (owned) with detach - exercises Drop::drop for detached path
   let mut b = a.alloc_bytes_owned(32).unwrap();
@@ -3590,7 +3918,7 @@ pub(crate) fn bytes_owned_detach_and_drop<A: Allocator>(a: A) {
   drop(b2); // Drop with detach=false should dealloc
 
   // Test flush on BytesMut (vec-backed, should succeed)
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   {
     let b3 = a.alloc_bytes_owned(32).unwrap();
     let _ = b3.flush();
@@ -3598,7 +3926,7 @@ pub(crate) fn bytes_owned_detach_and_drop<A: Allocator>(a: A) {
   }
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn debug_and_clone<A: Allocator + core::fmt::Debug + Clone>(a: A) {
   // Test Debug impl on Arena
   let debug_str = std::format!("{a:?}");
@@ -3617,14 +3945,14 @@ pub(crate) fn debug_and_clone<A: Allocator + core::fmt::Debug + Clone>(a: A) {
   assert!(!debug_str.is_empty());
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn reserved_bytes_zero<A: Allocator>(a: A) {
   // With zero reserved bytes, these should return empty slices
   assert_eq!(a.reserved_bytes(), 0);
   assert_eq!(a.reserved_slice().len(), 0);
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn get_bytes_and_pointers<A: Allocator>(a: A) {
   // Allocate and detach a buffer
   let mut buf = a.alloc_bytes(64).unwrap();
@@ -3673,7 +4001,7 @@ pub(crate) fn get_bytes_and_pointers<A: Allocator>(a: A) {
   assert!(aligned0.is_null());
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn bytes_write_methods<A: Allocator>(a: A) {
   let mut buf = a.alloc_bytes(128).unwrap();
 
@@ -3708,7 +4036,7 @@ pub(crate) fn bytes_write_methods<A: Allocator>(a: A) {
   assert_eq!(buf.get_u8().unwrap(), 0xAA);
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn allocator_leb128<A: Allocator>(a: A) {
   let mut buf = a.alloc_bytes(128).unwrap();
 
@@ -3743,7 +4071,12 @@ pub(crate) fn allocator_leb128<A: Allocator>(a: A) {
   assert!(result.is_err());
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn memmap_anon_operations<A: Allocator>() {
   // Test map_anon with various options
   let a = DEFAULT_ARENA_OPTIONS
@@ -3755,7 +4088,7 @@ pub(crate) fn memmap_anon_operations<A: Allocator>() {
   assert!(a.is_map());
   assert!(!a.read_only());
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   {
     assert!(a.path().is_none());
   }
@@ -3773,7 +4106,7 @@ pub(crate) fn memmap_anon_operations<A: Allocator>() {
   a.flush_async().unwrap();
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn dealloc_interleaved<A: Allocator>(a: A) {
   // Allocate multiple blocks and deallocate in different order
   // This exercises the freelist insertion logic more thoroughly
@@ -3804,7 +4137,7 @@ pub(crate) fn dealloc_interleaved<A: Allocator>(a: A) {
   }
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn alloc_aligned_slow_path<A: Allocator>(l: A, max_segment_node_size: u32) {
   // Fill main memory to force slow path for aligned allocations
   for i in 1..=5 {
@@ -3827,7 +4160,12 @@ pub(crate) fn alloc_aligned_slow_path<A: Allocator>(l: A, max_segment_node_size:
   }
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn flush_header_operations<A: Allocator>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir.path().join(std::format!("test_{prefix}_flush_header"));
@@ -3860,7 +4198,7 @@ pub(crate) fn flush_header_operations<A: Allocator>(prefix: &str) {
   }
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn set_minimum_segment_size<A: Allocator>(a: A) {
   let old = a.minimum_segment_size();
   a.set_minimum_segment_size(old * 2);
@@ -3869,7 +4207,7 @@ pub(crate) fn set_minimum_segment_size<A: Allocator>(a: A) {
   assert_eq!(a.minimum_segment_size(), old);
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn allocate_slow_path<A: Allocator>(l: A, max_segment_node_size: u32) {
   // make some segments
   for i in 1..=5 {
@@ -3887,7 +4225,12 @@ pub(crate) fn allocate_slow_path<A: Allocator>(l: A, max_segment_node_size: u32)
   }
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn path_builder_operations<A: Allocator>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
 
@@ -3995,7 +4338,12 @@ pub(crate) fn path_builder_operations<A: Allocator>(prefix: &str) {
   }
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn remove_on_drop<A: Allocator>(_prefix: &str) {
   // This test is only valid for concrete types with set_remove_on_drop
   // Test using unsync::Arena directly
@@ -4008,7 +4356,7 @@ pub(crate) fn remove_on_drop<A: Allocator>(_prefix: &str) {
       .with_create_new(true)
       .with_read(true)
       .with_write(true)
-      .map_mut::<crate::unsync::Arena, _>(&p)
+      .map_mut::<crate::offset::unsync::Arena, _>(&p)
       .unwrap();
 
     let _ = arena.alloc_bytes(32).unwrap();
@@ -4027,7 +4375,7 @@ pub(crate) fn remove_on_drop<A: Allocator>(_prefix: &str) {
       .with_create_new(true)
       .with_read(true)
       .with_write(true)
-      .map_mut::<crate::sync::Arena, _>(&p2)
+      .map_mut::<crate::offset::sync::Arena, _>(&p2)
       .unwrap();
 
     let _ = arena.alloc_bytes(32).unwrap();
@@ -4038,7 +4386,7 @@ pub(crate) fn remove_on_drop<A: Allocator>(_prefix: &str) {
   assert!(!p2.exists());
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn bytes_slice_operations<A: Allocator>(a: A) {
   // Test put_slice
   let mut buf = a.alloc_bytes(128).unwrap();
@@ -4070,7 +4418,7 @@ pub(crate) fn bytes_slice_operations<A: Allocator>(a: A) {
   assert_eq!(buf2.len(), 3);
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn bytes_align_and_put<A: Allocator>(a: A) {
   let mut buf = a.alloc_bytes(256).unwrap();
 
@@ -4092,7 +4440,7 @@ pub(crate) fn bytes_align_and_put<A: Allocator>(a: A) {
   assert!(!ptr.as_ptr().is_null());
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn refmut_write_read<A: Allocator>(a: A) {
   // Test RefMut with different types
   // Inline type (u64 - no drop needed)
@@ -4143,7 +4491,7 @@ pub(crate) fn refmut_write_read<A: Allocator>(a: A) {
   }
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn bytes_leb128<A: Allocator>(a: A) {
   let mut buf = a.alloc_bytes(128).unwrap();
 
@@ -4182,7 +4530,7 @@ pub(crate) fn bytes_leb128<A: Allocator>(a: A) {
   assert!(n.get() > 0);
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn options_getters() {
   // Test all Options getters with memmap features
   let opts = Options::new()
@@ -4217,7 +4565,7 @@ pub(crate) fn options_getters() {
   assert!(!default_opts.unify());
 
   // Test memmap-specific options
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   {
     let opts = Options::new()
       .with_lock_meta(true)
@@ -4249,7 +4597,7 @@ pub(crate) fn options_getters() {
   let _ = std::format!("{:?}", opts);
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn freelist_try_from() {
   assert_eq!(Freelist::try_from(0u8).unwrap(), Freelist::None);
   assert_eq!(Freelist::try_from(1u8).unwrap(), Freelist::Optimistic);
@@ -4264,7 +4612,7 @@ pub(crate) fn freelist_try_from() {
   assert!(s.contains("unknown"));
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn reserved_slice_operations<A: Allocator>(a: A) {
   // Test reserved_bytes with actual reserved space
   let reserved = a.reserved_bytes();
@@ -4285,7 +4633,7 @@ pub(crate) fn reserved_slice_operations<A: Allocator>(a: A) {
   assert_eq!(reserved_slice[15], 0xBB);
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn bytes_owned_write_io<A: Allocator>(a: A) {
   // Test std::io::Write on BytesMut (owned)
   #[cfg(feature = "std")]
@@ -4298,7 +4646,12 @@ pub(crate) fn bytes_owned_write_io<A: Allocator>(a: A) {
   }
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn mlock_operations<A: Allocator>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
 
@@ -4352,7 +4705,7 @@ pub(crate) fn mlock_operations<A: Allocator>(prefix: &str) {
   }
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn bytes_read_write_more<A: Allocator>(a: A) {
   // Exercise more of the write_byte_order (io::Write wrappers) and unchecked paths
   let mut buf = a.alloc_bytes(256).unwrap();
@@ -4391,12 +4744,17 @@ pub(crate) fn bytes_read_write_more<A: Allocator>(a: A) {
   }
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn truncate_anon_mmap<A: Allocator>() {
   // Test truncate on anonymous mmap using unsync::Arena directly
   let mut arena = Options::new()
     .with_capacity(1024)
-    .map_anon::<crate::unsync::Arena>()
+    .map_anon::<crate::offset::unsync::Arena>()
     .unwrap();
 
   let mut b = arena.alloc_bytes(100).unwrap();
@@ -4419,7 +4777,7 @@ pub(crate) fn truncate_anon_mmap<A: Allocator>() {
   }
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn arena_remaining_and_data<A: Allocator>(a: A) {
   let cap = a.capacity();
   let data_offset = a.data_offset();
@@ -4449,7 +4807,7 @@ pub(crate) fn arena_remaining_and_data<A: Allocator>(a: A) {
   assert!(ps > 0);
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn object_ref_mut<A: Allocator + core::fmt::Debug>(a: A) {
   // Test Buffer trait on RefMut
   {
@@ -4487,14 +4845,14 @@ pub(crate) fn object_ref_mut<A: Allocator + core::fmt::Debug>(a: A) {
   }
 
   // Test flush on objects (mmap)
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   {
     let r = unsafe { a.alloc::<u64>().unwrap() };
     // flush should succeed on vec-backed (no-op)
     let _ = Buffer::flush(&r);
     let _ = Buffer::flush_async(&r);
   }
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   {
     let owned = unsafe { a.alloc_owned::<u64>().unwrap() };
     let _ = Buffer::flush(&owned);
@@ -4502,7 +4860,7 @@ pub(crate) fn object_ref_mut<A: Allocator + core::fmt::Debug>(a: A) {
   }
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn allocate_slow_path_multiple_rounds<A: Allocator>(l: A, max_segment_node_size: u32) {
   // Create segments and allocate from them, then dealloc and allocate again
   // This exercises the freelist more thoroughly
@@ -4538,7 +4896,12 @@ pub(crate) fn allocate_slow_path_multiple_rounds<A: Allocator>(l: A, max_segment
   }
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn flush_range_out_of_bounds<A: Allocator>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir.path().join(std::format!("test_{prefix}_flush_oob"));
@@ -4572,7 +4935,7 @@ pub(crate) fn flush_range_out_of_bounds<A: Allocator>(prefix: &str) {
   }
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn dealloc_many_segments<A: Allocator>(a: A) {
   // Allocate many blocks, detach them, dealloc in various orders
   // Then allocate from freelist - exercises find_position / find_prev_and_next
@@ -4599,7 +4962,7 @@ pub(crate) fn dealloc_many_segments<A: Allocator>(a: A) {
   let _ = a.discard_freelist();
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn bytes_i8_operations<A: Allocator>(a: A) {
   let mut buf = a.alloc_bytes(64).unwrap();
 
@@ -4637,7 +5000,7 @@ pub(crate) fn bytes_i8_operations<A: Allocator>(a: A) {
   assert!(small.put_i8(3).is_err());
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn bytes_set_len_edge_cases<A: Allocator>(a: A) {
   let mut buf = a.alloc_bytes(64).unwrap();
 
@@ -4658,7 +5021,12 @@ pub(crate) fn bytes_set_len_edge_cases<A: Allocator>(a: A) {
   assert_eq!(buf.len(), 16);
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn flush_header_overlap_cases<A: Allocator>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
@@ -4703,7 +5071,12 @@ pub(crate) fn flush_header_overlap_cases<A: Allocator>(prefix: &str) {
   }
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn lock_on_mmap_file<A: Allocator>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir.path().join(std::format!("test_{prefix}_file_lock"));
@@ -4739,7 +5112,7 @@ pub(crate) fn lock_on_mmap_file<A: Allocator>(prefix: &str) {
   arena.unlock().unwrap();
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn alloc_aligned_in_slow_path<A: Allocator>(l: A, max_segment_node_size: u32) {
   // Fill up main memory with segments, then allocate aligned from freelist
   // This exercises alloc_aligned_bytes_in slow path
@@ -4760,7 +5133,7 @@ pub(crate) fn alloc_aligned_in_slow_path<A: Allocator>(l: A, max_segment_node_si
   }
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn alloc_type_in_slow_path<A: Allocator>(l: A, _max_segment_node_size: u32) {
   // Fill up main memory, then allocate typed from freelist
   // This exercises alloc_in slow path
@@ -4780,7 +5153,7 @@ pub(crate) fn alloc_type_in_slow_path<A: Allocator>(l: A, _max_segment_node_size
   }
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn discard_freelist_operations<A: Allocator>(a: A) {
   // Test discard_freelist with populated freelist
   let mut blocks = std::vec::Vec::new();
@@ -4805,7 +5178,7 @@ pub(crate) fn discard_freelist_operations<A: Allocator>(a: A) {
   let _ = a.alloc_bytes(32);
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn alloc_aligned_bytes_error_path<A: Allocator>(a: A) {
   // Fill arena completely - detach allocations so they don't get freed on drop
   loop {
@@ -4833,7 +5206,7 @@ pub(crate) fn alloc_aligned_bytes_error_path<A: Allocator>(a: A) {
 
 /// Exercises the slow path allocation deeply: fill main, create segments via dealloc,
 /// then allocate smaller amounts from those segments to trigger the "give back remaining" path.
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn slow_path_with_remainder<A: Allocator>(a: A) {
   // Create large segments by allocating and detaching
   let mut blocks = std::vec::Vec::new();
@@ -4875,7 +5248,7 @@ pub(crate) fn slow_path_with_remainder<A: Allocator>(a: A) {
 }
 
 /// Exercises dealloc creating segments that are too small to be valid segment nodes.
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn dealloc_tiny_segments<A: Allocator>(a: A) {
   // Allocate small blocks - when deallocated, the memory may be too small
   // to form a valid segment node, exercising the try_new_segment failure path
@@ -4898,7 +5271,7 @@ pub(crate) fn dealloc_tiny_segments<A: Allocator>(a: A) {
 }
 
 /// Exercises the alloc_in slow path (typed allocation through freelist).
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn alloc_type_slow_path_with_freelist<A: Allocator>(a: A) {
   // Create segments by allocating and detaching large blocks
   let mut blocks = std::vec::Vec::new();
@@ -4934,7 +5307,7 @@ pub(crate) fn alloc_type_slow_path_with_freelist<A: Allocator>(a: A) {
 }
 
 /// Exercises error Display implementations.
-#[cfg(all(not(feature = "loom"), feature = "std"))]
+#[cfg(all(not(all(loom, test)), feature = "std"))]
 pub(crate) fn error_display_formats<A: Allocator + core::fmt::Debug>(a: A) {
   // Test InsufficientSpace error Display
   let err = Options::new().with_capacity(0).alloc::<A>().unwrap_err();
@@ -4972,7 +5345,7 @@ pub(crate) fn error_display_formats<A: Allocator + core::fmt::Debug>(a: A) {
 }
 
 /// Exercises the alloc_aligned_bytes_in slow path with zero-sized types.
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn alloc_zst_operations<A: Allocator>(a: A) {
   // Allocate a ZST - should return immediately without slow path
   let result = a.alloc_aligned_bytes::<()>(0);
@@ -4984,7 +5357,7 @@ pub(crate) fn alloc_zst_operations<A: Allocator>(a: A) {
 }
 
 /// Exercises the SegmentNode Debug impl and various segment list operations.
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn segment_debug_and_list_ops<A: Allocator>(a: A) {
   // Create some segments
   let mut blocks = std::vec::Vec::new();
@@ -5032,7 +5405,7 @@ pub(crate) fn segment_debug_and_list_ops<A: Allocator>(a: A) {
 }
 
 /// Exercises bytes LEB128 unchecked paths and more byte operations.
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn bytes_leb128_unchecked<A: Allocator>(a: A) {
   // Test each LEB128 unchecked variant individually (write one, read one)
   {
@@ -5086,7 +5459,7 @@ pub(crate) fn bytes_leb128_unchecked<A: Allocator>(a: A) {
 }
 
 /// Exercises set_len edge cases and align_to error path on BytesRefMut.
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn bytes_align_to_error<A: Allocator>(a: A) {
   let mut buf = a.alloc_bytes(128).unwrap();
 
@@ -5101,7 +5474,7 @@ pub(crate) fn bytes_align_to_error<A: Allocator>(a: A) {
 }
 
 /// Exercises BytesMut (owned) code paths - deref, buffer, as_ptr, as_mut_ptr, flush.
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn bytes_owned_operations<A: Allocator>(a: A) {
   let mut buf = a.alloc_bytes_owned(64).unwrap();
 
@@ -5152,7 +5525,12 @@ pub(crate) fn bytes_owned_operations<A: Allocator>(a: A) {
 }
 
 /// Exercises BytesMut flush on mmap.
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn bytes_owned_flush_mmap<A: Allocator>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
@@ -5172,13 +5550,13 @@ pub(crate) fn bytes_owned_flush_mmap<A: Allocator>(prefix: &str) {
   buf.put_u64_le(42).unwrap();
 
   // Test flush and flush_async on owned bytes
-  use crate::Buffer;
+  use crate::offset::Buffer;
   buf.flush().unwrap();
   buf.flush_async().unwrap();
 }
 
 /// Exercises object ZST allocation (Kind::Dangling path).
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn object_zst_alloc<A: Allocator>(a: A) {
   // Allocating a ZST produces Kind::Dangling
   let mut obj = unsafe { a.alloc::<()>().unwrap() };
@@ -5202,7 +5580,7 @@ pub(crate) fn object_zst_alloc<A: Allocator>(a: A) {
 }
 
 /// Exercises object Owned with detach (tests drop paths).
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn object_owned_detach<A: Allocator>(a: A) {
   // Normal typed alloc - produces Kind::Slot with proper drop
   let mut obj = unsafe { a.alloc_owned::<u64>().unwrap() };
@@ -5222,7 +5600,7 @@ pub(crate) fn object_owned_detach<A: Allocator>(a: A) {
 }
 
 /// Exercises allocator is_* methods and ZST paths.
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn allocator_is_methods<A: Allocator>(a: A) {
   // Test is_ondisk, is_map_anon, read_only
   let _ = a.is_ondisk();
@@ -5238,7 +5616,12 @@ pub(crate) fn allocator_is_methods<A: Allocator>(a: A) {
 }
 
 /// Exercises allocator is_map_anon and related checks on mmap.
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn allocator_mmap_checks<A: Allocator>(a: A) {
   // These should not panic for mmap arenas
   let _ = a.is_ondisk();
@@ -5247,29 +5630,34 @@ pub(crate) fn allocator_mmap_checks<A: Allocator>(a: A) {
 }
 
 /// Exercises error Display for all error variants including mmap-specific ones.
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn error_mmap_display() {
   // Test MagicVersionMismatch Display
-  let err = crate::error::MagicVersionMismatch::new(1, 2);
+  let err = crate::offset::error::MagicVersionMismatch::new(1, 2);
   let display = std::format!("{err}");
   assert!(display.contains("1"));
   assert!(display.contains("2"));
 
   // Test VersionMismatch Display
-  let err = crate::error::VersionMismatch::new(3, 4);
+  let err = crate::offset::error::VersionMismatch::new(3, 4);
   let display = std::format!("{err}");
   assert!(display.contains("3"));
   assert!(display.contains("4"));
 
   // Test std::error::Error impls
-  let err: &dyn std::error::Error = &crate::error::MagicVersionMismatch::new(1, 2);
+  let err: &dyn std::error::Error = &crate::offset::error::MagicVersionMismatch::new(1, 2);
   let _ = std::format!("{err}");
-  let err: &dyn std::error::Error = &crate::error::VersionMismatch::new(1, 2);
+  let err: &dyn std::error::Error = &crate::offset::error::VersionMismatch::new(1, 2);
   let _ = std::format!("{err}");
 }
 
 /// Exercises DecodeVarintError Display path.
-#[cfg(all(not(feature = "loom"), feature = "std"))]
+#[cfg(all(not(all(loom, test)), feature = "std"))]
 pub(crate) fn error_varint_display() {
   let err = Error::DecodeVarintError(varing::DecodeError::overflow());
   let display = std::format!("{err}");
@@ -5277,7 +5665,12 @@ pub(crate) fn error_varint_display() {
 }
 
 /// Exercises mmap set_remove_on_drop and path operations.
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn mmap_set_remove_on_drop<A: Allocator>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
@@ -5309,7 +5702,12 @@ pub(crate) fn mmap_set_remove_on_drop<A: Allocator>(prefix: &str) {
 }
 
 /// Exercises mmap read-only arena.
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn mmap_read_only<A: Allocator + core::fmt::Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir.path().join(std::format!("test_{prefix}_read_only"));
@@ -5346,7 +5744,7 @@ pub(crate) fn mmap_read_only<A: Allocator + core::fmt::Debug>(prefix: &str) {
 
 /// Exercises the alloc_aligned_bytes_in slow path for both optimistic and pessimistic.
 /// This fills the main arena, creates segments, then allocates aligned bytes from freelist.
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn alloc_aligned_freelist_slow_path<A: Allocator>(a: A) {
   // Create large segments
   let mut blocks = std::vec::Vec::new();
@@ -5380,7 +5778,7 @@ pub(crate) fn alloc_aligned_freelist_slow_path<A: Allocator>(a: A) {
 }
 
 /// Exercises the alloc_in slow path for typed allocation through freelist.
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn alloc_typed_slow_path<A: Allocator>(a: A) {
   // Create segments
   let mut blocks = std::vec::Vec::new();
@@ -5417,7 +5815,7 @@ pub(crate) fn alloc_typed_slow_path<A: Allocator>(a: A) {
 }
 
 /// Exercises the SegmentNode Debug impl.
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn segment_node_debug<A: Allocator>(a: A) {
   // Create segments by filling and freeing
   let mut b = a.alloc_bytes(128).unwrap();
@@ -5434,7 +5832,12 @@ pub(crate) fn segment_node_debug<A: Allocator>(a: A) {
 }
 
 /// Exercises flush header and range with page-aligned boundaries.
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn flush_header_and_range_aligned<A: Allocator>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir.path().join(std::format!("test_{prefix}_flush_aligned"));
@@ -5470,7 +5873,7 @@ pub(crate) fn flush_header_and_range_aligned<A: Allocator>(prefix: &str) {
 }
 
 /// Exercises rewind with various ArenaPosition variants.
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn rewind_operations<A: Allocator>(a: A) {
   let data_offset = a.data_offset() as u32;
 
@@ -5513,7 +5916,7 @@ pub(crate) fn rewind_operations<A: Allocator>(a: A) {
 }
 
 /// Exercises the offset() method on the allocator.
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn allocator_offset_method<A: Allocator>(a: A) {
   let buf = a.alloc_bytes(32).unwrap();
   let ptr = buf.as_ptr();
@@ -5523,7 +5926,7 @@ pub(crate) fn allocator_offset_method<A: Allocator>(a: A) {
 }
 
 /// Exercises reserved_slice_mut and clear operations.
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn reserved_and_clear_ops<A: Allocator>(a: A) {
   // Test reserved_slice_mut (needs non-zero reserved)
   let reserved = a.reserved_bytes();
@@ -5541,7 +5944,7 @@ pub(crate) fn reserved_and_clear_ops<A: Allocator>(a: A) {
 }
 
 /// Exercises allocator discarded() and dealloc with Freelist::None.
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn dealloc_no_freelist<A: Allocator>(a: A) {
   // Allocate two blocks and detach both
   let mut b1 = a.alloc_bytes(64).unwrap();
@@ -5563,7 +5966,12 @@ pub(crate) fn dealloc_no_freelist<A: Allocator>(a: A) {
 }
 
 /// Exercises is_map_anon and is_map_file methods.
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn allocator_map_type_checks<A: Allocator>(prefix: &str) {
   // Test anonymous mmap
   let anon = DEFAULT_ARENA_OPTIONS.map_anon::<A>().unwrap();
@@ -5593,7 +6001,12 @@ pub(crate) fn allocator_map_type_checks<A: Allocator>(prefix: &str) {
 }
 
 /// Exercises mlock and munlock on file-backed mmap.
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn mmap_mlock_munlock<A: Allocator>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir.path().join(std::format!("test_{prefix}_mlock_munlock"));
@@ -5624,7 +6037,7 @@ pub(crate) fn mmap_mlock_munlock<A: Allocator>(prefix: &str) {
 }
 
 /// Exercises the Write trait flush on BytesRefMut (lib.rs Write impl).
-#[cfg(all(feature = "std", not(feature = "loom")))]
+#[cfg(all(feature = "std", not(all(loom, test))))]
 pub(crate) fn bytes_write_trait_flush<A: Allocator>(a: A) {
   let mut buf = a.alloc_bytes(64).unwrap();
 
@@ -5635,14 +6048,14 @@ pub(crate) fn bytes_write_trait_flush<A: Allocator>(a: A) {
 }
 
 /// Exercises the unify() accessor through the Allocator trait.
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn allocator_unify_check<A: Allocator>(a: A) {
   // Just exercise the unify() method
   let _ = a.unify();
 }
 
 /// Exercises BytesMut with a zero-size allocation (Either::Right / dangling pointer paths).
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn bytes_owned_zst<A: Allocator>(a: A) {
   // alloc_bytes(0) creates a BytesRefMut with memory_size == 0
   // to_owned() on it creates BytesMut::null() with Either::Right(NonNull::dangling())
@@ -5664,9 +6077,9 @@ pub(crate) fn bytes_owned_zst<A: Allocator>(a: A) {
   assert_eq!(buf.capacity(), 0);
 
   // flush and flush_async go through Either::Right path
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   {
-    use crate::Buffer;
+    use crate::offset::Buffer;
     buf.flush().unwrap();
     buf.flush_async().unwrap();
   }
@@ -5676,7 +6089,12 @@ pub(crate) fn bytes_owned_zst<A: Allocator>(a: A) {
 }
 
 /// Opens a previously-written arena file with a corrupted magic version, expecting an error.
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn mmap_corrupt_magic_version<A: Allocator + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
@@ -5717,7 +6135,12 @@ pub(crate) fn mmap_corrupt_magic_version<A: Allocator + Debug>(prefix: &str) {
 }
 
 /// Opens a previously-written arena file with a corrupted version, expecting an error.
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn mmap_corrupt_version<A: Allocator + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
@@ -5757,7 +6180,12 @@ pub(crate) fn mmap_corrupt_version<A: Allocator + Debug>(prefix: &str) {
 }
 
 /// Opens a previously-written arena file with corrupted magic text, expecting an error.
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn mmap_corrupt_magic_text<A: Allocator + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
@@ -5797,7 +6225,12 @@ pub(crate) fn mmap_corrupt_magic_text<A: Allocator + Debug>(prefix: &str) {
 }
 
 /// Opens a previously-written arena file with a mismatched freelist setting.
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn mmap_corrupt_freelist<A: Allocator + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
@@ -5808,7 +6241,7 @@ pub(crate) fn mmap_corrupt_freelist<A: Allocator + Debug>(prefix: &str) {
   unsafe {
     let arena = Options::new()
       .with_capacity(1024)
-      .with_freelist(crate::Freelist::Optimistic)
+      .with_freelist(crate::offset::Freelist::Optimistic)
       .with_create_new(true)
       .with_read(true)
       .with_write(true)
@@ -5821,7 +6254,7 @@ pub(crate) fn mmap_corrupt_freelist<A: Allocator + Debug>(prefix: &str) {
   // Try to reopen with Pessimistic freelist - should get bad_freelist error
   let result = unsafe {
     Options::new()
-      .with_freelist(crate::Freelist::Pessimistic)
+      .with_freelist(crate::offset::Freelist::Pessimistic)
       .with_read(true)
       .with_write(true)
       .map_mut::<A, _>(&p)
@@ -5830,7 +6263,12 @@ pub(crate) fn mmap_corrupt_freelist<A: Allocator + Debug>(prefix: &str) {
 }
 
 /// Exercises the range_out_of_bounds error path in memory.rs flush_range.
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn mmap_flush_out_of_bounds<A: Allocator + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
@@ -5854,7 +6292,7 @@ pub(crate) fn mmap_flush_out_of_bounds<A: Allocator + Debug>(prefix: &str) {
 
 /// Exercises pessimistic slow path with multiple segments of varying sizes.
 /// This creates a scenario where find_prev_and_next traverses the list.
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn slow_path_pessimistic_multi_segment<A: Allocator>(a: A) {
   // Allocate blocks of different sizes and detach them
   let mut blocks = std::vec::Vec::new();
@@ -5898,7 +6336,7 @@ pub(crate) fn slow_path_pessimistic_multi_segment<A: Allocator>(a: A) {
 
 /// Exercises optimistic slow path with large segments and small allocations
 /// to trigger the "give back remaining" path where segments are split.
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) fn slow_path_optimistic_split_segment<A: Allocator>(a: A) {
   // Create a few large segments
   let mut blocks = std::vec::Vec::new();
@@ -5940,7 +6378,12 @@ pub(crate) fn slow_path_optimistic_split_segment<A: Allocator>(a: A) {
 }
 
 /// Exercises file locking methods on read-only mmap backend (Mmap variant in memory.rs).
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn mmap_file_locking_readonly<A: Allocator + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
@@ -5980,7 +6423,12 @@ pub(crate) fn mmap_file_locking_readonly<A: Allocator + Debug>(prefix: &str) {
 
 /// Exercises flush_header_and_range with data at different pages to trigger
 /// the separate flush path in memory.rs.
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn mmap_flush_separate_pages<A: Allocator + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
@@ -6026,7 +6474,7 @@ pub(crate) fn mmap_flush_separate_pages<A: Allocator + Debug>(prefix: &str) {
 }
 
 /// Exercises the Write trait on BytesMut (owned) to cover flush for BytesMut specifically.
-#[cfg(all(feature = "std", not(feature = "loom")))]
+#[cfg(all(feature = "std", not(all(loom, test))))]
 pub(crate) fn bytes_owned_write_flush<A: Allocator>(a: A) {
   let mut buf = a.alloc_bytes_owned(64).unwrap();
 
@@ -6038,7 +6486,12 @@ pub(crate) fn bytes_owned_write_flush<A: Allocator>(a: A) {
 
 /// Exercises lock_meta functionality — arena created with lock_meta
 /// will mlock the header on creation and munlock on drop.
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn mmap_lock_meta<A: Allocator + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
@@ -6062,7 +6515,12 @@ pub(crate) fn mmap_lock_meta<A: Allocator + Debug>(prefix: &str) {
 }
 
 /// Test mlock/munlock on anonymous mmap backed arena
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn mmap_mlock_munlock_anon<A: Allocator + Debug>() {
   let arena = Options::new().with_capacity(4096).map_anon::<A>().unwrap();
 
@@ -6077,7 +6535,12 @@ pub(crate) fn mmap_mlock_munlock_anon<A: Allocator + Debug>() {
 }
 
 /// Test lock_exclusive/try_lock_exclusive/try_lock_shared/unlock on mmap_mut
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn mmap_file_locking_exclusive<A: Allocator + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
@@ -6109,7 +6572,12 @@ pub(crate) fn mmap_file_locking_exclusive<A: Allocator + Debug>(prefix: &str) {
 }
 
 /// Test flush_async_header_and_range with different page alignment scenarios
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn mmap_flush_async_header_and_range<A: Allocator + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
@@ -6144,7 +6612,12 @@ pub(crate) fn mmap_flush_async_header_and_range<A: Allocator + Debug>(prefix: &s
 }
 
 /// Test all operations that should fail on a read-only arena
-#[cfg(all(feature = "memmap", not(target_family = "wasm"), not(feature = "loom")))]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
 pub(crate) fn read_only_operations<A: Allocator + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir.path().join(std::format!("test_{prefix}_read_only_ops"));
@@ -6156,7 +6629,7 @@ pub(crate) fn read_only_operations<A: Allocator + Debug>(prefix: &str) {
       .with_create_new(true)
       .with_read(true)
       .with_write(true)
-      .with_freelist(crate::Freelist::Optimistic)
+      .with_freelist(crate::offset::Freelist::Optimistic)
       .map_mut::<A, _>(&p)
       .unwrap();
     let _ = a.alloc_bytes(100).unwrap();

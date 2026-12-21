@@ -1,62 +1,95 @@
 [package]
 name = "rarena-allocator"
-version = "0.7.0"
+version = "0.8.0"
 edition.workspace = true
 repository.workspace = true
 homepage = "https://github.com/al8n/rarena/tree/main/rarena-allocator"
 documentation = "https://docs.rs/rarena-allocator"
-description = "Lock-free ARENA allocator which can be used in both memory and on-disk."
+description = "High-performance virtual-memory and offset-addressed arena allocators for Rust."
 license.workspace = true
 rust-version.workspace = true
 categories = ["data-structures", "memory-management", "concurrency", "no-std"]
-keywords = ["arena", "lock-free", "allocator"]
+keywords = ["arena", "allocator", "lock-free", "no-std"]
 
 [features]
-default = ["std"]
-alloc = []
-std = ["byteorder", "either/default", "rustix/std"]
-memmap = ["memmap2", "fs4", "std", "bitflags/std"]
+default = ["std", "mem"]
 
-allocator_api = []
-allocator_api2 = ["dep:allocator-api2", "alloc"]
+# Independent capability tiers (never implied by any other feature)
+alloc = [
+  "allocator-api2?/alloc",
+  "dbutils?/alloc",
+  "serde?/alloc",
+]
+std = [
+  "dep:rustix",
+  "dep:windows-sys",
+  "rustix?/std",
+  "allocator-api2?/std",
+  "bitflags?/std",
+  "byteorder?/std",
+  "crossbeam-utils?/std",
+  "dbutils?/std",
+  "either?/default",
+  "serde?/std",
+  "tracing?/std",
+  "varing?/std",
+]
 
-loom = ["dep:loom", "std", "crossbeam-utils/loom"]
+# Orthogonal functional surfaces (none imply `std` or `alloc`)
+mem = []
+offset = [
+  "dep:bitflags",
+  "dep:byteorder",
+  "dep:crossbeam-utils",
+  "dep:dbutils",
+  "dep:either",
+  "dep:paste",
+  "dep:varing",
+]
+memmap = ["dep:memmap2", "dep:fs4"]
+allocator_api2 = ["dep:allocator-api2"]
+serde = ["dep:serde"]
+tracing = ["dep:tracing"]
 
 [dependencies]
-bitflags = { version = "2", default-features = false }
-byteorder = { version = "1", optional = true }
-crossbeam-utils.workspace = true 
-dbutils = { version = "0.17", default-features = false, features = ["crc32fast"] }
-either = { version = "1", default-features = false }
-paste = "1"
-varing = { version = "0.12", default-features = false }
+allocator-api2 = { version = "0.4", optional = true, default-features = false }
+bitflags = { version = "2", default-features = false, optional = true }
+byteorder = { version = "1", default-features = false, optional = true }
+crossbeam-utils = { workspace = true, optional = true }
+dbutils = { version = "0.17", default-features = false, optional = true, features = ["crc32fast"] }
+either = { version = "1", default-features = false, optional = true }
+fs4 = { version = "0.13", default-features = false, optional = true, features = ["sync"] }
+memmap2 = { version = "0.9", default-features = false, optional = true }
+paste = { version = "1", default-features = false, optional = true }
+serde = { version = "1", default-features = false, optional = true, features = ["derive"] }
+tracing = { version = "0.1", default-features = false, optional = true }
+varing = { version = "0.12", default-features = false, optional = true }
 
-fs4 = { version = "0.13", optional = true }
-memmap2 = { version = "0.9", optional = true }
-
-allocator-api2 = { version = "0.4", optional = true, default-features = false, features = ["alloc"] }
-loom = { workspace = true, optional = true }
-tracing = { version = "0.1", optional = true }
-
-[target.'cfg(not(any(target_family = "wasm", windows)))'.dependencies]
-rustix = { version = "1", optional = true, features = ["mm", "param"] }
+[target.'cfg(all(unix, not(target_family = "wasm")))'.dependencies]
+rustix = { version = "1", default-features = false, optional = true, features = ["mm", "param"] }
 
 [target.'cfg(windows)'.dependencies]
-winapi = { version = "0.3", features = ["winbase", "sysinfoapi"] }
+windows-sys = { version = "0.61", default-features = false, optional = true, features = ["Win32_System_Memory", "Win32_System_SystemInformation"] }
 
 [dev-dependencies]
-tempfile = "3"
-wg = "0.9"
-crossbeam-queue = "0.3"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 crc32fast = "1"
-rand = "0.10"
+crossbeam-queue = "0.3"
 criterion = "0.8"
 parking_lot = "0.12"
+rand = "0.10"
+tempfile = "3"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+trybuild = "1"
+wg = "0.9"
+
+[target.'cfg(loom)'.dev-dependencies]
+crossbeam-utils = { workspace = true, features = ["loom"] }
+loom = { workspace = true }
 
 [[bench]]
 name = "alloc"
 harness = false
+required-features = ["std", "offset"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -66,5 +99,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 rust_2018_idioms = "warn"
 single_use_lifetimes = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = [
+  'cfg(docsrs)',
   'cfg(loom)',
+  'cfg(rarena_asan_poison)',
+  'cfg(tarpaulin)',
 ] }

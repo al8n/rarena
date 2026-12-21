@@ -6,7 +6,7 @@ mod optimistic_slow_path;
 mod pessimistic_slow_path;
 
 common_unit_tests!("sync": Arena {
-  type Header = crate::sync::sealed::Header;
+  type Header = crate::offset::sync::sealed::Header;
   type SegmentNode = super::SegmentNode;
 });
 
@@ -20,12 +20,12 @@ fn test_meta_eq() {
 }
 
 #[test]
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 fn test_alloc_type_in_slow_path_optimistic() {
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(2048)
-      .with_freelist(crate::Freelist::Optimistic)
+      .with_freelist(crate::offset::Freelist::Optimistic)
       .alloc::<Arena>()
       .unwrap();
 
@@ -44,12 +44,12 @@ fn test_alloc_type_in_slow_path_optimistic() {
 }
 
 #[test]
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 fn test_alloc_type_in_slow_path_pessimistic() {
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(2048)
-      .with_freelist(crate::Freelist::Pessimistic)
+      .with_freelist(crate::offset::Freelist::Pessimistic)
       .alloc::<Arena>()
       .unwrap();
 
@@ -66,12 +66,12 @@ fn test_alloc_type_in_slow_path_pessimistic() {
 }
 
 #[test]
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 fn test_alloc_aligned_in_slow_path_optimistic() {
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(2048)
-      .with_freelist(crate::Freelist::Optimistic)
+      .with_freelist(crate::offset::Freelist::Optimistic)
       .alloc::<Arena>()
       .unwrap();
 
@@ -88,12 +88,12 @@ fn test_alloc_aligned_in_slow_path_optimistic() {
 }
 
 #[test]
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 fn test_alloc_aligned_in_slow_path_pessimistic() {
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(2048)
-      .with_freelist(crate::Freelist::Pessimistic)
+      .with_freelist(crate::offset::Freelist::Pessimistic)
       .alloc::<Arena>()
       .unwrap();
 
@@ -109,7 +109,7 @@ fn test_alloc_aligned_in_slow_path_pessimistic() {
   });
 }
 
-#[cfg(all(not(feature = "loom"), feature = "std"))]
+#[cfg(all(not(all(loom, test)), feature = "std"))]
 fn allocate_slow_path_concurrent_create_segments(l: Arena) {
   use std::sync::{Arc, Barrier};
 
@@ -153,7 +153,7 @@ fn allocate_slow_path_concurrent_create_segments(l: Arena) {
   }
 }
 
-#[cfg(all(not(feature = "loom"), feature = "std"))]
+#[cfg(all(not(all(loom, test)), feature = "std"))]
 fn allocate_slow_path_concurrent_acquire_from_segment(l: Arena) {
   use std::sync::{Arc, Barrier};
 
@@ -192,7 +192,7 @@ fn allocate_slow_path_concurrent_acquire_from_segment(l: Arena) {
   }
 }
 
-#[cfg(all(not(feature = "loom"), feature = "std"))]
+#[cfg(all(not(all(loom, test)), feature = "std"))]
 fn allocate_slow_path_concurrent_create_segment_and_acquire_from_segment(l: Arena) {
   use std::sync::{Arc, Barrier};
 
@@ -242,12 +242,12 @@ fn allocate_slow_path_concurrent_create_segment_and_acquire_from_segment(l: Aren
 }
 
 #[test]
-#[cfg(all(feature = "std", not(feature = "loom")))]
+#[cfg(all(feature = "std", not(all(loom, test))))]
 fn test_print_segment_list_optimistic() {
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(4096)
-      .with_freelist(crate::Freelist::Optimistic)
+      .with_freelist(crate::offset::Freelist::Optimistic)
       .alloc::<Arena>()
       .unwrap();
 
@@ -273,12 +273,12 @@ fn test_print_segment_list_optimistic() {
 }
 
 #[test]
-#[cfg(all(feature = "std", not(feature = "loom")))]
+#[cfg(all(feature = "std", not(all(loom, test))))]
 fn test_print_segment_list_pessimistic() {
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(4096)
-      .with_freelist(crate::Freelist::Pessimistic)
+      .with_freelist(crate::offset::Freelist::Pessimistic)
       .alloc::<Arena>()
       .unwrap();
 
@@ -304,12 +304,12 @@ fn test_print_segment_list_pessimistic() {
 }
 
 #[test]
-#[cfg(all(feature = "std", not(feature = "loom")))]
+#[cfg(all(feature = "std", not(all(loom, test))))]
 fn test_print_segment_list_empty() {
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(4096)
-      .with_freelist(crate::Freelist::Optimistic)
+      .with_freelist(crate::offset::Freelist::Optimistic)
       .alloc::<Arena>()
       .unwrap();
 
@@ -320,14 +320,14 @@ fn test_print_segment_list_empty() {
 /// High contention test: many threads doing alloc + dealloc simultaneously
 /// to trigger CAS retry paths in optimistic_dealloc, find_position, etc.
 #[test]
-#[cfg(all(not(feature = "loom"), feature = "std"))]
+#[cfg(all(not(all(loom, test)), feature = "std"))]
 fn test_high_contention_alloc_dealloc_optimistic() {
   use std::sync::{Arc, Barrier};
 
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(256 << 10)
-      .with_freelist(crate::Freelist::Optimistic)
+      .with_freelist(crate::offset::Freelist::Optimistic)
       .alloc::<Arena>()
       .unwrap();
 
@@ -362,14 +362,14 @@ fn test_high_contention_alloc_dealloc_optimistic() {
 
 /// High contention test with pessimistic freelist
 #[test]
-#[cfg(all(not(feature = "loom"), feature = "std"))]
+#[cfg(all(not(all(loom, test)), feature = "std"))]
 fn test_high_contention_alloc_dealloc_pessimistic() {
   use std::sync::{Arc, Barrier};
 
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(256 << 10)
-      .with_freelist(crate::Freelist::Pessimistic)
+      .with_freelist(crate::offset::Freelist::Pessimistic)
       .alloc::<Arena>()
       .unwrap();
 
@@ -404,14 +404,14 @@ fn test_high_contention_alloc_dealloc_pessimistic() {
 /// Concurrent discard_freelist racing with alloc_bytes (optimistic).
 /// Previously livelocked due to dangling REMOVED nodes when sentinel CAS failed.
 #[test]
-#[cfg(all(not(feature = "loom"), feature = "std"))]
+#[cfg(all(not(all(loom, test)), feature = "std"))]
 fn test_concurrent_discard_freelist_optimistic() {
   use std::sync::{Arc, Barrier};
 
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(256 << 10)
-      .with_freelist(crate::Freelist::Optimistic)
+      .with_freelist(crate::offset::Freelist::Optimistic)
       .alloc::<Arena>()
       .unwrap();
 
@@ -462,14 +462,14 @@ fn test_concurrent_discard_freelist_optimistic() {
 
 /// Concurrent discard_freelist racing with alloc_bytes (pessimistic).
 #[test]
-#[cfg(all(not(feature = "loom"), feature = "std"))]
+#[cfg(all(not(all(loom, test)), feature = "std"))]
 fn test_concurrent_discard_freelist_pessimistic() {
   use std::sync::{Arc, Barrier};
 
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(256 << 10)
-      .with_freelist(crate::Freelist::Pessimistic)
+      .with_freelist(crate::offset::Freelist::Pessimistic)
       .alloc::<Arena>()
       .unwrap();
 
@@ -517,14 +517,14 @@ fn test_concurrent_discard_freelist_pessimistic() {
 
 /// Concurrent slow path allocations racing with each other (pessimistic).
 #[test]
-#[cfg(all(not(feature = "loom"), feature = "std"))]
+#[cfg(all(not(all(loom, test)), feature = "std"))]
 fn test_concurrent_slow_path_alloc_pessimistic() {
   use std::sync::{Arc, Barrier};
 
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(256 << 10)
-      .with_freelist(crate::Freelist::Pessimistic)
+      .with_freelist(crate::offset::Freelist::Pessimistic)
       .alloc::<Arena>()
       .unwrap();
 
@@ -563,9 +563,9 @@ fn test_concurrent_slow_path_alloc_pessimistic() {
 
 /// Test SegmentNode Debug impl for sync Arena
 #[test]
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 fn test_sync_segment_node_debug() {
-  use crate::sync::AtomicU64;
+  use crate::offset::sync::AtomicU64;
   let node = SegmentNode {
     size_and_next: AtomicU64::new(encode_segment_node(100, 200)),
   };
@@ -576,12 +576,11 @@ fn test_sync_segment_node_debug() {
 }
 
 #[test]
-#[cfg(feature = "allocator_api")]
 fn test_core_allocator_basic() {
   #[allow(unused_imports)]
   use core::alloc::Allocator as CoreAllocator;
 
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new().with_capacity(4096).alloc::<Arena>().unwrap();
 
     // Allocate a Box using the arena as a core::alloc::Allocator
@@ -600,11 +599,10 @@ fn test_core_allocator_basic() {
 }
 
 #[test]
-#[cfg(feature = "allocator_api")]
 fn test_core_allocator_zero_sized() {
   use core::alloc::{Allocator as CoreAllocator, Layout};
 
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new().with_capacity(4096).alloc::<Arena>().unwrap();
 
     // Zero-sized allocation should succeed
@@ -615,11 +613,10 @@ fn test_core_allocator_zero_sized() {
 }
 
 #[test]
-#[cfg(feature = "allocator_api")]
 fn test_core_allocator_aligned() {
   use core::alloc::{Allocator as CoreAllocator, Layout};
 
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new().with_capacity(8192).alloc::<Arena>().unwrap();
 
     // Test various alignments
@@ -633,9 +630,8 @@ fn test_core_allocator_aligned() {
 }
 
 #[test]
-#[cfg(feature = "allocator_api")]
 fn test_non_zero_offset() {
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new().with_capacity(4096).alloc::<Arena>().unwrap();
     let buf = arena.alloc_bytes(16).unwrap();
     let ptr = buf.as_ptr();
@@ -652,7 +648,7 @@ fn test_allocator_api2_basic() {
   #[allow(unused_imports)]
   use allocator_api2::alloc::Allocator as Api2Allocator;
 
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new().with_capacity(4096).alloc::<Arena>().unwrap();
 
     let b = allocator_api2::boxed::Box::new_in(42u64, &arena);
@@ -674,7 +670,7 @@ fn test_allocator_api2_aligned() {
   use allocator_api2::alloc::Allocator as Api2Allocator;
   use core::alloc::Layout;
 
-  crate::tests::run(|| {
+  crate::offset::tests::run(|| {
     let arena = Options::new().with_capacity(8192).alloc::<Arena>().unwrap();
 
     for align in [1, 2, 4, 8, 16, 32, 64] {

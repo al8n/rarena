@@ -1,6 +1,6 @@
 use core::mem;
 
-use crate::align_offset;
+use crate::offset::align_offset;
 
 use super::{Allocator, Error};
 
@@ -66,27 +66,27 @@ pub struct Options {
   reserved: u32,
   zeroed: bool,
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   lock_meta: bool,
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   create_new: bool,
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   create: bool,
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   read: bool,
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   write: bool,
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   append: bool,
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   truncate: bool,
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) offset: u64,
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   stack: bool,
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   huge: Option<u8>,
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   populate: bool,
 }
 
@@ -112,27 +112,27 @@ impl Options {
       reserved: 0,
       zeroed: false,
 
-      #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       lock_meta: false,
-      #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       create_new: false,
-      #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       create: false,
-      #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       read: false,
-      #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       write: false,
-      #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       append: false,
-      #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       truncate: false,
-      #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       offset: 0,
-      #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       stack: false,
-      #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       huge: None,
-      #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       populate: false,
     }
   }
@@ -144,7 +144,7 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync, unsync, Options, Allocator};
+  /// use rarena_allocator::offset::{sync, unsync, Options, Allocator};
   ///
   /// // Create a sync ARENA.
   /// let opts = Options::new().with_capacity(100);
@@ -179,7 +179,7 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync, unsync, Options, Allocator};
+  /// use rarena_allocator::offset::{sync, unsync, Options, Allocator};
   ///
   /// // Create a sync ARENA.
   /// let opts = Options::new().with_capacity(100);
@@ -227,7 +227,7 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_reserved(8);
   /// ```
@@ -248,7 +248,7 @@ impl Options {
   /// ## Example
   ///
   /// ```
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_maximum_alignment(16);
   /// ```
@@ -274,7 +274,7 @@ impl Options {
   /// ## Example
   ///
   /// ```
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_capacity(2048);
   /// ```
@@ -296,7 +296,7 @@ impl Options {
   /// ## Example
   ///
   /// ```
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_capacity(2048);
   ///
@@ -318,7 +318,7 @@ impl Options {
   /// ## Example
   ///
   /// ```
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_minimum_segment_size(64);
   /// ```
@@ -337,7 +337,7 @@ impl Options {
   /// ## Example
   ///
   /// ```
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_maximum_retries(10);
   /// ```
@@ -360,7 +360,7 @@ impl Options {
   /// ## Example
   ///
   /// ```
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_unify(true);
   /// ```
@@ -371,8 +371,8 @@ impl Options {
   }
 
   /// Set the external version of the ARENA,
-  /// this is used by the application using [`Allocator`](crate::Allocator)
-  /// to ensure that it doesn't open the [`Allocator`](crate::Allocator)
+  /// this is used by the application using [`Allocator`](crate::offset::Allocator)
+  /// to ensure that it doesn't open the [`Allocator`](crate::offset::Allocator)
   /// with incompatible data format.
   ///
   /// The default value is `0`.
@@ -380,7 +380,7 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_magic_version(1);
   /// ```
@@ -396,7 +396,7 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{Options, Freelist};
+  /// use rarena_allocator::offset::{Options, Freelist};
   ///
   /// let opts = Options::new().with_freelist(Freelist::Pessimistic);
   /// ```
@@ -418,7 +418,7 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_zeroed(true);
   ///
@@ -437,7 +437,7 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_zeroed(true);
   ///
@@ -459,7 +459,7 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_reserved(8);
   ///
@@ -475,7 +475,7 @@ impl Options {
   /// ## Example
   ///
   /// ```
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_maximum_alignment(16);
   ///
@@ -491,7 +491,7 @@ impl Options {
   /// ## Example
   ///
   /// ```
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_capacity(2048);
   ///
@@ -510,7 +510,7 @@ impl Options {
   /// ## Example
   ///
   /// ```
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_minimum_segment_size(64);
   ///
@@ -529,7 +529,7 @@ impl Options {
   /// ## Example
   ///
   /// ```
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_maximum_retries(10);
   ///
@@ -553,7 +553,7 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_unify(true);
   ///
@@ -565,8 +565,8 @@ impl Options {
   }
 
   /// Get the external version of the ARENA,
-  /// this is used by the application using [`Allocator`](crate::Allocator)
-  /// to ensure that it doesn't open the [`Allocator`](crate::Allocator)
+  /// this is used by the application using [`Allocator`](crate::offset::Allocator)
+  /// to ensure that it doesn't open the [`Allocator`](crate::offset::Allocator)
   /// with incompatible data format.
   ///
   /// The default value is `0`.
@@ -574,7 +574,7 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::Options;
+  /// use rarena_allocator::offset::Options;
   ///
   /// let opts = Options::new().with_magic_version(1);
   ///
@@ -590,7 +590,7 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{Options, Freelist};
+  /// use rarena_allocator::offset::{Options, Freelist};
   ///
   /// let opts = Options::new().with_freelist(Freelist::Pessimistic);
   ///
@@ -604,7 +604,7 @@ impl Options {
 
 macro_rules! constructor {
   ($this:ident.$fn:ident ($($path:ident)?)) => {{
-    $crate::memory::Memory::<A::RefCounter, A::PathRefCounter, A::Header>::$fn($($path,)? $this).map(::core::convert::Into::into)
+    $crate::offset::memory::Memory::<A::RefCounter, A::PathRefCounter, A::Header>::$fn($($path,)? $this).map(::core::convert::Into::into)
   }};
 }
 
@@ -614,7 +614,7 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::{sync, unsync, Options};
+  /// use rarena_allocator::offset::{sync, unsync, Options};
   ///
   /// // Create a sync ARENA.
   /// let arena = Options::new().with_capacity(100).alloc::<sync::Arena>().unwrap();
@@ -628,5 +628,5 @@ impl Options {
   }
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 mod open_options;

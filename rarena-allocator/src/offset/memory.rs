@@ -2,7 +2,7 @@ use core::{marker::PhantomData, ptr, slice};
 
 use either::Either;
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 use memmap2::MmapOptions;
 
 use super::{
@@ -14,7 +14,7 @@ use super::{
 enum MemoryBackend<P: PathRefCounter> {
   #[allow(dead_code)]
   Vec(AlignedVec, PhantomData<P>),
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   MmapMut {
     path: P,
     buf: *mut memmap2::MmapMut,
@@ -22,14 +22,14 @@ enum MemoryBackend<P: PathRefCounter> {
     opts: Options,
     remove_on_drop: AtomicBool,
   },
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   Mmap {
     path: P,
     buf: *mut memmap2::Mmap,
     file: std::fs::File,
     remove_on_drop: AtomicBool,
   },
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   AnonymousMmap {
     buf: memmap2::MmapMut,
     opts: Options,
@@ -54,31 +54,31 @@ pub(crate) struct Memory<R, P: PathRefCounter, H> {
   max_retries: u8,
   zeroed: bool,
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   header_offset: usize,
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   lock_meta: bool,
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 #[inline]
 fn mmap_mut(mmap_options: MmapOptions, file: &std::fs::File) -> std::io::Result<memmap2::MmapMut> {
   unsafe { mmap_options.map_mut(file) }
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 #[inline]
 fn mmap_copy(mmap_options: MmapOptions, file: &std::fs::File) -> std::io::Result<memmap2::MmapMut> {
   unsafe { mmap_options.map_copy(file) }
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 #[inline]
 fn mmap(mmap_options: MmapOptions, file: &std::fs::File) -> std::io::Result<memmap2::Mmap> {
   unsafe { mmap_options.map(file) }
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 #[inline]
 fn mmap_copy_read_only(
   mmap_options: MmapOptions,
@@ -139,7 +139,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   }
 
   #[inline]
-  #[cfg(not(all(feature = "memmap", not(target_family = "wasm"))))]
+  #[cfg(not(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))]
   pub(crate) fn truncate(&mut self, allocated: usize, size: usize) {
     match &mut self.backend {
       MemoryBackend::Vec(aligned_vec, _) => {
@@ -158,7 +158,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   }
 
   #[inline]
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn truncate(&mut self, allocated: usize, size: usize) -> std::io::Result<()> {
     match &mut self.backend {
       MemoryBackend::Vec(aligned_vec, _) => {
@@ -206,7 +206,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     Ok(())
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[inline]
   pub(crate) const fn path(&self) -> Option<&PR> {
     match &self.backend {
@@ -216,7 +216,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     }
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[inline]
   pub(crate) fn set_remove_on_drop(&self, val: bool) {
     match &self.backend {
@@ -295,9 +295,9 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
 
       Ok(Self {
         cap: vec_cap,
-        #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+        #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
         lock_meta: false,
-        #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+        #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
         header_offset: header_ptr_offset,
         reserved: opts.reserved() as usize,
         refs: R::new(1),
@@ -317,7 +317,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     }
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_mut<P: AsRef<std::path::Path>>(
     path: P,
     opts: Options,
@@ -325,7 +325,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     Self::map_mut_in(path.as_ref().to_path_buf(), opts, mmap_mut)
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_mut_with_path_builder<PB, E>(
     path_builder: PB,
     opts: Options,
@@ -338,7 +338,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     Self::map_mut_in(path, opts, mmap_mut).map_err(Either::Right)
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_copy<P: AsRef<std::path::Path>>(
     path: P,
     opts: Options,
@@ -346,7 +346,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     Self::map_mut_in(path.as_ref().to_path_buf(), opts, mmap_copy)
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_copy_with_path_builder<PB, E>(
     path_builder: PB,
     opts: Options,
@@ -359,7 +359,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     Self::map_mut_in(path, opts, mmap_copy).map_err(Either::Right)
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_mut_in(
     path: std::path::PathBuf,
     opts: Options,
@@ -464,7 +464,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     }
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_with_path_builder<PB, E>(
     path_builder: PB,
     opts: Options,
@@ -477,12 +477,12 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     Self::map_in(path, opts, mmap).map_err(Either::Right)
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map<P: AsRef<std::path::Path>>(path: P, opts: Options) -> std::io::Result<Self> {
     Self::map_in(path.as_ref().to_path_buf(), opts, mmap)
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_copy_read_only_with_path_builder<PB, E>(
     path_builder: PB,
     opts: Options,
@@ -495,7 +495,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     Self::map_in(path, opts, mmap_copy_read_only).map_err(Either::Right)
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_copy_read_only<P: AsRef<std::path::Path>>(
     path: P,
     opts: Options,
@@ -503,7 +503,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     Self::map_in(path.as_ref().to_path_buf(), opts, mmap_copy_read_only)
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_in(
     path: std::path::PathBuf,
     opts: Options,
@@ -604,7 +604,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     }
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_anon(opts: Options) -> std::io::Result<Self> {
     opts.to_mmap_options().map_anon().and_then(|mut mmap| {
       let map_cap = mmap.len();
@@ -678,7 +678,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     })
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[allow(unstable_name_collisions)]
   pub(crate) fn lock_exclusive(&self) -> std::io::Result<()> {
     use fs4::fs_std::FileExt;
@@ -689,7 +689,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     }
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[allow(unstable_name_collisions)]
   pub(crate) fn lock_shared(&self) -> std::io::Result<()> {
     use fs4::fs_std::FileExt;
@@ -700,7 +700,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     }
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[allow(unstable_name_collisions)]
   pub(crate) fn try_lock_exclusive(&self) -> std::io::Result<bool> {
     use fs4::fs_std::FileExt;
@@ -711,7 +711,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     }
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[allow(unstable_name_collisions)]
   pub(crate) fn try_lock_shared(&self) -> std::io::Result<bool> {
     use fs4::fs_std::FileExt;
@@ -722,7 +722,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     }
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[allow(unstable_name_collisions)]
   pub(crate) fn unlock(&self) -> std::io::Result<()> {
     use fs4::fs_std::FileExt;
@@ -735,7 +735,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
 
   /// ## Safety
   /// - offset and len must be valid and in bounds.
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) unsafe fn mlock(&self, offset: usize, len: usize) -> std::io::Result<()> {
     unsafe {
       #[cfg(not(windows))]
@@ -786,7 +786,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
 
   /// ## Safety
   /// - offset and len must be valid and in bounds.
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) unsafe fn munlock(&self, offset: usize, len: usize) -> std::io::Result<()> {
     unsafe {
       #[cfg(not(windows))]
@@ -835,28 +835,28 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     }
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn flush(&self) -> std::io::Result<()> {
     match &self.backend {
-      #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       MemoryBackend::MmapMut { buf: mmap, .. } => unsafe { (**mmap).flush() },
       _ => Ok(()),
     }
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn flush_async(&self) -> std::io::Result<()> {
     match &self.backend {
-      #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       MemoryBackend::MmapMut { buf: mmap, .. } => unsafe { (**mmap).flush_async() },
       _ => Ok(()),
     }
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn flush_range(&self, offset: usize, len: usize) -> std::io::Result<()> {
     match &self.backend {
-      #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       MemoryBackend::MmapMut { buf: mmap, .. } => unsafe {
         let mmap = &**mmap;
         let mmap_len = mmap.len();
@@ -870,10 +870,10 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     }
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn flush_async_range(&self, offset: usize, len: usize) -> std::io::Result<()> {
     match &self.backend {
-      #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       MemoryBackend::MmapMut { buf: mmap, .. } => unsafe {
         let mmap = &**mmap;
         let mmap_len = mmap.len();
@@ -887,11 +887,14 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     }
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub(crate) fn flush_header_and_range(&self, offset: usize, len: usize) -> std::io::Result<()> {
     match &self.backend {
-      #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       MemoryBackend::MmapMut { buf: mmap, .. } => unsafe {
         let mmap = &**mmap;
         let mmap_len = mmap.len();
@@ -933,15 +936,18 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     }
   }
 
-  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
   pub(crate) fn flush_async_header_and_range(
     &self,
     offset: usize,
     len: usize,
   ) -> std::io::Result<()> {
     match &self.backend {
-      #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       MemoryBackend::MmapMut { buf: mmap, .. } => unsafe {
         let mmap = &**mmap;
         let mmap_len = mmap.len();
@@ -1036,7 +1042,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     // safety contract requires it to be called only from the Arena drop impl,
     // ensuring exclusive access to the memory backend.
     unsafe {
-      #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       if self.lock_meta {
         let _ = self.munlock(self.header_offset, mem::size_of::<H>());
       }
@@ -1045,7 +1051,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
       // to report them would be through panicking which is highly discouraged
       // in Drop impls, c.f. https://github.com/rust-lang/lang-team/issues/97
 
-      #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       match &mut self.backend {
         MemoryBackend::MmapMut {
           buf,

@@ -2,14 +2,14 @@ pub use varing::{
   ConstDecodeError, ConstEncodeError, DecodeError, EncodeError, InsufficientData, InsufficientSpace,
 };
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 #[derive(Debug)]
 pub(crate) struct MagicVersionMismatch {
   expected_version: u16,
   found_version: u16,
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 impl MagicVersionMismatch {
   #[inline]
   pub(crate) const fn new(expected_version: u16, found_version: u16) -> Self {
@@ -20,7 +20,7 @@ impl MagicVersionMismatch {
   }
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 impl core::fmt::Display for MagicVersionMismatch {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     write!(
@@ -31,17 +31,17 @@ impl core::fmt::Display for MagicVersionMismatch {
   }
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 impl core::error::Error for MagicVersionMismatch {}
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 #[derive(Debug)]
 pub(crate) struct VersionMismatch {
   expected_version: u16,
   found_version: u16,
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 impl VersionMismatch {
   #[inline]
   pub(crate) const fn new(expected_version: u16, found_version: u16) -> Self {
@@ -52,7 +52,7 @@ impl VersionMismatch {
   }
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 impl core::fmt::Display for VersionMismatch {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     write!(
@@ -63,7 +63,7 @@ impl core::fmt::Display for VersionMismatch {
   }
 }
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 impl core::error::Error for VersionMismatch {}
 
 /// An error indicating that the arena is full
@@ -113,7 +113,7 @@ impl From<varing::ConstDecodeError> for Error {
 }
 
 // impl Error {
-//   #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+//   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 //   #[inline]
 //   pub(crate) const fn larger_than_page_size(requested: u32, page_size: u32) -> Self {
 //     Self::LargerThanPageSize {

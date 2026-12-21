@@ -8,16 +8,15 @@ resolver = "3"
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.85.0"
+rust-version = "1.100.0"
 repository = "https://github.com/al8n/rarena"
 homepage = "https://github.com/al8n/rarena"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-
 crossbeam-utils = { version = "0.8", default-features = false }
-loom = "0.7"
-rarena-allocator = { version = "0.7", path = "./rarena-allocator", default-features = false }
+loom = { version = "0.7", default-features = false }
+rarena-allocator = { version = "0.8.0", path = "./rarena-allocator", default-features = false }
 
 [workspace.metadata.docs.rs]
 all-features = true

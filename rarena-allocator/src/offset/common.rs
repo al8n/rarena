@@ -1,20 +1,20 @@
 use core::{mem, ptr};
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) use core::cell::UnsafeCell;
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) use std::alloc::{Layout, alloc_zeroed, dealloc};
 
-#[cfg(feature = "loom")]
+#[cfg(all(loom, test))]
 pub(crate) use loom::{
   alloc::{Layout, alloc_zeroed, dealloc},
   cell::UnsafeCell,
 };
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(loom, test)))]
 pub(crate) use core::sync::atomic::*;
 
-#[cfg(feature = "loom")]
+#[cfg(all(loom, test))]
 pub(crate) use loom::sync::atomic::*;
 
 pub(crate) trait UnsafeCellExt<T> {
@@ -43,7 +43,7 @@ impl<T> UnsafeCellExt<T> for core::cell::UnsafeCell<T> {
   }
 }
 
-#[cfg(feature = "loom")]
+#[cfg(all(loom, test))]
 impl<T> UnsafeCellExt<T> for loom::cell::UnsafeCell<T> {
   #[inline]
   fn as_inner_ptr(&self) -> *const T {
