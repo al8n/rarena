@@ -679,20 +679,18 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  #[allow(unstable_name_collisions)]
   pub(crate) fn lock_exclusive(&self) -> std::io::Result<()> {
-    use fs4::fs_std::FileExt;
+    use fs4::FileExt;
     match &self.backend {
-      MemoryBackend::MmapMut { file, .. } => FileExt::lock_exclusive(file),
-      MemoryBackend::Mmap { file, .. } => FileExt::lock_exclusive(file),
+      MemoryBackend::MmapMut { file, .. } => FileExt::lock(file),
+      MemoryBackend::Mmap { file, .. } => FileExt::lock(file),
       _ => Ok(()),
     }
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  #[allow(unstable_name_collisions)]
   pub(crate) fn lock_shared(&self) -> std::io::Result<()> {
-    use fs4::fs_std::FileExt;
+    use fs4::FileExt;
     match &self.backend {
       MemoryBackend::MmapMut { file, .. } => FileExt::lock_shared(file),
       MemoryBackend::Mmap { file, .. } => FileExt::lock_shared(file),
@@ -701,31 +699,37 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  #[allow(unstable_name_collisions)]
+  fn map_try_lock(res: Result<(), fs4::TryLockError>) -> std::io::Result<bool> {
+    match res {
+      Ok(()) => Ok(true),
+      Err(fs4::TryLockError::WouldBlock) => Ok(false),
+      Err(fs4::TryLockError::Error(err)) => Err(err),
+    }
+  }
+
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn try_lock_exclusive(&self) -> std::io::Result<bool> {
-    use fs4::fs_std::FileExt;
+    use fs4::FileExt;
     match &self.backend {
-      MemoryBackend::MmapMut { file, .. } => FileExt::try_lock_exclusive(file),
-      MemoryBackend::Mmap { file, .. } => FileExt::try_lock_exclusive(file),
+      MemoryBackend::MmapMut { file, .. } => Self::map_try_lock(FileExt::try_lock(file)),
+      MemoryBackend::Mmap { file, .. } => Self::map_try_lock(FileExt::try_lock(file)),
       _ => Ok(false),
     }
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  #[allow(unstable_name_collisions)]
   pub(crate) fn try_lock_shared(&self) -> std::io::Result<bool> {
-    use fs4::fs_std::FileExt;
+    use fs4::FileExt;
     match &self.backend {
-      MemoryBackend::MmapMut { file, .. } => FileExt::try_lock_shared(file),
-      MemoryBackend::Mmap { file, .. } => FileExt::try_lock_shared(file),
+      MemoryBackend::MmapMut { file, .. } => Self::map_try_lock(FileExt::try_lock_shared(file)),
+      MemoryBackend::Mmap { file, .. } => Self::map_try_lock(FileExt::try_lock_shared(file)),
       _ => Ok(false),
     }
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  #[allow(unstable_name_collisions)]
   pub(crate) fn unlock(&self) -> std::io::Result<()> {
-    use fs4::fs_std::FileExt;
+    use fs4::FileExt;
     match &self.backend {
       MemoryBackend::MmapMut { file, .. } => FileExt::unlock(file),
       MemoryBackend::Mmap { file, .. } => FileExt::unlock(file),

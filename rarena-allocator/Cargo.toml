@@ -19,6 +19,7 @@ alloc = [
   "allocator-api2?/alloc",
   "dbutils?/alloc",
   "serde?/alloc",
+  "varing?/alloc",
   "vitrina?/alloc",
 ]
 std = [
@@ -60,12 +61,12 @@ byteorder = { version = "1", default-features = false, optional = true }
 crossbeam-utils = { workspace = true, optional = true }
 dbutils = { version = "0.17", default-features = false, optional = true, features = ["crc32fast"] }
 either = { version = "1", default-features = false, optional = true }
-fs4 = { version = "0.13", default-features = false, optional = true, features = ["sync"] }
+fs4 = { version = "1", default-features = false, optional = true, features = ["sync"] }
 memmap2 = { version = "0.9", default-features = false, optional = true }
 paste = { version = "1", default-features = false, optional = true }
 serde = { version = "1", default-features = false, optional = true, features = ["derive"] }
 tracing = { version = "0.1", default-features = false, optional = true }
-varing = { version = "0.12", default-features = false, optional = true }
+varing = { version = "0.14", default-features = false, optional = true }
 vitrina = { version = "0.1", default-features = false, optional = true, features = ["derive"] }
 
 [target.'cfg(all(unix, not(target_family = "wasm")))'.dependencies]
@@ -85,7 +86,7 @@ rand = "0.10"
 tempfile = "3"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 trybuild = "1"
-wg = "0.9"
+wg = "1"
 
 [target.'cfg(loom)'.dev-dependencies]
 crossbeam-utils = { workspace = true, features = ["loom"] }
