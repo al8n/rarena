@@ -423,6 +423,7 @@ pub struct Options {
   /// Epoch engine configuration.
   pub epoch: EpochOptions,
   /// TLSF engine configuration.
+  #[cfg_attr(feature = "serde", serde(default))]
   pub tlsf: TlsfOptions,
 }
 

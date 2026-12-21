@@ -531,7 +531,7 @@ mod span_tests {
   }
 
   #[repr(align(64))]
-  struct Storage([MaybeUninit<u8>; G]);
+  struct Storage<const N: usize>([MaybeUninit<u8>; N]);
 
   #[test]
   fn c6_sole_2064_byte_free_block_reaches_step_b_with_no_higher_mask() {
@@ -552,6 +552,108 @@ mod span_tests {
     // SAFETY: This is the sole live allocation, with its requested layout.
     unsafe { arena.deallocate(block.cast(), layout) };
     arena.verify_invariants();
+  }
+
+  enum Merge {
+    Backward,
+    Forward,
+    Shrink,
+  }
+
+  fn check_same_bin_merge(merge: Merge) {
+    const M: usize = tlsf_min_block_size::<DefaultTlsfProfile>();
+    const BLOCK: usize = 2048;
+    const PEERS: usize = PARTIAL_BIN_SCAN_LIMIT + 1;
+    const BASE: usize = A + (PEERS + 1) * (BLOCK + M);
+
+    // On both word widths, adding M stays in [2048, 2112) but Step A
+    // rounds the enlarged request up to the next bin.
+    let bin = mapping_insert::<DefaultTlsfProfile>(BLOCK);
+    assert_eq!(mapping_insert::<DefaultTlsfProfile>(BLOCK + M), bin);
+    assert!(mapping_search::<DefaultTlsfProfile>(BLOCK + M).unwrap() > bin);
+    let layout = |size| Layout::from_size_align(size - W, A).unwrap();
+    let small = layout(M);
+    let peer = layout(BLOCK);
+    let (left, right, retained) = match merge {
+      Merge::Backward => (peer, small, 0),
+      Merge::Forward => (small, peer, 0),
+      Merge::Shrink => (layout(2 * M), peer, M),
+    };
+    let mut bytes = Storage([MaybeUninit::uninit(); BASE + M]);
+    let mut arena = LocalTlsfArena::<DefaultTlsfProfile>::try_from_slice(
+      &mut bytes.0[..BASE + retained],
+      Options::new(),
+    )
+    .unwrap();
+    let first = arena.allocate(left).unwrap();
+    let second = arena.allocate(right).unwrap();
+    let expected = addr(first) + retained;
+    let (neighbor, target) = match merge {
+      Merge::Backward => (first, second),
+      Merge::Forward | Merge::Shrink => (second, first),
+    };
+    let peers = core::array::from_fn::<_, PEERS, _>(|_| {
+      let guard = arena.allocate(small).unwrap();
+      (guard, arena.allocate(peer).unwrap())
+    });
+
+    // SAFETY: The neighbor and each guarded peer are live with layout peer.
+    // Free one before the neighbor and a full scan's worth after it so
+    // both of the neighbor's links are populated.
+    unsafe {
+      arena.deallocate(peers[0].1.cast(), peer);
+      arena.deallocate(neighbor.cast(), peer);
+      for &(_, block) in &peers[1..] {
+        arena.deallocate(block.cast(), peer);
+      }
+    }
+    let stats = arena.stats().unwrap().tlsf.unwrap();
+    assert_eq!(stats.free_blocks, PEERS + 1);
+    assert_eq!(stats.largest_free_block_bytes, BLOCK);
+
+    // SAFETY: The target is still live with its original layout.
+    let kept = unsafe {
+      if matches!(merge, Merge::Shrink) {
+        let shrunk = arena.shrink(target.cast(), left, small).unwrap();
+        assert_eq!(addr(shrunk), addr(first));
+        Some(shrunk)
+      } else {
+        arena.deallocate(target.cast(), small);
+        None
+      }
+    };
+    arena.verify_invariants();
+    let merged = layout(BLOCK + M);
+    let hit = arena.allocate(merged).unwrap();
+    assert_eq!(addr(hit), expected);
+    arena.verify_invariants();
+
+    // SAFETY: Only the new allocation, retained prefix and guards remain live.
+    unsafe {
+      arena.deallocate(hit.cast(), merged);
+      if let Some(prefix) = kept {
+        arena.deallocate(prefix.cast(), small);
+      }
+      for (guard, _) in peers {
+        arena.deallocate(guard.cast(), small);
+      }
+    }
+    arena.verify_invariants();
+  }
+
+  #[test]
+  fn c6_same_bin_backward_merge_promotes_the_only_fit() {
+    check_same_bin_merge(Merge::Backward);
+  }
+
+  #[test]
+  fn c6_same_bin_forward_merge_promotes_the_only_fit() {
+    check_same_bin_merge(Merge::Forward);
+  }
+
+  #[test]
+  fn c6_same_bin_shrink_promotes_the_only_fit() {
+    check_same_bin_merge(Merge::Shrink);
   }
 
   #[test]

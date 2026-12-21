@@ -854,6 +854,143 @@ fn c9_tlsf_serde_bounds() {
   assert_ser::<TlsfStats>();
 }
 
+#[cfg(feature = "serde")]
+#[test]
+fn c9_options_serde_defaults_missing_tlsf_for_epoch_only_payloads() {
+  use rarena_allocator::mem::{EpochOptions, HugePageFallback, HugePagePolicy, PreFault};
+  use serde::de::{
+    self, Deserialize, Deserializer, MapAccess, Visitor,
+    value::{Error as ValueError, StrDeserializer},
+  };
+
+  #[derive(Clone, Copy)]
+  enum Val {
+    Bool(bool),
+    Usize(usize),
+    Str(&'static str),
+    None,
+    Map(&'static [(&'static str, Val)]),
+  }
+
+  struct MapAcc {
+    entries: &'static [(&'static str, Val)],
+    next_val: Option<Val>,
+  }
+
+  impl<'de> MapAccess<'de> for MapAcc {
+    type Error = ValueError;
+
+    fn next_key_seed<K: de::DeserializeSeed<'de>>(
+      &mut self,
+      seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+      let Some(((k, v), rest)) = self.entries.split_first() else {
+        return Ok(None);
+      };
+      self.entries = rest;
+      self.next_val = Some(*v);
+      seed
+        .deserialize(StrDeserializer::<ValueError>::new(k))
+        .map(Some)
+    }
+
+    fn next_value_seed<V: de::DeserializeSeed<'de>>(
+      &mut self,
+      seed: V,
+    ) -> Result<V::Value, Self::Error> {
+      let v = self.next_val.take().expect("value follows key");
+      seed.deserialize(v)
+    }
+  }
+
+  impl<'de> Deserializer<'de> for Val {
+    type Error = ValueError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      match self {
+        Self::Bool(b) => visitor.visit_bool(b),
+        Self::Usize(u) => visitor.visit_u64(u as u64),
+        Self::Str(s) => visitor.visit_str(s),
+        Self::None => visitor.visit_none(),
+        Self::Map(entries) => visitor.visit_map(MapAcc {
+          entries,
+          next_val: None,
+        }),
+      }
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      match self {
+        Self::None => visitor.visit_none(),
+        other => visitor.visit_some(other),
+      }
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+      self,
+      name: &'static str,
+      variants: &'static [&'static str],
+      visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+      match self {
+        Self::Str(s) => {
+          StrDeserializer::<ValueError>::new(s).deserialize_enum(name, variants, visitor)
+        }
+        other => other.deserialize_any(visitor),
+      }
+    }
+
+    serde::forward_to_deserialize_any! {
+      bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+      bytes byte_buf unit unit_struct newtype_struct seq tuple
+      tuple_struct map struct identifier ignored_any
+    }
+  }
+
+  const LEGACY_MEM: &[(&str, Val)] = &[
+    ("virtual_capacity", Val::Usize(2 * 1024 * 1024)),
+    ("backing", Val::Str("AlignedHeap")),
+    ("prefault", Val::Str("None")),
+    ("mlock", Val::Bool(false)),
+    ("huge_pages", Val::Str("None")),
+    ("huge_page_fallback", Val::Str("Regular")),
+    ("zero_on_free", Val::Bool(true)),
+  ];
+  const LEGACY_EPOCH: &[(&str, Val)] = &[
+    ("chunk_size", Val::Usize(256 * 1024)),
+    ("initial_chunks", Val::Usize(2)),
+    ("max_chunks", Val::None),
+    ("release_excess_chunks", Val::Bool(false)),
+  ];
+  const LEGACY_OPTS: &[(&str, Val)] = &[
+    ("memory", Val::Map(LEGACY_MEM)),
+    ("epoch", Val::Map(LEGACY_EPOCH)),
+  ];
+
+  let decoded = Options::deserialize(Val::Map(LEGACY_OPTS))
+    .expect("epoch-only Options payload must deserialize with default TlsfOptions");
+  assert_eq!(
+    decoded.memory,
+    MemoryOptions::new()
+      .with_virtual_capacity(2 * 1024 * 1024)
+      .with_backing(rarena_allocator::mem::BackingKind::AlignedHeap)
+      .with_prefault(PreFault::None)
+      .with_mlock(false)
+      .with_huge_pages(HugePagePolicy::None)
+      .with_huge_page_fallback(HugePageFallback::Regular)
+      .with_zero_on_free(true)
+  );
+  assert_eq!(
+    decoded.epoch,
+    EpochOptions::new()
+      .with_chunk_size(256 * 1024)
+      .with_initial_chunks(2)
+      .with_max_chunks(None)
+      .with_release_excess_chunks(false)
+  );
+  assert_eq!(decoded.tlsf, TlsfOptions::default());
+}
+
 #[cfg(feature = "std")]
 #[test]
 fn c10_w4_op_counter_scaling() {

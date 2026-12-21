@@ -503,34 +503,49 @@ impl<P: TlsfProfile> TlsfCore<P> {
     }
   }
 
-  /// Redirect incoming links when a free block grows to the left in its bin.
-  /// Return the outgoing links in physical storage order.
+  /// Publish an enlarged block at the head of its original bin so the
+  /// bounded partial-bin scan can find it. Occupancy does not change.
   ///
   /// # Safety
-  /// old belongs to bin. The caller owns at least M detached bytes from
-  /// new to old and must install the expanded block with these links.
+  /// old is linked in bin. The extent `[hdr, hdr + size)` contains old
+  /// plus exclusively owned storage and still maps to bin. Flags belong to hdr.
   #[inline(always)]
-  unsafe fn redirect_links(
+  unsafe fn promote_merged(
     &mut self,
     root: NonNull<u8>,
     old: usize,
-    new: usize,
+    hdr: usize,
+    size: usize,
+    flags: usize,
     bin: Bin,
-  ) -> (usize, usize) {
-    // SAFETY: Both neighbors, if present, lie outside the expanded block.
-    // The bin stays occupied even when its sole node moves.
+  ) {
+    // SAFETY: Every other node lies outside the merged extent. Consume
+    // the old links before writing any new metadata over the block.
     unsafe {
-      let next = read_word(root, old + W);
-      let prev = read_word(root, old + 2 * W);
-      if prev == NONE {
-        *self.head_mut(bin) = new;
+      let head = self.head_mut(bin);
+      let next = if *head == old {
+        if hdr == old {
+          // A stationary head retains both links.
+          write_word(root, hdr, size | flags | FREE_BIT);
+          write_word(root, hdr + size - W, hdr);
+          return;
+        }
+        read_word(root, old + W)
       } else {
-        write_word(root, prev + W, new);
-      }
+        // A non-head node always has a predecessor.
+        let prev = read_word(root, old + 2 * W);
+        let next = read_word(root, old + W);
+        write_word(root, prev + W, next);
+        if next != NONE {
+          write_word(root, next + 2 * W, prev);
+        }
+        *head
+      };
+      Self::write_free(root, hdr, size, flags, next, NONE);
       if next != NONE {
-        write_word(root, next + 2 * W, new);
+        write_word(root, next + 2 * W, hdr);
       }
-      (next, prev)
+      *head = hdr;
     }
   }
 
@@ -1074,10 +1089,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
         let combined = prev_size + size;
         let flags = prev_word & INHERITED;
         if next & FREE_BIT == 0 && mapping_insert::<P>(combined) == prev_bin {
-          // The predecessor stays linked at the same offset in the same
-          // class. Only its extent, footer and successor change.
-          write_word(root, prev, combined | flags | FREE_BIT);
-          write_word(root, end - W, prev);
+          self.promote_merged(root, prev, prev, combined, flags, prev_bin);
           write_word(root, end, next | PREV_FREE_BIT);
           return;
         }
@@ -1098,10 +1110,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
         let merged_total = total + next_size;
         let merged_bin = mapping_insert::<P>(merged_total);
         if merged_bin == next_bin {
-          // The detached run before end holds at least one full block.
-          // Read the successor's links after unlinking any predecessor.
-          let (forward, back) = self.redirect_links(root, end, start, next_bin);
-          Self::write_free(root, start, merged_total, flags, forward, back);
+          self.promote_merged(root, end, start, merged_total, flags, next_bin);
         } else {
           self.unlink_in_bin(root, end, next_bin);
           self.insert_in_bin(root, start, merged_total, flags, merged_bin);
@@ -1169,10 +1178,8 @@ impl<P: TlsfProfile> TlsfCore<P> {
             let new_size = end - tail;
             let new_bin = mapping_insert::<P>(new_size);
             if new_bin == next_bin {
-              // rem >= M keeps the new header and links entirely before next.
-              let (forward, back) = self.redirect_links(root, next, tail, next_bin);
               write_word(root, hdr, required | (header & INHERITED));
-              Self::write_free(root, tail, new_size, 0, forward, back);
+              self.promote_merged(root, next, tail, new_size, 0, next_bin);
             } else {
               self.unlink_in_bin(root, next, next_bin);
               write_word(root, hdr, required | (header & INHERITED));
