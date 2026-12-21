@@ -652,13 +652,14 @@ impl FreelistGuard<'_> {
   // Return the live predecessor and the first matching node, or the tail
   // predecessor and None. Splice out any persisted zero-size removed node
   // without ever advancing the predecessor onto it.
-  fn find(&self, matches: impl Fn(u32) -> bool) -> (Link<'_>, Option<Link<'_>>) {
+  fn find(&self, matches: impl Fn(u32, u32) -> bool) -> (Link<'_>, Option<Link<'_>>) {
     let mut prev = Link::load(&self.arena.header().sentinel);
     while prev.next != SENTINEL_SEGMENT_NODE_OFFSET {
-      let node = self.link(prev.next);
+      let offset = prev.next;
+      let node = self.link(offset);
       if node.size == REMOVED_SEGMENT_NODE {
         prev.set_next(node.next);
-      } else if matches(node.size) {
+      } else if matches(offset, node.size) {
         return (prev, Some(node));
       } else {
         prev = node;
@@ -673,7 +674,7 @@ impl FreelistGuard<'_> {
     let Some(segment) = self.arena.try_new_segment(offset, size) else {
       return false;
     };
-    let (mut prev, _) = self.find(|size| match self.arena.freelist {
+    let (mut prev, _) = self.find(|_, size| match self.arena.freelist {
       Freelist::Optimistic => segment.data_size >= size,
       Freelist::Pessimistic => segment.data_size <= size,
       Freelist::None | Freelist::Discard => unreachable!(),
@@ -702,39 +703,50 @@ impl FreelistGuard<'_> {
     true
   }
 
-  fn allocate(&mut self, size: u32) -> Result<Meta, Error> {
+  fn allocate<T>(&mut self, requested: u32) -> Result<Meta, Error> {
     // Descending order selects the largest node. Ascending order selects
-    // the smallest fitting node.
+    // the smallest node that fits requested bytes plus its alignment padding.
     let optimistic = self.arena.freelist == Freelist::Optimistic;
-    let (mut prev, Some(node)) = self.find(|available| optimistic || size <= available) else {
+    let (mut prev, Some(node)) = self.find(|offset, available| {
+      optimistic
+        || aligned_segment_size::<T>(self.arena.ptr, offset + SEGMENT_NODE_SIZE as u32, requested)
+          .is_some_and(|needed| needed <= available)
+    }) else {
       return Err(Error::InsufficientSpace {
-        requested: size,
+        requested,
         available: self.arena.remaining() as u32,
       });
     };
-    if size > node.size {
-      return Err(Error::InsufficientSpace {
-        requested: size,
-        available: node.size,
-      });
-    }
 
     let offset = prev.next;
     let available = node.size;
+    let data_offset = offset + SEGMENT_NODE_SIZE as u32;
+    let Some(needed) = aligned_segment_size::<T>(self.arena.ptr, data_offset, requested) else {
+      return Err(Error::InsufficientSpace {
+        requested,
+        available,
+      });
+    };
+    if needed > available {
+      return Err(Error::InsufficientSpace {
+        requested: needed,
+        available,
+      });
+    }
+
     prev.set_next(node.next);
 
     // No references into the detached segment survive this point. Publish
     // the disjoint remainder under the same guard, without locking again.
-    let data_offset = offset + SEGMENT_NODE_SIZE as u32;
-    let memory_size = if self.try_insert(data_offset + size, available - size) {
-      size
+    let memory_size = if self.try_insert(data_offset + needed, available - needed) {
+      needed
     } else {
       available
     };
 
     // Insertion already charged the node and its leading padding to discarded.
     let mut allocated = Meta::new(self.arena.ptr, data_offset, memory_size);
-    allocated.ptr_size = size;
+    allocated.ptr_size = needed;
     Ok(allocated)
   }
 }
@@ -1098,12 +1110,11 @@ impl Arena {
       return Err(insufficient());
     }
 
-    let size = padded_bytes_size::<T>(requested).ok_or_else(insufficient)?;
     let mut attempts = 1;
     let mut allocated = loop {
       // Release the guard before retrying, clearing payload, or calling
       // tracing subscribers, which may themselves use the arena.
-      let result = self.lock_freelist().allocate(size);
+      let result = self.lock_freelist().allocate::<T>(requested);
       match result {
         Ok(allocated) => break allocated,
         Err(e) if attempts >= self.max_retries => return Err(e),

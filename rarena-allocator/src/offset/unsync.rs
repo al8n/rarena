@@ -681,7 +681,6 @@ impl Arena {
   #[allow(clippy::type_complexity)]
   fn find_prev_and_next(
     &self,
-    val: u32,
     check: impl Fn(u32, u32) -> bool,
   ) -> Option<((u64, &UnsafeCell<u64>), (u64, &UnsafeCell<u64>))> {
     let header = self.header();
@@ -705,7 +704,7 @@ impl Arena {
         continue;
       }
 
-      if check(val, next_node_size) {
+      if check(next_offset, next_node_size) {
         return Some(((current_node, current), (next_node, next)));
       }
 
@@ -1064,15 +1063,15 @@ impl Arena {
     requested: u32,
     align: impl FnOnce(&mut Meta),
   ) -> Result<Option<Meta>, Error> {
-    let insufficient = || Error::InsufficientSpace {
-      requested,
-      available: self.remaining() as u32,
-    };
-    let reservation = padded_bytes_size::<T>(requested).ok_or_else(insufficient)?;
     let mut allocated = match self.freelist {
-      Freelist::None | Freelist::Discard => return Err(insufficient()),
-      Freelist::Optimistic => self.alloc_slow_path_optimistic(reservation)?,
-      Freelist::Pessimistic => self.alloc_slow_path_pessimistic(reservation)?,
+      Freelist::None | Freelist::Discard => {
+        return Err(Error::InsufficientSpace {
+          requested,
+          available: self.remaining() as u32,
+        });
+      }
+      Freelist::Optimistic => self.alloc_slow_path_optimistic::<T>(requested)?,
+      Freelist::Pessimistic => self.alloc_slow_path_pessimistic::<T>(requested)?,
     };
 
     // Aligned bytes expose the entire suffix, including any unsplittable tail.
@@ -1085,16 +1084,19 @@ impl Arena {
   }
 
   #[inline]
-  fn alloc_slow_path_pessimistic(&self, size: u32) -> Result<Meta, Error> {
+  fn alloc_slow_path_pessimistic<T>(&self, requested: u32) -> Result<Meta, Error> {
     if self.ro {
       return Err(Error::ReadOnly);
     }
 
     let Some(((prev_node_val, prev_node), (next_node_val, _))) =
-      self.find_prev_and_next(size, |val, next_node_size| val <= next_node_size)
+      self.find_prev_and_next(|offset, available| {
+        aligned_segment_size::<T>(self.ptr, offset + SEGMENT_NODE_SIZE as u32, requested)
+          .is_some_and(|needed| needed <= available)
+      })
     else {
       return Err(Error::InsufficientSpace {
-        requested: size,
+        requested,
         available: self.remaining() as u32,
       });
     };
@@ -1102,9 +1104,9 @@ impl Arena {
     let (prev_node_size, next_node_offset) = decode_segment_node(prev_node_val);
     let (next_node_size, next_next_node_offset) = decode_segment_node(next_node_val);
 
-    let remaining = next_node_size - size;
-
     let segment_node = unsafe { Segment::from_offset(self, next_node_offset, next_node_size) };
+    let needed = aligned_segment_size::<T>(self.ptr, segment_node.data_offset, requested).unwrap();
+    let remaining = next_node_size - needed;
 
     // update the prev node to point to the next next node.
     let updated_prev = encode_segment_node(prev_node_size, next_next_node_offset);
@@ -1114,12 +1116,12 @@ impl Arena {
     #[cfg(feature = "tracing")]
     tracing::debug!(
       "allocate {} bytes at offset {} from segment",
-      size,
+      needed,
       segment_node.data_offset
     );
 
     let mut memory_size = next_node_size;
-    let data_end_offset = segment_node.data_offset + size;
+    let data_end_offset = segment_node.data_offset + needed;
     // check if the remaining is enough to allocate a new segment.
     if self.validate_segment(data_end_offset, remaining) {
       memory_size -= remaining;
@@ -1127,18 +1129,18 @@ impl Arena {
       // Then we can allocate the memory.
       // give back the remaining memory to the free list.
 
-      // Safety: the `next + size` is in bounds, and `node_size - size` is also in bounds.
+      // Safety: the `next + needed` is in bounds, and `node_size - needed` is also in bounds.
       self.pessimistic_dealloc(data_end_offset, remaining);
     }
 
     let mut allocated = Meta::new(self.ptr as _, segment_node.data_offset, memory_size);
-    allocated.ptr_size = size;
+    allocated.ptr_size = needed;
     Ok(allocated)
   }
 
   /// It is like a pop operation, we will always allocate from the largest segment.
   #[inline]
-  fn alloc_slow_path_optimistic(&self, size: u32) -> Result<Meta, Error> {
+  fn alloc_slow_path_optimistic<T>(&self, requested: u32) -> Result<Meta, Error> {
     if self.ro {
       return Err(Error::ReadOnly);
     }
@@ -1150,7 +1152,7 @@ impl Arena {
     let (head_node_size, next_node_offset) = loop {
       if head_node_offset == SENTINEL_SEGMENT_NODE_OFFSET {
         return Err(Error::InsufficientSpace {
-          requested: size,
+          requested,
           available: self.remaining() as u32,
         });
       }
@@ -1167,15 +1169,23 @@ impl Arena {
       break (head_node_size, next_node_offset);
     };
 
-    // The larget segment does not have enough space to allocate, so just return err.
-    if size > head_node_size {
+    let data_offset = head_node_offset + SEGMENT_NODE_SIZE as u32;
+    let Some(needed) = aligned_segment_size::<T>(self.ptr, data_offset, requested) else {
       return Err(Error::InsufficientSpace {
-        requested: size,
+        requested,
+        available: head_node_size,
+      });
+    };
+
+    // The largest segment does not have enough space to allocate, so just return err.
+    if needed > head_node_size {
+      return Err(Error::InsufficientSpace {
+        requested: needed,
         available: head_node_size,
       });
     }
 
-    let remaining = head_node_size - size;
+    let remaining = head_node_size - needed;
 
     // Safety: the `next` and `node_size` are valid, because they just come from the sentinel.
     let segment_node = unsafe { Segment::from_offset(self, head_node_offset, head_node_size) };
@@ -1185,12 +1195,12 @@ impl Arena {
     #[cfg(feature = "tracing")]
     tracing::debug!(
       "allocate {} bytes at offset {} from segment",
-      size,
+      needed,
       segment_node.data_offset
     );
 
     let mut memory_size = head_node_size;
-    let data_end_offset = segment_node.data_offset + size;
+    let data_end_offset = segment_node.data_offset + needed;
     // check if the remaining is enough to allocate a new segment.
     if self.validate_segment(data_end_offset, remaining) {
       memory_size -= remaining;
@@ -1198,12 +1208,12 @@ impl Arena {
       // Then we can allocate the memory.
       // give back the remaining memory to the free list.
 
-      // Safety: the `next + size` is in bounds, and `node_size - size` is also in bounds.
+      // Safety: the `next + needed` is in bounds, and `node_size - needed` is also in bounds.
       self.optimistic_dealloc(data_end_offset, remaining);
     }
 
     let mut allocated = Meta::new(self.ptr as _, segment_node.data_offset, memory_size);
-    allocated.ptr_size = size;
+    allocated.ptr_size = needed;
     Ok(allocated)
   }
 

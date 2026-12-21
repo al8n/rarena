@@ -682,6 +682,12 @@ macro_rules! common_unit_tests {
 
     #[test]
     #[cfg(not(all(loom, test)))]
+    fn exact_fit_aligned_freelist_allocation() {
+      $crate::offset::tests::reuse::exact_fit_aligned::<$ty>();
+    }
+
+    #[test]
+    #[cfg(not(all(loom, test)))]
     fn zeroed_after_bump_rollback() {
       $crate::offset::tests::reuse::bump::<$ty>();
     }
@@ -3098,7 +3104,8 @@ pub(crate) mod reuse {
   }
 
   fn check_segment<A: Allocator, T: Copy + Default>(freelist: Freelist, request: Request) {
-    let reservation = mem::size_of::<T>() + request.extra() + mem::align_of::<T>() - 1;
+    let padding = DATA.next_multiple_of(mem::align_of::<T>()) - DATA;
+    let reservation = padding + mem::size_of::<T>() + request.extra();
     for split in [false, true] {
       let arena = OPTIONS.with_freelist(freelist).alloc::<A>().unwrap();
       // Five dirty bytes cannot hold a node. A larger suffix must be split.
@@ -3252,6 +3259,72 @@ pub(crate) mod reuse {
       check::<A, Align8Zst>(freelist);
       check::<A, Align16Zst>(freelist);
     }
+  }
+
+  pub(crate) fn exact_fit_aligned<A: Allocator>() {
+    // Exact-fit 128-byte aligned ZST request into a 128-byte freed payload at offset 40.
+    for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+      let arena = Options::new()
+        .with_capacity(176)
+        .with_unify(true)
+        .with_minimum_segment_size(20)
+        .with_freelist(freelist)
+        .alloc::<A>()
+        .unwrap();
+      let first = arena.alloc_bytes(136).unwrap();
+      let _tail = arena.alloc_bytes(8).unwrap();
+      assert_eq!(arena.remaining(), 0);
+      drop(first);
+
+      let exact = arena.alloc_aligned_bytes::<Align8Zst>(128).unwrap();
+      assert_eq!(exact.offset(), 40);
+      assert_eq!(exact.capacity(), 128);
+      assert!(exact.as_ptr().cast::<Align8Zst>().is_aligned());
+      assert_eq!(arena.discard_freelist().unwrap(), 0);
+    }
+
+    // Exact-fit 16-byte aligned ZST request when candidate data_offset is 16-byte aligned.
+    for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+      let arena = Options::new()
+        .with_capacity(256)
+        .with_unify(true)
+        .with_maximum_alignment(16)
+        .with_minimum_segment_size(1)
+        .with_freelist(freelist)
+        .alloc::<A>()
+        .unwrap();
+      let _pad = arena.alloc_bytes(8).unwrap();
+      let block = arena.alloc_bytes(40).unwrap();
+      let _fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+      drop(block);
+
+      let got = arena.alloc_aligned_bytes::<Align16Zst>(32).unwrap();
+      assert_eq!(got.offset(), 48);
+      assert_eq!(got.capacity(), 32);
+      assert!(got.as_ptr().cast::<Align16Zst>().is_aligned());
+      assert_eq!(arena.discard_freelist().unwrap(), 0);
+    }
+
+    // Pessimistic skips a smaller misaligned candidate (data_offset 40, needs 40B)
+    // to take the next aligned candidate (data_offset 80, needs 32B).
+    let arena = Options::new()
+      .with_capacity(256)
+      .with_unify(true)
+      .with_maximum_alignment(16)
+      .with_minimum_segment_size(1)
+      .with_freelist(Freelist::Pessimistic)
+      .alloc::<A>()
+      .unwrap();
+    let small_unaligned = arena.alloc_bytes(40).unwrap();
+    let aligned = arena.alloc_bytes(44).unwrap();
+    let _fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+    drop(small_unaligned);
+    drop(aligned);
+
+    let got = arena.alloc_aligned_bytes::<Align16Zst>(32).unwrap();
+    assert_eq!(got.offset(), 80);
+    assert!(got.as_ptr().cast::<Align16Zst>().is_aligned());
+    assert_eq!(arena.discard_freelist().unwrap(), 32);
   }
 
   fn check_bump<A: Allocator, T: Copy + Default>(arena: &A, request: Request) {
@@ -4003,9 +4076,15 @@ mod persisted_freelist {
     let path = dir.path().join("adjacent");
     for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
       let opts = OPTIONS.with_freelist(policy);
+      let ordered_pair = if policy == Freelist::Optimistic {
+        (48, 16, 32, 8)
+      } else {
+        (32, 8, 48, 16)
+      };
       for (first, first_size, second, second_size) in [
-        (32, 8, 48, 16),
-        (48, 16, 32, 8),
+        ordered_pair,
+        (32, 16, 56, 16),
+        (56, 16, 32, 16),
         (32, 0, 40, 16),
         (40, 16, 32, 0),
       ] {
@@ -4016,6 +4095,213 @@ mod persisted_freelist {
         check::<unsync::Arena>(&path, opts, &bytes);
         #[cfg(target_has_atomic = "64")]
         check::<sync::Arena>(&path, opts, &bytes);
+      }
+    }
+  }
+
+  #[test]
+  fn rejects_misordered_freelist_before_growth() {
+    fn image_with_allocated(opts: Options, alloc_bytes: u32) -> Vec<u8> {
+      let arena = opts.with_unify(true).alloc::<unsync::Arena>().unwrap();
+      let _live = arena.alloc_bytes(alloc_bytes).unwrap();
+      assert_eq!(arena.allocated(), 32 + alloc_bytes as usize);
+      arena.memory().to_vec()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("misordered");
+
+    // Non-monotonic adjacent nodes (64 -> 128 on Optimistic, 128 -> 64 on Pessimistic)
+    // must be rejected before extending a 240-byte file to 256 bytes.
+    let opt_base = OPTIONS
+      .with_capacity(240)
+      .with_freelist(Freelist::Optimistic);
+    let mut opt_bytes = image_with_allocated(opt_base, 208);
+    link(&mut opt_bytes, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
+    link(&mut opt_bytes, 32, 64, 104);
+    link(&mut opt_bytes, 104, 128, END);
+    reject_with_error(
+      &path,
+      OPTIONS
+        .with_capacity(256)
+        .with_freelist(Freelist::Optimistic),
+      &opt_bytes,
+      ErrorKind::InvalidData,
+      Some("invalid freelist ordering"),
+    );
+
+    let pess_base = OPTIONS
+      .with_capacity(240)
+      .with_freelist(Freelist::Pessimistic);
+    let mut pess_bytes = image_with_allocated(pess_base, 208);
+    link(&mut pess_bytes, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 104);
+    link(&mut pess_bytes, 104, 128, 32);
+    link(&mut pess_bytes, 32, 64, END);
+    reject_with_error(
+      &path,
+      OPTIONS
+        .with_capacity(256)
+        .with_freelist(Freelist::Pessimistic),
+      &pess_bytes,
+      ErrorKind::InvalidData,
+      Some("invalid freelist ordering"),
+    );
+
+    // Ordering also applies across interleaved zero-size removed nodes.
+    let mut opt_interleaved = image_with_allocated(
+      OPTIONS
+        .with_capacity(128)
+        .with_freelist(Freelist::Optimistic),
+      96,
+    );
+    link(
+      &mut opt_interleaved,
+      SENTINEL,
+      SENTINEL_SEGMENT_NODE_SIZE,
+      32,
+    );
+    link(&mut opt_interleaved, 32, 32, 72);
+    link(&mut opt_interleaved, 72, 0, 80);
+    link(&mut opt_interleaved, 80, 40, END);
+    reject_with_error(
+      &path,
+      OPTIONS
+        .with_capacity(256)
+        .with_freelist(Freelist::Optimistic),
+      &opt_interleaved,
+      ErrorKind::InvalidData,
+      Some("invalid freelist ordering"),
+    );
+
+    let mut pess_interleaved = image_with_allocated(
+      OPTIONS
+        .with_capacity(128)
+        .with_freelist(Freelist::Pessimistic),
+      96,
+    );
+    link(
+      &mut pess_interleaved,
+      SENTINEL,
+      SENTINEL_SEGMENT_NODE_SIZE,
+      32,
+    );
+    link(&mut pess_interleaved, 32, 40, 80);
+    link(&mut pess_interleaved, 80, 0, 88);
+    link(&mut pess_interleaved, 88, 32, END);
+    reject_with_error(
+      &path,
+      OPTIONS
+        .with_capacity(256)
+        .with_freelist(Freelist::Pessimistic),
+      &pess_interleaved,
+      ErrorKind::InvalidData,
+      Some("invalid freelist ordering"),
+    );
+
+    // Monotonic lists with interleaved zero-size nodes remain accepted and grow cleanly.
+    let mut valid_opt = image_with_allocated(
+      OPTIONS
+        .with_capacity(128)
+        .with_freelist(Freelist::Optimistic),
+      96,
+    );
+    link(&mut valid_opt, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
+    link(&mut valid_opt, 32, 40, 80);
+    link(&mut valid_opt, 80, 0, 88);
+    link(&mut valid_opt, 88, 32, END);
+    fs::write(&path, &valid_opt).unwrap();
+    // SAFETY: Private test file with no concurrent mappings.
+    let arena = unsafe {
+      OPTIONS
+        .with_capacity(256)
+        .with_freelist(Freelist::Optimistic)
+        .map_mut::<unsync::Arena, _>(&path)
+    }
+    .unwrap();
+    assert_eq!(arena.capacity(), 256);
+    assert_eq!(arena.discard_freelist().unwrap(), 72);
+    drop(arena);
+
+    let mut valid_pess = image_with_allocated(
+      OPTIONS
+        .with_capacity(128)
+        .with_freelist(Freelist::Pessimistic),
+      96,
+    );
+    link(&mut valid_pess, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
+    link(&mut valid_pess, 32, 32, 72);
+    link(&mut valid_pess, 72, 0, 80);
+    link(&mut valid_pess, 80, 40, END);
+    fs::write(&path, &valid_pess).unwrap();
+    // SAFETY: Private test file with no concurrent mappings.
+    let arena = unsafe {
+      OPTIONS
+        .with_capacity(256)
+        .with_freelist(Freelist::Pessimistic)
+        .map_mut::<unsync::Arena, _>(&path)
+    }
+    .unwrap();
+    assert_eq!(arena.capacity(), 256);
+    assert_eq!(arena.discard_freelist().unwrap(), 72);
+  }
+
+  #[test]
+  #[cfg(target_pointer_width = "64")]
+  fn rejects_capacity_exceeding_u32_max() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cap_u32");
+    let over_u32 = u32::MAX as usize + 1;
+
+    let mut vec_arena = OPTIONS.alloc::<unsync::Arena>().unwrap();
+    let err = vec_arena.truncate(over_u32).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(vec_arena.capacity(), 256);
+
+    let mut anon_arena = OPTIONS.map_anon::<unsync::Arena>().unwrap();
+    let err = anon_arena.truncate(over_u32).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(anon_arena.capacity(), 256);
+
+    // SAFETY: Private test file with no concurrent access.
+    let mut mmap_arena = unsafe {
+      OPTIONS
+        .with_create_new(true)
+        .map_mut::<unsync::Arena, _>(&path)
+    }
+    .unwrap();
+    let err = mmap_arena.truncate(over_u32).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(mmap_arena.capacity(), 256);
+    drop(mmap_arena);
+    assert_eq!(fs::metadata(&path).unwrap().len(), 256);
+
+    #[cfg(unix)]
+    {
+      let sparse_path = dir.path().join("sparse_over_4gib");
+      let bytes = image(OPTIONS);
+      fs::write(&sparse_path, &bytes).unwrap();
+      let file = fs::OpenOptions::new()
+        .write(true)
+        .open(&sparse_path)
+        .unwrap();
+      file.set_len(u32::MAX as u64 + 4096).unwrap();
+      drop(file);
+
+      let uncapped = Options::new().with_read(true).with_write(true);
+      // SAFETY: Private test file; rejected before mapping.
+      let err = unsafe { uncapped.map_mut::<unsync::Arena, _>(&sparse_path) }.unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::InvalidInput);
+      // SAFETY: Private test file; rejected before mapping.
+      let err = unsafe { uncapped.map::<unsync::Arena, _>(&sparse_path) }.unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::InvalidInput);
+      #[cfg(target_has_atomic = "64")]
+      {
+        // SAFETY: Private test file; rejected before mapping.
+        let err = unsafe { uncapped.map_mut::<sync::Arena, _>(&sparse_path) }.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        // SAFETY: Private test file; rejected before mapping.
+        let err = unsafe { uncapped.map::<sync::Arena, _>(&sparse_path) }.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
       }
     }
   }

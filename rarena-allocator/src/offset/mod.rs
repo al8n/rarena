@@ -324,11 +324,12 @@ fn aligned_bytes_end<T>(base: *const u8, allocated: u32, size: u32, cap: u32) ->
     .filter(|&end| end <= cap)
 }
 
-// The address of the selected segment is unknown until after the lookup.
+// Exact aligned size needed within a candidate segment whose payload starts at data_offset.
 #[inline]
-fn padded_bytes_size<T>(size: u32) -> Option<u32> {
-  let padding = u32::try_from(mem::align_of::<T>() - 1).ok()?;
-  size.checked_add(padding)
+fn aligned_segment_size<T>(base: *const u8, data_offset: u32, requested: u32) -> Option<u32> {
+  let addr = base.addr().wrapping_add(data_offset as usize);
+  let padding = addr.wrapping_neg() & (mem::align_of::<T>() - 1);
+  requested.checked_add(u32::try_from(padding).ok()?)
 }
 
 #[cfg(feature = "std")]

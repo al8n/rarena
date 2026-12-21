@@ -112,7 +112,12 @@ fn validate_existing<H: Header>(
     ));
   }
   if matches!(freelist, Freelist::Optimistic | Freelist::Pessimistic) {
-    validate_freelist(&existing[..allocated], data_offset, header.load_sentinel())?;
+    validate_freelist(
+      &existing[..allocated],
+      data_offset,
+      freelist,
+      header.load_sentinel(),
+    )?;
   }
   Ok(allocated)
 }
@@ -121,7 +126,12 @@ fn validate_existing<H: Header>(
 // can turn persisted links into references. Older unsync files may contain
 // nodes aligned to only four bytes.
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-fn validate_freelist(allocated: &[u8], data_offset: usize, sentinel: u64) -> std::io::Result<()> {
+fn validate_freelist(
+  allocated: &[u8],
+  data_offset: usize,
+  freelist: Freelist,
+  sentinel: u64,
+) -> std::io::Result<()> {
   use std::io::{Error, ErrorKind};
 
   let (size, head) = decode_segment_node(sentinel);
@@ -132,7 +142,7 @@ fn validate_freelist(allocated: &[u8], data_offset: usize, sentinel: u64) -> std
     ));
   }
 
-  let node = |offset: u32| -> std::io::Result<(u32, usize)> {
+  let node = |offset: u32| -> std::io::Result<(u32, u32, usize)> {
     let invalid_node = || Error::new(ErrorKind::InvalidData, "invalid freelist node");
     let offset = offset as usize;
     let end = offset.checked_add(8).ok_or_else(invalid_node)?;
@@ -147,7 +157,7 @@ fn validate_freelist(allocated: &[u8], data_offset: usize, sentinel: u64) -> std
       .checked_add(size as usize)
       .filter(|&end| end <= allocated.len())
       .ok_or_else(invalid_node)?;
-    Ok((next, end))
+    Ok((size, next, end))
   };
 
   // Floyd's fast cursor counts every node. Reject cycles before allocating
@@ -156,14 +166,14 @@ fn validate_freelist(allocated: &[u8], data_offset: usize, sentinel: u64) -> std
   let mut fast = head;
   let mut count = 0;
   while fast != SENTINEL_SEGMENT_NODE_OFFSET {
-    fast = node(fast)?.0;
+    fast = node(fast)?.1;
     count += 1;
     if fast == SENTINEL_SEGMENT_NODE_OFFSET {
       break;
     }
-    fast = node(fast)?.0;
+    fast = node(fast)?.1;
     count += 1;
-    slow = node(slow)?.0;
+    slow = node(slow)?.1;
     if slow == fast {
       return Err(ErrorKind::InvalidData.into());
     }
@@ -175,14 +185,32 @@ fn validate_freelist(allocated: &[u8], data_offset: usize, sentinel: u64) -> std
     return Ok(());
   }
 
-  // Links are ordered by size, so compare complete ranges in address order.
+  // Verify monotonic live-node ordering in link order, then compare complete
+  // ranges in address order to ensure disjoint extents.
   let mut extents = Vec::new();
   extents
     .try_reserve_exact(count)
     .map_err(|_| ErrorKind::OutOfMemory)?;
   let mut offset = head;
+  let mut prev_live_size: Option<u32> = None;
   for _ in 0..count {
-    let (next, end) = node(offset)?;
+    let (size, next, end) = node(offset)?;
+    if size != 0 {
+      if let Some(prev) = prev_live_size {
+        let ordered = match freelist {
+          Freelist::Optimistic => prev >= size,
+          Freelist::Pessimistic => prev <= size,
+          Freelist::None | Freelist::Discard => unreachable!(),
+        };
+        if !ordered {
+          return Err(Error::new(
+            ErrorKind::InvalidData,
+            "invalid freelist ordering",
+          ));
+        }
+      }
+      prev_live_size = Some(size);
+    }
     extents.push((offset as usize, end));
     offset = next;
   }
@@ -250,6 +278,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   #[inline]
   #[cfg(not(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))]
   pub(crate) fn truncate(&mut self, allocated: usize, size: usize) {
+    let size_u32 = u32::try_from(size).expect("arena capacity exceeds u32::MAX");
     match &mut self.backend {
       MemoryBackend::Vec(aligned_vec, _) => {
         let new = AlignedVec::new::<H>(size, aligned_vec.align);
@@ -261,7 +290,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
         }
 
         *aligned_vec = new;
-        self.cap = size as u32;
+        self.cap = size_u32;
       }
     }
   }
@@ -269,6 +298,8 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn truncate(&mut self, allocated: usize, size: usize) -> std::io::Result<()> {
+    let size_u32 =
+      u32::try_from(size).map_err(|_| invalid_input("arena capacity exceeds u32::MAX"))?;
     match &mut self.backend {
       MemoryBackend::Vec(aligned_vec, _) => {
         let new = AlignedVec::new::<H>(size, aligned_vec.align);
@@ -284,14 +315,18 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
       MemoryBackend::MmapMut {
         buf, file, opts, ..
       } => unsafe {
+        let target_len = opts
+          .offset
+          .checked_add(size_u32 as u64)
+          .ok_or_else(|| invalid_input("arena file length overflow"))?;
         let _ = Box::from_raw(*buf);
 
         let current_file_size = file.metadata()?.len();
-        if current_file_size < opts.offset + size as u64 {
-          file.set_len(opts.offset + size as u64)?;
+        if current_file_size < target_len {
+          file.set_len(target_len)?;
         }
 
-        let mut mmap = mmap_mut(opts.with_capacity(size as u32).to_mmap_options(), file)?;
+        let mut mmap = mmap_mut(opts.with_capacity(size_u32).to_mmap_options(), file)?;
         let ptr = mmap.as_mut_ptr();
         *buf = Box::into_raw(Box::new(mmap));
         self.ptr = ptr;
@@ -299,7 +334,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
       MemoryBackend::Mmap { .. } => return Ok(()),
       MemoryBackend::AnonymousMmap { buf, opts } => {
         opts
-          .with_capacity(size as u32)
+          .with_capacity(size_u32)
           .to_mmap_options()
           .map_anon()
           .map(|mut new| {
@@ -310,7 +345,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
       }
     }
 
-    self.cap = size as u32;
+    self.cap = size_u32;
 
     Ok(())
   }
@@ -505,6 +540,9 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     if !create_new && original_available < prefix_size {
       return Err(invalid_input("file is not in a valid layout"));
     }
+    if !create_new && opts.capacity.is_none() && original_available > u32::MAX as u64 {
+      return Err(invalid_input("arena capacity exceeds u32::MAX"));
+    }
 
     if let Some(target_len) = target_len
       && file_size < target_len
@@ -537,7 +575,9 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
 
     unsafe {
       f(opts.to_mmap_options(), &file).and_then(|mut mmap| {
-        let cap = mmap.len();
+        let cap_u32 = u32::try_from(mmap.len())
+          .map_err(|_| invalid_input("arena capacity exceeds u32::MAX"))?;
+        let cap = cap_u32 as usize;
 
         let header_ptr_offset = check_capacity::<H>(reserved, true, cap).map_err(invalid_input)?;
 
@@ -575,7 +615,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
         };
 
         let this = Self {
-          cap: cap as u32,
+          cap: cap_u32,
           reserved,
           flag: MemoryFlags::ON_DISK | MemoryFlags::MMAP,
           backend: MemoryBackend::MmapMut {
@@ -679,36 +719,48 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     let magic_version = opts.magic_version();
 
     let size = file.metadata()?.len();
+    let offset = opts.offset();
+    let available = size.saturating_sub(offset);
+    let align = mem::align_of::<H>() as u64;
+    let prefix_size =
+      (reserved as u64).next_multiple_of(align) + align + mem::size_of::<H>() as u64;
+    if prefix_size > u32::MAX as u64 || available < prefix_size {
+      return Err(invalid_input("file is not in a valid layout"));
+    }
+    if opts.capacity.is_none() && available > u32::MAX as u64 {
+      return Err(invalid_input("arena capacity exceeds u32::MAX"));
+    }
+
     let mmap_opts = {
       let mut mopts = MmapOptions::new();
       if opts.populate() {
         mopts.populate();
       }
 
-      let offset = opts.offset();
       if offset > 0 {
         mopts.offset(offset);
       }
 
       if let Some(cap) = opts.capacity {
-        mopts.len((size - offset).min(cap as u64) as usize);
+        mopts.len(available.min(cap as u64) as usize);
       }
       mopts
     };
 
-    let (_, prefix_size) = header_meta::<H>(reserved as usize, true);
-    if size.saturating_sub(opts.offset) < prefix_size as u64 {
-      return Err(invalid_input("file is not in a valid layout"));
-    }
-
     unsafe {
       f(mmap_opts, &file).and_then(|mmap| {
-        let len = mmap.len();
+        let len_u32 = u32::try_from(mmap.len())
+          .map_err(|_| invalid_input("arena capacity exceeds u32::MAX"))?;
+        let len = len_u32 as usize;
         let reserved = reserved as usize;
 
         let header_ptr_offset = check_capacity::<H>(reserved, true, len).map_err(invalid_input)?;
 
         let ptr = mmap.as_ptr();
+        let header_ptr = ptr.add(header_ptr_offset).cast::<H>();
+        if !header_ptr.is_aligned() {
+          return Err(invalid_input("unaligned arena header"));
+        }
 
         let freelist = super::sanity_check(
           None,
@@ -718,7 +770,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
         let data_offset = header_ptr_offset + mem::size_of::<H>();
 
         let this = Self {
-          cap: len as u32,
+          cap: len_u32,
           reserved,
           flag: MemoryFlags::ON_DISK | MemoryFlags::MMAP,
           backend: MemoryBackend::Mmap {
@@ -756,7 +808,9 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_anon(opts: Options) -> std::io::Result<Self> {
     opts.to_mmap_options().map_anon().and_then(|mut mmap| {
-      let map_cap = mmap.len();
+      let map_cap_u32 =
+        u32::try_from(mmap.len()).map_err(|_| invalid_input("arena capacity exceeds u32::MAX"))?;
+      let map_cap = map_cap_u32 as usize;
 
       let alignment = opts.maximum_alignment().max(mem::align_of::<H>());
 
@@ -802,7 +856,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
           reserved: reserved as usize,
           header_offset: header_ptr_offset,
           flag: MemoryFlags::MMAP,
-          cap: map_cap as u32,
+          cap: map_cap_u32,
           backend: MemoryBackend::AnonymousMmap { buf: mmap, opts },
           refs: R::new(1),
           #[cfg(target_has_atomic = "64")]
