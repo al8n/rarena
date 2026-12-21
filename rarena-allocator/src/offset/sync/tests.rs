@@ -813,6 +813,59 @@ mod loom_freelist {
       });
     }
   }
+
+  #[test]
+  fn set_minimum_segment_size_oscillation_never_discards_reclaimable_block() {
+    for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+      let mut builder = loom::model::Builder::new();
+      builder.preemption_bound = Some(3);
+      builder.check(move || {
+        let arena = Options::new()
+          .with_capacity(512)
+          .with_unify(true)
+          .with_minimum_segment_size(16)
+          .with_maximum_retries(1)
+          .with_freelist(freelist)
+          .alloc::<Arena>()
+          .unwrap();
+        let align = mem::align_of::<SegmentNode>() as u32;
+        let block_a_size = 56 + NODE;
+        let base_fill = arena.remaining() as u32 - block_a_size - 32;
+        let block_a_start = (arena.allocated() as u32 + base_fill) & !(align - 1);
+        let fill_size = block_a_start - arena.allocated() as u32;
+        let mut fill = arena.alloc_bytes(fill_size).unwrap();
+        // SAFETY: Keep the prefix live for the lifetime of this arena.
+        unsafe { fill.detach() };
+        drop(fill);
+        let block_a = arena.alloc_bytes_owned(block_a_size).unwrap();
+        assert_eq!(block_a.buffer_offset() % mem::align_of::<SegmentNode>(), 0);
+        let tail_b_len = arena.remaining() as u32;
+        let tail_b = arena.alloc_bytes_owned(tail_b_len).unwrap();
+        assert_eq!(arena.remaining(), 0);
+        // Saturate discarded ahead of the race so freelist insertion avoids CAS branches.
+        arena.increase_discarded(u32::MAX);
+
+        let other = arena.clone();
+        let worker = loom::thread::spawn(move || {
+          drop(tail_b);
+          other.set_minimum_segment_size(57);
+          other.set_minimum_segment_size(16);
+          let mut reused = other.alloc_bytes(tail_b_len).unwrap();
+          // SAFETY: Detach so Loom focuses on the race without post-race teardown.
+          unsafe { reused.detach() };
+        });
+
+        drop(block_a);
+        worker.join().unwrap();
+
+        // Every sequential placement of `drop(block_a)` leaves at least 56 bytes available.
+        let mut got = arena.alloc_bytes(56).unwrap();
+        assert_eq!(got.capacity(), 56);
+        // SAFETY: Detach so Loom does not explore post-assertion teardown.
+        unsafe { got.detach() };
+      });
+    }
+  }
 }
 
 /// Test SegmentNode Debug impl for sync Arena

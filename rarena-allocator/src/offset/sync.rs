@@ -534,10 +534,18 @@ impl Allocator for Arena {
       return;
     }
 
-    self
-      .header()
-      .min_segment_size
-      .store(size, Ordering::Release);
+    if matches!(self.freelist, Freelist::Optimistic | Freelist::Pessimistic) {
+      let _guard = self.lock_freelist();
+      self
+        .header()
+        .min_segment_size
+        .store(size, Ordering::Release);
+    } else {
+      self
+        .header()
+        .min_segment_size
+        .store(size, Ordering::Release);
+    }
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
