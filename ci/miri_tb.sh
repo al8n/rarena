@@ -33,7 +33,7 @@ cargo miri test -p rarena-allocator --target "$TARGET" --doc
 
 echo "=== Miri Tree Borrows: Job A (retained offset surface) ==="
 MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows" \
-  cargo miri test -p rarena-allocator --target "$TARGET" --no-default-features --features offset,std --lib
+  cargo miri test -p rarena-allocator --target "$TARGET" --no-default-features --features offset,std --lib -- --test-threads=1
 
 echo "=== Miri Tree Borrows: Job B (strict provenance multi-seed ExternalSlice) ==="
 for seed in 0 1 42; do
