@@ -340,12 +340,13 @@ fn run_verify() {
   assert_eq!(diag.fallback_events, 0);
 
   let mut rlsf_backing = vec![MaybeUninit::<u8>::uninit(); W5_POOL_BYTES];
-  let mut rlsf_pool = RlsfPool::new();
-  rlsf_pool.insert_free_block(&mut rlsf_backing);
-  let mut rlsf_target = RlsfTarget(rlsf_pool);
-  let cks_rlsf = run_w5_ops(&mut rlsf_target, W5_OPS_PER_ITER, false).expect("rlsf W5 run");
-  assert_eq!(cks_rlsf, W5_REF_CHECKSUM, "rlsf W5 checksum mismatch");
-  drop(rlsf_target);
+  {
+    let mut rlsf_pool = RlsfPool::new();
+    rlsf_pool.insert_free_block(&mut rlsf_backing);
+    let mut rlsf_target = RlsfTarget(rlsf_pool);
+    let cks_rlsf = run_w5_ops(&mut rlsf_target, W5_OPS_PER_ITER, false).expect("rlsf W5 run");
+    assert_eq!(cks_rlsf, W5_REF_CHECKSUM, "rlsf W5 checksum mismatch");
+  }
   drop(rlsf_backing);
 
   let mut system = SystemTarget;

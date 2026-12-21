@@ -269,21 +269,22 @@ fn run_verify() {
   assert_eq!(diag.fallback_events, 0);
 
   let mut rlsf_backing = vec![MaybeUninit::<u8>::uninit(); W4_POOL_BYTES];
-  let mut rlsf_pool = RlsfPool::new();
-  rlsf_pool.insert_free_block(&mut rlsf_backing);
-  let mut rlsf_target = RlsfTarget(rlsf_pool);
-  let cks_rlsf = run_w4_cycles(
-    &mut rlsf_target,
-    &mut small_live,
-    W4_CYCLES,
-    W4_SMALL_PER_CYCLE,
-    W4_SNAP_BYTES,
-    W4_SNAP_PAGES,
-    false,
-  )
-  .expect("rlsf W4 run");
-  assert_eq!(cks_rlsf, W4_REF_CHECKSUM, "rlsf W4 checksum mismatch");
-  drop(rlsf_target);
+  {
+    let mut rlsf_pool = RlsfPool::new();
+    rlsf_pool.insert_free_block(&mut rlsf_backing);
+    let mut rlsf_target = RlsfTarget(rlsf_pool);
+    let cks_rlsf = run_w4_cycles(
+      &mut rlsf_target,
+      &mut small_live,
+      W4_CYCLES,
+      W4_SMALL_PER_CYCLE,
+      W4_SNAP_BYTES,
+      W4_SNAP_PAGES,
+      false,
+    )
+    .expect("rlsf W4 run");
+    assert_eq!(cks_rlsf, W4_REF_CHECKSUM, "rlsf W4 checksum mismatch");
+  }
   drop(rlsf_backing);
 
   let mut system = SystemTarget;

@@ -522,7 +522,6 @@ fn c3_r64_tlsf_reentry_during_pinned_external_and_global_realloc_failure() {
 
 #[test]
 fn c10_w4_w5_zero_harness_allocations_rarena_and_rlsf() {
-  use core::mem::MaybeUninit;
   use rarena_allocator::mem::{NoMetrics, ReturnError};
 
   let opts = Options::new().with_memory(
@@ -567,43 +566,49 @@ fn c10_w4_w5_zero_harness_allocations_rarena_and_rlsf() {
   );
   assert_eq!(arena.stats().unwrap().region_live_allocs, 0);
 
-  // Verify zero Global allocations for rlsf hot loops as well.
-  let mut rlsf_buf = vec![MaybeUninit::<u8>::uninit(); 512 * 1024];
-  #[cfg(target_pointer_width = "64")]
-  let mut rlsf_pool = rlsf::Tlsf::<u32, u32, 28, 32>::new();
-  #[cfg(target_pointer_width = "32")]
-  let mut rlsf_pool = rlsf::Tlsf::<u32, u32, 25, 32>::new();
-  rlsf_pool.insert_free_block(&mut rlsf_buf);
+  // Third-party rlsf 0.2 uses integer-to-pointer casts and header alignment assumptions
+  // incompatible with Miri's strict-provenance and symbolic-alignment checks.
+  #[cfg(not(miri))]
+  {
+    use core::mem::MaybeUninit;
 
-  let before_rlsf = THREAD_ALLOC_CALLS.with(Cell::get);
-  for _ in 0..4 {
-    live.clear();
-    for _ in 0..32 {
-      live.push((rlsf_pool.allocate(l_small).unwrap(), l_small));
+    let mut rlsf_buf = vec![MaybeUninit::<u8>::uninit(); 512 * 1024];
+    #[cfg(target_pointer_width = "64")]
+    let mut rlsf_pool = rlsf::Tlsf::<u32, u32, 28, 32>::new();
+    #[cfg(target_pointer_width = "32")]
+    let mut rlsf_pool = rlsf::Tlsf::<u32, u32, 25, 32>::new();
+    rlsf_pool.insert_free_block(&mut rlsf_buf);
+
+    let before_rlsf = THREAD_ALLOC_CALLS.with(Cell::get);
+    for _ in 0..4 {
+      live.clear();
+      for _ in 0..32 {
+        live.push((rlsf_pool.allocate(l_small).unwrap(), l_small));
+      }
+      let snap = rlsf_pool.allocate(l_snap).unwrap();
+      // SAFETY: snap is live with l_snap.align().
+      unsafe { rlsf_pool.deallocate(snap, l_snap.align()) };
+      for (p, l) in live.drain(..) {
+        // SAFETY: p is live with l.align().
+        unsafe { rlsf_pool.deallocate(p, l.align()) };
+      }
+      let p = rlsf_pool.allocate(l_a0).unwrap();
+      let q = rlsf_pool.allocate(l_a1).unwrap();
+      // SAFETY: p and q are disjoint live rlsf blocks.
+      unsafe {
+        ptr::copy_nonoverlapping(p.as_ptr(), q.as_ptr(), l_a0.size());
+        rlsf_pool.deallocate(p, l_a0.align());
+        let r = rlsf_pool.allocate(l_a2).unwrap();
+        ptr::copy_nonoverlapping(q.as_ptr(), r.as_ptr(), l_a2.size());
+        rlsf_pool.deallocate(q, l_a1.align());
+        rlsf_pool.deallocate(r, l_a2.align());
+      }
     }
-    let snap = rlsf_pool.allocate(l_snap).unwrap();
-    // SAFETY: snap is live with l_snap.align().
-    unsafe { rlsf_pool.deallocate(snap, l_snap.align()) };
-    for (p, l) in live.drain(..) {
-      // SAFETY: p is live with l.align().
-      unsafe { rlsf_pool.deallocate(p, l.align()) };
-    }
-    let p = rlsf_pool.allocate(l_a0).unwrap();
-    let q = rlsf_pool.allocate(l_a1).unwrap();
-    // SAFETY: p and q are disjoint live rlsf blocks.
-    unsafe {
-      ptr::copy_nonoverlapping(p.as_ptr(), q.as_ptr(), l_a0.size());
-      rlsf_pool.deallocate(p, l_a0.align());
-      let r = rlsf_pool.allocate(l_a2).unwrap();
-      ptr::copy_nonoverlapping(q.as_ptr(), r.as_ptr(), l_a2.size());
-      rlsf_pool.deallocate(q, l_a1.align());
-      rlsf_pool.deallocate(r, l_a2.align());
-    }
+    let after_rlsf = THREAD_ALLOC_CALLS.with(Cell::get);
+    assert_eq!(
+      after_rlsf - before_rlsf,
+      0,
+      "W4/W5 hot loops on rlsf must perform 0 Global allocations"
+    );
   }
-  let after_rlsf = THREAD_ALLOC_CALLS.with(Cell::get);
-  assert_eq!(
-    after_rlsf - before_rlsf,
-    0,
-    "W4/W5 hot loops on rlsf must perform 0 Global allocations"
-  );
 }
