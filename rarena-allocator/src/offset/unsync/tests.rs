@@ -303,56 +303,6 @@ fn test_unsync_segment_node_debug() {
 }
 
 #[test]
-#[allow(unused_imports)]
-fn test_core_allocator_basic() {
-  use core::alloc::Allocator as CoreAllocator;
-
-  crate::offset::tests::run(|| {
-    let arena = Options::new().with_capacity(4096).alloc::<Arena>().unwrap();
-
-    let b = Box::new_in(42u64, &arena);
-    assert_eq!(*b, 42);
-    drop(b);
-
-    let mut v = Vec::new_in(&arena);
-    v.push(1u32);
-    v.push(2);
-    v.push(3);
-    assert_eq!(&v[..], &[1, 2, 3]);
-    drop(v);
-  });
-}
-
-#[test]
-fn test_core_allocator_zero_sized() {
-  use core::alloc::{Allocator as CoreAllocator, Layout};
-
-  crate::offset::tests::run(|| {
-    let arena = Options::new().with_capacity(4096).alloc::<Arena>().unwrap();
-
-    let ptr = arena.allocate(Layout::new::<()>()).unwrap();
-    assert_eq!(ptr.len(), 0);
-    unsafe { arena.deallocate(ptr.cast(), Layout::new::<()>()) };
-  });
-}
-
-#[test]
-fn test_core_allocator_aligned() {
-  use core::alloc::{Allocator as CoreAllocator, Layout};
-
-  crate::offset::tests::run(|| {
-    let arena = Options::new().with_capacity(8192).alloc::<Arena>().unwrap();
-
-    for align in [1, 2, 4, 8, 16, 32, 64] {
-      let layout = Layout::from_size_align(64, align).unwrap();
-      let ptr = arena.allocate(layout).unwrap();
-      assert!((ptr.as_ptr().cast::<u8>() as usize).is_multiple_of(align));
-      unsafe { arena.deallocate(ptr.cast(), layout) };
-    }
-  });
-}
-
-#[test]
 fn test_non_zero_offset() {
   crate::offset::tests::run(|| {
     let arena = Options::new().with_capacity(4096).alloc::<Arena>().unwrap();

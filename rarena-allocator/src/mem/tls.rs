@@ -418,6 +418,10 @@ pub use std::thread_local as __thread_local;
 /// the same allocator on that thread. A successful explicit destruction permits
 /// reinitialization. Thread teardown permanently rejects subsequent allocations.
 ///
+/// The declaration accepts only doc comments or `#[doc = ...]` on the handle and
+/// `#[cfg(...)]`, `#[allow(...)]`, and `#[expect(...)]` on the handle and all its
+/// implementations. Each of the latter attributes takes one meta item.
+///
 /// ```
 /// use core::alloc::{Allocator, Layout};
 /// use rarena_allocator::mem::{
@@ -444,15 +448,94 @@ pub use std::thread_local as __thread_local;
 /// ```
 #[macro_export]
 macro_rules! define_tls_arena {
-  ($(#[$meta:meta])* $vis:vis struct $name:ident : $backend:ty;) => {
+  ($(#[$($attr:tt)*])* $vis:vis struct $name:ident : $backend:ty;) => {
+    $crate::define_tls_arena! {
+      @parse [] [] [] [] $(#[$($attr)*])* $vis struct $name: $backend;
+    }
+  };
+
+  // Callers can invoke these arms directly. Collect only typed arguments and
+  // reconstruct each attribute so a cfg can never gate just the handle.
+  (@parse
+    [$($docs:expr,)*] [$($cfgs:meta,)*] [$($allows:meta,)*] [$($expects:meta,)*]
+    #[doc = $doc:expr] $($rest:tt)*
+  ) => {
+    $crate::define_tls_arena! {
+      @parse [$($docs,)* $doc,] [$($cfgs,)*] [$($allows,)*] [$($expects,)*] $($rest)*
+    }
+  };
+  (@parse
+    [$($docs:expr,)*] [$($cfgs:meta,)*] [$($allows:meta,)*] [$($expects:meta,)*]
+    #[cfg($cfg:meta)] $($rest:tt)*
+  ) => {
+    $crate::define_tls_arena! {
+      @parse [$($docs,)*] [$($cfgs,)* $cfg,] [$($allows,)*] [$($expects,)*] $($rest)*
+    }
+  };
+  (@parse
+    [$($docs:expr,)*] [$($cfgs:meta,)*] [$($allows:meta,)*] [$($expects:meta,)*]
+    #[allow($allow:meta)] $($rest:tt)*
+  ) => {
+    $crate::define_tls_arena! {
+      @parse [$($docs,)*] [$($cfgs,)*] [$($allows,)* $allow,] [$($expects,)*] $($rest)*
+    }
+  };
+  (@parse
+    [$($docs:expr,)*] [$($cfgs:meta,)*] [$($allows:meta,)*] [$($expects:meta,)*]
+    #[expect($expect:meta)] $($rest:tt)*
+  ) => {
+    $crate::define_tls_arena! {
+      @parse [$($docs,)*] [$($cfgs,)*] [$($allows,)*] [$($expects,)* $expect,] $($rest)*
+    }
+  };
+  (@parse
+    [$($docs:expr,)*] [$($cfgs:meta,)*] [$($allows:meta,)*] [$($expects:meta,)*]
+    #[$($unsupported:tt)*] $($rest:tt)*
+  ) => {
+    ::core::compile_error!("define_tls_arena! accepts only #[doc = ...], #[cfg(...)], #[allow(...)], and #[expect(...)]");
+  };
+  (@parse
+    [$($doc:expr,)*] [$($cfg:meta,)*] [$($allow:meta,)*] [$($expect:meta,)*]
+    $vis:vis struct $name:ident : $backend:ty;
+  ) => {
+    $(#[cfg($cfg)])*
+    $(#[allow($allow)])*
+    $(#[expect($expect)])*
     /// A handle to this thread's arena slot.
-    $(#[$meta])*
-    #[derive(Clone, Copy, Default)]
+    $(#[doc = $doc])*
     $vis struct $name {
       // The handle type itself is the unique invariant tag of its slot.
       _tag: ::core::marker::PhantomData<*mut Self>,
     }
 
+    $(#[cfg($cfg)])*
+    $(#[allow($allow)])*
+    $(#[expect($expect)])*
+    impl ::core::clone::Clone for $name {
+      #[inline]
+      fn clone(&self) -> Self {
+        *self
+      }
+    }
+
+    $(#[cfg($cfg)])*
+    $(#[allow($allow)])*
+    $(#[expect($expect)])*
+    impl ::core::marker::Copy for $name {}
+
+    $(#[cfg($cfg)])*
+    $(#[allow($allow)])*
+    $(#[expect($expect)])*
+    impl ::core::default::Default for $name {
+      #[inline]
+      fn default() -> Self {
+        Self::new()
+      }
+    }
+
+    $(#[cfg($cfg)])*
+    $(#[allow($allow)])*
+    $(#[expect($expect)])*
     impl $name {
       /// Construct a handle without touching TLS or initializing any backing.
       pub const fn new() -> Self {
@@ -515,6 +598,9 @@ macro_rules! define_tls_arena {
 
     // SAFETY: each handle is bound to the same unique thread-local allocator
     // and shares its admission, retention, and destruction protocol.
+    $(#[cfg($cfg)])*
+    $(#[allow($allow)])*
+    $(#[expect($expect)])*
     unsafe impl ::core::alloc::Allocator for $name {
       #[inline]
       fn allocate(&self, layout: ::core::alloc::Layout) -> ::core::result::Result<::core::ptr::NonNull<[u8]>, ::core::alloc::AllocError> {

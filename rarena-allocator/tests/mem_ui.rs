@@ -47,5 +47,6 @@ fn c3_n1_compile_fail_ui_tests() {
   {
     t.compile_fail("tests/ui/tls_non_static.rs");
     t.compile_fail("tests/ui/tls_not_send_sync_and_tag_invariant.rs");
+    t.compile_fail("tests/ui/tls_macro_bad_attr.rs");
   }
 }

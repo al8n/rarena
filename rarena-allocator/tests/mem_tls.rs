@@ -213,3 +213,39 @@ fn c8_tls_double_key_teardown_trap() {
   // ran before TlsKeyA and we still assert no panic/UAF.)
   assert!(observed_teardown.load(Ordering::SeqCst) <= 1);
 }
+
+#[test]
+fn c8_tls_macro_cfg_and_attrs() {
+  #[derive(Clone, Copy, Default)]
+  struct PreExistingSendSync;
+
+  impl PreExistingSendSync {
+    const fn new() -> Self {
+      Self
+    }
+  }
+
+  fn assert_send_sync<T: Send + Sync>() {}
+  fn assert_copy_clone_default<T: Copy + Clone + Default>() {}
+
+  // Disabled cfg must omit both the struct and all generated impls without colliding with
+  // the pre-existing Send + Sync type of the same name.
+  define_tls_arena!(
+    #[cfg(any())]
+    struct PreExistingSendSync: LocalEpochInner<'static>;
+  );
+
+  // Interleaved doc, cfg, and allow attributes must compile cleanly with manual Clone/Copy/Default.
+  define_tls_arena!(
+    /// Custom doc on an active TLS arena handle.
+    #[cfg(all())]
+    #[allow(dead_code)]
+    struct AttrTestedTls: LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>;
+  );
+
+  assert_send_sync::<PreExistingSendSync>();
+  assert_copy_clone_default::<AttrTestedTls>();
+  let _ = PreExistingSendSync::new();
+  let a = AttrTestedTls::default();
+  let _b = a;
+}

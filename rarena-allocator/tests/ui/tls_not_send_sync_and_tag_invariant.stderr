@@ -17,7 +17,7 @@ note: required by a bound in `assert_send`
    |
  6 | fn assert_send<T: Send>() {}
    |                   ^^^^ required by this bound in `assert_send`
-   = note: this error originates in the macro `define_tls_arena` (in Nightly builds, run with -Z macro-backtrace for more info)
+   = note: this error originates in the macro `$crate::define_tls_arena` which comes from the expansion of the macro `define_tls_arena` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0277]: `*mut TagA` cannot be shared between threads safely
   --> tests/ui/tls_not_send_sync_and_tag_invariant.rs:11:17
@@ -38,7 +38,7 @@ note: required by a bound in `assert_sync`
    |
  7 | fn assert_sync<T: Sync>() {}
    |                   ^^^^ required by this bound in `assert_sync`
-   = note: this error originates in the macro `define_tls_arena` (in Nightly builds, run with -Z macro-backtrace for more info)
+   = note: this error originates in the macro `$crate::define_tls_arena` which comes from the expansion of the macro `define_tls_arena` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0308]: mismatched types
   --> tests/ui/tls_not_send_sync_and_tag_invariant.rs:12:22

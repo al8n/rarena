@@ -1379,10 +1379,6 @@ impl Arena {
   }
 }
 
-unsafe impl core::alloc::Allocator for Arena {
-  impl_core_allocator!(Arena, core::alloc);
-}
-
 #[cfg(feature = "allocator_api2")]
 #[cfg_attr(docsrs, doc(cfg(feature = "allocator_api2")))]
 unsafe impl allocator_api2::alloc::Allocator for Arena {
