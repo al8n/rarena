@@ -5227,15 +5227,6 @@ mod persisted_freelist {
       assert!(arena.is_ondisk());
       assert!(arena.page_size() < mem::align_of::<OverPageAligned>());
 
-      // SAFETY: Over-page-aligned typed allocation is rejected before touching memory.
-      assert!(matches!(
-        unsafe { arena.alloc::<OverPageAligned>() },
-        Err(Error::InsufficientSpace {
-          requested: 131072,
-          available: 0,
-        })
-      ));
-
       assert!(matches!(
         arena.alloc_aligned_bytes::<OverPageAlignedZst>(16),
         Err(Error::InsufficientSpace {
@@ -5298,18 +5289,9 @@ mod persisted_freelist {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let dir_path = dir.path().to_path_buf();
-    // Use an 8 MiB stack so unoptimized debug/ASan frames for `RefMut<OverPageAligned>` never overflow.
-    std::thread::Builder::new()
-      .stack_size(8 * 1024 * 1024)
-      .spawn(move || {
-        check::<unsync::Arena>(&dir_path, "unsync");
-        #[cfg(target_has_atomic = "64")]
-        check::<sync::Arena>(&dir_path, "sync");
-      })
-      .unwrap()
-      .join()
-      .unwrap();
+    check::<unsync::Arena>(dir.path(), "unsync");
+    #[cfg(target_has_atomic = "64")]
+    check::<sync::Arena>(dir.path(), "sync");
   }
 }
 

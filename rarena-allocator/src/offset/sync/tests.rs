@@ -40,6 +40,44 @@ fn oversized_typed_allocation_preserves_arena() {
 }
 
 #[test]
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(miri),
+  not(all(loom, test))
+))]
+fn over_page_aligned_typed_allocation_rejected_on_disk() {
+  #[repr(C, align(131072))]
+  struct OverPageAligned {
+    _byte: u8,
+  }
+
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join("sync_over_page_aligned");
+  // SAFETY: Fresh exclusive temporary file for this test.
+  let arena = unsafe {
+    Options::new()
+      .with_capacity(512 * 1024)
+      .with_read(true)
+      .with_write(true)
+      .with_create_new(true)
+      .map_mut::<Arena, _>(&path)
+  }
+  .unwrap();
+  assert!(arena.is_ondisk());
+  assert!(arena.page_size() < mem::align_of::<OverPageAligned>());
+  // Exercise `alloc_in` directly so `RefMut<OverPageAligned>` is not placed on the stack.
+  assert!(matches!(
+    arena.alloc_in::<OverPageAligned>(),
+    Err(Error::InsufficientSpace {
+      requested: 131072,
+      available: 0,
+    })
+  ));
+}
+
+#[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_type_in_slow_path_optimistic() {
   crate::offset::tests::reuse::typed::<Arena>(Freelist::Optimistic);
