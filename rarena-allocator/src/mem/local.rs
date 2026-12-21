@@ -441,7 +441,9 @@ pub(super) struct Access<'a, E: Entry + 'a> {
 impl<E: Entry> Drop for Access<'_, E> {
   #[inline]
   fn drop(&mut self) {
-    self.state.set(LocalBorrowState::Ready.into());
+    if E::NEED_STATE_GUARD {
+      self.state.set(LocalBorrowState::Ready.into());
+    }
     // Any keep-alive Rc drops only after Ready has been restored.
   }
 }
@@ -451,8 +453,9 @@ impl<'a, E: Entry> Access<'a, E> {
   const FALLBACK_GLOBAL: bool = <E::Arena as Backend>::FALLBACK_GLOBAL;
 
   /// # Safety
-  /// The owner must be Ready, and the pointer must stay valid and exclusively
-  /// guarded by this state for the duration of the admitted operation.
+  /// The owner must be Ready and the pointer must remain valid throughout
+  /// the operation. When the state guard is elided, the entire operation
+  /// must exclude reentry by construction.
   #[inline]
   pub(super) unsafe fn borrow(
     inner: NonNull<E::Arena>,
@@ -460,7 +463,9 @@ impl<'a, E: Entry> Access<'a, E> {
     observers: Observers<'a>,
     owner: E::Owner<'a>,
   ) -> Self {
-    state.set(LocalBorrowState::Borrowed.into());
+    if E::NEED_STATE_GUARD {
+      state.set(LocalBorrowState::Borrowed.into());
+    }
     Self {
       inner,
       state,
@@ -471,8 +476,9 @@ impl<'a, E: Entry> Access<'a, E> {
 
   #[inline]
   pub(super) fn backend(&mut self) -> &mut E::Arena {
-    // SAFETY: the admission guard excludes every other backend access. The returned
-    // borrow prevents calling external() or dropping this guard while it is live.
+    // SAFETY: Admission excludes overlapping access through the state guard
+    // or a callback-free local operation. The borrow prevents external()
+    // and dropping this access while the backend is borrowed.
     unsafe { self.inner.as_mut() }
   }
 
@@ -699,6 +705,9 @@ impl<'a, E: Entry> Access<'a, E> {
 
 /// Shared allocator front end. Pure zero-size cases precede even TLS lookup.
 pub(super) trait Entry: Sized {
+  // Only single-threaded local operations without callbacks can elide the
+  // state transitions. TLS always needs its slot lifecycle enforced.
+  const NEED_STATE_GUARD: bool;
   type Arena: LocalArenaBackend;
   type State: From<LocalBorrowState>;
   type Error;
@@ -813,6 +822,7 @@ pub(super) trait LocalOwner {
 }
 
 impl<H: LocalOwner> Entry for H {
+  const NEED_STATE_GUARD: bool = H::Target::FALLBACK_GLOBAL;
   type Arena = H::Target;
   type State = LocalBorrowState;
   type Error = ControlError;
@@ -828,14 +838,18 @@ impl<H: LocalOwner> Entry for H {
     f: impl FnOnce(&mut Access<'_, Self>) -> U,
   ) -> Result<U, ControlError> {
     let cell = self.cell();
-    if cell.state.get() != LocalBorrowState::Ready {
+    if Self::NEED_STATE_GUARD && cell.state.get() != LocalBorrowState::Ready {
       cell
         .observers()
         .reject(free, cell.region_root_addr, cell.region_usable_len);
       return Err(ControlError::InFlight);
     }
-    // SAFETY: this Ready cell is single-threaded. No callback runs between the
-    // state check and admission, and only the guard can reborrow the backend.
+    // SAFETY: All views share this single-threaded cell. FallbackGlobal
+    // checks Ready and enters Borrowed before any possible Global callback.
+    // With ReturnError the private operation closures and sealed backends
+    // and trackers call no user code or Global, including during purge
+    // (synchronous OS advice only). Keep these operations callback-free
+    // or restore the guard before introducing a reentrant path.
     let mut access = unsafe {
       Access::<Self>::borrow(
         NonNull::new_unchecked(cell.inner.get()),
@@ -964,7 +978,7 @@ impl<'a, const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPol
   }
 }
 
-// SAFETY: the single admission guard preserves exclusive backend access. Moving
+// SAFETY: single-threaded admission preserves exclusive backend access. Moving
 // this owner leaves allocation addresses unchanged. References also implement
 // Allocator through core's blanket implementation.
 unsafe impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy> Allocator
@@ -1005,7 +1019,7 @@ impl<A: LocalEpochBackend> LocalOwner for LocalEpochRef<'_, A> {
   }
 }
 
-// SAFETY: every copy borrows the same guarded cell for the view's lifetime.
+// SAFETY: every copy borrows the same cell and uses its owner's admission rules.
 unsafe impl<A: LocalEpochBackend> Allocator for LocalEpochRef<'_, A> {
   self::allocator_methods!();
 }
@@ -1068,7 +1082,7 @@ mod handles {
         control_methods!();
       }
 
-      // SAFETY: every clone shares the same guarded cell, which is kept alive
+      // SAFETY: every clone shares the same admission rules and cell, kept alive
       // through external allocator callbacks and subsequent accounting.
       unsafe impl<A: $bound> Allocator for $handle<A> {
         super::allocator_methods!();

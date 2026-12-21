@@ -7,6 +7,7 @@
 
 use core::{
   alloc::{AllocError, Layout},
+  num::NonZeroUsize,
   ptr::NonNull,
 };
 
@@ -91,12 +92,12 @@ unsafe fn scrub(block: NonNull<u8>, len: usize) {
 
 #[repr(C)]
 pub(crate) struct EpochCore<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool> {
-  // The active range is disjoint from all other spans. A zero capacity means
-  // no active chunk, so a nonzero bump or a range test always misses in that case.
-  active_base: NonNull<u8>,
-  active_cap: usize,
-  active_cursor: usize,
+  // The root-derived cursor stays in [active_base, active_end], inclusive.
+  // With no active chunk all three addresses equal the aligned sentinel.
+  active_ptr: NonNull<u8>,
+  active_end: usize,
   active_live_allocs: usize,
+  active_base: NonNull<u8>,
   zero_on_free: bool,
   release_excess_chunks: bool,
   chunk_granules: u32,
@@ -166,11 +167,12 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
       bytes_to_granules_ceil(opts.chunk_size, PAGE_SHIFT).ok_or(InitError::InvalidOptions)?;
     let chunk_cap =
       granules_to_bytes(chunk_granules, PAGE_SHIFT).ok_or(InitError::CapacityTooSmall)?;
+    let sentinel = Self::empty_ptr();
     Ok(Self {
-      active_base: NonNull::dangling(),
-      active_cap: 0,
-      active_cursor: 0,
+      active_ptr: sentinel,
+      active_end: sentinel.addr().get(),
       active_live_allocs: 0,
+      active_base: sentinel,
       zero_on_free,
       release_excess_chunks: opts.release_excess_chunks,
       chunk_granules,
@@ -188,6 +190,24 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
       // SAFETY: The constructor owns the fresh first directory exclusively.
       descriptors: unsafe { DescriptorPool::new(pool, 0, 1 << 30)? },
     })
+  }
+
+  #[inline]
+  fn empty_ptr() -> NonNull<u8> {
+    // Validated page shifts give a nonzero granule size. This zero-capacity
+    // sentinel is used only for address arithmetic and is never dereferenced.
+    let addr = NonZeroUsize::new(granule_size(PAGE_SHIFT)).unwrap_or(NonZeroUsize::MIN);
+    NonNull::without_provenance(addr)
+  }
+
+  #[inline]
+  fn active_cap(&self) -> usize {
+    self.active_end - self.active_base.addr().get()
+  }
+
+  #[inline]
+  fn active_cursor(&self) -> usize {
+    self.active_ptr.addr().get() - self.active_base.addr().get()
   }
 
   fn initialize(mut self, pool: &mut GranuleSpanPool<PAGE_SHIFT>) -> Result<Self, InitError> {
@@ -299,18 +319,20 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     chunk.generation = generation;
     // SAFETY: This live chunk owns the checked span [offset, offset + cap).
     // Cache a pointer derived from the root, never from a caller's allocation.
-    self.active_base = unsafe { pool.ptr_at(chunk.offset) };
-    self.active_cap = chunk.cap;
-    self.active_cursor = 0;
+    let base = unsafe { pool.ptr_at(chunk.offset) };
+    self.active_ptr = base;
+    self.active_end = base.addr().get() + chunk.cap;
     self.active_live_allocs = 0;
+    self.active_base = base;
     self.active = Some(id);
   }
 
   fn sync_active(&mut self) -> Option<u32> {
     let id = self.active?;
+    let cursor = self.active_cursor();
     // SAFETY: Only activate installs an ID, after the descriptor is Live.
     let chunk = unsafe { self.descriptors.get_mut(id) };
-    chunk.cursor = self.active_cursor;
+    chunk.cursor = cursor;
     chunk.live_allocs = self.active_live_allocs;
     Some(id)
   }
@@ -319,10 +341,11 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     let id = self.sync_active()?;
     self.inactive_live_allocs += self.active_live_allocs;
     self.active = None;
-    self.active_base = NonNull::dangling();
-    self.active_cap = 0;
-    self.active_cursor = 0;
+    let sentinel = Self::empty_ptr();
+    self.active_ptr = sentinel;
+    self.active_end = sentinel.addr().get();
     self.active_live_allocs = 0;
+    self.active_base = sentinel;
     Some(id)
   }
 
@@ -386,7 +409,8 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
 
   #[inline]
   fn commit_bump(&mut self, place: Placement, size: usize) -> NonNull<[u8]> {
-    self.active_cursor = place.end;
+    // SAFETY: The validated placement ends at most one byte past the chunk.
+    self.active_ptr = unsafe { self.active_base.byte_add(place.end) };
     self.active_live_allocs += 1;
     // SAFETY: The checked, nonempty placement lies inside the active chunk.
     NonNull::slice_from_raw_parts(unsafe { self.active_base.byte_add(place.start) }, size)
@@ -400,20 +424,21 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     layout: Layout,
   ) -> Result<NonNull<[u8]>, AllocError> {
     if layout.align() <= granule_size(PAGE_SHIFT) {
-      // An active chunk's base and cap are granule multiples. Layout's
-      // power-of-two alignment divides both, so rounding cursor <= cap up
-      // still gives start <= cap (also true for an absent chunk at 0/0).
-      // Cursor and mask each fit in isize, hence the wrapping addition is
-      // exact. Fitting here also excludes oversize.
+      // The end is granule-aligned, even for the empty sentinel. Layout's
+      // alignment divides it, so p <= end implies p + mask cannot wrap and
+      // p <= aligned <= end. A nonzero request always misses the sentinel.
+      let p = self.active_ptr.addr().get();
       let mask = layout.align() - 1;
-      let start = self.active_cursor.wrapping_add(mask) & !mask;
+      let aligned = p.wrapping_add(mask) & !mask;
       let size = layout.size();
-      if size <= self.active_cap - start {
-        let place = Placement {
-          start,
-          end: start + size,
-        };
-        return Ok(self.commit_bump(place, size));
+      if size <= self.active_end - aligned {
+        // SAFETY: The padding and payload fit in the unused part of this
+        // chunk. Both pointers retain the region provenance of the cursor.
+        let start = unsafe { self.active_ptr.byte_add(aligned - p) };
+        // SAFETY: The new cursor is at most one past the last chunk byte.
+        self.active_ptr = unsafe { start.byte_add(size) };
+        self.active_live_allocs += 1;
+        return Ok(NonNull::slice_from_raw_parts(start, size));
       }
     }
     self.allocate_slow(pool, layout)
@@ -438,8 +463,8 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     if slack != 0
       && let Some(place) = placement(
         self.active_base.addr().get(),
-        self.active_cursor,
-        self.active_cap,
+        self.active_cursor(),
+        self.active_cap(),
         layout,
       )
     {
@@ -472,6 +497,18 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     Ok(block)
   }
 
+  #[inline]
+  fn is_active_tail(&self, addr: usize, old: Layout) -> bool {
+    // A live active block puts the cursor strictly above the base. For a
+    // valid nonempty allocation, addr + size cannot wrap. If it ends at
+    // this cursor, its last byte is in the active span, which is disjoint
+    // from every other span. At an empty cursor a sealed neighbor could
+    // also end at the base, hence the live-count check.
+    TAIL_LIFO
+      && self.active_live_allocs != 0
+      && addr.wrapping_add(old.size()) == self.active_ptr.addr().get()
+  }
+
   /// Return whether a tail rewind occurred. A last-free automatic reset is
   /// independent of TAIL_LIFO and does not count as a rewind.
   ///
@@ -485,8 +522,23 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     addr: usize,
     old: Layout,
   ) -> bool {
+    if self.is_active_tail(addr, old) {
+      // SAFETY: The live block ends at the root-derived active cursor.
+      let block = unsafe { self.active_ptr.byte_sub(old.size()) };
+      if self.zero_on_free {
+        // SAFETY: The caller relinquishes exactly these payload bytes.
+        unsafe { scrub(block, old.size()) };
+      }
+      self.active_live_allocs -= 1;
+      if AUTO_RESET && self.active_live_allocs == 0 {
+        self.active_ptr = self.active_base;
+        return false;
+      }
+      self.active_ptr = block;
+      return true;
+    }
     let rel = addr.wrapping_sub(self.active_base.addr().get());
-    if rel >= self.active_cap {
+    if rel >= self.active_cap() {
       // SAFETY: This live region block is outside the disjoint active range.
       unsafe { self.deallocate_inactive(pool, addr, old) };
       return false;
@@ -497,12 +549,8 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
       unsafe { scrub(self.active_base.byte_add(rel), old.size()) };
     }
     self.active_live_allocs -= 1;
-    // The live block ends within this chunk, so rel + old.size() is exact.
     if AUTO_RESET && self.active_live_allocs == 0 {
-      self.active_cursor = 0;
-    } else if TAIL_LIFO && rel.wrapping_add(old.size()) == self.active_cursor {
-      self.active_cursor = rel;
-      return true;
+      self.active_ptr = self.active_base;
     }
     false
   }
@@ -549,32 +597,26 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     new: Layout,
     grow_zeroed: bool,
   ) -> Option<NonNull<[u8]>> {
-    let rel = addr.wrapping_sub(self.active_base.addr().get());
-    // Check membership before adding a size. A block in an adjacent sealed
-    // chunk can end at the active base, but it cannot be an active tail.
-    if !TAIL_LIFO || rel >= self.active_cap || rel.wrapping_add(old.size()) != self.active_cursor {
+    if !self.is_active_tail(addr, old) {
       return None;
     }
-    // rel and each Layout size are at most isize::MAX, so both sums fit usize.
-    let end = rel.wrapping_add(new.size());
-    if end > self.active_cap || addr & (new.align() - 1) != 0 {
+    // The tail's start lies below the cursor and hence below active_end.
+    if new.size() > self.active_end - addr || addr & (new.align() - 1) != 0 {
       return None;
     }
-    // SAFETY: rel identifies the live payload within this root-derived chunk.
-    let block = unsafe { self.active_base.byte_add(rel) };
+    let old_end = self.active_ptr;
+    // SAFETY: The live block ends at the root-derived active cursor.
+    let block = unsafe { old_end.byte_sub(old.size()) };
+    // SAFETY: The new payload fits through the end of this chunk.
+    let new_end = unsafe { block.byte_add(new.size()) };
     if self.zero_on_free && new.size() < old.size() {
       // SAFETY: The tail belongs to the source until the cursor rewinds.
-      unsafe { scrub(block.byte_add(new.size()), old.size() - new.size()) };
+      unsafe { scrub(new_end, old.size() - new.size()) };
     }
-    self.active_cursor = end;
+    self.active_ptr = new_end;
     if grow_zeroed && old.size() < new.size() {
       // SAFETY: This newly claimed tail lies strictly below the committed cursor.
-      unsafe {
-        block
-          .byte_add(old.size())
-          .as_ptr()
-          .write_bytes(0, new.size() - old.size())
-      };
+      unsafe { old_end.as_ptr().write_bytes(0, new.size() - old.size()) };
     }
     Some(NonNull::slice_from_raw_parts(block, new.size()))
   }
@@ -648,8 +690,8 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   pub(crate) fn stats(&self, _pool: &GranuleSpanPool<PAGE_SHIFT>) -> EpochStats {
     let mut stats = EpochStats {
       active_chunk: self.active.is_some(),
-      active_cursor_bytes: self.active_cursor,
-      active_capacity_bytes: self.active_cap,
+      active_cursor_bytes: self.active_cursor(),
+      active_capacity_bytes: self.active_cap(),
       next_generation: self.next_generation,
       owned_ordinary_chunks: self.owned_ordinary_chunks,
       owned_oversize_chunks: self.owned_oversize_chunks,

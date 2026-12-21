@@ -378,6 +378,7 @@ impl<A: LocalEpochBackend + 'static> TlsKey<A> {
 }
 
 impl<A: LocalArenaBackend + 'static> Entry for TlsKey<A> {
+  const NEED_STATE_GUARD: bool = true;
   type Arena = A;
   type State = TlsState;
   type Error = TlsControlError;
