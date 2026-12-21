@@ -20,6 +20,26 @@ fn test_meta_eq() {
 }
 
 #[test]
+#[cfg(all(target_pointer_width = "64", not(all(loom, test))))]
+fn oversized_typed_allocation_preserves_arena() {
+  for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+    let arena = Options::new()
+      .with_capacity(256)
+      .with_freelist(freelist)
+      .alloc::<Arena>()
+      .unwrap();
+    let allocated = arena.allocated();
+    // RefMut contains an inline MaybeUninit<T>, so use the same private allocation
+    // path without placing the oversized return type on the test thread's stack.
+    assert!(matches!(
+      arena.alloc_in::<[u8; u32::MAX as usize + 1]>(),
+      Err(Error::InsufficientSpace { .. })
+    ));
+    assert_eq!(arena.allocated(), allocated);
+  }
+}
+
+#[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_type_in_slow_path_optimistic() {
   crate::offset::tests::reuse::typed::<Arena>(Freelist::Optimistic);

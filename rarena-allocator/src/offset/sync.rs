@@ -440,13 +440,15 @@ impl Allocator for Arena {
     if self.ro {
       return false;
     }
+    let Some(end) = offset.checked_add(size) else {
+      return false;
+    };
 
-    // first try to deallocate the memory back to the main memory.
+    // Publish the previous owner's accesses to the next successful bump allocation.
     let header = self.header();
-    // if the offset + size is the current allocated size, then we can deallocate the memory back to the main memory.
     if header
       .allocated
-      .compare_exchange(offset + size, offset, Ordering::Release, Ordering::Relaxed)
+      .compare_exchange(end, offset, Ordering::Release, Ordering::Relaxed)
       .is_ok()
     {
       return true;
@@ -750,12 +752,7 @@ impl Arena {
     let header = self.header();
     let mut allocated = header.allocated.load(Ordering::Acquire);
 
-    loop {
-      let want = allocated + size;
-      if want > self.cap {
-        break;
-      }
-
+    while let Some(want) = allocated.checked_add(size).filter(|&want| want <= self.cap) {
       match header.allocated.compare_exchange_weak(
         allocated,
         want,
@@ -871,7 +868,7 @@ impl Arena {
     let header = self.header();
     let mut allocated = header.allocated.load(Ordering::Acquire);
 
-    while let Some(want) = aligned_bytes_end::<T>(allocated, size, self.cap) {
+    while let Some(want) = aligned_bytes_end::<T>(self.ptr, allocated, size, self.cap) {
       // Acquire a rollback even when it restored the cursor after our load.
       match header.allocated.compare_exchange_weak(
         allocated,
@@ -975,25 +972,19 @@ impl Arena {
       return Err(Error::ReadOnly);
     }
 
-    let t_size = mem::size_of::<T>();
-    if t_size == 0 {
+    let size = aligned_bytes_size::<T>(self, 0)?;
+    if size == 0 {
       return Ok(None);
     }
 
     let header = self.header();
     let mut allocated = header.allocated.load(Ordering::Acquire);
-    let want = loop {
-      let align_offset = align_offset::<T>(allocated);
-      let size = t_size as u32;
-      let want = align_offset + size;
-      if want > self.cap {
-        break size;
-      }
-
+    while let Some(want) = aligned_bytes_end::<T>(self.ptr, allocated, size, self.cap) {
+      // A rollback can restore this cursor between the load and the CAS.
       match header.allocated.compare_exchange_weak(
         allocated,
         want,
-        Ordering::Release,
+        Ordering::AcqRel,
         Ordering::Acquire,
       ) {
         Ok(offset) => {
@@ -1014,9 +1005,9 @@ impl Arena {
         }
         Err(x) => allocated = x,
       }
-    };
+    }
 
-    self.alloc_slow_path::<T>(want, Meta::align_to::<T>)
+    self.alloc_slow_path::<T>(size, Meta::align_to::<T>)
   }
 
   // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -1107,9 +1098,7 @@ impl Arena {
       return Err(insufficient());
     }
 
-    let size = requested
-      .checked_add(mem::align_of::<T>() as u32 - 1)
-      .ok_or_else(insufficient)?;
+    let size = padded_bytes_size::<T>(requested).ok_or_else(insufficient)?;
     let mut attempts = 1;
     let mut allocated = loop {
       // Release the guard before retrying, clearing payload, or calling

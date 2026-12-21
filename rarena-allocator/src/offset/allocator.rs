@@ -5,6 +5,20 @@ use core::{
 
 use super::*;
 
+#[inline]
+fn aligned_pointer_offset<T>(base: *const u8, offset: usize, capacity: usize) -> usize {
+  let offset = u32::try_from(offset).expect("offset exceeds arena range");
+  let aligned =
+    align_offset_for_base::<T>(base, offset).expect("aligned offset exceeds arena range") as usize;
+  assert!(
+    aligned
+      .checked_add(mem::size_of::<T>())
+      .is_some_and(|end| end <= capacity),
+    "aligned pointer out of bounds"
+  );
+  aligned
+}
+
 macro_rules! impl_bytes_utils_for_allocator {
   ($this:ident::$from:ident($ty:ident, $offset:ident)) => {{
     const SIZE: usize = core::mem::size_of::<$ty>();
@@ -790,44 +804,53 @@ pub trait Allocator: sealed::Sealed {
     }
   }
 
-  /// Returns an aligned pointer to the memory at the given offset.
+  /// Returns a pointer to the first address aligned for `T` at or after `offset`.
   ///
-  /// ## Safety
-  /// - `offset..offset + mem::size_of::<T>() + padding` must be allocated memory.
-  /// - `offset` must be less than the capacity of the allocator.
+  /// Offset zero returns a null pointer and requires no allocation.
+  ///
+  /// # Safety
+  /// A nonzero `offset` must be less than the arena capacity. The range starting
+  /// at that offset must be allocated for both the alignment padding and the
+  /// `mem::size_of::<T>()` bytes that follow it.
+  ///
+  /// # Panics
+  /// Panics if the aligned offset overflows `u32` or the aligned range exceeds
+  /// the arena capacity.
   #[inline]
   unsafe fn get_aligned_pointer<T>(&self, offset: usize) -> *const T {
-    unsafe {
-      if offset == 0 {
-        return core::ptr::null();
-      }
-
-      let align_offset = align_offset::<T>(offset as u32) as usize;
-      self.raw_ptr().add(align_offset).cast()
+    if offset == 0 {
+      return core::ptr::null();
     }
+
+    let base = self.raw_ptr();
+    let aligned = aligned_pointer_offset::<T>(base, offset, self.capacity());
+    // SAFETY: The caller owns the allocated range including the alignment padding.
+    unsafe { base.add(aligned).cast() }
   }
 
-  /// Returns an aligned pointer to the memory at the given offset.
-  /// If the allocator is read-only, then this method will return a null pointer.
+  /// Returns a mutable pointer to the first address aligned for `T` at or after `offset`.
   ///
-  /// ## Safety
-  /// - `offset..offset + mem::size_of::<T>() + padding` must be allocated memory.
-  /// - `offset` must be less than the capacity of the allocator.
+  /// On a writable arena, offset zero returns [`NonNull::dangling()`] and
+  /// requires no allocation.
   ///
-  /// # Panic
-  /// - If the allocator is read-only, then this method will panic.
+  /// # Safety
+  /// A nonzero `offset` must be less than the arena capacity. The range starting
+  /// at that offset must be allocated for both the alignment padding and the
+  /// `mem::size_of::<T>()` bytes that follow it.
+  ///
+  /// # Panics
+  /// Panics if the arena is read-only, even for offset zero. Also panics if the
+  /// aligned offset overflows `u32` or the aligned range exceeds the arena capacity.
   unsafe fn get_aligned_pointer_mut<T>(&self, offset: usize) -> core::ptr::NonNull<T> {
-    unsafe {
-      assert!(!self.read_only(), "ARENA is read-only");
-
-      if offset == 0 {
-        return NonNull::dangling();
-      }
-
-      let align_offset = align_offset::<T>(offset as u32) as usize;
-      let ptr = self.raw_mut_ptr().add(align_offset).cast();
-      NonNull::new_unchecked(ptr)
+    assert!(!self.read_only(), "ARENA is read-only");
+    if offset == 0 {
+      return NonNull::dangling();
     }
+
+    let base = self.raw_mut_ptr();
+    let aligned = aligned_pointer_offset::<T>(base, offset, self.capacity());
+    // SAFETY: The aligned range is in the caller's allocation within the non-null arena.
+    unsafe { NonNull::new_unchecked(base.add(aligned).cast()) }
   }
 
   /// Returns a bytes slice from the allocator.

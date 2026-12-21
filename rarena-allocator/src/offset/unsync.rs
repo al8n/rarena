@@ -436,11 +436,12 @@ impl Allocator for Arena {
     if self.ro {
       return false;
     }
+    let Some(end) = offset.checked_add(size) else {
+      return false;
+    };
 
-    // first try to deallocate the memory back to the main memory.
     let header = self.header_mut();
-    // if the offset + size is the current allocated size, then we can deallocate the memory back to the main memory.
-    if header.allocated == offset + size {
+    if header.allocated == end {
       header.allocated = offset;
       return true;
     }
@@ -789,9 +790,8 @@ impl Arena {
     }
     let header = self.header_mut();
 
-    let want = header.allocated + size;
-    if want <= self.cap {
-      let offset = header.allocated;
+    let offset = header.allocated;
+    if let Some(want) = offset.checked_add(size).filter(|&want| want <= self.cap) {
       header.allocated = want;
 
       #[cfg(feature = "tracing")]
@@ -804,7 +804,7 @@ impl Arena {
       return Ok(Some(allocated));
     }
 
-    self.alloc_slow_path(size, size, |_| {})
+    self.alloc_slow_path::<u8>(size, |_| {})
   }
 
   // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -885,7 +885,7 @@ impl Arena {
 
     let size = aligned_bytes_size::<T>(self, extra)?;
     let header = self.header_mut();
-    if let Some(want) = aligned_bytes_end::<T>(header.allocated, size, self.cap) {
+    if let Some(want) = aligned_bytes_end::<T>(self.ptr, header.allocated, size, self.cap) {
       let offset = header.allocated;
       header.allocated = want;
       let mut allocated = Meta::new(self.ptr as _, offset, want - offset);
@@ -902,13 +902,7 @@ impl Arena {
       return Ok(Some(allocated));
     }
 
-    let reservation = size
-      .checked_add(mem::align_of::<T>() as u32 - 1)
-      .ok_or_else(|| Error::InsufficientSpace {
-        requested: size,
-        available: self.remaining() as u32,
-      })?;
-    self.alloc_slow_path(size, reservation, Meta::align_bytes_to::<T>)
+    self.alloc_slow_path::<T>(size, Meta::align_bytes_to::<T>)
   }
 
   // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -975,18 +969,13 @@ impl Arena {
       return Err(Error::ReadOnly);
     }
 
-    let t_size = mem::size_of::<T>();
-    if t_size == 0 {
+    let size = aligned_bytes_size::<T>(self, 0)?;
+    if size == 0 {
       return Ok(None);
     }
 
     let header = self.header_mut();
-    let allocated = header.allocated;
-    let align_offset = align_offset::<T>(allocated);
-    let size = t_size as u32;
-    let want = align_offset + size;
-
-    if want <= self.cap {
+    if let Some(want) = aligned_bytes_end::<T>(self.ptr, header.allocated, size, self.cap) {
       let offset = header.allocated;
       header.allocated = want;
       let mut allocated = Meta::new(self.ptr as _, offset, want - offset);
@@ -1005,7 +994,7 @@ impl Arena {
       return Ok(Some(allocated));
     }
 
-    self.alloc_slow_path(want, Self::pad::<T>() as u32, Meta::align_to::<T>)
+    self.alloc_slow_path::<T>(size, Meta::align_to::<T>)
   }
 
   // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -1071,19 +1060,18 @@ impl Arena {
   //   })
   // }
 
-  fn alloc_slow_path(
+  fn alloc_slow_path<T>(
     &self,
     requested: u32,
-    reservation: u32,
     align: impl FnOnce(&mut Meta),
   ) -> Result<Option<Meta>, Error> {
+    let insufficient = || Error::InsufficientSpace {
+      requested,
+      available: self.remaining() as u32,
+    };
+    let reservation = padded_bytes_size::<T>(requested).ok_or_else(insufficient)?;
     let mut allocated = match self.freelist {
-      Freelist::None | Freelist::Discard => {
-        return Err(Error::InsufficientSpace {
-          requested,
-          available: self.remaining() as u32,
-        });
-      }
+      Freelist::None | Freelist::Discard => return Err(insufficient()),
       Freelist::Optimistic => self.alloc_slow_path_optimistic(reservation)?,
       Freelist::Pessimistic => self.alloc_slow_path_pessimistic(reservation)?,
     };
@@ -1321,13 +1309,6 @@ impl Arena {
   fn get_segment_node(&self, offset: u32) -> &UnsafeCell<u64> {
     // SAFETY: The checked offset comes from an initialized free-list link.
     unsafe { &*self.segment_node_ptr(offset) }
-  }
-
-  #[inline]
-  fn pad<T>() -> usize {
-    let size = mem::size_of::<T>();
-    let align = mem::align_of::<T>();
-    size + align - 1
   }
 
   // #[cfg(test)]

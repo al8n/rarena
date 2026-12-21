@@ -3193,20 +3193,75 @@ pub(crate) mod reuse {
 
   #[test]
   fn aligned_bump_end_checks_padding() {
+    #[repr(align(16))]
+    struct Aligned([u8; 64]);
+
+    let backing = Aligned([0; 64]);
+    let base = backing.0.as_ptr();
     assert_eq!(
-      aligned_bytes_end::<Align16>(u32::MAX - 7, 16, u32::MAX),
+      aligned_bytes_end::<Align16>(base, u32::MAX - 7, 16, u32::MAX),
       None
     );
     assert_eq!(
-      aligned_bytes_end::<Align16>(u32::MAX - 31, 16, u32::MAX),
+      aligned_bytes_end::<Align16>(base, u32::MAX - 31, 16, u32::MAX),
       Some(u32::MAX - 15)
     );
+  }
+
+  #[test]
+  fn alignment_uses_the_base_address() {
+    #[repr(align(16))]
+    struct Aligned([u8; 64]);
+
+    let backing = Aligned([0; 64]);
+    let base = backing.0.as_ptr().wrapping_add(8);
+    assert_eq!(base.addr() % 16, 8);
+    assert_eq!(align_offset_for_base::<Align16>(base, 16), Some(24));
+    assert_eq!(aligned_bytes_end::<Align16>(base, 16, 16, 40), Some(40));
+    assert_eq!(aligned_bytes_end::<Align16>(base, 16, 16, 39), None);
+    assert_eq!(align_offset_for_base::<Align16>(base, u32::MAX - 3), None);
+    assert_eq!(
+      aligned_bytes_end::<Align16>(base, u32::MAX - 31, 16, u32::MAX),
+      Some(u32::MAX - 7)
+    );
+
+    let mut typed = Meta::new(base, 16, 32);
+    typed.align_to::<Align16>();
+    assert_eq!((typed.ptr_offset, typed.ptr_size), (24, 16));
+    assert!(
+      base
+        .wrapping_add(typed.ptr_offset as usize)
+        .cast::<Align16>()
+        .is_aligned()
+    );
+
+    let mut bytes = Meta::new(base, 16, 32);
+    bytes.align_bytes_to::<Align16>();
+    assert_eq!((bytes.ptr_offset, bytes.ptr_size), (24, 24));
+  }
+
+  fn oversized_bytes<A: Allocator>(arena: &A) {
+    let allocated = arena.allocated();
+    let discarded = arena.discarded();
+    assert!(matches!(
+      arena.alloc_bytes(u32::MAX),
+      Err(Error::InsufficientSpace { .. })
+    ));
+    assert_eq!(arena.allocated(), allocated);
+    assert!(matches!(
+      arena.alloc_aligned_bytes::<()>(u32::MAX),
+      Err(Error::InsufficientSpace { .. })
+    ));
+    assert_eq!(arena.allocated(), allocated);
+    assert_eq!(arena.discarded(), discarded);
   }
 
   pub(crate) fn overflow<A: Allocator>() {
     for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
       let arena = OPTIONS.with_freelist(freelist).alloc::<A>().unwrap();
+      oversized_bytes(&arena);
       let _fill = dirty_segment(&arena, 64);
+      oversized_bytes(&arena);
       let discarded = arena.discarded();
       // Overflow the payload, the padded reservation, then only the bump end.
       for extra in [u32::MAX, u32::MAX - 16, u32::MAX - 31] {
@@ -3225,6 +3280,88 @@ pub(crate) mod reuse {
       assert_eq!(arena.discarded(), discarded);
       assert_eq!(arena.discard_freelist().unwrap(), 64);
     }
+  }
+
+  #[test]
+  #[cfg(all(
+    feature = "memmap",
+    feature = "std",
+    not(target_family = "wasm"),
+    not(miri)
+  ))]
+  fn skewed_mapping_aligns_bump_and_freelist_allocations() {
+    fn check_allocations<A: Allocator>(arena: &A) {
+      let mut bytes = arena.alloc_aligned_bytes::<Align16>(0).unwrap();
+      let start = bytes.buffer_offset();
+      let expected = start
+        + arena
+          .raw_ptr()
+          .wrapping_add(start)
+          .align_offset(mem::align_of::<Align16>());
+      assert_eq!(bytes.offset(), expected);
+      assert!(bytes.capacity() >= mem::size_of::<Align16>());
+      assert!(bytes.as_ptr().cast::<Align16>().is_aligned());
+
+      // SAFETY: The aligned value and its padding lie within the live backing range.
+      let shared = unsafe { arena.get_aligned_pointer::<Align16>(start) };
+      // SAFETY: This only obtains a pointer into the same live backing range.
+      let exclusive = unsafe { arena.get_aligned_pointer_mut::<Align16>(start) };
+      assert_eq!(shared.cast::<u8>(), bytes.as_ptr());
+      assert_eq!(exclusive.cast::<u8>().as_ptr(), bytes.as_mut_ptr());
+      // SAFETY: Align16 is initialized here and contains no destructor.
+      let written = unsafe { bytes.put_aligned(Align16::default()) }.unwrap();
+      assert_eq!(written.0, [0; 16]);
+
+      // SAFETY: Align16 contains no destructor and is initialized before reading.
+      let mut value = unsafe { arena.alloc::<Align16>() }.unwrap();
+      let value_ptr = value.as_mut_ptr().as_ptr();
+      assert!(value_ptr.is_aligned());
+      assert_eq!(
+        value_ptr.cast::<u8>(),
+        arena.raw_mut_ptr().wrapping_add(value.offset())
+      );
+      value.write(Align16::default());
+      // SAFETY: The value was initialized above.
+      assert_eq!(unsafe { value.as_ref() }.0, [0; 16]);
+
+      // SAFETY: Offset zero is the documented null/dangling sentinel.
+      assert!(unsafe { arena.get_aligned_pointer::<Align16>(0) }.is_null());
+      // SAFETY: Offset zero is the documented null/dangling sentinel.
+      assert_eq!(
+        unsafe { arena.get_aligned_pointer_mut::<Align16>(0) },
+        core::ptr::NonNull::dangling()
+      );
+    }
+
+    fn check_arena<A: Allocator>() {
+      for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("skewed");
+        let opts = Options::new()
+          .with_capacity(256)
+          .with_read(true)
+          .with_write(true)
+          .with_create_new(true)
+          .with_offset(8)
+          .with_freelist(freelist);
+        // SAFETY: This test exclusively owns the file and its mapping.
+        let arena = unsafe { opts.map_mut::<A, _>(&path) }.unwrap();
+        assert_eq!(arena.raw_ptr().addr() % 16, 8);
+        check_allocations(&arena);
+
+        let block = arena.alloc_bytes(128).unwrap();
+        let _fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+        drop(block);
+        let allocated = arena.allocated();
+        assert_eq!(arena.remaining(), 0);
+        check_allocations(&arena);
+        assert_eq!(arena.allocated(), allocated);
+      }
+    }
+
+    check_arena::<unsync::Arena>();
+    #[cfg(target_has_atomic = "64")]
+    check_arena::<sync::Arena>();
   }
 
   #[cfg(feature = "allocator_api2")]
@@ -3296,7 +3433,7 @@ pub(crate) fn alloc_offset_and_size<A: Allocator>(a: A) {
 
   let offset = a.data_offset();
   let alignment = mem::align_of::<Meta>();
-  let meta_offset = (offset + alignment - 1) & !(alignment - 1);
+  let meta_offset = offset + a.raw_ptr().wrapping_add(offset).align_offset(alignment);
   let meta_end = meta_offset + mem::size_of::<Meta>();
 
   let meta = unsafe { a.alloc::<Meta>().unwrap() };
@@ -3306,7 +3443,12 @@ pub(crate) fn alloc_offset_and_size<A: Allocator>(a: A) {
   let head = a
     .alloc_aligned_bytes::<Node<u64>>(20 * mem::size_of::<Link>() as u32)
     .unwrap();
-  assert_eq!(head.offset(), meta_end);
+  let head_offset = meta_end
+    + a
+      .raw_ptr()
+      .wrapping_add(meta_end)
+      .align_offset(mem::align_of::<Node<u64>>());
+  assert_eq!(head.offset(), head_offset);
 }
 
 pub(crate) fn alloc_heap<A: Allocator>(a: A) {
@@ -3522,19 +3664,29 @@ mod persisted_freelist {
   }
 
   fn reject(path: &Path, opts: Options, bytes: &[u8]) {
-    fn check<A: Allocator + Debug>(path: &Path, opts: Options) {
+    reject_with_message(path, opts, bytes, None);
+  }
+
+  fn reject_with_message(path: &Path, opts: Options, bytes: &[u8], expected: Option<&str>) {
+    fn check<A: Allocator + Debug>(path: &Path, opts: Options, expected: Option<&str>) {
       // SAFETY: This private file is never modified while mapped.
       let err = unsafe { opts.map_mut::<A, _>(path) }.unwrap_err();
       assert_eq!(err.kind(), ErrorKind::InvalidData);
+      if let Some(expected) = expected {
+        assert_eq!(err.to_string(), expected);
+      }
       // SAFETY: No mapping survived the failed open.
       let err = unsafe { opts.map_copy::<A, _>(path) }.unwrap_err();
       assert_eq!(err.kind(), ErrorKind::InvalidData);
+      if let Some(expected) = expected {
+        assert_eq!(err.to_string(), expected);
+      }
     }
 
     fs::write(path, bytes).unwrap();
-    check::<unsync::Arena>(path, opts);
+    check::<unsync::Arena>(path, opts, expected);
     #[cfg(target_has_atomic = "64")]
-    check::<sync::Arena>(path, opts);
+    check::<sync::Arena>(path, opts, expected);
     assert_eq!(fs::read(path).unwrap(), bytes);
   }
 
@@ -3611,6 +3763,65 @@ mod persisted_freelist {
       let arena = unsafe { opts.map_mut::<unsync::Arena, _>(&path) }.unwrap();
       assert_eq!(arena.discard_freelist().unwrap(), 48);
       assert!(arena.memory()[124..].iter().all(|&b| b == 0));
+    }
+  }
+
+  #[test]
+  fn rejects_overlapping_extents_before_clearing_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overlap");
+    for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
+      let opts = OPTIONS.with_freelist(policy);
+      for (first, first_size, second, second_size) in [
+        (32, 40, 48, 16),
+        (32, 40, 48, 0),
+        (48, 16, 32, 40),
+        (48, 0, 32, 40),
+      ] {
+        let mut bytes = image(opts);
+        link(&mut bytes, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, first);
+        link(&mut bytes, first as usize, first_size, second);
+        link(&mut bytes, second as usize, second_size, END);
+        reject_with_message(&path, opts, &bytes, Some("overlapping freelist nodes"));
+      }
+    }
+  }
+
+  #[test]
+  fn accepts_adjacent_extents_in_either_link_order() {
+    fn check<A: Allocator>(path: &Path, opts: Options, bytes: &[u8]) {
+      fs::write(path, bytes).unwrap();
+      // SAFETY: This private file is not accessed while mapped.
+      let arena = unsafe { opts.map_mut::<A, _>(path) }.unwrap();
+      assert!(arena.memory()[124..].iter().all(|&byte| byte == 0));
+      drop(arena);
+
+      fs::write(path, bytes).unwrap();
+      // SAFETY: This private file is not accessed while mapped.
+      let arena = unsafe { opts.map_copy::<A, _>(path) }.unwrap();
+      assert!(arena.memory()[124..].iter().all(|&byte| byte == 0));
+      drop(arena);
+      assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("adjacent");
+    for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
+      let opts = OPTIONS.with_freelist(policy);
+      for (first, first_size, second, second_size) in [
+        (32, 8, 48, 16),
+        (48, 16, 32, 8),
+        (32, 0, 40, 16),
+        (40, 16, 32, 0),
+      ] {
+        let mut bytes = image(opts);
+        link(&mut bytes, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, first);
+        link(&mut bytes, first as usize, first_size, second);
+        link(&mut bytes, second as usize, second_size, END);
+        check::<unsync::Arena>(&path, opts, &bytes);
+        #[cfg(target_has_atomic = "64")]
+        check::<sync::Arena>(&path, opts, &bytes);
+      }
     }
   }
 
@@ -4365,11 +4576,11 @@ pub(crate) fn rewind_all_positions<A: Allocator>(a: A) {
 pub(crate) fn alloc_aligned<A: Allocator>(a: A) {
   // Test alloc_aligned_bytes with various types
   let b = a.alloc_aligned_bytes::<u64>(32).unwrap();
-  assert!(b.offset() % mem::align_of::<u64>() == 0);
+  assert!(b.as_ptr().cast::<u64>().is_aligned());
   assert!(b.capacity() >= 32);
 
   let b = a.alloc_aligned_bytes::<u128>(64).unwrap();
-  assert!(b.offset() % mem::align_of::<u128>() == 0);
+  assert!(b.as_ptr().cast::<u128>().is_aligned());
   assert!(b.capacity() >= 64);
 
   // Test zero-size aligned alloc (capacity may include alignment padding)

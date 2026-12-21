@@ -296,6 +296,15 @@ pub const fn align_offset<T>(current_offset: u32) -> u32 {
   (current_offset + alignment - 1) & !(alignment - 1)
 }
 
+// The backing allocation can be less aligned than T. Only the low address
+// bits determine padding, even when the hypothetical cursor wraps usize.
+#[inline]
+fn align_offset_for_base<T>(base: *const u8, current_offset: u32) -> Option<u32> {
+  let addr = base.addr().wrapping_add(current_offset as usize);
+  let padding = addr.wrapping_neg() & (mem::align_of::<T>() - 1);
+  current_offset.checked_add(u32::try_from(padding).ok()?)
+}
+
 #[inline]
 fn aligned_bytes_size<T>(arena: &impl Allocator, extra: u32) -> Result<u32, Error> {
   u32::try_from(mem::size_of::<T>())
@@ -309,11 +318,17 @@ fn aligned_bytes_size<T>(arena: &impl Allocator, extra: u32) -> Result<u32, Erro
 
 // An overflowing bump end can still leave room for the request in a lower segment.
 #[inline]
-fn aligned_bytes_end<T>(allocated: u32, size: u32, cap: u32) -> Option<u32> {
-  allocated
-    .checked_next_multiple_of(mem::align_of::<T>() as u32)?
+fn aligned_bytes_end<T>(base: *const u8, allocated: u32, size: u32, cap: u32) -> Option<u32> {
+  align_offset_for_base::<T>(base, allocated)?
     .checked_add(size)
     .filter(|&end| end <= cap)
+}
+
+// The address of the selected segment is unknown until after the lookup.
+#[inline]
+fn padded_bytes_size<T>(size: u32) -> Option<u32> {
+  let padding = u32::try_from(mem::align_of::<T>() - 1).ok()?;
+  size.checked_add(padding)
 }
 
 #[cfg(feature = "std")]
@@ -925,16 +940,22 @@ impl Meta {
 
   #[inline]
   fn align_to<T>(&mut self) {
-    let align_offset = align_offset::<T>(self.memory_offset);
-    self.ptr_offset = align_offset;
-    self.ptr_size = mem::size_of::<T>() as u32;
+    self.align_bytes_to::<T>();
+    let size = u32::try_from(mem::size_of::<T>()).expect("type size checked before allocation");
+    assert!(size <= self.ptr_size, "type exceeds its backing allocation");
+    self.ptr_size = size;
   }
 
   #[inline]
   fn align_bytes_to<T>(&mut self) {
-    let align_offset = align_offset::<T>(self.memory_offset);
-    self.ptr_offset = align_offset;
-    self.ptr_size = self.memory_offset + self.memory_size - self.ptr_offset;
+    // The bump path reserves exact padding and the freelist reserves the maximum.
+    self.ptr_offset = align_offset_for_base::<T>(self.parent_ptr, self.memory_offset)
+      .expect("aligned offset exceeds arena range");
+    self.ptr_size = self
+      .memory_offset
+      .checked_add(self.memory_size)
+      .and_then(|end| end.checked_sub(self.ptr_offset))
+      .expect("aligned payload exceeds its backing allocation");
   }
 }
 

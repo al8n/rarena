@@ -105,7 +105,7 @@ fn validate_freelist(allocated: &[u8], data_offset: usize, sentinel: u64) -> std
     ));
   }
 
-  let next = |offset: u32| -> std::io::Result<u32> {
+  let node = |offset: u32| -> std::io::Result<(u32, usize)> {
     let invalid_node = || Error::new(ErrorKind::InvalidData, "invalid freelist node");
     let offset = offset as usize;
     let end = offset.checked_add(8).ok_or_else(invalid_node)?;
@@ -115,29 +115,56 @@ fn validate_freelist(allocated: &[u8], data_offset: usize, sentinel: u64) -> std
 
     let word = u64::from_ne_bytes(allocated[offset..end].try_into().unwrap());
     let (size, next) = decode_segment_node(word);
-    // A zero-sized tombstone still has a link that must be validated.
-    if end
+    // A tombstone still occupies its header and has a link to validate.
+    let end = end
       .checked_add(size as usize)
-      .is_none_or(|end| end > allocated.len())
-    {
-      return Err(invalid_node());
-    }
-    Ok(next)
+      .filter(|&end| end <= allocated.len())
+      .ok_or_else(invalid_node)?;
+    Ok((next, end))
   };
 
-  // Floyd's two cursors detect cycles without allocating a visited set.
+  // Floyd's fast cursor counts every node. Reject cycles before allocating
+  // storage for the extents, even if a cycle follows a long valid prefix.
   let mut slow = head;
   let mut fast = head;
+  let mut count = 0;
   while fast != SENTINEL_SEGMENT_NODE_OFFSET {
-    fast = next(fast)?;
+    fast = node(fast)?.0;
+    count += 1;
     if fast == SENTINEL_SEGMENT_NODE_OFFSET {
       break;
     }
-    fast = next(fast)?;
-    slow = next(slow)?;
+    fast = node(fast)?.0;
+    count += 1;
+    slow = node(slow)?.0;
     if slow == fast {
-      return Err(Error::new(ErrorKind::InvalidData, "cycle in freelist"));
+      return Err(ErrorKind::InvalidData.into());
     }
+  }
+  if count > (allocated.len() - data_offset) / 8 {
+    return Err(ErrorKind::InvalidData.into());
+  }
+  if count < 2 {
+    return Ok(());
+  }
+
+  // Links are ordered by size, so compare complete ranges in address order.
+  let mut extents = Vec::new();
+  extents
+    .try_reserve_exact(count)
+    .map_err(|_| ErrorKind::OutOfMemory)?;
+  let mut offset = head;
+  for _ in 0..count {
+    let (next, end) = node(offset)?;
+    extents.push((offset as usize, end));
+    offset = next;
+  }
+  extents.sort_unstable_by_key(|&(start, _)| start);
+  if extents.windows(2).any(|pair| pair[1].0 < pair[0].1) {
+    return Err(Error::new(
+      ErrorKind::InvalidData,
+      "overlapping freelist nodes",
+    ));
   }
   Ok(())
 }
