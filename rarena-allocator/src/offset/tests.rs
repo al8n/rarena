@@ -5298,9 +5298,18 @@ mod persisted_freelist {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    check::<unsync::Arena>(dir.path(), "unsync");
-    #[cfg(target_has_atomic = "64")]
-    check::<sync::Arena>(dir.path(), "sync");
+    let dir_path = dir.path().to_path_buf();
+    // Use an 8 MiB stack so unoptimized debug/ASan frames for `RefMut<OverPageAligned>` never overflow.
+    std::thread::Builder::new()
+      .stack_size(8 * 1024 * 1024)
+      .spawn(move || {
+        check::<unsync::Arena>(&dir_path, "unsync");
+        #[cfg(target_has_atomic = "64")]
+        check::<sync::Arena>(&dir_path, "sync");
+      })
+      .unwrap()
+      .join()
+      .unwrap();
   }
 }
 
