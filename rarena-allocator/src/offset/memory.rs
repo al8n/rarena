@@ -90,6 +90,33 @@ fn mmap_copy_read_only(
   unsafe { mmap_options.map_copy_read_only(file) }
 }
 
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+fn validate_existing<H: Header>(
+  existing: &[u8],
+  header: &H,
+  data_offset: usize,
+  opts: &Options,
+) -> std::io::Result<usize> {
+  let reserved = opts.reserved() as usize;
+  let freelist = opts.freelist();
+  super::sanity_check(
+    Some(freelist),
+    opts.magic_version(),
+    &existing[reserved..reserved + mem::align_of::<H>()],
+  )?;
+  let allocated = header.load_allocated() as usize;
+  if !(data_offset..=existing.len()).contains(&allocated) {
+    return Err(std::io::Error::new(
+      std::io::ErrorKind::InvalidData,
+      "invalid arena allocation boundary",
+    ));
+  }
+  if matches!(freelist, Freelist::Optimistic | Freelist::Pessimistic) {
+    validate_freelist(&existing[..allocated], data_offset, header.load_sentinel())?;
+  }
+  Ok(allocated)
+}
+
 // On mutable reopen, inspect the allocated prefix as bytes before either arena
 // can turn persisted links into references. Older unsync files may contain
 // nodes aligned to only four bytes.
@@ -449,26 +476,63 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     opts: Options,
     f: impl FnOnce(MmapOptions, &std::fs::File) -> std::io::Result<memmap2::MmapMut>,
   ) -> std::io::Result<Self> {
+    // The aligned header and the start of its data must fit in arena offsets.
+    let reserved = opts.reserved() as usize;
+    let align = mem::align_of::<H>() as u64;
+    let prefix_size =
+      (reserved as u64).next_multiple_of(align) + align + mem::size_of::<H>() as u64;
+    if prefix_size > u32::MAX as u64 {
+      return Err(invalid_input("file is not in a valid layout"));
+    }
+    let target_len = opts
+      .capacity
+      .map(|cap| {
+        opts
+          .offset
+          .checked_add(cap as u64)
+          .ok_or_else(|| invalid_input("arena file length overflow"))
+      })
+      .transpose()?;
     let (create_new, file) = opts.open(path.as_path())?;
     let file_size = file.metadata()?.len();
-    let reserved = opts.reserved() as usize;
+    let original_available = file_size.saturating_sub(opts.offset);
 
     let min_segment_size = opts.minimum_segment_size();
     let freelist = opts.freelist();
     let magic_version = opts.magic_version();
     let lock_meta = opts.lock_meta();
 
-    if !create_new {
-      let (_, prefix_size) = header_meta::<H>(reserved, true);
-      if file_size.saturating_sub(opts.offset) < prefix_size as u64 {
-        return Err(invalid_input("file is not in a valid layout"));
-      }
+    if !create_new && original_available < prefix_size {
+      return Err(invalid_input("file is not in a valid layout"));
     }
 
-    if let Some(cap) = opts.capacity
-      && file_size < opts.offset + cap as u64
+    if let Some(target_len) = target_len
+      && file_size < target_len
     {
-      file.set_len(opts.offset + cap as u64)?;
+      // Extending a truncated arena would replace lost data with zeros.
+      // Windows also requires the validation mapping to be dropped before resizing.
+      if !create_new {
+        let existing_len = usize::try_from(original_available).map_err(invalid_input)?;
+        let header_offset =
+          check_capacity::<H>(reserved, true, existing_len).map_err(invalid_input)?;
+        // SAFETY: The caller excludes changes to the file while it is mapped.
+        let existing = unsafe {
+          MmapOptions::new()
+            .offset(opts.offset)
+            .len(existing_len)
+            .map(&file)?
+        };
+        let header_ptr = existing.as_ptr().wrapping_add(header_offset).cast::<H>();
+        if !header_ptr.is_aligned() {
+          return Err(invalid_input("unaligned arena header"));
+        }
+        // SAFETY: The sealed headers contain only integer fields and the full
+        // aligned prefix is mapped. Load atomics from a writable local copy.
+        let header = unsafe { header_ptr.read() };
+        let data_offset = header_offset + mem::size_of::<H>();
+        validate_existing(&existing, &header, data_offset, &opts)?;
+      }
+      file.set_len(target_len)?;
     }
 
     unsafe {
@@ -478,8 +542,6 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
         let header_ptr_offset = check_capacity::<H>(reserved, true, cap).map_err(invalid_input)?;
 
         let ptr = mmap.as_mut_ptr();
-
-        let reserved = opts.reserved() as usize;
 
         let data_offset = header_ptr_offset + mem::size_of::<H>();
         let header_ptr = ptr.add(header_ptr_offset).cast::<H>();
@@ -503,25 +565,9 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
 
           (CURRENT_VERSION, magic_version)
         } else {
-          super::sanity_check(
-            Some(freelist),
-            magic_version,
-            &mmap[reserved..reserved + mem::align_of::<H>()],
-          )?;
-          let allocated = (*header_ptr).load_allocated() as usize;
-          if !(data_offset..=cap).contains(&allocated) {
-            return Err(std::io::Error::new(
-              std::io::ErrorKind::InvalidData,
-              "invalid arena allocation boundary",
-            ));
-          }
-          if matches!(freelist, Freelist::Optimistic | Freelist::Pessimistic) {
-            validate_freelist(
-              &mmap[..allocated],
-              data_offset,
-              (*header_ptr).load_sentinel(),
-            )?;
-          }
+          let existing_len = cap.min(usize::try_from(original_available).unwrap_or(usize::MAX));
+          let allocated =
+            validate_existing(&mmap[..existing_len], &*header_ptr, data_offset, &opts)?;
           if cap > allocated {
             ptr::write_bytes(ptr.add(allocated), 0, cap - allocated);
           }

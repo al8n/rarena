@@ -504,7 +504,14 @@ macro_rules! impl_bytes_mut_utils {
     pub unsafe fn put<T>(&mut self, val: T) -> Result<&mut T, InsufficientSpace> { unsafe {
       let size = core::mem::size_of::<T>();
 
-      if self.len + size > self.capacity() {
+      if size == 0 {
+        // Even an empty buffer or an unaligned cursor must yield an aligned ZST reference.
+        let mut ptr = core::ptr::NonNull::<T>::dangling();
+        ptr.as_ptr().write(val);
+        return Ok(ptr.as_mut());
+      }
+
+      if self.len.checked_add(size).is_none_or(|end| end > self.capacity()) {
         return Err(InsufficientSpace::new(NonZeroUsize::new(size).unwrap(), self.capacity() - self.len));
       }
 
@@ -973,10 +980,7 @@ macro_rules! impl_core_allocator {
       layout: core::alloc::Layout,
     ) -> Result<core::ptr::NonNull<[u8]>, $($mod)::+::AllocError> {
       if layout.size() == 0 {
-        return Ok(core::ptr::NonNull::slice_from_raw_parts(
-          core::ptr::NonNull::dangling(),
-          0,
-        ));
+        return Ok(core::ptr::NonNull::slice_from_raw_parts(layout.dangling_ptr(), 0));
       }
 
       // We store an 8-byte header (memory_offset: u32, memory_size: u32) before the

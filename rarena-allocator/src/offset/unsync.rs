@@ -879,8 +879,8 @@ impl Arena {
       return Err(Error::ReadOnly);
     }
 
-    if mem::size_of::<T>() == 0 {
-      return self.alloc_bytes_in(extra);
+    if mem::size_of::<T>() == 0 && extra == 0 {
+      return Ok(None);
     }
 
     let size = aligned_bytes_size::<T>(self, extra)?;
