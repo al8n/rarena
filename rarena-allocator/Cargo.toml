@@ -36,7 +36,7 @@ std = [
 ]
 
 # Orthogonal functional surfaces (none imply `std` or `alloc`)
-mem = []
+mem = ["dep:vitrina"]
 offset = [
   "dep:bitflags",
   "dep:byteorder",
@@ -64,6 +64,7 @@ paste = { version = "1", default-features = false, optional = true }
 serde = { version = "1", default-features = false, optional = true, features = ["derive"] }
 tracing = { version = "0.1", default-features = false, optional = true }
 varing = { version = "0.12", default-features = false, optional = true }
+vitrina = { version = "0.1", default-features = false, optional = true, features = ["derive"] }
 
 [target.'cfg(all(unix, not(target_family = "wasm")))'.dependencies]
 rustix = { version = "1", default-features = false, optional = true, features = ["mm", "param", "use-libc-auxv"] }

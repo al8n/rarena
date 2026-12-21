@@ -80,7 +80,7 @@ fn check_14_row_matrix<const TAIL_LIFO: bool, const AUTO_RESET: bool, M: Metrics
       0
     );
   }
-  assert_eq!(arena.stats().unwrap().region_live_allocs, 0);
+  assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
 
   // Row 3 & Row 4: nonzero allocate and allocate_zeroed (explicitly zeroed over dirty 0xCC backing).
   let l64 = Layout::from_size_align(64, 8).unwrap();
@@ -172,7 +172,7 @@ fn check_14_row_matrix<const TAIL_LIFO: bool, const AUTO_RESET: bool, M: Metrics
   // SAFETY: g13 is live with l256.
   unsafe { arena.deallocate(g13.cast(), l256) };
 
-  assert_eq!(arena.stats().unwrap().region_live_allocs, 0);
+  assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
   assert_eq!(arena.try_reset_all(), Ok(()));
 }
 
@@ -206,20 +206,20 @@ fn c4_epoch_lazy_init_max_chunks_tail_growth_and_padding() {
   .expect("lazy init");
 
   let s0 = arena.stats().unwrap();
-  let e0 = s0.epoch.unwrap();
-  assert!(!e0.active_chunk);
-  assert_eq!(e0.owned_ordinary_chunks, 0);
-  assert_eq!(e0.owned_oversize_chunks, 0);
-  assert_eq!(e0.idle_chunks, 0);
+  let e0 = s0.epoch().unwrap();
+  assert!(!e0.active_chunk());
+  assert_eq!(e0.owned_ordinary_chunks(), 0);
+  assert_eq!(e0.owned_oversize_chunks(), 0);
+  assert_eq!(e0.idle_chunks(), 0);
 
   let l64 = Layout::from_size_align(64, 8).unwrap();
   let p1 = arena.allocate(l64).expect("first ordinary alloc");
   // SAFETY: p1 is live with 64 bytes.
   unsafe { p1.cast::<u8>().as_ptr().write_bytes(0x41, 64) };
-  let e1 = arena.stats().unwrap().epoch.unwrap();
-  assert!(e1.active_chunk);
-  assert_eq!(e1.owned_ordinary_chunks, 1);
-  assert_eq!(e1.epoch_region_live_allocs, 1);
+  let e1 = arena.stats().unwrap().epoch().unwrap();
+  assert!(e1.active_chunk());
+  assert_eq!(e1.owned_ordinary_chunks(), 1);
+  assert_eq!(e1.epoch_region_live_allocs(), 1);
 
   // Oversize request (> 4096) must be rejected because owned_ordinary(1) + owned_oversize(0) == max_chunks(1).
   let l8k = Layout::from_size_align(8192, 8).unwrap();
@@ -258,12 +258,17 @@ fn c4_epoch_lazy_init_max_chunks_tail_growth_and_padding() {
   // Repeated lazy advance_epoch creates no new chunks.
   arena.advance_epoch().unwrap();
   arena.advance_epoch().unwrap();
-  assert!(!arena.stats().unwrap().epoch.unwrap().active_chunk);
+  assert!(!arena.stats().unwrap().epoch().unwrap().active_chunk());
 
   // Oversize now succeeds when ordinary chunk was retired (initial_chunks=0, release_excess=true).
   let big = arena.allocate(l8k).expect("oversize after retire");
   assert_eq!(
-    arena.stats().unwrap().epoch.unwrap().owned_oversize_chunks,
+    arena
+      .stats()
+      .unwrap()
+      .epoch()
+      .unwrap()
+      .owned_oversize_chunks(),
     1
   );
   assert_eq!(
@@ -273,7 +278,12 @@ fn c4_epoch_lazy_init_max_chunks_tail_growth_and_padding() {
   // SAFETY: big is live with l8k.
   unsafe { arena.deallocate(big.cast(), l8k) };
   assert_eq!(
-    arena.stats().unwrap().epoch.unwrap().owned_oversize_chunks,
+    arena
+      .stats()
+      .unwrap()
+      .epoch()
+      .unwrap()
+      .owned_oversize_chunks(),
     0
   );
 
@@ -290,10 +300,10 @@ fn c4_epoch_lazy_init_max_chunks_tail_growth_and_padding() {
     opts2,
   )
   .expect("initial 3");
-  let st2 = arena2.stats().unwrap().epoch.unwrap();
-  assert!(st2.active_chunk);
-  assert_eq!(st2.owned_ordinary_chunks, 3);
-  assert_eq!(st2.idle_chunks, 2);
+  let st2 = arena2.stats().unwrap().epoch().unwrap();
+  assert!(st2.active_chunk());
+  assert_eq!(st2.owned_ordinary_chunks(), 3);
+  assert_eq!(st2.idle_chunks(), 2);
 
   let l1 = Layout::from_size_align(1, 1).unwrap();
   let l64_a64 = Layout::from_size_align(64, 64).unwrap();
@@ -301,7 +311,12 @@ fn c4_epoch_lazy_init_max_chunks_tail_growth_and_padding() {
   let q2 = arena2.allocate(l64_a64).unwrap();
   assert!(q2.cast::<u8>().addr().get().is_multiple_of(64));
   assert_eq!(
-    arena2.stats().unwrap().epoch.unwrap().active_cursor_bytes,
+    arena2
+      .stats()
+      .unwrap()
+      .epoch()
+      .unwrap()
+      .active_cursor_bytes(),
     128
   );
 
@@ -309,7 +324,12 @@ fn c4_epoch_lazy_init_max_chunks_tail_growth_and_padding() {
   // SAFETY: q2 is live with l64_a64.
   unsafe { arena2.deallocate(q2.cast(), l64_a64) };
   assert_eq!(
-    arena2.stats().unwrap().epoch.unwrap().active_cursor_bytes,
+    arena2
+      .stats()
+      .unwrap()
+      .epoch()
+      .unwrap()
+      .active_cursor_bytes(),
     64
   );
 
@@ -317,20 +337,25 @@ fn c4_epoch_lazy_init_max_chunks_tail_growth_and_padding() {
   // SAFETY: q1 is live with l1.
   unsafe { arena2.deallocate(q1.cast(), l1) };
   assert_eq!(
-    arena2.stats().unwrap().epoch.unwrap().active_cursor_bytes,
+    arena2
+      .stats()
+      .unwrap()
+      .epoch()
+      .unwrap()
+      .active_cursor_bytes(),
     64
   );
-  assert_eq!(arena2.stats().unwrap().region_live_allocs, 0);
+  assert_eq!(arena2.stats().unwrap().region_live_allocs(), 0);
 
   // advance_epoch transitions empty active chunk to SealedEmpty under !AUTO_RESET.
   arena2.advance_epoch().unwrap();
-  assert!(!arena2.stats().unwrap().epoch.unwrap().active_chunk);
+  assert!(!arena2.stats().unwrap().epoch().unwrap().active_chunk());
   // purge(ToPool) retires SealedEmpty AND all Idle chunks (release_excess_chunks == false).
   let r1 = arena2.purge(PurgeMode::ToPool).unwrap();
-  assert_eq!(r1.returned_to_pool_bytes, 3 * 4096);
+  assert_eq!(r1.returned_to_pool_bytes(), 3 * 4096);
   // Immediate second purge(ToPool) returns 0.
   let r2 = arena2.purge(PurgeMode::ToPool).unwrap();
-  assert_eq!(r2.returned_to_pool_bytes, 0);
+  assert_eq!(r2.returned_to_pool_bytes(), 0);
 
   // ExternalSlice rejects mlock and explicit huge pages cleanly across all feature tiers.
   let mut tiny = AlignedBacking::new(4, 0);
@@ -364,7 +389,7 @@ fn c3_arena_move_preserves_live_allocations_and_views() {
   let view = moved.epoch();
   let view_copy = view;
   let q = view_copy.allocate(l64).expect("alloc via epoch view");
-  assert_eq!(moved.stats().unwrap().region_live_allocs, 2);
+  assert_eq!(moved.stats().unwrap().region_live_allocs(), 2);
 
   // SAFETY: p and q are live; p's address is unchanged after moving the arena.
   unsafe {
@@ -377,7 +402,7 @@ fn c3_arena_move_preserves_live_allocations_and_views() {
     view.deallocate(q.cast(), l64);
     moved.deallocate(p.cast(), l64);
   }
-  assert_eq!(moved.stats().unwrap().region_live_allocs, 0);
+  assert_eq!(moved.stats().unwrap().region_live_allocs(), 0);
 
   #[cfg(any(feature = "std", feature = "alloc"))]
   {
@@ -386,13 +411,13 @@ fn c3_arena_move_preserves_live_allocations_and_views() {
     let eh = h2.epoch();
     let a = h1.allocate(l64).unwrap();
     let b = eh.allocate(l64).unwrap();
-    assert_eq!(h2.stats().unwrap().region_live_allocs, 2);
+    assert_eq!(h2.stats().unwrap().region_live_allocs(), 2);
     // SAFETY: a and b are live with l64 in the shared domain.
     unsafe {
       h2.deallocate(a.cast(), l64);
       eh.deallocate(b.cast(), l64);
     }
-    assert_eq!(h1.stats().unwrap().region_live_allocs, 0);
+    assert_eq!(h1.stats().unwrap().region_live_allocs(), 0);
   }
 }
 
@@ -428,22 +453,22 @@ fn c9_detailed_metrics_10_row_accounting_and_diagnostics() {
       .is_err()
   );
   let st = ret_arena.stats().unwrap();
-  let m = st.metrics.unwrap();
-  assert_eq!(m.failed_alloc_count, 1);
-  assert_eq!(m.alloc_count, 0);
-  assert_eq!(m.bytes_requested_total, 0);
+  let m = st.metrics().unwrap();
+  assert_eq!(m.failed_alloc_count(), 1);
+  assert_eq!(m.alloc_count(), 0);
+  assert_eq!(m.bytes_requested_total(), 0);
   let diag = ret_arena.take_diagnostics().unwrap();
-  assert_eq!(diag.oom_events, 1);
-  assert_eq!(diag.fallback_events, 0);
+  assert_eq!(diag.oom_events(), 1);
+  assert_eq!(diag.fallback_events(), 0);
   // Second take_diagnostics drains to 0, while MetricsSnapshot persists!
-  assert_eq!(ret_arena.take_diagnostics().unwrap().oom_events, 0);
+  assert_eq!(ret_arena.take_diagnostics().unwrap().oom_events(), 0);
   assert_eq!(
     ret_arena
       .stats()
       .unwrap()
-      .metrics
+      .metrics()
       .unwrap()
-      .failed_alloc_count,
+      .failed_alloc_count(),
     1
   );
 
@@ -459,74 +484,78 @@ fn c9_detailed_metrics_10_row_accounting_and_diagnostics() {
   let l200 = Layout::from_size_align(200, 8).unwrap();
   // SAFETY: p_reg is live with l100.
   let p_reg = unsafe { fb.grow(p_reg.cast(), l100, l200) }.unwrap();
-  let m = fb.stats().unwrap().metrics.unwrap();
-  assert_eq!(m.alloc_count, 1);
-  assert_eq!(m.dealloc_count, 0);
-  assert_eq!(m.realloc_count, 1);
-  assert_eq!(m.in_place_grow_hits, 1);
-  assert_eq!(m.tail_lifo_hits, 1);
-  assert_eq!(m.live_returned_bytes, 200);
-  assert_eq!(m.peak_live_returned_bytes, 200);
-  assert_eq!(m.bytes_requested_total, 300);
+  let m = fb.stats().unwrap().metrics().unwrap();
+  assert_eq!(m.alloc_count(), 1);
+  assert_eq!(m.dealloc_count(), 0);
+  assert_eq!(m.realloc_count(), 1);
+  assert_eq!(m.in_place_grow_hits(), 1);
+  assert_eq!(m.tail_lifo_hits(), 1);
+  assert_eq!(m.live_returned_bytes(), 200);
+  assert_eq!(m.peak_live_returned_bytes(), 200);
+  assert_eq!(m.bytes_requested_total(), 300);
 
   // Region -> Region grow with new.size() == old.size(): in_place_grow_hits MUST NOT increment!
   // SAFETY: p_reg is live with l200.
   let p_reg = unsafe { fb.grow(p_reg.cast(), l200, l200) }.unwrap();
-  let m = fb.stats().unwrap().metrics.unwrap();
-  assert_eq!(m.in_place_grow_hits, 1);
-  assert_eq!(m.realloc_count, 2);
+  let m = fb.stats().unwrap().metrics().unwrap();
+  assert_eq!(m.in_place_grow_hits(), 1);
+  assert_eq!(m.realloc_count(), 2);
 
   // Region -> Global relocation (200 -> 8192 > 4 KiB chunk with max_chunks = 1):
   let l8k = Layout::from_size_align(8192, 8).unwrap();
   // SAFETY: p_reg is live with l200.
   let p_glb = unsafe { fb.grow(p_reg.cast(), l200, l8k) }.unwrap();
   let st = fb.stats().unwrap();
-  let m = st.metrics.unwrap();
-  assert_eq!(st.region_live_allocs, 0);
-  assert_eq!(st.epoch.unwrap().epoch_region_live_allocs, 0);
-  assert_eq!(st.fallback_live_allocs, 1);
-  assert_eq!(m.live_returned_bytes, 0);
-  assert_eq!(m.peak_live_returned_bytes, 200);
-  assert_eq!(m.fallback_alloc_count, 1);
-  assert_eq!(m.realloc_count, 3);
-  assert_eq!(fb.take_diagnostics().unwrap().fallback_events, 1);
+  let m = st.metrics().unwrap();
+  assert_eq!(st.region_live_allocs(), 0);
+  assert_eq!(st.epoch().unwrap().epoch_region_live_allocs(), 0);
+  assert_eq!(st.fallback_live_allocs(), 1);
+  assert_eq!(m.live_returned_bytes(), 0);
+  assert_eq!(m.peak_live_returned_bytes(), 200);
+  assert_eq!(m.fallback_alloc_count(), 1);
+  assert_eq!(m.realloc_count(), 3);
+  assert_eq!(fb.take_diagnostics().unwrap().fallback_events(), 1);
 
   // Global -> Global grow (8192 -> 16384):
   let l16k = Layout::from_size_align(16384, 8).unwrap();
   // SAFETY: p_glb is live on Global with l8k.
   let p_glb = unsafe { fb.grow_zeroed(p_glb.cast(), l8k, l16k) }.unwrap();
-  let m = fb.stats().unwrap().metrics.unwrap();
-  assert_eq!(m.realloc_count, 4);
-  assert_eq!(m.fallback_alloc_count, 1);
-  assert_eq!(m.in_place_grow_hits, 1);
+  let m = fb.stats().unwrap().metrics().unwrap();
+  assert_eq!(m.realloc_count(), 4);
+  assert_eq!(m.fallback_alloc_count(), 1);
+  assert_eq!(m.in_place_grow_hits(), 1);
 
   // Direct Global alloc (8192):
   let p_glb2 = fb.allocate_zeroed(l8k).unwrap();
-  assert_eq!(fb.stats().unwrap().fallback_live_allocs, 2);
-  assert_eq!(fb.take_diagnostics().unwrap().fallback_events, 1);
+  assert_eq!(fb.stats().unwrap().fallback_live_allocs(), 2);
+  assert_eq!(fb.take_diagnostics().unwrap().fallback_events(), 1);
 
   // Mixed shrink(nonzero -> 0) on Global pointer: counts as dealloc_count += 1, NOT realloc_count!
-  let prev_reallocs = fb.stats().unwrap().metrics.unwrap().realloc_count;
+  let prev_reallocs = fb.stats().unwrap().metrics().unwrap().realloc_count();
   let z0 = Layout::from_size_align(0, 8).unwrap();
   // SAFETY: p_glb2 is live on Global with l8k.
   let _ = unsafe { fb.shrink(p_glb2.cast(), l8k, z0) }.unwrap();
   let st = fb.stats().unwrap();
-  let m = st.metrics.unwrap();
-  assert_eq!(st.fallback_live_allocs, 1);
-  assert_eq!(m.realloc_count, prev_reallocs);
-  assert_eq!(m.dealloc_count, 1);
-  assert_eq!(m.fallback_dealloc_count, 1);
+  let m = st.metrics().unwrap();
+  assert_eq!(st.fallback_live_allocs(), 1);
+  assert_eq!(m.realloc_count(), prev_reallocs);
+  assert_eq!(m.dealloc_count(), 1);
+  assert_eq!(m.fallback_dealloc_count(), 1);
 
   // Global deallocate:
   // SAFETY: p_glb is live on Global with l16k.
   unsafe { fb.deallocate(p_glb.cast(), l16k) };
   assert_eq!(fb.stats().unwrap().total_live_allocs(), 0);
   assert_eq!(
-    fb.stats().unwrap().metrics.unwrap().fallback_dealloc_count,
+    fb.stats()
+      .unwrap()
+      .metrics()
+      .unwrap()
+      .fallback_dealloc_count(),
     2
   );
   let _ = fb.purge(PurgeMode::ToPool).unwrap();
-  assert_eq!(fb.take_diagnostics().unwrap().purge_calls, 1);
+  assert_eq!(fb.take_diagnostics().unwrap().purge_calls(), 1);
 }
 
 #[cfg(all(feature = "std", not(target_family = "wasm"), not(miri)))]
@@ -560,19 +589,19 @@ fn c5_mmap_prefault_mlock_hugepage_and_physical_purge() {
   arena.advance_epoch().unwrap();
   let rep1 = arena.purge(PurgeMode::ReleasePhysical).unwrap();
   assert_eq!(
-    rep1.advised_attempted_bytes,
-    rep1.advised_succeeded_bytes + rep1.failed_bytes
+    rep1.advised_attempted_bytes(),
+    rep1.advised_succeeded_bytes() + rep1.failed_bytes()
   );
   assert_eq!(
-    rep1.scanned_free_bytes,
-    rep1.advised_attempted_bytes + rep1.skipped_bytes
+    rep1.scanned_free_bytes(),
+    rep1.advised_attempted_bytes() + rep1.skipped_bytes()
   );
   // Repeated purge returns 0 newly flushed bytes and preserves conservation identities.
   let rep2 = arena.purge(PurgeMode::ReleasePhysical).unwrap();
-  assert_eq!(rep2.returned_to_pool_bytes, 0);
+  assert_eq!(rep2.returned_to_pool_bytes(), 0);
   assert_eq!(
-    rep2.scanned_free_bytes,
-    rep2.advised_attempted_bytes + rep2.skipped_bytes
+    rep2.scanned_free_bytes(),
+    rep2.advised_attempted_bytes() + rep2.skipped_bytes()
   );
   // Reuse after physical purge works cleanly.
   let q = arena.allocate_zeroed(l).unwrap();
@@ -599,7 +628,7 @@ fn c5_mmap_prefault_mlock_hugepage_and_physical_purge() {
   match LocalEpochArena::<16, true, true, ReturnError, NoMetrics>::try_new(mlock_opts) {
     Ok(a) => {
       let s = a.stats().unwrap();
-      assert_eq!(s.pool.locked_bytes, s.pool.usable_window_bytes);
+      assert_eq!(s.pool().locked_bytes(), s.pool().usable_window_bytes());
     }
     Err(InitError::MlockFailed) => {}
     Err(other) => panic!("unexpected mlock error: {other:?}"),
@@ -619,8 +648,8 @@ fn c5_mmap_prefault_mlock_hugepage_and_physical_purge() {
     .expect("hugepage fallback regular");
   let hp_diag = hp_arena.take_diagnostics().unwrap();
   // On hosts without 1 GiB hugepages (CI runners), fallback increments hugepage_fallback_events.
-  if hp_arena.stats().unwrap().pool.usable_window_bytes < (1 << 30) {
-    assert_eq!(hp_diag.hugepage_fallback_events, 1);
+  if hp_arena.stats().unwrap().pool().usable_window_bytes() < (1 << 30) {
+    assert_eq!(hp_diag.hugepage_fallback_events(), 1);
   }
 
   let _ = ControlError::InFlight;
@@ -692,14 +721,15 @@ fn external_slice_unaligned_prefixes_capacity_equations_and_forgotten_alloc() {
         .expect("unaligned slice");
 
     let st = arena.stats().unwrap();
-    assert_eq!(st.pool.requested_capacity, req_cap);
-    assert_eq!(st.pool.raw_reserved_bytes, req_cap);
-    assert_eq!(st.pool.committed_bytes, st.pool.usable_window_bytes);
+    let pool = st.pool();
+    assert_eq!(pool.requested_capacity(), req_cap);
+    assert_eq!(pool.raw_reserved_bytes(), req_cap);
+    assert_eq!(pool.committed_bytes(), pool.usable_window_bytes());
     assert_eq!(
-      st.pool.usable_window_bytes,
-      st.pool.metadata_reserved_bytes + st.pool.user_data_bytes
+      pool.usable_window_bytes(),
+      pool.metadata_reserved_bytes() + pool.user_data_bytes()
     );
-    assert!(st.pool.internal_meta_active_bytes <= st.pool.user_data_bytes);
+    assert!(pool.internal_meta_active_bytes() <= pool.user_data_bytes());
 
     // Allocate, write bytes, intentionally forget the pointer, drop arena, and reclaim MaybeUninit backing.
     let l = Layout::from_size_align(128, 16).unwrap();
@@ -759,13 +789,13 @@ fn c5_no_std_release_physical_skips_step2_scan() {
   arena.advance_epoch().unwrap();
 
   let rep = arena.purge(PurgeMode::ReleasePhysical).unwrap();
-  assert_eq!(rep.returned_to_pool_bytes, 2 * 4096);
-  assert_eq!(rep.scanned_free_bytes, 0);
-  assert_eq!(rep.advised_attempted_bytes, 0);
-  assert_eq!(rep.advised_succeeded_bytes, 0);
-  assert_eq!(rep.skipped_bytes, 0);
-  assert_eq!(rep.failed_bytes, 0);
-  assert_eq!(arena.take_diagnostics().unwrap().purge_calls, 1);
+  assert_eq!(rep.returned_to_pool_bytes(), 2 * 4096);
+  assert_eq!(rep.scanned_free_bytes(), 0);
+  assert_eq!(rep.advised_attempted_bytes(), 0);
+  assert_eq!(rep.advised_succeeded_bytes(), 0);
+  assert_eq!(rep.skipped_bytes(), 0);
+  assert_eq!(rep.failed_bytes(), 0);
+  assert_eq!(arena.take_diagnostics().unwrap().purge_calls(), 1);
 
   // Alloc-only (mem,alloc) owned heap backing: same Step 1 accounting, zero Step 2 scan.
   #[cfg(feature = "alloc")]
@@ -790,12 +820,85 @@ fn c5_no_std_release_physical_skips_step2_scan() {
     heap_arena.advance_epoch().unwrap();
 
     let heap_rep = heap_arena.purge(PurgeMode::ReleasePhysical).unwrap();
-    assert_eq!(heap_rep.returned_to_pool_bytes, 2 * 4096);
-    assert_eq!(heap_rep.scanned_free_bytes, 0);
-    assert_eq!(heap_rep.advised_attempted_bytes, 0);
-    assert_eq!(heap_rep.advised_succeeded_bytes, 0);
-    assert_eq!(heap_rep.skipped_bytes, 0);
-    assert_eq!(heap_rep.failed_bytes, 0);
-    assert_eq!(heap_arena.take_diagnostics().unwrap().purge_calls, 1);
+    assert_eq!(heap_rep.returned_to_pool_bytes(), 2 * 4096);
+    assert_eq!(heap_rep.scanned_free_bytes(), 0);
+    assert_eq!(heap_rep.advised_attempted_bytes(), 0);
+    assert_eq!(heap_rep.advised_succeeded_bytes(), 0);
+    assert_eq!(heap_rep.skipped_bytes(), 0);
+    assert_eq!(heap_rep.failed_bytes(), 0);
+    assert_eq!(heap_arena.take_diagnostics().unwrap().purge_calls(), 1);
   }
+}
+
+#[test]
+fn options_const_accessors_builders_and_setters() {
+  use rarena_allocator::mem::{BackingKind, HugePageFallback, HugePagePolicy, PreFault};
+
+  const fn build_opts() -> Options {
+    let mut mem = MemoryOptions::new()
+      .with_virtual_capacity(128 * 1024)
+      .with_backing(BackingKind::AnonymousMmap)
+      .with_prefault(PreFault::All)
+      .with_mlock(false)
+      .with_huge_pages(HugePagePolicy::Transparent)
+      .with_huge_page_fallback(HugePageFallback::Regular)
+      .with_zero_on_free(false);
+    mem
+      .set_virtual_capacity(256 * 1024)
+      .set_backing(BackingKind::AlignedHeap)
+      .set_prefault(PreFault::Bytes(4096))
+      .set_mlock(true)
+      .set_huge_pages(HugePagePolicy::None)
+      .set_huge_page_fallback(HugePageFallback::Error)
+      .set_zero_on_free(true);
+
+    let mut epoch = EpochOptions::new()
+      .with_chunk_size(16 * 1024)
+      .with_initial_chunks(2)
+      .with_max_chunks(Some(8))
+      .with_release_excess_chunks(false);
+    epoch
+      .set_chunk_size(32 * 1024)
+      .set_initial_chunks(3)
+      .set_max_chunks(None)
+      .set_release_excess_chunks(true);
+
+    let mut opts = Options::new().with_memory(mem).with_epoch(epoch);
+    opts
+      .set_memory(mem.with_mlock(false))
+      .set_epoch(epoch.with_initial_chunks(4));
+    opts
+  }
+
+  const BUILT: Options = build_opts();
+  const _: () = {
+    assert!(BUILT.memory().virtual_capacity() == 256 * 1024);
+    assert!(matches!(BUILT.memory().backing(), BackingKind::AlignedHeap));
+    assert!(matches!(BUILT.memory().prefault(), PreFault::Bytes(4096)));
+    assert!(!BUILT.memory().mlock());
+    assert!(matches!(BUILT.memory().huge_pages(), HugePagePolicy::None));
+    assert!(matches!(
+      BUILT.memory().huge_page_fallback(),
+      HugePageFallback::Error
+    ));
+    assert!(BUILT.memory().zero_on_free());
+    assert!(BUILT.epoch().chunk_size() == 32 * 1024);
+    assert!(BUILT.epoch().initial_chunks() == 4);
+    assert!(BUILT.epoch().max_chunks().is_none());
+    assert!(BUILT.epoch().release_excess_chunks());
+  };
+
+  let opts = core::hint::black_box(BUILT);
+  assert_eq!(opts.memory().virtual_capacity(), 256 * 1024);
+  assert_eq!(opts.memory().backing(), BackingKind::AlignedHeap);
+  assert_eq!(opts.memory().prefault(), PreFault::Bytes(4096));
+  assert!(!opts.memory().mlock());
+  assert_eq!(opts.memory().huge_pages(), HugePagePolicy::None);
+  assert_eq!(opts.memory().huge_page_fallback(), HugePageFallback::Error);
+  assert!(opts.memory().zero_on_free());
+
+  assert_eq!(opts.epoch().chunk_size(), 32 * 1024);
+  assert_eq!(opts.epoch().initial_chunks(), 4);
+  assert_eq!(opts.epoch().max_chunks(), None);
+  assert!(opts.epoch().release_excess_chunks());
 }

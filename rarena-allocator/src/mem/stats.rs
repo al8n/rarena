@@ -5,139 +5,145 @@
 /// For `PurgeMode::ReleasePhysical`, the following conservation identities hold unconditionally:
 /// - `advised_attempted_bytes == advised_succeeded_bytes + failed_bytes`
 /// - `scanned_free_bytes == advised_attempted_bytes + skipped_bytes`
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vitrina::View)]
+#[view(get(by = copy, const, attrs(inline)), view = none)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct PurgeReport {
   /// Bytes flushed from engine caches into `GranuleSpanPool` in Step 1.
-  pub returned_to_pool_bytes: usize,
+  pub(crate) returned_to_pool_bytes: usize,
   /// Total free-run bytes inspected in Step 2 (`0` for `PurgeMode::ToPool`).
-  pub scanned_free_bytes: usize,
+  pub(crate) scanned_free_bytes: usize,
   /// Bytes submitted to OS release advice (`madvise` / `VirtualAlloc(MEM_RESET)`).
-  pub advised_attempted_bytes: usize,
+  pub(crate) advised_attempted_bytes: usize,
   /// Bytes where OS release advice succeeded.
-  pub advised_succeeded_bytes: usize,
+  pub(crate) advised_succeeded_bytes: usize,
   /// Locked, unaligned-edge, empty-range, or unsupported-backing free bytes skipped in Step 2.
-  pub skipped_bytes: usize,
+  pub(crate) skipped_bytes: usize,
   /// Bytes where OS release advice returned an error.
-  pub failed_bytes: usize,
+  pub(crate) failed_bytes: usize,
 }
 
 /// Level-0 virtual-memory region and `GranuleSpanPool` capacity and occupancy statistics.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vitrina::View)]
+#[view(get(by = copy, const, attrs(inline)), view = none)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct PoolStats {
   /// Caller-requested virtual capacity (or external slice byte length).
-  pub requested_capacity: usize,
+  pub(crate) requested_capacity: usize,
   /// Total raw virtual address space currently held by the backing region.
-  pub raw_reserved_bytes: usize,
+  pub(crate) raw_reserved_bytes: usize,
   /// Bytes committed by the backing region (`>= usable_window_bytes` when alignment slack remains).
-  pub committed_bytes: usize,
+  pub(crate) committed_bytes: usize,
   /// Aligned usable window length (`metadata_reserved_bytes + user_data_bytes`).
-  pub usable_window_bytes: usize,
+  pub(crate) usable_window_bytes: usize,
   /// Bytes reserved at the start of the usable window for metadata tables.
-  pub metadata_reserved_bytes: usize,
+  pub(crate) metadata_reserved_bytes: usize,
   /// Bytes available to the data granule pool (`usable_window_bytes - metadata_reserved_bytes`).
-  pub user_data_bytes: usize,
+  pub(crate) user_data_bytes: usize,
   /// Bytes currently occupied by active `InternalMeta` descriptor granules (`<= user_data_bytes`).
-  pub internal_meta_active_bytes: usize,
+  pub(crate) internal_meta_active_bytes: usize,
   /// Total number of operational data granules (`0..total_data_granules`).
-  pub total_data_granules: u32,
+  pub(crate) total_data_granules: u32,
   /// Total number of free granules currently indexed in `GranuleSpanPool`.
-  pub free_granules: u32,
+  pub(crate) free_granules: u32,
   /// Exact length (in granules) of the largest maximal free run currently in `GranuleSpanPool`.
-  pub largest_free_span_granules: u32,
+  pub(crate) largest_free_span_granules: u32,
   /// Bytes locked in RAM (`mlock` / `VirtualLock`).
-  pub locked_bytes: usize,
+  pub(crate) locked_bytes: usize,
 }
 
 /// Epoch engine state and chunk accounting snapshot.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vitrina::View)]
+#[view(get(by = copy, const, attrs(inline)), view = none)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct EpochStats {
   /// Whether an active ordinary chunk is currently installed.
-  pub active_chunk: bool,
+  pub(crate) active_chunk: bool,
   /// Current bump cursor in bytes inside the active chunk (`0` if no active chunk).
-  pub active_cursor_bytes: usize,
+  pub(crate) active_cursor_bytes: usize,
   /// Capacity in bytes of the active chunk (`0` if no active chunk).
-  pub active_capacity_bytes: usize,
+  pub(crate) active_capacity_bytes: usize,
   /// Diagnostic generation counter of the active chunk (`0` if no active chunk).
-  pub active_generation: u64,
+  pub(crate) active_generation: u64,
   /// Next diagnostic generation counter to assign.
-  pub next_generation: u64,
+  pub(crate) next_generation: u64,
   /// Number of currently owned ordinary chunks across `Active`, `Sealed`, `SealedEmpty`, and `Idle`.
-  pub owned_ordinary_chunks: usize,
+  pub(crate) owned_ordinary_chunks: usize,
   /// Number of currently owned dedicated `Oversize` chunks.
-  pub owned_oversize_chunks: usize,
+  pub(crate) owned_oversize_chunks: usize,
   /// Number of chunks currently parked in the `Idle` list.
-  pub idle_chunks: usize,
+  pub(crate) idle_chunks: usize,
   /// Non-resettable live allocation count across all physical epoch chunks.
-  pub epoch_region_live_allocs: usize,
+  pub(crate) epoch_region_live_allocs: usize,
 }
 
 /// Optional detailed hot-path metrics snapshot (present only when `MetricsPolicy = DetailedMetrics`).
 ///
 /// These counters are never reset by `take_diagnostics()`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vitrina::View)]
+#[view(get(by = copy, const, attrs(inline)), view = none)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct MetricsSnapshot {
   /// Sum of currently live returned region allocation lengths in bytes.
-  pub live_returned_bytes: usize,
+  pub(crate) live_returned_bytes: usize,
   /// Monotonic peak of `live_returned_bytes`.
-  pub peak_live_returned_bytes: usize,
+  pub(crate) peak_live_returned_bytes: usize,
   /// Cumulative successful `allocate` / `allocate_zeroed` (and `0 -> nonzero` `grow*`) operations.
-  pub alloc_count: u64,
+  pub(crate) alloc_count: u64,
   /// Cumulative completed `deallocate` (and normal `nonzero -> 0` `shrink`) operations.
-  pub dealloc_count: u64,
+  pub(crate) dealloc_count: u64,
   /// Cumulative successful nonzero-to-nonzero `grow`, `grow_zeroed`, and `shrink` operations.
-  pub realloc_count: u64,
+  pub(crate) realloc_count: u64,
   /// Cumulative allocations/relocations satisfied by `FallbackGlobal`.
-  pub fallback_alloc_count: u64,
+  pub(crate) fallback_alloc_count: u64,
   /// Cumulative deallocations forwarded to `FallbackGlobal`.
-  pub fallback_dealloc_count: u64,
+  pub(crate) fallback_dealloc_count: u64,
   /// Cumulative backend-admitted operations that returned `Err(AllocError)`.
-  pub failed_alloc_count: u64,
+  pub(crate) failed_alloc_count: u64,
   /// Cumulative requested bytes across successful allocations and reallocations.
-  pub bytes_requested_total: u64,
+  pub(crate) bytes_requested_total: u64,
   /// Cumulative `EpochCore` `Active`-chunk in-place tail LIFO hits (`TAIL_LIFO == true`).
-  pub tail_lifo_hits: u64,
+  pub(crate) tail_lifo_hits: u64,
   /// Cumulative in-place region `grow` / `grow_zeroed` hits (`old.size() > 0 && new.size() > old.size()`).
-  pub in_place_grow_hits: u64,
+  pub(crate) in_place_grow_hits: u64,
 }
 
 /// Resettable diagnostic event counters drained and zeroed by `take_diagnostics()`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vitrina::View)]
+#[view(get(by = copy, const, attrs(inline)), view = none)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct DiagnosticsSnapshot {
   /// Backend-admitted allocator calls that failed and returned `Err(AllocError)`.
-  pub oom_events: u64,
+  pub(crate) oom_events: u64,
   /// Public allocator calls that succeeded by falling back to `Global`.
-  pub fallback_events: u64,
+  pub(crate) fallback_events: u64,
   /// Explicit huge-page reservations that fell back to regular pages under `HugePageFallback::Regular`.
-  pub hugepage_fallback_events: u64,
+  pub(crate) hugepage_fallback_events: u64,
   /// Completed `purge(mode)` calls returning `Ok(_)`.
-  pub purge_calls: u64,
+  pub(crate) purge_calls: u64,
   /// Non-ZST allocator or maintenance calls rejected due to an in-flight/occupied state.
-  pub reentry_rejected_events: u64,
+  pub(crate) reentry_rejected_events: u64,
 }
 
 /// Point-in-time arena statistics snapshot returned by `stats()`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vitrina::View)]
+#[view(get(by = copy, const, attrs(inline)), view = none)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct ArenaStats {
   /// Backing region and granule pool statistics.
-  pub pool: PoolStats,
+  pub(crate) pool: PoolStats,
   /// Epoch engine statistics (when the arena includes an epoch engine).
-  pub epoch: Option<EpochStats>,
+  pub(crate) epoch: Option<EpochStats>,
   /// Mandatory non-resettable count of currently live in-region allocations.
-  pub region_live_allocs: usize,
+  pub(crate) region_live_allocs: usize,
   /// Mandatory non-resettable count of currently live `FallbackGlobal` allocations.
-  pub fallback_live_allocs: usize,
+  pub(crate) fallback_live_allocs: usize,
   /// Mandatory non-resettable count of in-region frees retained during reentrancy.
-  pub retained_region_frees: usize,
+  pub(crate) retained_region_frees: usize,
   /// Mandatory non-resettable count of `FallbackGlobal` frees retained during reentrancy.
-  pub retained_fallback_frees: usize,
+  pub(crate) retained_fallback_frees: usize,
   /// Optional detailed metrics (`None` under `NoMetrics`, `Some(...)` under `DetailedMetrics`).
-  pub metrics: Option<MetricsSnapshot>,
+  pub(crate) metrics: Option<MetricsSnapshot>,
 }
 
 impl ArenaStats {

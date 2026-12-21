@@ -72,10 +72,10 @@ fn aligned_len(requested: usize, align: usize) -> Result<usize, InitError> {
 #[cfg(any(feature = "std", feature = "alloc"))]
 impl Region<'static> {
   pub(crate) fn try_new(opts: MemoryOptions, align: usize) -> Result<Self, InitError> {
-    match opts.backing {
+    match opts.backing() {
       BackingKind::AlignedHeap => {
         let align = align.max(align_of::<usize>());
-        let len = aligned_len(opts.virtual_capacity, align)?;
+        let len = aligned_len(opts.virtual_capacity(), align)?;
         let layout =
           Layout::from_size_align(len, align).map_err(|_| InitError::AllocationFailed)?;
         let base = Global
@@ -87,7 +87,7 @@ impl Region<'static> {
           raw_len: len,
           usable_base: base,
           usable_len: len,
-          requested_capacity: opts.virtual_capacity,
+          requested_capacity: opts.virtual_capacity(),
           committed_len: len,
           locked_len: 0,
           release_granularity: 0,
@@ -100,13 +100,13 @@ impl Region<'static> {
       #[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
       BackingKind::AnonymousMmap => {
         let explicit = matches!(
-          opts.huge_pages,
+          opts.huge_pages(),
           HugePagePolicy::Explicit2MiB | HugePagePolicy::Explicit1GiB
         );
         if explicit {
           match Self::map(opts, align, true) {
             Ok(region) => return Ok(region),
-            Err(_) if opts.huge_page_fallback == HugePageFallback::Error => {
+            Err(_) if opts.huge_page_fallback() == HugePageFallback::Error => {
               return Err(InitError::HugePageUnsupported);
             }
             Err(_) => {}
@@ -130,7 +130,7 @@ impl Region<'static> {
       return Err(InitError::UnsupportedOption);
     }
     let (release_granularity, base_align) = if explicit {
-      let huge = vm::huge_page_size(opts.huge_pages)?;
+      let huge = vm::huge_page_size(opts.huge_pages())?;
       if !huge.is_power_of_two() || huge < align {
         return Err(InitError::HugePageUnsupported);
       }
@@ -141,19 +141,19 @@ impl Region<'static> {
     if !base_align.is_power_of_two() || base_align < page {
       return Err(InitError::UnsupportedOption);
     }
-    let usable_len = aligned_len(opts.virtual_capacity, release_granularity.max(align))?;
+    let usable_len = aligned_len(opts.virtual_capacity(), release_granularity.max(align))?;
     let raw_len = usable_len
       .checked_add(align.saturating_sub(base_align))
       .filter(|&len| len <= isize::MAX as usize)
       .ok_or(InitError::AllocationFailed)?;
-    let raw_base = vm::reserve(raw_len, explicit, opts.huge_pages)?;
+    let raw_base = vm::reserve(raw_len, explicit, opts.huge_pages())?;
     // Establish ownership before any further fallible arithmetic or OS operation.
     let mut region = Self {
       raw_base,
       raw_len,
       usable_base: raw_base,
       usable_len,
-      requested_capacity: opts.virtual_capacity,
+      requested_capacity: opts.virtual_capacity(),
       committed_len: raw_len,
       locked_len: 0,
       release_granularity,
@@ -182,7 +182,7 @@ impl Region<'static> {
       region.trim(prefix, raw_len - end);
     }
     #[cfg(target_os = "linux")]
-    if opts.huge_pages == HugePagePolicy::Transparent {
+    if opts.huge_pages() == HugePagePolicy::Transparent {
       // SAFETY: the whole window is a page-aligned, writable anonymous mapping.
       let _ = unsafe {
         rustix::mm::madvise(
@@ -269,7 +269,7 @@ impl<'a> Region<'a> {
     }
     // SAFETY: this exclusive window contains the checked metadata prefix, with no live users.
     unsafe { self.usable_base.as_ptr().write_bytes(0, meta) };
-    let end = bounded_prefault_end(meta, opts.prefault, self.usable_len);
+    let end = bounded_prefault_end(meta, opts.prefault(), self.usable_len);
     if end > meta {
       let page = os_page_size();
       if !page.is_power_of_two() {
@@ -284,8 +284,8 @@ impl<'a> Region<'a> {
         off = off.saturating_add(page - (ptr.addr().get() & (page - 1)));
       }
     }
-    if opts.mlock {
-      let len = match opts.prefault {
+    if opts.mlock() {
+      let len = match opts.prefault() {
         PreFault::None | PreFault::All => self.usable_len,
         PreFault::Bytes(_) => checked_align_up(end, self.release_granularity)
           .unwrap_or(self.usable_len)

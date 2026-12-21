@@ -387,11 +387,11 @@ fn run_verify() {
     run_w3_frames(&mut rarena, &mut bufs, W3_FRAMES_PER_ITER, false).expect("rarena W3 run");
   assert_eq!(cks_rarena, W3_REF_CHECKSUM, "rarena W3 checksum mismatch");
   let stats = rarena.stats().expect("stats");
-  assert_eq!(stats.region_live_allocs, 0);
-  assert_eq!(stats.fallback_live_allocs, 0);
+  assert_eq!(stats.region_live_allocs(), 0);
+  assert_eq!(stats.fallback_live_allocs(), 0);
   let diag = rarena.take_diagnostics().expect("diag");
-  assert_eq!(diag.oom_events, 0);
-  assert_eq!(diag.fallback_events, 0);
+  assert_eq!(diag.oom_events(), 0);
+  assert_eq!(diag.fallback_events(), 0);
 
   let mut system = SystemTarget;
   let cks_sys =
@@ -410,7 +410,7 @@ fn run_verify() {
     "frame-0 first fixed buffer head corruption MUST be rejected before deallocation"
   );
   let stats_after_neg = rarena.stats().expect("stats after neg");
-  assert_eq!(stats_after_neg.region_live_allocs, 0);
+  assert_eq!(stats_after_neg.region_live_allocs(), 0);
 
   // Verify 0-byte overhead for NoMetrics relative to DetailedMetrics.
   let sz_no = size_of::<LocalEpochArena<'static, 16, true, true, ReturnError, NoMetrics>>();
@@ -520,11 +520,11 @@ fn run_abba_json(contender: &str, max_blocks: usize, samples: usize) {
   json.push_str("]}");
 
   let stats = rarena.stats().expect("stats");
-  assert_eq!(stats.region_live_allocs, 0);
-  assert_eq!(stats.fallback_live_allocs, 0);
+  assert_eq!(stats.region_live_allocs(), 0);
+  assert_eq!(stats.fallback_live_allocs(), 0);
   let diag = rarena.take_diagnostics().expect("diag");
-  assert_eq!(diag.oom_events, 0);
-  assert_eq!(diag.fallback_events, 0);
+  assert_eq!(diag.oom_events(), 0);
+  assert_eq!(diag.fallback_events(), 0);
 
   println!("{json}");
 }
