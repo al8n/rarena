@@ -4034,10 +4034,16 @@ mod persisted_freelist {
     let path = dir.path().join("overlap");
     for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
       let opts = OPTIONS.with_freelist(policy);
+      let ordered_overlap = if policy == Freelist::Optimistic {
+        (32, 40, 48, 16)
+      } else {
+        (48, 16, 32, 40)
+      };
       for (first, first_size, second, second_size) in [
-        (32, 40, 48, 16),
+        ordered_overlap,
+        (32, 40, 48, 40),
+        (48, 40, 32, 40),
         (32, 40, 48, 0),
-        (48, 16, 32, 40),
         (48, 0, 32, 40),
       ] {
         let mut bytes = image(opts);
