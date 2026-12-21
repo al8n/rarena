@@ -3940,7 +3940,7 @@ mod persisted_freelist {
       link(&mut bytes, 60, 24, END);
       reject(&path, opts, &bytes);
 
-      // A tombstone followed by a two-node cycle. Breaking the cycle
+      // A zero-size removed node followed by a two-node cycle. Breaking the cycle
       // leaves a valid list whose live segments must still be reachable.
       link(&mut bytes, 32, 0, 56);
       link(&mut bytes, 56, 24, 88);
@@ -4041,6 +4041,144 @@ mod persisted_freelist {
     #[cfg(target_has_atomic = "64")]
     check::<sync::Arena>(&path);
     assert_eq!(fs::read(path).unwrap(), bytes);
+  }
+
+  #[test]
+  fn zero_size_freelist_nodes_are_spliced_consistently_on_reopen() {
+    fn check_leading<A: Allocator>(path: &Path, policy: Freelist) {
+      let opts = OPTIONS.with_freelist(policy);
+      let mut bytes = image(opts);
+      link(&mut bytes, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
+      link(&mut bytes, 32, 0, 40);
+      link(&mut bytes, 40, 0, 56);
+      link(&mut bytes, 56, 40, END);
+      fs::write(path, &bytes).unwrap();
+
+      // SAFETY: This private file is not accessed concurrently.
+      let arena = unsafe { opts.map_mut::<A, _>(path) }.unwrap();
+      let _fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+      assert_eq!(arena.remaining(), 0);
+
+      if policy == Freelist::Optimistic {
+        assert!(matches!(
+          arena.alloc_bytes(48),
+          Err(Error::InsufficientSpace {
+            requested: 48,
+            available: 40,
+          })
+        ));
+      } else {
+        assert!(matches!(
+          arena.alloc_bytes(48),
+          Err(Error::InsufficientSpace {
+            requested: 48,
+            available: 0,
+          })
+        ));
+      }
+
+      let got = arena.alloc_bytes(24).unwrap();
+      assert_eq!(got.offset(), 64);
+      assert_eq!(got.buffer_offset(), 64);
+      assert_eq!(got.buffer_capacity(), 40);
+      assert_eq!(arena.discard_freelist().unwrap(), 0);
+    }
+
+    fn check_all_zero<A: Allocator>(path: &Path, policy: Freelist) {
+      let opts = OPTIONS.with_freelist(policy);
+      let mut bytes = image(opts);
+      link(&mut bytes, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
+      link(&mut bytes, 32, 0, 40);
+      link(&mut bytes, 40, 0, END);
+      fs::write(path, &bytes).unwrap();
+
+      // SAFETY: This private file is not accessed concurrently.
+      let arena = unsafe { opts.map_mut::<A, _>(path) }.unwrap();
+      let _fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+      assert!(matches!(
+        arena.alloc_bytes(8),
+        Err(Error::InsufficientSpace {
+          requested: 8,
+          available: 0,
+        })
+      ));
+      assert_eq!(arena.discard_freelist().unwrap(), 0);
+    }
+
+    fn check_interior_pessimistic<A: Allocator>(path: &Path) {
+      let opts = OPTIONS.with_freelist(Freelist::Pessimistic);
+      let mut bytes = image(opts);
+      link(&mut bytes, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
+      link(&mut bytes, 32, 16, 56);
+      link(&mut bytes, 56, 0, 64);
+      link(&mut bytes, 64, 0, 72);
+      link(&mut bytes, 72, 40, END);
+
+      fs::write(path, &bytes).unwrap();
+      // SAFETY: This private file is not accessed concurrently.
+      let arena = unsafe { opts.map_mut::<A, _>(path) }.unwrap();
+      let _fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+      let big = arena.alloc_bytes(32).unwrap();
+      assert_eq!(big.offset(), 80);
+      assert_eq!(arena.discard_freelist().unwrap(), 16);
+      drop(big);
+      drop(_fill);
+      drop(arena);
+
+      // Reopen the same image and exercise insertion splicing via dealloc.
+      fs::write(path, &bytes).unwrap();
+      // SAFETY: This private file is not accessed concurrently.
+      let arena = unsafe { opts.map_mut::<A, _>(path) }.unwrap();
+      let _pad = arena.alloc_bytes(4).unwrap();
+      let block = arena.alloc_bytes(32).unwrap();
+      let _fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+      drop(block);
+      let mid = arena.alloc_bytes(20).unwrap();
+      assert_eq!(mid.offset(), 136);
+      assert_eq!(arena.discard_freelist().unwrap(), 56);
+    }
+
+    fn check_interior_optimistic<A: Allocator>(path: &Path) {
+      let opts = OPTIONS.with_freelist(Freelist::Optimistic);
+      let mut bytes = image(opts);
+      link(&mut bytes, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
+      link(&mut bytes, 32, 40, 80);
+      link(&mut bytes, 80, 0, 88);
+      link(&mut bytes, 88, 16, END);
+      fs::write(path, &bytes).unwrap();
+
+      // SAFETY: This private file is not accessed concurrently.
+      let arena = unsafe { opts.map_mut::<A, _>(path) }.unwrap();
+      let _pad = arena.alloc_bytes(4).unwrap();
+      let block = arena.alloc_bytes(32).unwrap();
+      let _fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+      drop(block);
+
+      let a = arena.alloc_bytes(40).unwrap();
+      let b = arena.alloc_bytes(24).unwrap();
+      let c = arena.alloc_bytes(16).unwrap();
+      assert_eq!((a.offset(), b.offset(), c.offset()), (40, 136, 96));
+      assert_eq!(arena.discard_freelist().unwrap(), 0);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("zero_size_nodes");
+    for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
+      check_leading::<unsync::Arena>(&path, policy);
+      check_all_zero::<unsync::Arena>(&path, policy);
+      #[cfg(target_has_atomic = "64")]
+      {
+        check_leading::<sync::Arena>(&path, policy);
+        check_all_zero::<sync::Arena>(&path, policy);
+      }
+    }
+    check_interior_pessimistic::<unsync::Arena>(&path);
+    check_interior_optimistic::<unsync::Arena>(&path);
+    #[cfg(target_has_atomic = "64")]
+    {
+      check_interior_pessimistic::<sync::Arena>(&path);
+      check_interior_optimistic::<sync::Arena>(&path);
+    }
   }
 }
 

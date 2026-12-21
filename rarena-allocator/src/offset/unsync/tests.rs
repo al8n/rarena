@@ -327,3 +327,75 @@ fn test_allocator_api2_aligned() {
     }
   });
 }
+
+#[test]
+#[cfg(not(all(loom, test)))]
+fn zero_size_freelist_nodes_are_spliced_in_memory() {
+  // Leading zero-size node on Optimistic and Pessimistic paths.
+  for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
+    let arena = Options::new()
+      .with_capacity(256)
+      .with_unify(true)
+      .with_freelist(policy)
+      .alloc::<Arena>()
+      .unwrap();
+    let b1 = arena.alloc_bytes(32).unwrap();
+    let b2 = arena.alloc_bytes(48).unwrap();
+    let _fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+    drop(b1);
+    drop(b2);
+
+    let (head_off, next_off, live_size) = if policy == Freelist::Optimistic {
+      (64u32, 32u32, 24u32)
+    } else {
+      (32u32, 64u32, 40u32)
+    };
+    *arena.get_segment_node(head_off).as_inner_ref_mut() =
+      encode_segment_node(REMOVED_SEGMENT_NODE, next_off);
+
+    let got = arena.alloc_bytes(live_size).unwrap();
+    assert_eq!(got.offset(), next_off as usize + SEGMENT_NODE_SIZE);
+    assert_eq!(arena.discard_freelist().unwrap(), 0);
+  }
+
+  // Interior zero-size node spliced during optimistic and pessimistic dealloc insertion.
+  for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
+    let arena = Options::new()
+      .with_capacity(256)
+      .with_unify(true)
+      .with_freelist(policy)
+      .alloc::<Arena>()
+      .unwrap();
+    let b0 = arena.alloc_bytes(28).unwrap();
+    let _pad = arena.alloc_bytes(4).unwrap();
+    let b1 = arena.alloc_bytes(32).unwrap();
+    let b2 = arena.alloc_bytes(48).unwrap();
+    let b3 = arena.alloc_bytes(32).unwrap();
+    let _fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+    drop(b0);
+    drop(b1);
+    drop(b2);
+
+    // b0 -> 32 (20B), b1 -> 64 (24B), b2 -> 96 (40B); mark middle node 64 zero-size.
+    let next_after_mid = if policy == Freelist::Optimistic {
+      32u32
+    } else {
+      96u32
+    };
+    *arena.get_segment_node(64).as_inner_ref_mut() =
+      encode_segment_node(REMOVED_SEGMENT_NODE, next_after_mid);
+
+    // Dropping b3 (144, data_size 24B) traverses and splices out zero-size node 64.
+    drop(b3);
+    let mid = arena.alloc_bytes(24).unwrap();
+    if policy == Freelist::Optimistic {
+      assert_eq!(mid.offset(), 104);
+      let second = arena.alloc_bytes(24).unwrap();
+      assert_eq!(second.offset(), 152);
+      assert_eq!(arena.discard_freelist().unwrap(), 20);
+    } else {
+      assert_eq!(mid.offset(), 152);
+      assert_eq!(arena.discard_freelist().unwrap(), 60);
+    }
+  }
+}

@@ -650,8 +650,8 @@ impl FreelistGuard<'_> {
   }
 
   // Return the live predecessor and the first matching node, or the tail
-  // predecessor and None. A persisted size-zero node is a tombstone. Splice
-  // it out without ever advancing the predecessor onto it.
+  // predecessor and None. Splice out any persisted zero-size removed node
+  // without ever advancing the predecessor onto it.
   fn find(&self, matches: impl Fn(u32) -> bool) -> (Link<'_>, Option<Link<'_>>) {
     let mut prev = Link::load(&self.arena.header().sentinel);
     while prev.next != SENTINEL_SEGMENT_NODE_OFFSET {

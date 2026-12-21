@@ -18,6 +18,7 @@ type Memory =
 type Memory = super::memory::Memory<UnsafeCell<usize>, std::rc::Rc<()>, sealed::Header>;
 
 const SEGMENT_NODE_SIZE: usize = mem::size_of::<SegmentNode>();
+const REMOVED_SEGMENT_NODE: u32 = 0;
 
 mod sealed {
   use super::*;
@@ -644,30 +645,29 @@ impl Arena {
   /// - `Some(offset)` means that we should insert after the offset. offset -> new -> next
   #[inline]
   fn find_position(&self, val: u32, check: impl Fn(u32, u32) -> bool) -> (u64, &UnsafeCell<u64>) {
-    let header = self.header_mut();
+    let header = self.header();
     let mut current: &UnsafeCell<u64> = &header.sentinel;
-    let mut current_node = current.as_inner_ref();
-    let (mut current_node_size, mut next_offset) = decode_segment_node(*current_node);
+    let mut current_node = *current.as_inner_ref();
+    let (mut current_node_size, mut next_offset) = decode_segment_node(current_node);
 
     loop {
-      // the list is empty
-      if current_node_size == SENTINEL_SEGMENT_NODE_SIZE
-        && next_offset == SENTINEL_SEGMENT_NODE_OFFSET
-      {
-        return (*current_node, current);
-      }
-
-      // the next is the tail, then we should insert the value after the current node.
       if next_offset == SENTINEL_SEGMENT_NODE_OFFSET {
-        return (*current_node, current);
+        return (current_node, current);
       }
 
       let next = self.get_segment_node(next_offset);
-      let next_node = next.as_inner_ref();
-      let (next_node_size, next_next_offset) = decode_segment_node(*next_node);
+      let next_node = *next.as_inner_ref();
+      let (next_node_size, next_next_offset) = decode_segment_node(next_node);
+
+      if next_node_size == REMOVED_SEGMENT_NODE {
+        current_node = encode_segment_node(current_node_size, next_next_offset);
+        *current.as_inner_ref_mut() = current_node;
+        next_offset = next_next_offset;
+        continue;
+      }
 
       if check(val, next_node_size) {
-        return (*current_node, current);
+        return (current_node, current);
       }
 
       current = next;
@@ -686,31 +686,30 @@ impl Arena {
   ) -> Option<((u64, &UnsafeCell<u64>), (u64, &UnsafeCell<u64>))> {
     let header = self.header();
     let mut current: &UnsafeCell<u64> = &header.sentinel;
-    let mut current_node = current.as_inner_ref();
-    let (mut current_node_size, mut next_offset) = decode_segment_node(*current_node);
+    let mut current_node = *current.as_inner_ref();
+    let (mut current_node_size, mut next_offset) = decode_segment_node(current_node);
 
     loop {
-      // the list is empty
-      if current_node_size == SENTINEL_SEGMENT_NODE_SIZE
-        && next_offset == SENTINEL_SEGMENT_NODE_OFFSET
-      {
-        return None;
-      }
-
-      // the next is the tail, then there's no node to allocate from.
       if next_offset == SENTINEL_SEGMENT_NODE_OFFSET {
         return None;
       }
 
       let next = self.get_segment_node(next_offset);
-      let next_node = next.as_inner_ref();
-      let (next_node_size, next_next_offset) = decode_segment_node(*next_node);
+      let next_node = *next.as_inner_ref();
+      let (next_node_size, next_next_offset) = decode_segment_node(next_node);
 
-      if check(val, next_node_size) {
-        return Some(((*current_node, current), (*next_node, next)));
+      if next_node_size == REMOVED_SEGMENT_NODE {
+        current_node = encode_segment_node(current_node_size, next_next_offset);
+        *current.as_inner_ref_mut() = current_node;
+        next_offset = next_next_offset;
+        continue;
       }
 
-      current = self.get_segment_node(next_offset);
+      if check(val, next_node_size) {
+        return Some(((current_node, current), (next_node, next)));
+      }
+
+      current = next;
       current_node = next_node;
       current_node_size = next_node_size;
       next_offset = next_next_offset;
@@ -1145,24 +1144,28 @@ impl Arena {
     }
 
     let header = self.header();
+    let (sentinel_node_size, mut head_node_offset) =
+      decode_segment_node(*header.sentinel.as_inner_ref());
 
-    let sentinel = header.sentinel.as_inner_ref();
-    let (sentinel_node_size, head_node_offset) = decode_segment_node(*sentinel);
+    let (head_node_size, next_node_offset) = loop {
+      if head_node_offset == SENTINEL_SEGMENT_NODE_OFFSET {
+        return Err(Error::InsufficientSpace {
+          requested: size,
+          available: self.remaining() as u32,
+        });
+      }
 
-    // free list is empty
-    if sentinel_node_size == SENTINEL_SEGMENT_NODE_SIZE
-      && head_node_offset == SENTINEL_SEGMENT_NODE_OFFSET
-    {
-      return Err(Error::InsufficientSpace {
-        requested: size,
-        available: self.remaining() as u32,
-      });
-    }
+      let head = self.get_segment_node(head_node_offset);
+      let (head_node_size, next_node_offset) = decode_segment_node(*head.as_inner_ref());
 
-    let head = self.get_segment_node(head_node_offset);
-    let head_node_size_and_next_node_offset = head.as_inner_ref();
-    let (head_node_size, next_node_offset) =
-      decode_segment_node(*head_node_size_and_next_node_offset);
+      if head_node_size == REMOVED_SEGMENT_NODE {
+        *header.sentinel.as_inner_mut() = encode_segment_node(sentinel_node_size, next_node_offset);
+        head_node_offset = next_node_offset;
+        continue;
+      }
+
+      break (head_node_size, next_node_offset);
+    };
 
     // The larget segment does not have enough space to allocate, so just return err.
     if size > head_node_size {

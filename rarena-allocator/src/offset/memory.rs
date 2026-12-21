@@ -142,7 +142,7 @@ fn validate_freelist(allocated: &[u8], data_offset: usize, sentinel: u64) -> std
 
     let word = u64::from_ne_bytes(allocated[offset..end].try_into().unwrap());
     let (size, next) = decode_segment_node(word);
-    // A tombstone still occupies its header and has a link to validate.
+    // A zero-size removed node still occupies its header and has a link to validate.
     let end = end
       .checked_add(size as usize)
       .filter(|&end| end <= allocated.len())
