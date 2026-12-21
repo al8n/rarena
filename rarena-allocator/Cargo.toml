@@ -19,6 +19,7 @@ alloc = [
   "allocator-api2?/alloc",
   "dbutils?/alloc",
   "serde?/alloc",
+  "vitrina?/alloc",
 ]
 std = [
   "dep:rustix",
@@ -33,6 +34,7 @@ std = [
   "serde?/std",
   "tracing?/std",
   "varing?/std",
+  "vitrina?/std",
 ]
 
 # Orthogonal functional surfaces (none imply `std` or `alloc`)
