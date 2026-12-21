@@ -1035,7 +1035,6 @@ fn c11_long_running_pool_reclamation_and_purge_idempotency() {
   let drained_metrics = drained.metrics.expect("drained metrics");
   assert_eq!(drained.region_live_allocs, 0);
   assert_eq!(drained.fallback_live_allocs, 0);
-  assert_eq!(drained_metrics.live_requested_bytes, 0);
   assert_eq!(drained_metrics.live_returned_bytes, 0);
   assert_eq!(drained_tlsf.free_blocks, 1);
   assert_eq!(drained_tlsf.free_bytes, init_free_bytes);

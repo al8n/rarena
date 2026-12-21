@@ -644,32 +644,33 @@ mod span_tests {
         // SAFETY: small fits this live block. Fill its slack with a nonzero
         // value before asking for an explicitly zeroed extension.
         unsafe { block.cast::<u8>().as_ptr().write_bytes(0x71, block.len()) };
+        // SAFETY: The original block is still live and exclusively owned.
+        assert_eq!(unsafe { engine.usable_len(addr(block)) }, block.len());
         // SAFETY: The new layout grows the exclusively owned live block.
         let grown =
           unsafe { engine.resize_in_place(addr(block), small, larger, Resize::GrowZeroed) }
             .unwrap();
         check(engine, pool, 1);
-        assert_eq!(grown.prev_phys, block.len());
-        assert_eq!(addr(grown.block), addr(block));
-        assert_eq!(grown.block.len(), expected);
+        assert_eq!(addr(grown), addr(block));
+        assert_eq!(grown.len(), expected);
         assert_eq!(engine.stats().free_bytes, G - A - expected - W);
         for i in 0..expected {
           // SAFETY: The first byte was initialized above. GrowZeroed
           // initializes every other returned byte, including absorbed slack.
-          let byte = unsafe { grown.block.cast::<u8>().byte_add(i).as_ptr().read() };
+          let byte = unsafe { grown.cast::<u8>().byte_add(i).as_ptr().read() };
           assert_eq!(byte, if i == 0 { 0x71 } else { 0 });
         }
+        // SAFETY: The grown block is still live and exclusively owned.
+        assert_eq!(unsafe { engine.usable_len(addr(grown)) }, expected);
         // SAFETY: larger is the most recently requested layout. The first
         // iteration splits a tail next to the existing free successor.
         let shrunk =
-          unsafe { engine.resize_in_place(addr(grown.block), larger, small, Resize::Shrink) }
-            .unwrap();
+          unsafe { engine.resize_in_place(addr(grown), larger, small, Resize::Shrink) }.unwrap();
         check(engine, pool, 1);
-        assert_eq!(shrunk.prev_phys, expected);
-        assert_eq!(shrunk.block.len(), m - W);
+        assert_eq!(shrunk.len(), m - W);
         assert_eq!(engine.stats().free_blocks, 1);
         assert_eq!(engine.stats().free_bytes, G - A - m);
-        block = shrunk.block;
+        block = shrunk;
       }
       // SAFETY: Return the final shrunk allocation exactly once.
       unsafe { engine.deallocate(pool, addr(block)) };

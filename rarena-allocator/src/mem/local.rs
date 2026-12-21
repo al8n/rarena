@@ -46,6 +46,8 @@ pub struct OwnerToken(pub(super) ());
 pub trait Backend: Sized {
   type Tracker: MetricsTracker;
   const FALLBACK_GLOBAL: bool;
+  /// Whether a successful in-place resize necessarily resized the active tail.
+  const RESIZE_IN_PLACE_IS_TAIL_LIFO: bool;
   #[cfg(any(feature = "std", feature = "alloc"))]
   fn try_owned(opts: Options, token: OwnerToken) -> Result<Self, InitError>
   where
@@ -64,9 +66,17 @@ pub trait Backend: Sized {
   fn stats(&self) -> ArenaStats;
   fn purge(&mut self, mode: PurgeMode) -> PurgeReport;
   fn allocate_region(&mut self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError>;
+  /// Return the entire payload length, including any slack beyond old.
+  ///
   /// # Safety
   /// The address must identify a live, exclusively owned region block fitting old.
-  unsafe fn deallocate_region(&mut self, addr: usize, old: Layout) -> DeallocOutcome;
+  /// Read the length before resizing or releasing that block.
+  unsafe fn live_block_phys_len(&self, addr: usize, old: Layout) -> usize;
+  /// Return whether releasing the block rewound the active tail.
+  ///
+  /// # Safety
+  /// The address must identify a live, exclusively owned region block fitting old.
+  unsafe fn deallocate_region(&mut self, addr: usize, old: Layout) -> bool;
   /// # Safety
   /// Both layouts are nonempty and satisfy the requested allocator operation
   /// for a live, exclusively owned region block at addr.
@@ -76,7 +86,7 @@ pub trait Backend: Sized {
     old: Layout,
     new: Layout,
     kind: Resize,
-  ) -> Option<InPlaceResize>;
+  ) -> Option<NonNull<[u8]>>;
 }
 
 #[doc(hidden)]
@@ -92,21 +102,6 @@ pub enum Resize {
   Grow,
   GrowZeroed,
   Shrink,
-}
-
-/// Size and tail accounting captured before a region allocation was released.
-#[doc(hidden)]
-pub struct DeallocOutcome {
-  pub(crate) prev_phys: usize,
-  pub(crate) tail_lifo_hit: bool,
-}
-
-/// Successful in-place resize and accounting for the previous physical block.
-#[doc(hidden)]
-pub struct InPlaceResize {
-  pub(crate) block: NonNull<[u8]>,
-  pub(crate) prev_phys: usize,
-  pub(crate) tail_lifo_hit: bool,
 }
 
 #[doc(hidden)]
@@ -183,6 +178,7 @@ impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy>
   type Tracker = M::Storage;
 
   const FALLBACK_GLOBAL: bool = O::FALLBACK_GLOBAL;
+  const RESIZE_IN_PLACE_IS_TAIL_LIFO: bool = true;
 
   #[cfg(any(feature = "std", feature = "alloc"))]
   fn try_owned(opts: Options, _token: OwnerToken) -> Result<Self, InitError>
@@ -289,13 +285,15 @@ impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy>
   }
 
   #[inline]
-  unsafe fn deallocate_region(&mut self, addr: usize, old: Layout) -> DeallocOutcome {
-    DeallocOutcome {
-      // Epoch returns exactly the requested size, so there is only one fitting size.
-      prev_phys: old.size(),
-      // SAFETY: addr and old identify the caller's live epoch block in this pool.
-      tail_lifo_hit: unsafe { self.epoch.deallocate_addr(&mut self.pool, addr, old) },
-    }
+  unsafe fn live_block_phys_len(&self, _addr: usize, old: Layout) -> usize {
+    // Epoch returns exactly the requested size, so there is only one fitting size.
+    old.size()
+  }
+
+  #[inline]
+  unsafe fn deallocate_region(&mut self, addr: usize, old: Layout) -> bool {
+    // SAFETY: addr and old identify the caller's live epoch block in this pool.
+    unsafe { self.epoch.deallocate_addr(&mut self.pool, addr, old) }
   }
 
   #[inline]
@@ -305,18 +303,13 @@ impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy>
     old: Layout,
     new: Layout,
     kind: Resize,
-  ) -> Option<InPlaceResize> {
+  ) -> Option<NonNull<[u8]>> {
     // SAFETY: the caller guarantees a live block, fitting old layout and valid resize direction.
-    let block = unsafe {
+    unsafe {
       self
         .epoch
         .resize_in_place(addr, old, new, kind == Resize::GrowZeroed)
-    }?;
-    Some(InPlaceResize {
-      block,
-      prev_phys: old.size(),
-      tail_lifo_hit: true,
-    })
+    }
   }
 }
 
@@ -406,6 +399,7 @@ impl<P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> Backend for LocalTlsfInner<
   type Tracker = M::Storage;
 
   const FALLBACK_GLOBAL: bool = O::FALLBACK_GLOBAL;
+  const RESIZE_IN_PLACE_IS_TAIL_LIFO: bool = false;
 
   #[cfg(any(feature = "std", feature = "alloc"))]
   fn try_owned(opts: Options, _token: OwnerToken) -> Result<Self, InitError>
@@ -494,19 +488,21 @@ impl<P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> Backend for LocalTlsfInner<
   }
 
   #[inline(always)]
-  unsafe fn deallocate_region(&mut self, addr: usize, _old: Layout) -> DeallocOutcome {
-    // SAFETY: addr identifies a live block in this one span. Its header
-    // supplies the full returned length even for a smaller fitting layout.
-    let prev_phys = unsafe {
+  unsafe fn live_block_phys_len(&self, addr: usize, _old: Layout) -> usize {
+    // SAFETY: The live block belongs to the span backed by this region.
+    unsafe { self.core.usable_len(self.region.usable_base, addr) }
+  }
+
+  #[inline(always)]
+  unsafe fn deallocate_region(&mut self, addr: usize, _old: Layout) -> bool {
+    // SAFETY: The caller relinquishes the entire live block in this span.
+    unsafe {
       self
         .core
         .deallocate(self.region.usable_base, addr, self.zero_on_free)
     };
     self.region_live_allocs -= 1;
-    DeallocOutcome {
-      prev_phys,
-      tail_lifo_hit: false,
-    }
+    false
   }
 
   #[inline(always)]
@@ -516,7 +512,7 @@ impl<P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> Backend for LocalTlsfInner<
     old: Layout,
     new: Layout,
     kind: Resize,
-  ) -> Option<InPlaceResize> {
+  ) -> Option<NonNull<[u8]>> {
     // SAFETY: addr names an exclusively owned block in this region, old
     // fits, and the caller supplies nonzero layouts valid for kind.
     unsafe {
@@ -798,13 +794,19 @@ impl<'a, E: Entry> Access<'a, E> {
       }
       return;
     }
+    let prev_phys = if Self::METRICS_ENABLED {
+      // SAFETY: Global blocks were excluded above and the region block is still live.
+      unsafe { self.backend().live_block_phys_len(off, old) }
+    } else {
+      0
+    };
     // SAFETY: every live nonzero block under ReturnError is a region block.
     // Under FallbackGlobal we excluded Global blocks above.
-    let outcome = unsafe { self.backend().deallocate_region(off, old) };
+    let tail_lifo_hit = unsafe { self.backend().deallocate_region(off, old) };
     if Self::METRICS_ENABLED {
       let counts = self.backend().counts_mut();
-      counts.metrics.record_region_dealloc(outcome.prev_phys);
-      if outcome.tail_lifo_hit {
+      counts.metrics.record_region_dealloc(prev_phys);
+      if tail_lifo_hit {
         counts.metrics.record_tail_lifo_hit();
       }
     }
@@ -844,19 +846,25 @@ impl<'a, E: Entry> Access<'a, E> {
       }
       return Self::failed(self.backend().counts_mut());
     }
+    let prev_phys = if Self::METRICS_ENABLED {
+      // SAFETY: The region block still has its original extent and old fits.
+      unsafe { self.backend().live_block_phys_len(addr, old) }
+    } else {
+      0
+    };
     // SAFETY: the source lies in the region. Only its numerical address reaches the backend.
-    if let Some(outcome) = unsafe { self.backend().resize_in_place(addr, old, new, kind) } {
+    if let Some(block) = unsafe { self.backend().resize_in_place(addr, old, new, kind) } {
       if Self::METRICS_ENABLED {
         let metrics = &mut self.backend().counts_mut().metrics;
-        metrics.record_region_to_region_realloc(outcome.prev_phys, new.size(), outcome.block.len());
-        if outcome.tail_lifo_hit {
+        metrics.record_region_to_region_realloc(prev_phys, new.size(), block.len());
+        if <E::Arena as Backend>::RESIZE_IN_PLACE_IS_TAIL_LIFO {
           metrics.record_tail_lifo_hit();
         }
         if new.size() > old.size() {
           metrics.record_in_place_grow_hit();
         }
       }
-      return Ok(outcome.block);
+      return Ok(block);
     }
 
     // SAFETY: a missed in-place resize leaves the entire live region block unchanged.
@@ -903,8 +911,14 @@ impl<'a, E: Entry> Access<'a, E> {
           .write_bytes(0, block.len() - old.size());
       }
     }
+    let prev_phys = if Self::METRICS_ENABLED {
+      // SAFETY: The destination is disjoint and the original region block remains live.
+      unsafe { self.backend().live_block_phys_len(off, old) }
+    } else {
+      0
+    };
     // SAFETY: copying succeeded and ownership of the source now returns to its engine.
-    let outcome = unsafe { self.backend().deallocate_region(off, old) };
+    let tail_lifo_hit = unsafe { self.backend().deallocate_region(off, old) };
     if fallback {
       let counts = self.backend().counts_mut();
       counts.fallback_live_allocs += 1;
@@ -912,17 +926,17 @@ impl<'a, E: Entry> Access<'a, E> {
     }
     if Self::METRICS_ENABLED {
       let counts = self.backend().counts_mut();
-      if outcome.tail_lifo_hit {
+      if tail_lifo_hit {
         counts.metrics.record_tail_lifo_hit();
       }
       if fallback {
         counts
           .metrics
-          .record_region_to_global_realloc(outcome.prev_phys, new.size());
+          .record_region_to_global_realloc(prev_phys, new.size());
       } else {
         counts
           .metrics
-          .record_region_to_region_realloc(outcome.prev_phys, new.size(), block.len());
+          .record_region_to_region_realloc(prev_phys, new.size(), block.len());
       }
     }
     Ok(block)

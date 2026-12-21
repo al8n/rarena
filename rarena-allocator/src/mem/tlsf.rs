@@ -16,7 +16,7 @@ use super::{
     tlsf_max_block_size, tlsf_min_block_size,
   },
   error::InitError,
-  local::{InPlaceResize, Resize},
+  local::Resize,
   math::{abs_align_pad, checked_align_up},
   stats::TlsfStats,
 };
@@ -644,7 +644,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
   /// # Safety
   /// The detached extent can hold both the allocation and a full free block.
   /// The initialized successor at end already has PREV_FREE_BIT set.
-  #[inline]
+  #[inline(always)]
   unsafe fn split(
     &mut self,
     root: NonNull<u8>,
@@ -670,7 +670,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
   /// `[hdr, end)` is a detached extent of at least required bytes in one
   /// span, end is an initialized successor with PREV_FREE_BIT set, and
   /// flags belong to hdr.
-  #[inline]
+  #[inline(always)]
   unsafe fn finish(
     &mut self,
     root: NonNull<u8>,
@@ -1032,28 +1032,34 @@ impl<P: TlsfProfile> TlsfCore<P> {
     }
   }
 
-  /// Return the previous physical usable length for the ownership accounting.
+  /// Return the full payload length, including any absorbed remainder.
   ///
   /// # Safety
-  /// addr identifies a live allocation being returned to this standalone arena.
+  /// root backs this index and addr is the start of a live, exclusively
+  /// owned allocation in it. Its header must remain stable during the read.
+  #[inline(always)]
+  pub(crate) unsafe fn usable_len(&self, root: NonNull<u8>, addr: usize) -> usize {
+    let hdr = addr - root.addr().get() - W;
+    // SAFETY: The initialized header immediately precedes the live payload.
+    let header = unsafe { read_word(root, hdr) };
+    (header & SIZE_MASK) - W
+  }
+
+  /// # Safety
+  /// root backs this standalone arena. The caller relinquishes the entire
+  /// live, exclusively owned allocation starting at addr.
   #[inline]
-  pub(crate) unsafe fn deallocate(
-    &mut self,
-    root: NonNull<u8>,
-    addr: usize,
-    zero_on_free: bool,
-  ) -> usize {
+  pub(crate) unsafe fn deallocate(&mut self, root: NonNull<u8>, addr: usize, zero_on_free: bool) {
     let payload = addr - root.addr().get();
     let hdr = payload - W;
     // SAFETY: Every live payload follows its initialized physical header.
     let header = unsafe { read_word(root, hdr) };
     let size = header & SIZE_MASK;
     let end = hdr + size;
-    let prev_phys = size - W;
     // SAFETY: The caller surrenders the full payload. Its exclusive range
     // ends at an initialized successor, possibly the permanently live sentinel.
     let next = unsafe {
-      release_payload(root, payload, prev_phys, zero_on_free);
+      release_payload(root, payload, size - W, zero_on_free);
       read_word(root, end)
     };
 
@@ -1073,7 +1079,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
           write_word(root, prev, combined | flags | FREE_BIT);
           write_word(root, end - W, prev);
           write_word(root, end, next | PREV_FREE_BIT);
-          return prev_phys;
+          return;
         }
         self.unlink_in_bin(root, prev, prev_bin);
         (prev, combined, flags)
@@ -1105,7 +1111,6 @@ impl<P: TlsfProfile> TlsfCore<P> {
         self.insert(root, start, total, flags);
       }
     }
-    prev_phys
   }
 
   /// A miss leaves every byte of the old allocation intact for relocation.
@@ -1117,7 +1122,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
     clippy::too_many_arguments,
     reason = "The backend stores the three hot options inline"
   )]
-  #[inline]
+  #[inline(always)]
   pub(crate) unsafe fn resize_in_place(
     &mut self,
     root: NonNull<u8>,
@@ -1128,7 +1133,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
     split_threshold: usize,
     in_place_grow: bool,
     zero_on_free: bool,
-  ) -> Option<InPlaceResize> {
+  ) -> Option<NonNull<[u8]>> {
     if addr & (new.align() - 1) != 0 {
       return None;
     }
@@ -1137,8 +1142,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
     // SAFETY: The live allocation has an initialized header at hdr.
     let header = unsafe { read_word(root, hdr) };
     let size = header & SIZE_MASK;
-    let prev_phys = size.checked_sub(W)?;
-    let mut usable = prev_phys;
+    let mut usable = size.checked_sub(W)?;
 
     if kind == Resize::Shrink {
       let required = req_block_size::<P>(new.size())?;
@@ -1181,7 +1185,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
           }
         }
       }
-    } else if new.size() > prev_phys {
+    } else if new.size() > usable {
       // Growing within the existing payload skips this entire successor path.
       if !in_place_grow {
         return None;
@@ -1229,11 +1233,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
       }
       NonNull::slice_from_raw_parts(ptr, usable)
     };
-    Some(InPlaceResize {
-      block,
-      prev_phys,
-      tail_lifo_hit: false,
-    })
+    Some(block)
   }
 
   /// Count free blocks only on demand. Each set bit names a nonempty list,
@@ -1444,6 +1444,13 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
   }
 
   /// # Safety
+  /// addr is the start of a live, exclusively owned TLSF block in this region.
+  pub(crate) unsafe fn usable_len(&self, addr: usize) -> usize {
+    // SAFETY: The live block keeps its span backed by this engine's root.
+    unsafe { self.core.usable_len(self.root, addr) }
+  }
+
+  /// # Safety
   /// addr identifies an exclusively owned TLSF block in this region.
   /// The nonempty layouts satisfy the allocator contract for kind.
   pub(crate) unsafe fn resize_in_place(
@@ -1452,7 +1459,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
     old: Layout,
     new: Layout,
     kind: Resize,
-  ) -> Option<InPlaceResize> {
+  ) -> Option<NonNull<[u8]>> {
     // SAFETY: Physical ownership stays in the same span on success. A miss
     // leaves the block untouched for relocation by the calling view.
     unsafe {

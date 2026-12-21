@@ -30,6 +30,37 @@ EXPECTED_METRICS_GUARDS = (
     ("record_tail_lifo_hit", "record_region_to_global_realloc", "record_region_to_region_realloc"),
 )
 
+# Whitespace is immaterial here, but every statement in a removed guard must
+# be known. In particular, matching just the record_* calls could silently drop
+# an unrelated side effect placed next to one of those calls.
+EXPECTED_METRICS_BODIES = (
+    "counts.metrics.record_failed_alloc();",
+    "self.backend().counts_mut().metrics.record_region_alloc(layout.size(), block.len());",
+    "counts.metrics.record_fallback_alloc(layout.size());",
+    "counts.metrics.record_fallback_dealloc();",
+    """
+    let counts = self.backend().counts_mut();
+    counts.metrics.record_region_dealloc(prev_phys);
+    if tail_lifo_hit { counts.metrics.record_tail_lifo_hit(); }
+    """,
+    "self.backend().counts_mut().metrics.record_global_to_global_realloc(new.size());",
+    """
+    let metrics = &mut self.backend().counts_mut().metrics;
+    metrics.record_region_to_region_realloc(prev_phys, new.size(), block.len());
+    if <E::Arena as Backend>::RESIZE_IN_PLACE_IS_TAIL_LIFO { metrics.record_tail_lifo_hit(); }
+    if new.size() > old.size() { metrics.record_in_place_grow_hit(); }
+    """,
+    """
+    let counts = self.backend().counts_mut();
+    if tail_lifo_hit { counts.metrics.record_tail_lifo_hit(); }
+    if fallback {
+      counts.metrics.record_region_to_global_realloc(prev_phys, new.size());
+    } else {
+      counts.metrics.record_region_to_region_realloc(prev_phys, new.size(), block.len());
+    }
+    """,
+)
+
 
 def strip_metrics_from_local_rs(source: str) -> str:
     """Produce a genuinely uninstrumented local.rs with zero MetricsTracker field or calls."""
@@ -42,11 +73,46 @@ def strip_metrics_from_local_rs(source: str) -> str:
         raise ValueError("Expected exactly two metrics snapshots")
     out = out.replace(snapshot, "      metrics: None,\n")
 
+    # Remove the three metrics-only reads only in their expected methods,
+    # immediately before the corresponding backend operation.
+    read_pattern = re.compile(
+        r"(?m)^    let prev_phys = if Self::METRICS_ENABLED \{\n"
+        r"      // SAFETY: [^\n]+\n"
+        r"      unsafe \{ self\.backend\(\)\.live_block_phys_len\((off|addr), old\) \}\n"
+        r"    \} else \{\n      0\n    \};\n"
+    )
+    reads = list(read_pattern.finditer(out))
+    actions = (
+        "    let tail_lifo_hit = unsafe { self.backend().deallocate_region(off, old) };\n",
+        "    if let Some(block) = unsafe { self.backend().resize_in_place(addr, old, new, kind) } {\n",
+        "    let tail_lifo_hit = unsafe { self.backend().deallocate_region(off, old) };\n",
+    )
+    functions = (
+        "  unsafe fn deallocate(&mut self, ptr: NonNull<u8>, old: Layout) {\n",
+        "  unsafe fn resize(\n",
+        "  unsafe fn relocate(\n",
+    )
+    if len(reads) != 3 or [m.group(1) for m in reads] != ["off", "addr", "off"]:
+        raise ValueError("Unexpected metrics-only physical-length reads")
+    for match, function, action in zip(reads, functions, actions):
+        start = out.find(function)
+        limit = out.find("\n  }\n", start) if start >= 0 else -1
+        end = out.find(action, match.end())
+        if (
+            start < 0
+            or not start < match.start() < end < limit
+            or not re.fullmatch(r"(?:    // [^\n]*\n|\s*\n)*", out[match.end():end])
+        ):
+            raise ValueError("Metrics-only physical-length read moved from its expected location")
+    out = read_pattern.sub("", out)
+
     guards = []
+    bodies = []
 
     def remove_guard(match: re.Match[str]) -> str:
         calls = re.findall(r"\.\s*(record_[a-zA-Z0-9_]+)\s*\(", match.group("body"))
         guards.append(tuple(calls))
+        bodies.append(re.sub(r"\s+", "", match.group("body")))
         return ""
 
     pattern = (
@@ -54,7 +120,9 @@ def strip_metrics_from_local_rs(source: str) -> str:
         r"(?P<body>(?:(?P=i) [^\n]*\n)+)(?P=i)\}\n(?!\s*else\b)"
     )
     out, count = re.subn(pattern, remove_guard, out)
-    if count != len(EXPECTED_METRICS_GUARDS) or tuple(guards) != EXPECTED_METRICS_GUARDS:
+    expected_bodies = tuple(re.sub(r"\s+", "", body) for body in EXPECTED_METRICS_BODIES)
+    if (count != len(EXPECTED_METRICS_GUARDS) or tuple(guards) != EXPECTED_METRICS_GUARDS
+            or tuple(bodies) != expected_bodies):
         raise ValueError(f"Unexpected metrics guards or recording calls: {guards}")
     for required in (
         "diagnostics", "fallback_live_allocs", "region_live_allocs", "deallocate_region",
@@ -68,22 +136,25 @@ def strip_metrics_from_local_rs(source: str) -> str:
         raise ValueError("Expected exactly one METRICS_ENABLED declaration")
     out = out.replace(enabled, "", 1)
 
-    # These results and fields are needed only for the removed accounting.
-    outcome = "let outcome = unsafe { self.backend().deallocate_region(off, old) };"
+    # Keep the deallocation itself while discarding its metrics-only result.
+    outcome = "let tail_lifo_hit = unsafe { self.backend().deallocate_region(off, old) };"
     if out.count(outcome) != 2:
-        raise ValueError("Expected two region deallocation outcomes")
+        raise ValueError("Expected two region deallocation results")
     out = out.replace(outcome, "let _ = unsafe { self.backend().deallocate_region(off, old) };")
-    for name in ("DeallocOutcome", "InPlaceResize"):
-        declaration = f"pub struct {name} {{"
-        if out.count(declaration) != 1:
-            raise ValueError(f"Expected exactly one {name} declaration")
-        out = out.replace(declaration, f"#[allow(dead_code)]\n{declaration}", 1)
 
-    if re.search(r"\.\s*metrics\b|\bMETRICS_ENABLED\b|\btracks_metrics\b", out):
+    if re.search(r"\.\s*metrics\b|\bMETRICS_ENABLED\b|\btracks_metrics\b|\bprev_phys\b|\btail_lifo_hit\b", out):
         raise ValueError("Residual metrics instrumentation remained after stripping local.rs")
-    records = set(re.findall(r"\.\s*(record_[a-zA-Z0-9_]+)\s*\(", out))
+    # Keep the backend declarations/implementations intact, but reject any
+    # additional reads, including fully-qualified calls and associated constants.
+    for symbol, declaration in (
+        ("live_block_phys_len", r"(?m)^  unsafe fn live_block_phys_len\("),
+        ("RESIZE_IN_PLACE_IS_TAIL_LIFO", r"(?m)^  const RESIZE_IN_PLACE_IS_TAIL_LIFO\b"),
+    ):
+        if len(re.findall(rf"\b{symbol}\b", out)) != 3 or len(re.findall(declaration, out)) != 3:
+            raise ValueError(f"Residual or unexpected metrics-only reference: {symbol}")
+    records = set(re.findall(r"\b(record_[a-zA-Z0-9_]+)\b", out))
     diagnostics = {"record_fallback", "record_hugepage_fallback", "record_oom", "record_purge"}
-    if records - diagnostics:
+    if records - diagnostics or re.search(r"::\s*record_[a-zA-Z0-9_]+\b", out):
         raise ValueError(f"Unexpected recording calls remained: {sorted(records - diagnostics)}")
     return out
 
@@ -96,6 +167,89 @@ def parse_callgrind_ir(path: pathlib.Path) -> int:
             if len(parts) >= 2:
                 return int(parts[1])
     raise ValueError(f"Missing Callgrind summary line in {path}")
+
+
+def parse_callgrind_self_ir(path: pathlib.Path) -> dict[str, int]:
+    """Sum instruction costs at each function's own lines, excluding callees."""
+    functions: dict[str, int] = {}
+    symbols: dict[str, str] = {}
+    function = None
+    ir_index = None
+    position_count = 1  # Callgrind defaults to line positions.
+    pending_call = False
+    position = re.compile(r"(?:\*|[+-]?(?:0x[0-9a-fA-F]+|\d+))\Z")
+    compressed = re.compile(r"\((\d+)\)(?:\s+(.*))?\Z")
+
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if line.startswith("positions:"):
+            position_count = len(line.split()) - 1
+            if not position_count:
+                raise ValueError("Callgrind positions are empty")
+        elif line.startswith("events:"):
+            events = line.split()[1:]
+            if events.count("Ir") != 1:
+                raise ValueError("Callgrind events do not contain exactly one Ir")
+            ir_index = events.index("Ir")
+        elif line.startswith(("fn=", "cfn=")):
+            if pending_call:
+                raise ValueError("Callgrind call is missing its cost row")
+            key, name = line.split("=", 1)
+            match = compressed.fullmatch(name)
+            if match:
+                symbol, definition = match.groups()
+                if definition is not None:
+                    if symbol in symbols and symbols[symbol] != definition:
+                        raise ValueError("Conflicting compressed Callgrind function names")
+                    symbols[symbol] = definition
+                if symbol not in symbols:
+                    raise ValueError("Unknown compressed Callgrind function name")
+                name = symbols[symbol]
+            if not name:
+                raise ValueError("Empty Callgrind function name")
+            if key == "fn":
+                function = name
+        elif line.startswith("calls="):
+            if pending_call:
+                raise ValueError("Callgrind call is missing its cost row")
+            pending_call = True
+        elif line and position.fullmatch(line.split()[0]):
+            if pending_call:
+                pending_call = False
+                continue  # Inclusive callee cost, not this function's self cost.
+            if function is None or ir_index is None:
+                raise ValueError("Callgrind cost appears before function or events")
+            columns = line.split()
+            if len(columns) < position_count or not all(
+                position.fullmatch(value) for value in columns[:position_count]
+            ):
+                raise ValueError("Malformed Callgrind position row")
+            index = position_count + ir_index
+            # Trailing event columns may be omitted when their values are zero.
+            value = int(columns[index]) if index < len(columns) else 0
+            if value < 0:
+                raise ValueError("Negative Callgrind instruction cost")
+            functions[function] = functions.get(function, 0) + value
+    if ir_index is None or pending_call:
+        raise ValueError("Incomplete Callgrind output")
+    return functions
+
+
+def print_callgrind_fn_diff(label: str, nm_path: pathlib.Path, un_path: pathlib.Path) -> None:
+    """Print a best-effort diagnostic without changing the parity gate."""
+    try:
+        nm = parse_callgrind_self_ir(nm_path)
+        un = parse_callgrind_self_ir(un_path)
+        diffs = [(name, nm.get(name, 0), un.get(name, 0)) for name in nm.keys() | un.keys()]
+        diffs = [item for item in diffs if item[1] != item[2]]
+        diffs.sort(key=lambda item: (-abs(item[1] - item[2]), item[0]))
+        print(f"{label} top 15 differing functions by self Ir (NoMetrics - Uninstrumented):", file=sys.stderr)
+        for name, real, stripped in diffs[:15]:
+            print(f"  {real - stripped:+d} ({real} vs {stripped}) {name}", file=sys.stderr)
+        if not diffs:
+            print("  No differing function costs found", file=sys.stderr)
+    except Exception as exc:
+        print(f"{label} function self Ir diagnostic unavailable: {exc}", file=sys.stderr)
 
 
 def build_bench(manifest_dir: pathlib.Path, bench_name: str) -> pathlib.Path:
@@ -163,7 +317,11 @@ def run_selftest() -> int:
     assert ".metrics" not in stripped
     assert "METRICS_ENABLED" not in stripped
     assert "if outcome.tail_lifo_hit" not in stripped
+    assert "if tail_lifo_hit" not in stripped
     assert "if new.size() > old.size()" not in stripped
+    assert "self.backend().live_block_phys_len(" not in stripped
+    assert "::RESIZE_IN_PLACE_IS_TAIL_LIFO" not in stripped
+    assert stripped.count("#[allow(dead_code)]") == source.count("#[allow(dead_code)]")
     assert stripped.count("let _ = unsafe { self.backend().deallocate_region(off, old) };") == 2
     assert stripped.count("let counts = self.backend().counts_mut();") == (
         source.count("let counts = self.backend().counts_mut();") - 2
@@ -183,6 +341,9 @@ def run_selftest() -> int:
     )
     assert "preserved_unrelated_statement();" in strip_metrics_from_local_rs(preserved)
 
+    read_start = source.index("    let prev_phys = if Self::METRICS_ENABLED {\n")
+    read_end = source.index("    };\n", read_start) + len("    };\n")
+    read = source[read_start:read_end]
     bad_sources = [
         source.replace(
             "counts.metrics.record_failed_alloc();",
@@ -200,6 +361,35 @@ def run_selftest() -> int:
             1,
         ),
         source.replace(
+            "counts.metrics.record_failed_alloc();",
+            "self.backend().leak_backing();\n      counts.metrics.record_failed_alloc();",
+            1,
+        ),
+        source.replace(
+            "counts.metrics.record_failed_alloc();",
+            "Tracker::record_new_metric::<usize>();\n      counts.metrics.record_failed_alloc();",
+            1,
+        ),
+        source.replace(
+            "counts.metrics.record_failed_alloc();",
+            "<E::Arena as Backend>::live_block_phys_len(self.backend(), off, old);\n"
+            "      counts.metrics.record_failed_alloc();",
+            1,
+        ),
+        source.replace(
+            "counts.metrics.record_failed_alloc();",
+            "let _ = <E::Arena as Backend>::RESIZE_IN_PLACE_IS_TAIL_LIFO;\n"
+            "      counts.metrics.record_failed_alloc();",
+            1,
+        ),
+        source.replace(
+            "self.backend().live_block_phys_len(off, old)",
+            "self.backend().live_block_phys_len(addr, old)",
+            1,
+        ),
+        source.replace(read, read.replace("      unsafe {", "      surprise();\n      unsafe {"), 1),
+        source.replace(read, "", 1).replace("    counts.diagnostics.record_oom();", read + "    counts.diagnostics.record_oom();", 1),
+        source.replace(
             "      counts.metrics.record_failed_alloc();\n    }",
             "      counts.metrics.record_failed_alloc();",
             1,
@@ -210,6 +400,11 @@ def run_selftest() -> int:
             1,
         ),
         source + "\nunexpected.record_new_metric();\n",
+        source + "\nTracker::record_new_metric();\n",
+        source + "\nTracker::record_new_metric::<usize>();\n",
+        source + "\nDiagnostics::record_oom();\n",
+        source + "\n<E::Arena as Backend>::live_block_phys_len(self.backend(), off, old);\n",
+        source + "\nlet _ = <E::Arena as Backend>::RESIZE_IN_PLACE_IS_TAIL_LIFO;\n",
         source + "\nif Self::METRICS_ENABLED {\n  counts.metrics.record_failed_alloc();\n}\n",
     ]
     for bad_source in bad_sources:
@@ -228,6 +423,52 @@ def run_selftest() -> int:
         p = pathlib.Path(td) / "cg.out"
         p.write_text(sample, encoding="utf-8")
         assert parse_callgrind_ir(p) == 1234567
+
+        nm = pathlib.Path(td) / "nm.out"
+        un = pathlib.Path(td) / "un.out"
+        nm.write_text(
+            "positions: instr line\nevents: Dr Ir\n"
+            "fn=(1) alpha\n0x100 1 1 100\ncfn=(2) beta\ncalls=1 0x200 10\n"
+            "+1 +1 10 999\n+2 * 1 10\nfn=(2)\n0x200 10 2 30\n"
+            "fn=(1)\n* +1 3 20\n",
+            encoding="utf-8",
+        )
+        un.write_text(
+            "events: Ir\nfn=(1) alpha\n1 50\ncfn=(2) beta\ncalls=1 4\n"
+            "+1 900\nfn=(2)\n4 40\nfn=(3) gamma\n1 15\n",
+            encoding="utf-8",
+        )
+        assert parse_callgrind_self_ir(nm) == {"alpha": 130, "beta": 30}
+        assert parse_callgrind_self_ir(un) == {"alpha": 50, "beta": 40, "gamma": 15}
+        import contextlib
+        import io
+
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            print_callgrind_fn_diff("W4", nm, un)
+        lines = output.getvalue().splitlines()
+        assert len(lines) == 4
+        assert "+80 (130 vs 50) alpha" in lines[1]
+        assert "-15 (0 vs 15) gamma" in lines[2]
+        assert "-10 (30 vs 40) beta" in lines[3]
+
+        nm.write_text(
+            "events: Ir\n" + "".join(f"fn=rank{i:02}\n1 {i + 1}\n" for i in range(16)),
+            encoding="utf-8",
+        )
+        un.write_text("events: Ir\nfn=empty\n1 0\n", encoding="utf-8")
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            print_callgrind_fn_diff("W5", nm, un)
+        lines = output.getvalue().splitlines()
+        assert len(lines) == 16 and lines[1].endswith("rank15")
+        assert all(not line.endswith("rank00") for line in lines)
+
+        nm.write_text("events: Dr\n", encoding="utf-8")
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            print_callgrind_fn_diff("W3", nm, un)
+        assert "W3 function self Ir diagnostic unavailable:" in output.getvalue()
 
     print("check_nometrics_parity.py selftest: OK")
     return 0
@@ -338,6 +579,9 @@ def main(argv: Sequence[str]) -> int:
     ]:
         if delta != 0:
             errors.append(f"{name} NoMetrics Callgrind Ir delta is non-zero: {delta} ({nm} vs {un})")
+            print_callgrind_fn_diff(
+                name, work_dir / f"cg.{name.lower()}.nm.out", work_dir / f"cg.{name.lower()}.un.out"
+            )
         if nm <= 0 or det <= nm:
             errors.append(f"{name} expected 0 < Ir(NoMetrics) < Ir(DetailedMetrics), got {nm} vs {det}")
 
