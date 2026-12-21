@@ -476,6 +476,10 @@ impl Allocator for Arena {
 
   #[inline]
   fn increase_discarded(&self, size: u32) {
+    if self.ro {
+      return;
+    }
+
     self.add_discarded(size);
 
     #[cfg(feature = "tracing")]
@@ -494,6 +498,10 @@ impl Allocator for Arena {
 
   #[inline]
   fn set_minimum_segment_size(&self, size: u32) {
+    if self.ro {
+      return;
+    }
+
     self.header_mut().min_segment_size = size;
   }
 
@@ -735,11 +743,9 @@ impl Arena {
   }
 
   #[inline]
-  fn optimistic_dealloc(&self, offset: u32, size: u32) -> bool {
+  fn try_insert_segment_optimistic(&self, offset: u32, size: u32) -> Result<(u32, u32, u32), u32> {
     // check if we have enough space to allocate a new segment in this segment.
-    let Some(mut segment_node) = self.try_new_segment(offset, size) else {
-      return false;
-    };
+    let mut segment_node = self.try_new_segment(offset, size)?;
 
     loop {
       let (current_node_size_and_next_node_offset, current) = self
@@ -759,23 +765,42 @@ impl Arena {
 
       self.add_discarded(segment_node.data_offset - offset);
 
-      #[cfg(feature = "tracing")]
-      tracing::debug!(
-        "create segment node ({} bytes) at {}, next segment {next_node_offset}",
+      return Ok((
         segment_node.data_size,
-        segment_node.ptr_offset
-      );
-
-      return true;
+        segment_node.ptr_offset,
+        next_node_offset,
+      ));
     }
   }
 
   #[inline]
-  fn pessimistic_dealloc(&self, offset: u32, size: u32) -> bool {
+  fn optimistic_dealloc(&self, offset: u32, size: u32) -> bool {
+    match self.try_insert_segment_optimistic(offset, size) {
+      Ok((data_size, ptr_offset, next_node_offset)) => {
+        #[cfg(feature = "tracing")]
+        tracing::debug!(
+          "create segment node ({data_size} bytes) at {ptr_offset}, next segment {next_node_offset}"
+        );
+        #[cfg(not(feature = "tracing"))]
+        let _ = (data_size, ptr_offset, next_node_offset);
+        true
+      }
+      Err(discarded) => {
+        #[cfg(feature = "tracing")]
+        if discarded > 0 {
+          tracing::debug!("discard {discarded} bytes");
+        }
+        #[cfg(not(feature = "tracing"))]
+        let _ = discarded;
+        false
+      }
+    }
+  }
+
+  #[inline]
+  fn try_insert_segment_pessimistic(&self, offset: u32, size: u32) -> Result<(u32, u32, u32), u32> {
     // check if we have enough space to allocate a new segment in this segment.
-    let Some(mut segment_node) = self.try_new_segment(offset, size) else {
-      return false;
-    };
+    let mut segment_node = self.try_new_segment(offset, size)?;
 
     let (current_node_size_and_next_node_offset, current) = self
       .find_position(segment_node.data_size, |val, next_node_size| {
@@ -789,14 +814,35 @@ impl Arena {
 
     self.add_discarded(segment_node.data_offset - offset);
 
-    #[cfg(feature = "tracing")]
-    tracing::debug!(
-      "create segment node ({} bytes) at {}, next segment {next_node_offset}",
+    Ok((
       segment_node.data_size,
-      segment_node.ptr_offset
-    );
+      segment_node.ptr_offset,
+      next_node_offset,
+    ))
+  }
 
-    true
+  #[inline]
+  fn pessimistic_dealloc(&self, offset: u32, size: u32) -> bool {
+    match self.try_insert_segment_pessimistic(offset, size) {
+      Ok((data_size, ptr_offset, next_node_offset)) => {
+        #[cfg(feature = "tracing")]
+        tracing::debug!(
+          "create segment node ({data_size} bytes) at {ptr_offset}, next segment {next_node_offset}"
+        );
+        #[cfg(not(feature = "tracing"))]
+        let _ = (data_size, ptr_offset, next_node_offset);
+        true
+      }
+      Err(discarded) => {
+        #[cfg(feature = "tracing")]
+        if discarded > 0 {
+          tracing::debug!("discard {discarded} bytes");
+        }
+        #[cfg(not(feature = "tracing"))]
+        let _ = discarded;
+        false
+      }
+    }
   }
 
   fn alloc_bytes_in(&self, size: u32) -> Result<Option<Meta>, Error> {
@@ -1085,7 +1131,7 @@ impl Arena {
     requested: u32,
     align: impl FnOnce(&mut Meta),
   ) -> Result<Option<Meta>, Error> {
-    let mut allocated = match self.freelist {
+    let (mut allocated, remainder_event) = match self.freelist {
       Freelist::None | Freelist::Discard => {
         return Err(Error::InsufficientSpace {
           requested,
@@ -1103,16 +1149,28 @@ impl Arena {
       unsafe { allocated.clear(self) };
     }
     #[cfg(feature = "tracing")]
-    tracing::debug!(
-      "allocate {} bytes at offset {} from segment",
-      allocated.ptr_size,
-      allocated.ptr_offset
-    );
+    {
+      if let Some((data_size, ptr_offset, next_node_offset)) = remainder_event {
+        tracing::debug!(
+          "create segment node ({data_size} bytes) at {ptr_offset}, next segment {next_node_offset}"
+        );
+      }
+      tracing::debug!(
+        "allocate {} bytes at offset {} from segment",
+        allocated.ptr_size,
+        allocated.ptr_offset
+      );
+    }
+    #[cfg(not(feature = "tracing"))]
+    let _ = remainder_event;
     Ok(Some(allocated))
   }
 
   #[inline]
-  fn alloc_slow_path_pessimistic<T>(&self, requested: u32) -> Result<Meta, Error> {
+  fn alloc_slow_path_pessimistic<T>(
+    &self,
+    requested: u32,
+  ) -> Result<(Meta, Option<(u32, u32, u32)>), Error> {
     if self.ro {
       return Err(Error::ReadOnly);
     }
@@ -1143,6 +1201,7 @@ impl Arena {
 
     let mut memory_size = next_node_size;
     let data_end_offset = segment_node.data_offset + needed;
+    let mut remainder_event = None;
     // check if the remaining is enough to allocate a new segment.
     if self.validate_segment(data_end_offset, remaining) {
       memory_size -= remaining;
@@ -1151,17 +1210,22 @@ impl Arena {
       // give back the remaining memory to the free list.
 
       // Safety: the `next + needed` is in bounds, and `node_size - needed` is also in bounds.
-      self.pessimistic_dealloc(data_end_offset, remaining);
+      if let Ok(event) = self.try_insert_segment_pessimistic(data_end_offset, remaining) {
+        remainder_event = Some(event);
+      }
     }
 
     let mut allocated = Meta::new(self.ptr as _, segment_node.data_offset, memory_size);
     allocated.ptr_size = needed;
-    Ok(allocated)
+    Ok((allocated, remainder_event))
   }
 
   /// Allocates from the largest fitting segment in descending size order.
   #[inline]
-  fn alloc_slow_path_optimistic<T>(&self, requested: u32) -> Result<Meta, Error> {
+  fn alloc_slow_path_optimistic<T>(
+    &self,
+    requested: u32,
+  ) -> Result<(Meta, Option<(u32, u32, u32)>), Error> {
     if self.ro {
       return Err(Error::ReadOnly);
     }
@@ -1224,6 +1288,7 @@ impl Arena {
 
     let mut memory_size = node_size;
     let data_end_offset = segment_node.data_offset + needed;
+    let mut remainder_event = None;
     // check if the remaining is enough to allocate a new segment.
     if self.validate_segment(data_end_offset, remaining) {
       memory_size -= remaining;
@@ -1231,12 +1296,14 @@ impl Arena {
       // Give back the remaining memory to the free list.
 
       // Safety: the `data_end_offset` and `remaining` are in bounds.
-      self.optimistic_dealloc(data_end_offset, remaining);
+      if let Ok(event) = self.try_insert_segment_optimistic(data_end_offset, remaining) {
+        remainder_event = Some(event);
+      }
     }
 
     let mut allocated = Meta::new(self.ptr as _, segment_node.data_offset, memory_size);
     allocated.ptr_size = needed;
-    Ok(allocated)
+    Ok((allocated, remainder_event))
   }
 
   fn prune_freelist_above(&self, limit: u32) -> u32 {
@@ -1315,31 +1382,31 @@ impl Arena {
   }
 
   #[inline]
-  fn try_new_segment(&self, offset: u32, size: u32) -> Option<Segment<'_>> {
+  fn try_new_segment(&self, offset: u32, size: u32) -> Result<Segment<'_>, u32> {
     if offset == 0 || size == 0 {
-      return None;
+      return Err(0);
     }
     // A tiny tail can be too close to u32::MAX to round up for a node.
     if size <= SEGMENT_NODE_SIZE as u32 {
-      self.increase_discarded(size);
-      return None;
+      self.add_discarded(size);
+      return Err(size);
     }
 
     let aligned_offset = align_offset::<SegmentNode>(offset) as usize;
     let padding = aligned_offset - offset as usize;
     let segmented_node_size = padding + SEGMENT_NODE_SIZE;
     if segmented_node_size >= size as usize {
-      self.increase_discarded(size);
-      return None;
+      self.add_discarded(size);
+      return Err(size);
     }
 
     let available_bytes = size - segmented_node_size as u32;
     if available_bytes < self.header().min_segment_size {
-      self.increase_discarded(size);
-      return None;
+      self.add_discarded(size);
+      return Err(size);
     }
 
-    Some(Segment {
+    Ok(Segment {
       arena: self,
       ptr_offset: aligned_offset as u32,
       data_offset: (aligned_offset + SEGMENT_NODE_SIZE) as u32,

@@ -376,21 +376,17 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
 
   pub(crate) unsafe fn clear(&mut self) {
     unsafe {
-      let header_ptr_offset =
-        align_offset::<H>(self.reserved as u32) as usize + mem::align_of::<H>();
-      let data_offset = header_ptr_offset + mem::size_of::<H>();
+      let (header_ptr_offset, data_offset) =
+        header_meta::<H>(self.reserved, self.unify).expect("validated arena layout");
 
       let min_segment_size = self.header().load_min_segment_size();
-      let (header, data_offset) = if self.unify {
+      let header = if self.unify {
         let header_ptr = self.ptr.add(header_ptr_offset);
         let header = header_ptr.cast::<H>();
         header.write(H::new(data_offset as u32, min_segment_size));
-        (Either::Left(header_ptr_offset as u32), data_offset)
+        Either::Left(header_ptr_offset as u32)
       } else {
-        (
-          Either::Right(H::new(self.reserved as u32 + 1, min_segment_size)),
-          self.reserved + 1,
-        )
+        Either::Right(H::new(data_offset as u32, min_segment_size))
       };
 
       core::ptr::write_bytes(
@@ -418,21 +414,20 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
       let ptr = vec.as_mut_ptr();
       ptr::write_bytes(ptr, 0, vec.cap);
 
-      let mut data_offset = header_ptr_offset + mem::size_of::<H>();
-      let header_ptr = ptr.add(header_ptr_offset).cast::<H>();
-
       let (header, data_offset) = if unify {
+        let data_offset = header_ptr_offset + mem::size_of::<H>();
+        let header_ptr = ptr.add(header_ptr_offset).cast::<H>();
         super::write_sanity(
           opts.freelist() as u8,
           opts.magic_version(),
-          slice::from_raw_parts_mut(ptr.add(reserved), 8),
+          slice::from_raw_parts_mut(ptr.add(reserved), mem::align_of::<H>()),
         );
         header_ptr.write(H::new(data_offset as u32, min_segment_size));
         (Either::Left(header_ptr_offset as _), data_offset)
       } else {
-        data_offset = reserved + 1;
+        let data_offset = header_ptr_offset;
         (
-          Either::Right(H::new((reserved + 1) as u32, min_segment_size)),
+          Either::Right(H::new(data_offset as u32, min_segment_size)),
           data_offset,
         )
       };
@@ -513,12 +508,10 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   ) -> std::io::Result<Self> {
     // The aligned header and the start of its data must fit in arena offsets.
     let reserved = opts.reserved() as usize;
-    let align = mem::align_of::<H>() as u64;
-    let prefix_size =
-      (reserved as u64).next_multiple_of(align) + align + mem::size_of::<H>() as u64;
-    if prefix_size > u32::MAX as u64 {
+    let Some((_, prefix_size)) = header_meta::<H>(reserved, true) else {
       return Err(invalid_input("file is not in a valid layout"));
-    }
+    };
+    let prefix_size = prefix_size as u64;
     let target_len = opts
       .capacity
       .map(|cap| {
@@ -721,10 +714,11 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     let size = file.metadata()?.len();
     let offset = opts.offset();
     let available = size.saturating_sub(offset);
-    let align = mem::align_of::<H>() as u64;
-    let prefix_size =
-      (reserved as u64).next_multiple_of(align) + align + mem::size_of::<H>() as u64;
-    if prefix_size > u32::MAX as u64 || available < prefix_size {
+    let Some((_, prefix_size)) = header_meta::<H>(reserved as usize, true) else {
+      return Err(invalid_input("file is not in a valid layout"));
+    };
+    let prefix_size = prefix_size as u64;
+    if available < prefix_size {
       return Err(invalid_input("file is not in a valid layout"));
     }
     if opts.capacity.is_none() && available > u32::MAX as u64 {
@@ -817,6 +811,12 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_anon(opts: Options) -> std::io::Result<Self> {
+    let unify = opts.unify();
+    let reserved = opts.reserved();
+    if header_meta::<H>(reserved as usize, unify).is_none() {
+      return Err(invalid_input("file is not in a valid layout"));
+    }
+
     opts.to_mmap_options().map_anon().and_then(|mut mmap| {
       let map_cap_u32 =
         u32::try_from(mmap.len()).map_err(|_| invalid_input("arena capacity exceeds u32::MAX"))?;
@@ -826,8 +826,6 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
 
       let freelist = opts.freelist();
       let min_segment_size = opts.minimum_segment_size();
-      let unify = opts.unify();
-      let reserved = opts.reserved();
       let magic_version = opts.magic_version();
 
       let header_ptr_offset =
@@ -841,23 +839,20 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
       unsafe {
         ptr::write_bytes(ptr, 0, map_cap);
 
-        let mut data_offset = header_ptr_offset + mem::size_of::<H>();
-        let header_ptr = ptr.add(header_ptr_offset);
-
         let (header, data_offset) = if unify {
+          let data_offset = header_ptr_offset + mem::size_of::<H>();
+          let header_ptr = ptr.add(header_ptr_offset).cast::<H>();
           super::write_sanity(
             freelist as u8,
             magic_version,
             slice::from_raw_parts_mut(ptr.add(reserved as usize), mem::align_of::<H>()),
           );
-          header_ptr
-            .cast::<H>()
-            .write(H::new(data_offset as u32, min_segment_size));
+          header_ptr.write(H::new(data_offset as u32, min_segment_size));
           (Either::Left(header_ptr_offset as _), data_offset)
         } else {
-          data_offset = reserved as usize + 1;
+          let data_offset = header_ptr_offset;
           (
-            Either::Right(H::new(reserved + 1, min_segment_size)),
+            Either::Right(H::new(data_offset as u32, min_segment_size)),
             data_offset,
           )
         };
@@ -1312,23 +1307,42 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
 }
 
 #[inline]
-fn header_meta<H>(reserved: usize, unify: bool) -> (usize, usize) {
-  if unify {
-    let offset = align_offset::<H>(reserved as u32) as usize + mem::align_of::<H>();
-    (offset, offset + mem::size_of::<H>())
+fn header_meta<H>(reserved: usize, unify: bool) -> Option<(usize, usize)> {
+  let reserved = u64::try_from(reserved).ok()?;
+  let (header_offset, prefix_size) = if unify {
+    let align = mem::align_of::<H>() as u64;
+    let header_offset = reserved
+      .checked_next_multiple_of(align)?
+      .checked_add(align)?;
+    let prefix_size = header_offset.checked_add(mem::size_of::<H>() as u64)?;
+    (header_offset, prefix_size)
   } else {
-    (reserved + 1, reserved + 1)
+    let prefix_size = reserved.checked_add(1)?;
+    (prefix_size, prefix_size)
+  };
+  if prefix_size > u32::MAX as u64 {
+    return None;
   }
+  Some((
+    usize::try_from(header_offset).ok()?,
+    usize::try_from(prefix_size).ok()?,
+  ))
 }
 
 #[inline]
 fn check_capacity<H>(reserved: usize, unify: bool, capacity: usize) -> Result<usize, Error> {
-  let (header_ptr_offset, prefix_size) = header_meta::<H>(reserved, unify);
+  let available = u32::try_from(capacity).unwrap_or(u32::MAX);
+  let Some((header_ptr_offset, prefix_size)) = header_meta::<H>(reserved, unify) else {
+    return Err(Error::InsufficientSpace {
+      requested: u32::MAX,
+      available,
+    });
+  };
 
   if prefix_size > capacity {
     return Err(Error::InsufficientSpace {
       requested: prefix_size as u32,
-      available: capacity as u32,
+      available,
     });
   }
 

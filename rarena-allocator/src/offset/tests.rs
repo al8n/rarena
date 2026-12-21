@@ -713,6 +713,12 @@ macro_rules! common_unit_tests {
 
     #[test]
     #[cfg(not(all(loom, test)))]
+    fn overflowing_reserved_prefix_is_rejected() {
+      $crate::offset::tests::reuse::rejects_overflowing_reserved_prefix::<$ty>();
+    }
+
+    #[test]
+    #[cfg(not(all(loom, test)))]
     fn zeroed_after_bump_rollback() {
       $crate::offset::tests::reuse::bump::<$ty>();
     }
@@ -3531,6 +3537,36 @@ pub(crate) mod reuse {
     }
   }
 
+  pub(crate) fn rejects_overflowing_reserved_prefix<A: Allocator>() {
+    for unify in [false, true] {
+      for reserved in [u32::MAX, u32::MAX - 8, u32::MAX - 24] {
+        let err = Options::new()
+          .with_reserved(reserved)
+          .with_unify(unify)
+          .with_capacity(64)
+          .alloc::<A>()
+          .unwrap_err();
+        assert!(matches!(err, Error::InsufficientSpace { .. }));
+
+        #[cfg(all(
+          feature = "memmap",
+          feature = "std",
+          not(target_family = "wasm"),
+          not(miri)
+        ))]
+        {
+          let io_err = Options::new()
+            .with_reserved(reserved)
+            .with_unify(unify)
+            .with_capacity(64)
+            .map_anon::<A>()
+            .unwrap_err();
+          assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+      }
+    }
+  }
+
   #[test]
   #[cfg(all(feature = "tracing", feature = "std", not(all(loom, test))))]
   fn rewind_tracing_reentry_preserves_disjoint_allocations() {
@@ -3729,6 +3765,93 @@ pub(crate) mod reuse {
         drop(next);
         drop(retained);
       }
+    }
+  }
+
+  #[test]
+  #[cfg(all(feature = "tracing", feature = "std", not(all(loom, test))))]
+  fn unsync_split_allocation_zeroes_before_tracing_events() {
+    use core::cell::RefCell;
+    use tracing::{Event, Id, Metadata, Subscriber, span};
+
+    struct InspectSlot {
+      arena: unsync::Arena,
+      events: usize,
+    }
+
+    std::thread_local! {
+      static SPLIT_SLOT: RefCell<Option<InspectSlot>> = const { RefCell::new(None) };
+    }
+
+    struct ZeroedCheckSubscriber;
+
+    impl Subscriber for ZeroedCheckSubscriber {
+      fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+        true
+      }
+
+      fn new_span(&self, _span: &span::Attributes<'_>) -> Id {
+        Id::from_u64(1)
+      }
+
+      fn record(&self, _span: &Id, _values: &span::Record<'_>) {}
+
+      fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+      fn event(&self, _event: &Event<'_>) {
+        SPLIT_SLOT.with(|slot| {
+          let mut guard = slot.borrow_mut();
+          let Some(state) = guard.as_mut() else {
+            return;
+          };
+          state.events += 1;
+          for offset in 40..72 {
+            assert_eq!(
+              state.arena.get_u8(offset).unwrap(),
+              0,
+              "tracing subscriber observed unzeroed byte at offset {offset}"
+            );
+          }
+        });
+      }
+
+      fn enter(&self, _span: &Id) {}
+      fn exit(&self, _span: &Id) {}
+    }
+
+    for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
+      let arena = Options::new()
+        .with_capacity(256)
+        .with_unify(true)
+        .with_zeroed(true)
+        .with_minimum_segment_size(1)
+        .with_freelist(policy)
+        .alloc::<unsync::Arena>()
+        .unwrap();
+
+      let mut dirty = arena.alloc_bytes(128).unwrap();
+      dirty.set_len(128);
+      dirty.fill(0xA5);
+      let _fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+      drop(dirty);
+
+      SPLIT_SLOT.with(|slot| {
+        *slot.borrow_mut() = Some(InspectSlot {
+          arena: arena.clone(),
+          events: 0,
+        });
+      });
+
+      let got =
+        tracing::subscriber::with_default(ZeroedCheckSubscriber, || arena.alloc_bytes(32).unwrap());
+
+      let events = SPLIT_SLOT
+        .with(|slot| slot.borrow_mut().take().map(|state| state.events))
+        .unwrap_or(0);
+      assert!(events >= 2);
+      assert_eq!(got.offset(), 40);
+      assert_eq!(got.capacity(), 32);
+      drop(got);
     }
   }
 
@@ -4901,12 +5024,18 @@ mod persisted_freelist {
         arena.flush().unwrap();
       }
 
-      // SAFETY: Reopening the flushed file read-only; `rewind` must be a no-op.
+      // SAFETY: Reopening the flushed file read-only; header mutators must be no-ops.
       let ro = unsafe { opts.map::<A, _>(path) }.unwrap();
       assert_eq!(ro.allocated(), 96);
+      let before_discarded = ro.discarded();
+      let before_min = ro.minimum_segment_size();
       // SAFETY: Read-only arena ignores `rewind`.
       unsafe { ro.rewind(ArenaPosition::Start(ro.data_offset() as u32)) };
+      ro.increase_discarded(1);
+      ro.set_minimum_segment_size(before_min.wrapping_add(16));
       assert_eq!(ro.allocated(), 96);
+      assert_eq!(ro.discarded(), before_discarded);
+      assert_eq!(ro.minimum_segment_size(), before_min);
       drop(ro);
 
       // SAFETY: Reopening the flushed file mutably must pass `validate_freelist`.

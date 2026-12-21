@@ -638,6 +638,47 @@ mod loom_freelist {
       }
     });
   }
+
+  #[test]
+  fn bump_recheck_after_freelist_miss() {
+    for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+      loom::model(move || {
+        let arena = Options::new()
+          .with_capacity(512)
+          .with_unify(true)
+          .with_maximum_retries(1)
+          .with_freelist(freelist)
+          .alloc::<Arena>()
+          .unwrap();
+        let free_block = arena.alloc_bytes(256 + NODE).unwrap();
+        let mut fill = arena.alloc_bytes(arena.remaining() as u32 - 32).unwrap();
+        // SAFETY: Keep the middle range live for the lifetime of this arena.
+        unsafe { fill.detach() };
+        drop(fill);
+        let tail = arena.alloc_bytes_owned(32).unwrap();
+        assert_eq!(arena.remaining(), 0);
+        drop(free_block);
+
+        let other = arena.clone();
+        let worker = loom::thread::spawn(move || {
+          drop(tail);
+          if let Ok(mut big) = other.alloc_bytes(256) {
+            // SAFETY: Keep the concurrent winner detached so Loom explores only the allocation race.
+            unsafe { big.detach() };
+          }
+        });
+
+        // Either the 256-byte freelist segment or the rolled-back 32-byte tail
+        // is continuously available across every interleaving.
+        let mut small = arena.alloc_bytes(32).unwrap();
+        assert_eq!(small.capacity(), 32);
+        // SAFETY: Detach before join to avoid extra post-race freelist contention.
+        unsafe { small.detach() };
+        drop(small);
+        worker.join().unwrap();
+      });
+    }
+  }
 }
 
 /// Test SegmentNode Debug impl for sync Arena

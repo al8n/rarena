@@ -494,6 +494,10 @@ impl Allocator for Arena {
 
   #[inline]
   fn increase_discarded(&self, size: u32) {
+    if self.ro {
+      return;
+    }
+
     self.add_discarded(size);
 
     #[cfg(feature = "tracing")]
@@ -512,6 +516,10 @@ impl Allocator for Arena {
 
   #[inline]
   fn set_minimum_segment_size(&self, size: u32) {
+    if self.ro {
+      return;
+    }
+
     self
       .header()
       .min_segment_size
@@ -838,14 +846,7 @@ impl FreelistGuard<'_> {
 
 impl Arena {
   #[inline]
-  fn alloc_bytes_in(&self, size: u32) -> Result<Option<Meta>, Error> {
-    if self.ro {
-      return Err(Error::ReadOnly);
-    }
-
-    if size == 0 {
-      return Ok(None);
-    }
+  fn try_bump_bytes(&self, size: u32) -> Option<Meta> {
     let header = self.header();
     let mut allocated = header.allocated.load(Ordering::Acquire);
 
@@ -856,20 +857,59 @@ impl Arena {
         Ordering::AcqRel,
         Ordering::Acquire,
       ) {
-        Ok(offset) => {
-          let allocated = Meta::new(self.ptr as _, offset, size);
-          if self.zeroed {
-            unsafe { allocated.clear(self) };
-          }
-          #[cfg(feature = "tracing")]
-          tracing::debug!("allocate {} bytes at offset {} from memory", size, offset);
-          return Ok(Some(allocated));
-        }
+        Ok(offset) => return Some(Meta::new(self.ptr as _, offset, size)),
         Err(x) => allocated = x,
       }
     }
 
-    self.alloc_slow_path::<u8>(size, |_| {})
+    None
+  }
+
+  #[inline]
+  fn try_bump_aligned<T>(&self, size: u32) -> Option<Meta> {
+    let header = self.header();
+    let mut allocated = header.allocated.load(Ordering::Acquire);
+
+    while let Some(want) = aligned_bytes_end::<T>(self.ptr, allocated, size, self.cap) {
+      // Acquire a rollback even when it restored the cursor after our load.
+      match header.allocated.compare_exchange_weak(
+        allocated,
+        want,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+      ) {
+        Ok(offset) => return Some(Meta::new(self.ptr as _, offset, want - offset)),
+        Err(x) => allocated = x,
+      }
+    }
+
+    None
+  }
+
+  #[inline]
+  fn alloc_bytes_in(&self, size: u32) -> Result<Option<Meta>, Error> {
+    if self.ro {
+      return Err(Error::ReadOnly);
+    }
+
+    if size == 0 {
+      return Ok(None);
+    }
+
+    if let Some(allocated) = self.try_bump_bytes(size) {
+      if self.zeroed {
+        unsafe { allocated.clear(self) };
+      }
+      #[cfg(feature = "tracing")]
+      tracing::debug!(
+        "allocate {} bytes at offset {} from memory",
+        size,
+        allocated.memory_offset
+      );
+      return Ok(Some(allocated));
+    }
+
+    self.alloc_slow_path::<u8>(size, |_| {}, || self.try_bump_bytes(size))
   }
 
   // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -961,36 +1001,23 @@ impl Arena {
     }
 
     let size = aligned_bytes_size::<T>(self, extra)?;
-    let header = self.header();
-    let mut allocated = header.allocated.load(Ordering::Acquire);
-
-    while let Some(want) = aligned_bytes_end::<T>(self.ptr, allocated, size, self.cap) {
-      // Acquire a rollback even when it restored the cursor after our load.
-      match header.allocated.compare_exchange_weak(
-        allocated,
-        want,
-        Ordering::AcqRel,
-        Ordering::Acquire,
-      ) {
-        Ok(offset) => {
-          let mut allocated = Meta::new(self.ptr as _, offset, want - offset);
-          allocated.align_bytes_to::<T>();
-          if self.zeroed {
-            unsafe { allocated.clear(self) };
-          }
-          #[cfg(feature = "tracing")]
-          tracing::debug!(
-            "allocate {} bytes at offset {} from memory",
-            want - offset,
-            offset
-          );
-          return Ok(Some(allocated));
-        }
-        Err(x) => allocated = x,
+    if let Some(mut allocated) = self.try_bump_aligned::<T>(size) {
+      allocated.align_bytes_to::<T>();
+      if self.zeroed {
+        unsafe { allocated.clear(self) };
       }
+      #[cfg(feature = "tracing")]
+      tracing::debug!(
+        "allocate {} bytes at offset {} from memory",
+        allocated.memory_size,
+        allocated.memory_offset
+      );
+      return Ok(Some(allocated));
     }
 
-    self.alloc_slow_path::<T>(size, Meta::align_bytes_to::<T>)
+    self.alloc_slow_path::<T>(size, Meta::align_bytes_to::<T>, || {
+      self.try_bump_aligned::<T>(size)
+    })
   }
 
   // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -1073,35 +1100,23 @@ impl Arena {
       return Ok(None);
     }
 
-    let header = self.header();
-    let mut allocated = header.allocated.load(Ordering::Acquire);
-    while let Some(want) = aligned_bytes_end::<T>(self.ptr, allocated, size, self.cap) {
-      // A rollback can restore this cursor between the load and the CAS.
-      match header.allocated.compare_exchange_weak(
-        allocated,
-        want,
-        Ordering::AcqRel,
-        Ordering::Acquire,
-      ) {
-        Ok(offset) => {
-          let mut allocated = Meta::new(self.ptr as _, offset, want - offset);
-          allocated.align_to::<T>();
-          if self.zeroed {
-            unsafe { allocated.clear(self) };
-          }
-          #[cfg(feature = "tracing")]
-          tracing::debug!(
-            "allocate {} bytes at offset {} from memory",
-            want - offset,
-            offset
-          );
-          return Ok(Some(allocated));
-        }
-        Err(x) => allocated = x,
+    if let Some(mut allocated) = self.try_bump_aligned::<T>(size) {
+      allocated.align_to::<T>();
+      if self.zeroed {
+        unsafe { allocated.clear(self) };
       }
+      #[cfg(feature = "tracing")]
+      tracing::debug!(
+        "allocate {} bytes at offset {} from memory",
+        allocated.memory_size,
+        allocated.memory_offset
+      );
+      return Ok(Some(allocated));
     }
 
-    self.alloc_slow_path::<T>(size, Meta::align_to::<T>)
+    self.alloc_slow_path::<T>(size, Meta::align_to::<T>, || {
+      self.try_bump_aligned::<T>(size)
+    })
   }
 
   // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -1183,24 +1198,31 @@ impl Arena {
     &self,
     requested: u32,
     align: impl FnOnce(&mut Meta),
+    mut try_bump: impl FnMut() -> Option<Meta>,
   ) -> Result<Option<Meta>, Error> {
-    let insufficient = || Error::InsufficientSpace {
-      requested,
-      available: self.remaining() as u32,
-    };
     if matches!(self.freelist, Freelist::None | Freelist::Discard) {
-      return Err(insufficient());
+      return Err(Error::InsufficientSpace {
+        requested,
+        available: self.remaining() as u32,
+      });
     }
 
     let mut attempts = 1;
-    let mut allocated = loop {
-      // Release the guard before retrying, clearing payload, or calling
-      // tracing subscribers, which may themselves use the arena.
+    let (mut allocated, from_memory) = loop {
+      // Release the guard before rechecking bump space, clearing payload, or
+      // calling tracing subscribers, which may themselves use the arena.
       let result = self.lock_freelist().allocate::<T>(requested);
       match result {
-        Ok(allocated) => break allocated,
-        Err(e) if attempts >= self.max_retries => return Err(e),
-        Err(_) => attempts += 1,
+        Ok(allocated) => break (allocated, false),
+        Err(e) => {
+          if let Some(bumped) = try_bump() {
+            break (bumped, true);
+          }
+          if attempts >= self.max_retries {
+            return Err(e);
+          }
+          attempts += 1;
+        }
       }
     };
 
@@ -1208,15 +1230,25 @@ impl Arena {
     // Clear the final payload, including any unsplittable tail exposed by aligned bytes.
     align(&mut allocated);
     if self.zeroed {
-      // SAFETY: The selected range is exclusively ours after physical unlink.
+      // SAFETY: The selected range is exclusively ours after physical unlink or bump CAS.
       unsafe { allocated.clear(self) };
     }
     #[cfg(feature = "tracing")]
-    tracing::debug!(
-      "allocate {} bytes at offset {} from segment",
-      allocated.ptr_size,
-      allocated.ptr_offset
-    );
+    if from_memory {
+      tracing::debug!(
+        "allocate {} bytes at offset {} from memory",
+        allocated.memory_size,
+        allocated.memory_offset
+      );
+    } else {
+      tracing::debug!(
+        "allocate {} bytes at offset {} from segment",
+        allocated.ptr_size,
+        allocated.ptr_offset
+      );
+    }
+    #[cfg(not(feature = "tracing"))]
+    let _ = from_memory;
     Ok(Some(allocated))
   }
 
