@@ -317,8 +317,7 @@ fn test_print_segment_list_empty() {
   });
 }
 
-/// High contention test: many threads doing alloc + dealloc simultaneously
-/// to trigger CAS retry paths in optimistic_dealloc, find_position, etc.
+/// Concurrent allocation and deallocation with the optimistic free list.
 #[test]
 #[cfg(all(not(all(loom, test)), feature = "std"))]
 fn test_high_contention_alloc_dealloc_optimistic() {
@@ -402,7 +401,6 @@ fn test_high_contention_alloc_dealloc_pessimistic() {
 }
 
 /// Concurrent discard_freelist racing with alloc_bytes (optimistic).
-/// Previously livelocked due to dangling REMOVED nodes when sentinel CAS failed.
 #[test]
 #[cfg(all(not(all(loom, test)), feature = "std"))]
 fn test_concurrent_discard_freelist_optimistic() {
@@ -518,10 +516,6 @@ fn test_concurrent_discard_freelist_pessimistic() {
 /// Concurrent slow path allocations racing with each other (pessimistic).
 #[test]
 #[cfg(all(not(all(loom, test)), feature = "std"))]
-#[cfg_attr(
-  miri,
-  ignore = "pre-existing v0.7 alloc_slow_path_pessimistic adjacent-REMOVED livelock; tracked for PR 6"
-)]
 fn test_concurrent_slow_path_alloc_pessimistic() {
   use std::sync::{Arc, Barrier};
 
@@ -563,6 +557,129 @@ fn test_concurrent_slow_path_alloc_pessimistic() {
       h.join().unwrap();
     }
   });
+}
+
+#[test]
+#[cfg(not(all(loom, test)))]
+fn aligned_reuse_overwrites_node_and_preserves_split_tail() {
+  for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+    let arena = Options::new()
+      .with_capacity(256)
+      .with_unify(true)
+      .with_zeroed(true)
+      .with_freelist(freelist)
+      .alloc::<Arena>()
+      .unwrap();
+    let mut block = arena.alloc_bytes(128).unwrap();
+    let offset = block.buffer_offset();
+    block.put_slice(&[0xa5; 128]).unwrap();
+    let _fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+    drop(block);
+
+    let mut aligned = arena.alloc_aligned_bytes::<u64>(24).unwrap();
+    assert_eq!(aligned.offset(), offset);
+    // SAFETY: The whole aligned allocation is live, initialized and exclusively ours.
+    let contents = unsafe { arena.get_bytes(aligned.offset(), aligned.capacity()) };
+    assert!(contents.iter().all(|&byte| byte == 0));
+    aligned.put_slice(&[0x5a; 32]).unwrap();
+
+    let tail = arena.alloc_bytes(64).unwrap();
+    assert!(tail.buffer_offset() >= aligned.offset() + aligned.capacity());
+    assert_eq!(&*aligned, &[0x5a; 32]);
+    drop(aligned);
+    let reused = arena.alloc_bytes(24).unwrap();
+    assert_eq!(reused.buffer_offset(), offset);
+  }
+}
+
+#[cfg(all(loom, test))]
+mod loom_freelist {
+  use super::*;
+
+  const NODE: u32 = SEGMENT_NODE_SIZE as u32;
+
+  fn full_arena<const N: usize>(freelist: Freelist, sizes: [u32; N]) -> (Arena, [u32; N]) {
+    let arena = Options::new()
+      .with_capacity(512)
+      .with_unify(true)
+      .with_maximum_retries(1)
+      .with_freelist(freelist)
+      .alloc::<Arena>()
+      .unwrap();
+    let blocks = sizes.map(|size| arena.alloc_bytes(size + NODE).unwrap());
+    let offsets = blocks.each_ref().map(|block| block.buffer_offset() as u32);
+    let mut fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+    // SAFETY: Keep the bump cursor at capacity for the lifetime of this arena.
+    unsafe { fill.detach() };
+    drop(fill);
+    drop(blocks);
+    (arena, offsets)
+  }
+
+  // Follow exactly the expected links so a cycle or duplicate fails immediately.
+  fn assert_list(arena: &Arena, expected: &[(u32, u32)]) {
+    let guard = arena.lock_freelist();
+    let mut offset = Link::load(&arena.header().sentinel).next;
+    for &(expected_offset, size) in expected {
+      assert_eq!(offset, expected_offset);
+      let node = guard.link(offset);
+      assert_eq!(node.size, size);
+      offset = node.next;
+    }
+    assert_eq!(offset, SENTINEL_SEGMENT_NODE_OFFSET);
+  }
+
+  #[test]
+  fn pessimistic_adjacent_removals_and_reinsertion() {
+    loom::model(|| {
+      // Both requests skip prev. A is the predecessor of B until removed.
+      let (arena, [prev, a, b]) = full_arena(Freelist::Pessimistic, [24, 64, 96]);
+      assert_list(&arena, &[(prev, 24), (a, 64), (b, 96)]);
+      let other = arena.clone();
+      let worker = loom::thread::spawn(move || {
+        let block = other.alloc_bytes(96).unwrap();
+        assert_eq!(block.buffer_offset() as u32, b);
+        drop(block);
+      });
+      let block = arena.alloc_bytes(64).unwrap();
+      assert_eq!(block.buffer_offset() as u32, a);
+      drop(block);
+      worker.join().unwrap();
+
+      assert_list(&arena, &[(prev, 24), (a, 64 - NODE), (b, 96 - NODE)]);
+    });
+  }
+
+  #[test]
+  fn optimistic_head_reinsertion_races_discard() {
+    loom::model(|| {
+      let (arena, [head, tail]) = full_arena(Freelist::Optimistic, [96, 56]);
+      assert_list(&arena, &[(head, 96), (tail, 56)]);
+      let other = arena.clone();
+      let worker = loom::thread::spawn(move || other.discard_freelist().unwrap());
+      let reused = match arena.alloc_bytes(96) {
+        Ok(block) => {
+          assert_eq!(block.buffer_offset() as u32, head);
+          drop(block);
+          true
+        }
+        Err(Error::InsufficientSpace { .. }) => false,
+        Err(e) => panic!("unexpected allocation error: {e}"),
+      };
+      let discarded = worker.join().unwrap();
+
+      if !reused {
+        assert_eq!(discarded, 96 + 56);
+        assert_list(&arena, &[]);
+      } else if discarded == 56 {
+        // Discard ran after removal and before reinsertion.
+        assert_list(&arena, &[(head, 96 - NODE)]);
+      } else {
+        assert_eq!(discarded, 96 - NODE + 56);
+        assert_list(&arena, &[]);
+      }
+    });
+  }
 }
 
 /// Test SegmentNode Debug impl for sync Arena

@@ -5,8 +5,6 @@ use core::{
   slice,
 };
 
-use crossbeam_utils::Backoff;
-
 use super::{common::*, sealed::Sealed, *};
 
 #[allow(unused_imports)]
@@ -112,45 +110,54 @@ impl SegmentNode {
   }
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 struct Segment {
-  ptr: *mut u8,
   ptr_offset: u32,
-  data_offset: u32,
   data_size: u32,
 }
 
-impl Segment {
-  /// ## Safety
-  /// - offset must be a well-aligned and in-bounds `AtomicU64` pointer.
+// A link borrowed from the guard. Only the sentinel or a live predecessor
+// may be used to splice a node into or out of the list.
+struct Link<'a> {
+  node: &'a AtomicU64,
+  size: u32,
+  next: u32,
+}
+
+impl<'a> Link<'a> {
   #[inline]
-  unsafe fn from_offset(arena: &Arena, offset: u32, data_size: u32) -> Self {
-    Self {
-      ptr: arena.ptr,
-      ptr_offset: offset,
-      data_offset: offset + SEGMENT_NODE_SIZE as u32,
-      data_size,
-    }
+  fn load(node: &'a AtomicU64) -> Self {
+    let (size, next) = decode_segment_node(node.load(Ordering::Acquire));
+    Self { node, size, next }
   }
 
   #[inline]
-  fn as_ref(&self) -> &SegmentNode {
-    // Safety: when constructing the Segment, we have checked the ptr_offset is in bounds and well-aligned.
-    unsafe {
-      let ptr = self.ptr.add(self.ptr_offset as usize);
-      &*ptr.cast::<SegmentNode>()
-    }
-  }
-
-  #[inline]
-  fn update_next_node(&self, next: u32) {
+  fn set_next(&mut self, next: u32) {
     self
-      .as_ref()
-      .store(encode_segment_node(self.data_size, next), Ordering::Release);
+      .node
+      .store(encode_segment_node(self.size, next), Ordering::Release);
+    self.next = next;
   }
 }
 
-/// Arena should be lock-free
+// Nodes live in reusable allocation storage. Unlinking alone cannot protect
+// a reader that already followed an offset. Keep all such readers and writers
+// under one guard, and never let a node reference escape the guard's lifetime.
+struct FreelistGuard<'a> {
+  arena: &'a Arena,
+}
+
+impl Drop for FreelistGuard<'_> {
+  fn drop(&mut self) {
+    self
+      .arena
+      .as_ref()
+      .freelist_locked
+      .store(false, Ordering::Release);
+  }
+}
+
+/// A concurrent arena with lock-free bump allocation. A process-local guard
+/// serializes free-list operations across clones of this arena.
 pub struct Arena {
   ptr: *mut u8,
   data_offset: u32,
@@ -410,6 +417,8 @@ impl Allocator for Arena {
         return Err(Error::ReadOnly);
       }
 
+      // The caller excludes all concurrent access, including free-list
+      // traversals. Rebuilding the header resets the sentinel to empty.
       let memory = &mut *self.inner.as_ptr();
       memory.clear();
 
@@ -435,8 +444,19 @@ impl Allocator for Arena {
         self.increase_discarded(size);
         true
       }
-      Freelist::Optimistic => self.optimistic_dealloc(offset, size),
-      Freelist::Pessimistic => self.pessimistic_dealloc(offset, size),
+      Freelist::Optimistic | Freelist::Pessimistic => {
+        if offset == 0 || size == 0 {
+          return false;
+        }
+        let inserted = self.lock_freelist().try_insert(offset, size);
+        if !inserted {
+          self.increase_discarded(size);
+          return false;
+        }
+        #[cfg(feature = "tracing")]
+        tracing::debug!("create segment from {size} bytes at {offset}");
+        true
+      }
     }
   }
 
@@ -579,263 +599,124 @@ impl Arena {
 }
 
 impl Arena {
-  /// Returns the free list position to insert the value.
-  /// - `None` means that we should insert to the head.
-  /// - `Some(offset)` means that we should insert after the offset. offset -> new -> next
   #[inline]
-  fn find_position(&self, val: u32, check: impl Fn(u32, u32) -> bool) -> (u64, &AtomicU64) {
-    let header = self.header();
-    let mut current: &AtomicU64 = &header.sentinel;
-    let mut current_node = current.load(Ordering::Acquire);
-    let (mut current_node_size, mut next_offset) = decode_segment_node(current_node);
-    let backoff = Backoff::new();
-    loop {
-      // the list is empty
-      if current_node_size == SENTINEL_SEGMENT_NODE_SIZE
-        && next_offset == SENTINEL_SEGMENT_NODE_OFFSET
-      {
-        return (current_node, current);
-      }
-
-      // the current is marked as remove and the next is the tail.
-      if current_node_size == REMOVED_SEGMENT_NODE && next_offset == SENTINEL_SEGMENT_NODE_OFFSET {
-        return (current_node, current);
-      }
-
-      if current_node_size == REMOVED_SEGMENT_NODE {
-        // Current node was removed by another thread; restart from sentinel.
-        current = &header.sentinel;
-        current_node = current.load(Ordering::Acquire);
-        (current_node_size, next_offset) = decode_segment_node(current_node);
-        backoff.spin();
-        continue;
-      }
-
-      // the next is the tail, then we should insert the value after the current node.
-      if next_offset == SENTINEL_SEGMENT_NODE_OFFSET {
-        return (current_node, current);
-      }
-
-      let next = self.get_segment_node(next_offset);
-      let next_node = next.load(Ordering::Acquire);
-      let (next_node_size, next_next_offset) = decode_segment_node(next_node);
-      if next_node_size == REMOVED_SEGMENT_NODE {
-        // Help unlink the removed node: CAS current to skip past it.
-        let _ = current.compare_exchange_weak(
-          current_node,
-          encode_segment_node(current_node_size, next_next_offset),
-          Ordering::AcqRel,
-          Ordering::Relaxed,
-        );
-        // Re-read current and restart traversal from this position.
-        current_node = current.load(Ordering::Acquire);
-        (current_node_size, next_offset) = decode_segment_node(current_node);
-        continue;
-      }
-
-      if check(val, next_node_size) {
-        return (current_node, current);
-      }
-
-      current = next;
-      current_node = next_node;
-      current_node_size = next_node_size;
-      next_offset = next_next_offset;
+  fn lock_freelist(&self) -> FreelistGuard<'_> {
+    let lock = &self.as_ref().freelist_locked;
+    #[cfg(not(all(loom, test)))]
+    let backoff = crossbeam_utils::Backoff::new();
+    while lock
+      .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+      .is_err()
+    {
+      #[cfg(all(loom, test))]
+      loom::thread::yield_now();
+      #[cfg(not(all(loom, test)))]
+      backoff.snooze();
     }
+    FreelistGuard { arena: self }
+  }
+}
+
+impl FreelistGuard<'_> {
+  #[inline]
+  fn link(&self, offset: u32) -> Link<'_> {
+    // SAFETY: Only follow a non-sentinel offset published after initializing
+    // an aligned node. The guard prevents its storage from being reused.
+    let node = unsafe { &*self.arena.ptr.add(offset as usize).cast::<SegmentNode>() };
+    Link::load(node)
   }
 
-  #[inline]
-  #[allow(clippy::type_complexity)]
-  fn find_prev_and_next(
-    &self,
-    val: u32,
-    check: impl Fn(u32, u32) -> bool,
-  ) -> Option<((u64, &AtomicU64), (u64, &AtomicU64))> {
-    let header = self.header();
-    let mut current: &AtomicU64 = &header.sentinel;
-    let mut current_node = current.load(Ordering::Acquire);
-    let (mut current_node_size, mut next_offset) = decode_segment_node(current_node);
-    let backoff = Backoff::new();
-    loop {
-      // the list is empty
-      if current_node_size == SENTINEL_SEGMENT_NODE_SIZE
-        && next_offset == SENTINEL_SEGMENT_NODE_OFFSET
-      {
-        return None;
+  // Return the live predecessor and the first matching node, or the tail
+  // predecessor and None. A persisted size-zero node is a tombstone. Splice
+  // it out without ever advancing the predecessor onto it.
+  fn find(&self, matches: impl Fn(u32) -> bool) -> (Link<'_>, Option<Link<'_>>) {
+    let mut prev = Link::load(&self.arena.header().sentinel);
+    while prev.next != SENTINEL_SEGMENT_NODE_OFFSET {
+      let node = self.link(prev.next);
+      if node.size == REMOVED_SEGMENT_NODE {
+        prev.set_next(node.next);
+      } else if matches(node.size) {
+        return (prev, Some(node));
+      } else {
+        prev = node;
       }
-
-      // the current is marked as remove and the next is the tail.
-      if current_node_size == REMOVED_SEGMENT_NODE && next_offset == SENTINEL_SEGMENT_NODE_OFFSET {
-        return None;
-      }
-
-      if current_node_size == REMOVED_SEGMENT_NODE {
-        // Current node was removed by another thread; restart from sentinel.
-        current = &header.sentinel;
-        current_node = current.load(Ordering::Acquire);
-        (current_node_size, next_offset) = decode_segment_node(current_node);
-        backoff.spin();
-        continue;
-      }
-
-      // the next is the tail
-      if next_offset == SENTINEL_SEGMENT_NODE_OFFSET {
-        return None;
-      }
-
-      let next = self.get_segment_node(next_offset);
-      let next_node = next.load(Ordering::Acquire);
-      let (next_node_size, next_next_offset) = decode_segment_node(next_node);
-
-      if next_node_size == REMOVED_SEGMENT_NODE {
-        // Help unlink the removed node: CAS current to skip past it.
-        let _ = current.compare_exchange_weak(
-          current_node,
-          encode_segment_node(current_node_size, next_next_offset),
-          Ordering::AcqRel,
-          Ordering::Relaxed,
-        );
-        // Re-read current and restart traversal from this position.
-        current_node = current.load(Ordering::Acquire);
-        (current_node_size, next_offset) = decode_segment_node(current_node);
-        continue;
-      }
-
-      if check(val, next_node_size) {
-        return Some(((current_node, current), (next_node, next)));
-      }
-
-      current = next;
-      current_node = next_node;
-      current_node_size = next_node_size;
-      next_offset = next_next_offset;
     }
+    (prev, None)
   }
 
-  #[inline]
-  fn optimistic_dealloc(&self, offset: u32, size: u32) -> bool {
-    // check if we have enough space to allocate a new segment in this segment.
-    let Some(segment_node) = self.try_new_segment(offset, size) else {
+  fn try_insert(&mut self, offset: u32, size: u32) -> bool {
+    // No list operation can intervene between sampling the minimum size
+    // and publishing the segment.
+    let Some(segment) = self.arena.try_new_segment(offset, size) else {
       return false;
     };
+    let (mut prev, _) = self.find(|size| match self.arena.freelist {
+      Freelist::Optimistic => segment.data_size >= size,
+      Freelist::Pessimistic => segment.data_size <= size,
+      Freelist::None | Freelist::Discard => unreachable!(),
+    });
 
-    let backoff = Backoff::new();
-
-    loop {
-      let (current_node_size_and_next_node_offset, current) = self
-        .find_position(segment_node.data_size, |val, next_node_size| {
-          val >= next_node_size
+    // SAFETY: The range comes from an exclusive deallocation or the unused
+    // suffix of a physically unlinked segment. try_new_segment checked the
+    // alignment and space. Initialize the atomic itself before publication:
+    // the previous contents may be arbitrary payload bytes.
+    unsafe {
+      self
+        .arena
+        .ptr
+        .add(segment.ptr_offset as usize)
+        .cast::<SegmentNode>()
+        .write(SegmentNode {
+          size_and_next: AtomicU64::new(encode_segment_node(segment.data_size, prev.next)),
         });
-      let (node_size, next_node_offset) =
-        decode_segment_node(current_node_size_and_next_node_offset);
-
-      if node_size == REMOVED_SEGMENT_NODE {
-        // wait other thread to make progress.
-        backoff.snooze();
-        continue;
-      }
-
-      if segment_node.ptr_offset == next_node_offset {
-        // we found ourselves, then we need to refind the position.
-        backoff.snooze();
-        continue;
-      }
-
-      segment_node.update_next_node(next_node_offset);
-
-      match current.compare_exchange_weak(
-        current_node_size_and_next_node_offset,
-        encode_segment_node(node_size, segment_node.ptr_offset),
-        Ordering::AcqRel,
-        Ordering::Relaxed,
-      ) {
-        Ok(_) => {
-          #[cfg(feature = "tracing")]
-          tracing::debug!(
-            "create segment node ({} bytes) at {}, next segment {next_node_offset}",
-            segment_node.data_size,
-            segment_node.ptr_offset
-          );
-
-          self.increase_discarded(segment_node.data_offset - segment_node.ptr_offset);
-          return true;
-        }
-        Err(current) => {
-          let (size, _) = decode_segment_node(current);
-          // the current is removed from the list, then we need to refind the position.
-          if size == REMOVED_SEGMENT_NODE {
-            // wait other thread to make progress.
-            backoff.snooze();
-          } else {
-            backoff.spin();
-          }
-        }
-      }
     }
+    prev.set_next(segment.ptr_offset);
+    self
+      .arena
+      .header()
+      .discarded
+      .fetch_add(SEGMENT_NODE_SIZE as u32, Ordering::Release);
+    true
   }
 
-  #[inline]
-  fn pessimistic_dealloc(&self, offset: u32, size: u32) -> bool {
-    // check if we have enough space to allocate a new segment in this segment.
-    let Some(segment_node) = self.try_new_segment(offset, size) else {
-      return false;
+  fn allocate(&mut self, size: u32) -> Result<Meta, Error> {
+    // Descending order selects the largest node. Ascending order selects
+    // the smallest fitting node.
+    let optimistic = self.arena.freelist == Freelist::Optimistic;
+    let (mut prev, Some(node)) = self.find(|available| optimistic || size <= available) else {
+      return Err(Error::InsufficientSpace {
+        requested: size,
+        available: self.arena.remaining() as u32,
+      });
+    };
+    if size > node.size {
+      return Err(Error::InsufficientSpace {
+        requested: size,
+        available: node.size,
+      });
+    }
+
+    let offset = prev.next;
+    let available = node.size;
+    prev.set_next(node.next);
+
+    // No references into the detached segment survive this point. Publish
+    // the disjoint remainder under the same guard, without locking again.
+    let data_offset = offset + SEGMENT_NODE_SIZE as u32;
+    let memory_size = if self.try_insert(data_offset + size, available - size) {
+      size
+    } else {
+      available
     };
 
-    let backoff = Backoff::new();
-
-    loop {
-      let (current_node_size_and_next_node_offset, current) = self
-        .find_position(segment_node.data_size, |val, next_node_size| {
-          val <= next_node_size
-        });
-      let (node_size, next_node_offset) =
-        decode_segment_node(current_node_size_and_next_node_offset);
-
-      if node_size == REMOVED_SEGMENT_NODE {
-        // wait other thread to make progress.
-        backoff.snooze();
-        continue;
-      }
-
-      if segment_node.ptr_offset == next_node_offset {
-        // we found ourselves, then we need to refind the position.
-        backoff.snooze();
-        continue;
-      }
-
-      segment_node.update_next_node(next_node_offset);
-
-      match current.compare_exchange_weak(
-        current_node_size_and_next_node_offset,
-        encode_segment_node(node_size, segment_node.ptr_offset),
-        Ordering::AcqRel,
-        Ordering::Relaxed,
-      ) {
-        Ok(_) => {
-          #[cfg(feature = "tracing")]
-          tracing::debug!(
-            "create segment node ({} bytes) at {}, next segment {next_node_offset}",
-            segment_node.data_size,
-            segment_node.ptr_offset
-          );
-
-          self.increase_discarded(segment_node.data_offset - segment_node.ptr_offset);
-          return true;
-        }
-        Err(current) => {
-          let (size, _) = decode_segment_node(current);
-          // the current is removed from the list, then we need to refind the position.
-          if size == REMOVED_SEGMENT_NODE {
-            // wait other thread to make progress.
-            backoff.snooze();
-          } else {
-            backoff.spin();
-          }
-        }
-      }
-    }
+    let mut allocated = Meta::new(self.arena.ptr, offset, memory_size);
+    allocated.ptr_offset = data_offset;
+    allocated.ptr_size = size;
+    Ok(allocated)
   }
+}
 
+impl Arena {
   #[inline]
   fn alloc_bytes_in(&self, size: u32) -> Result<Option<Meta>, Error> {
     if self.ro {
@@ -874,37 +755,7 @@ impl Arena {
       }
     }
 
-    // allocate through slow path
-    let mut i = 0;
-
-    loop {
-      match self.freelist {
-        Freelist::None | Freelist::Discard => {
-          return Err(Error::InsufficientSpace {
-            requested: size,
-            available: self.remaining() as u32,
-          });
-        }
-        Freelist::Optimistic => match self.alloc_slow_path_optimistic(size) {
-          Ok(bytes) => return Ok(Some(bytes)),
-          Err(e) => {
-            if i == self.max_retries - 1 {
-              return Err(e);
-            }
-          }
-        },
-        Freelist::Pessimistic => match self.alloc_slow_path_pessimistic(size) {
-          Ok(bytes) => return Ok(Some(bytes)),
-          Err(e) => {
-            if i == self.max_retries - 1 {
-              return Err(e);
-            }
-          }
-        },
-      }
-
-      i += 1;
-    }
+    self.alloc_slow_path::<u8>(size, |_| {})
   }
 
   // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -1027,45 +878,7 @@ impl Arena {
       }
     };
 
-    // allocate through slow path
-    let mut i = 0;
-    loop {
-      match self.freelist {
-        Freelist::None | Freelist::Discard => {
-          return Err(Error::InsufficientSpace {
-            requested: want,
-            available: self.remaining() as u32,
-          });
-        }
-        Freelist::Optimistic => {
-          match self.alloc_slow_path_optimistic(Self::pad::<T>() as u32 + extra) {
-            Ok(mut bytes) => {
-              bytes.align_bytes_to::<T>();
-              return Ok(Some(bytes));
-            }
-            Err(e) => {
-              if i == self.max_retries - 1 {
-                return Err(e);
-              }
-            }
-          }
-        }
-        Freelist::Pessimistic => {
-          match self.alloc_slow_path_pessimistic(Self::pad::<T>() as u32 + extra) {
-            Ok(mut bytes) => {
-              bytes.align_bytes_to::<T>();
-              return Ok(Some(bytes));
-            }
-            Err(e) => {
-              if i == self.max_retries - 1 {
-                return Err(e);
-              }
-            }
-          }
-        }
-      }
-      i += 1;
-    }
+    self.alloc_slow_path::<T>(want, Meta::align_bytes_to::<T>)
   }
 
   // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -1184,43 +997,7 @@ impl Arena {
       }
     };
 
-    // allocate through slow path
-    let mut i = 0;
-
-    loop {
-      match self.freelist {
-        Freelist::None | Freelist::Discard => {
-          return Err(Error::InsufficientSpace {
-            requested: want,
-            available: self.remaining() as u32,
-          });
-        }
-        Freelist::Optimistic => match self.alloc_slow_path_optimistic(Self::pad::<T>() as u32) {
-          Ok(mut allocated) => {
-            allocated.align_to::<T>();
-            return Ok(Some(allocated));
-          }
-          Err(e) => {
-            if i == self.max_retries - 1 {
-              return Err(e);
-            }
-          }
-        },
-        Freelist::Pessimistic => match self.alloc_slow_path_pessimistic(Self::pad::<T>() as u32) {
-          Ok(mut allocated) => {
-            allocated.align_to::<T>();
-            return Ok(Some(allocated));
-          }
-          Err(e) => {
-            if i == self.max_retries - 1 {
-              return Err(e);
-            }
-          }
-        },
-      }
-
-      i += 1;
-    }
+    self.alloc_slow_path::<T>(want, Meta::align_to::<T>)
   }
 
   // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -1298,401 +1075,87 @@ impl Arena {
   //   })
   // }
 
-  fn alloc_slow_path_pessimistic(&self, size: u32) -> Result<Meta, Error> {
-    if self.ro {
-      return Err(Error::ReadOnly);
+  fn alloc_slow_path<T>(
+    &self,
+    requested: u32,
+    align: impl FnOnce(&mut Meta),
+  ) -> Result<Option<Meta>, Error> {
+    let insufficient = || Error::InsufficientSpace {
+      requested,
+      available: self.remaining() as u32,
+    };
+    if matches!(self.freelist, Freelist::None | Freelist::Discard) {
+      return Err(insufficient());
     }
 
-    let backoff = Backoff::new();
-
-    loop {
-      let Some(((prev_node_val, prev_node), (next_node_val, next_node))) =
-        self.find_prev_and_next(size, |val, next_node_size| val <= next_node_size)
-      else {
-        return Err(Error::InsufficientSpace {
-          requested: size,
-          available: self.remaining() as u32,
-        });
-      };
-
-      let (prev_node_size, next_node_offset) = decode_segment_node(prev_node_val);
-      if prev_node_size == REMOVED_SEGMENT_NODE {
-        // the current node is marked as removed, wait other thread to make progress.
-        backoff.snooze();
-        continue;
+    let size = requested
+      .checked_add(mem::align_of::<T>() as u32 - 1)
+      .ok_or_else(insufficient)?;
+    let mut attempts = 1;
+    let mut allocated = loop {
+      // Release the guard before retrying, clearing payload, or calling
+      // tracing subscribers, which may themselves use the arena.
+      let result = self.lock_freelist().allocate(size);
+      match result {
+        Ok(allocated) => break allocated,
+        Err(e) if attempts >= self.max_retries => return Err(e),
+        Err(_) => attempts += 1,
       }
+    };
 
-      let (next_node_size, next_next_node_offset) = decode_segment_node(next_node_val);
-      if next_node_size == REMOVED_SEGMENT_NODE {
-        // the current node is marked as removed, wait other thread to make progress.
-        backoff.snooze();
-        continue;
-      }
-
-      // mark next node as removed
-      let removed_next = encode_segment_node(REMOVED_SEGMENT_NODE, next_next_node_offset);
-      if next_node
-        .compare_exchange_weak(
-          next_node_val,
-          removed_next,
-          Ordering::AcqRel,
-          Ordering::Relaxed,
-        )
-        .is_err()
-      {
-        // wait other thread to make progress.
-        backoff.snooze();
-        continue;
-      }
-
-      let remaining = next_node_size - size;
-
-      let segment_node = unsafe { Segment::from_offset(self, next_node_offset, next_node_size) };
-
-      // Update the prev node to point to the next next node, completing the removal.
-      // We must retry in a loop because prev_node may have been concurrently modified
-      // (e.g. a dealloc inserted a new node changing prev's next pointer). Since
-      // next_node is marked REMOVED, other threads will spin on it — we must complete.
-      loop {
-        let current_prev = prev_node.load(Ordering::Acquire);
-        let (current_prev_size, current_prev_next) = decode_segment_node(current_prev);
-
-        // If prev no longer points to our removed next_node, another operation
-        // has already adjusted the list past it.
-        if current_prev_next != next_node_offset {
-          break;
-        }
-
-        if prev_node
-          .compare_exchange_weak(
-            current_prev,
-            encode_segment_node(current_prev_size, next_next_node_offset),
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-          )
-          .is_ok()
-        {
-          break;
-        }
-        backoff.spin();
-      }
-
-      #[cfg(feature = "tracing")]
-      tracing::debug!(
-        "allocate {} bytes at offset {} from segment",
-        size,
-        next_node_offset
-      );
-
-      let mut memory_size = next_node_size;
-      let data_end_offset = segment_node.data_offset + size;
-      // check if the remaining is enough to allocate a new segment.
-      if self.validate_segment(data_end_offset, remaining) {
-        memory_size -= remaining;
-        // We have successfully remove the head node from the list.
-        // Then we can allocate the memory.
-        // give back the remaining memory to the free list.
-
-        // Safety: the `next + size` is in bounds, and `node_size - size` is also in bounds.
-        self.pessimistic_dealloc(data_end_offset, remaining);
-      }
-
-      let mut allocated = Meta::new(self.ptr as _, segment_node.ptr_offset, memory_size);
-      allocated.ptr_offset = segment_node.data_offset;
-      allocated.ptr_size = size;
-      if self.zeroed {
-        unsafe {
-          allocated.clear(self);
-        }
-      }
-      return Ok(allocated);
+    // Alignment can place the payload over the old node itself.
+    align(&mut allocated);
+    if self.zeroed {
+      // SAFETY: The selected range is exclusively ours after physical unlink.
+      unsafe { allocated.clear(self) };
     }
-  }
-
-  /// It is like a pop operation, we will always allocate from the largest segment.
-  fn alloc_slow_path_optimistic(&self, size: u32) -> Result<Meta, Error> {
-    if self.ro {
-      return Err(Error::ReadOnly);
-    }
-
-    let backoff = Backoff::new();
-    let header = self.header();
-
-    loop {
-      let sentinel = header.sentinel.load(Ordering::Acquire);
-      let (sentinel_node_size, head_node_offset) = decode_segment_node(sentinel);
-
-      // free list is empty
-      if sentinel_node_size == SENTINEL_SEGMENT_NODE_SIZE
-        && head_node_offset == SENTINEL_SEGMENT_NODE_OFFSET
-      {
-        return Err(Error::InsufficientSpace {
-          requested: size,
-          available: self.remaining() as u32,
-        });
-      }
-
-      if head_node_offset == REMOVED_SEGMENT_NODE {
-        // the head node is marked as removed, wait other thread to make progress.
-        backoff.snooze();
-        continue;
-      }
-
-      let head = self.get_segment_node(head_node_offset);
-      let head_node_size_and_next_node_offset = head.load(Ordering::Acquire);
-      let (head_node_size, next_node_offset) =
-        decode_segment_node(head_node_size_and_next_node_offset);
-
-      if head_node_size == REMOVED_SEGMENT_NODE {
-        // Help unlink the removed head: CAS sentinel to skip past it.
-        let _ = header.sentinel.compare_exchange_weak(
-          sentinel,
-          encode_segment_node(sentinel_node_size, next_node_offset),
-          Ordering::AcqRel,
-          Ordering::Relaxed,
-        );
-        backoff.spin();
-        continue;
-      }
-
-      // The larget segment does not have enough space to allocate, so just return err.
-      if size > head_node_size {
-        return Err(Error::InsufficientSpace {
-          requested: size,
-          available: head_node_size,
-        });
-      }
-
-      let remaining = head_node_size - size;
-
-      // Safety: the `next` and `node_size` are valid, because they just come from the sentinel.
-      let segment_node = unsafe { Segment::from_offset(self, head_node_offset, head_node_size) };
-
-      // CAS to remove the current head
-      let removed_head = encode_segment_node(REMOVED_SEGMENT_NODE, next_node_offset);
-      if head
-        .compare_exchange_weak(
-          head_node_size_and_next_node_offset,
-          removed_head,
-          Ordering::AcqRel,
-          Ordering::Relaxed,
-        )
-        .is_err()
-      {
-        // wait other thread to make progress.
-        backoff.snooze();
-        continue;
-      }
-
-      // We have successfully marked the head as removed. Now complete the unlink
-      // by updating sentinel to skip the removed head.
-      // We must retry in a loop because another thread may concurrently modify sentinel
-      // (e.g. dealloc inserting a new node). Since the head is REMOVED, all other
-      // threads that encounter it will spin — we are the only thread that can unlink it.
-      loop {
-        let current_sentinel = header.sentinel.load(Ordering::Acquire);
-        let (current_sentinel_size, current_head_offset) = decode_segment_node(current_sentinel);
-
-        // If sentinel no longer points to our removed head, another operation
-        // has already adjusted the list past it.
-        if current_head_offset != head_node_offset {
-          break;
-        }
-
-        if header
-          .sentinel
-          .compare_exchange_weak(
-            current_sentinel,
-            encode_segment_node(current_sentinel_size, next_node_offset),
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-          )
-          .is_ok()
-        {
-          break;
-        }
-        backoff.spin();
-      }
-
-      #[cfg(feature = "tracing")]
-      tracing::debug!(
-        "allocate {} bytes at offset {} from segment",
-        size,
-        segment_node.data_offset
-      );
-
-      let mut memory_size = head_node_size;
-      let data_end_offset = segment_node.data_offset + size;
-      // check if the remaining is enough to allocate a new segment.
-      if self.validate_segment(data_end_offset, remaining) {
-        memory_size -= remaining;
-        // We have successfully remove the head node from the list.
-        // Then we can allocate the memory.
-        // give back the remaining memory to the free list.
-
-        // Safety: the `next + size` is in bounds, and `node_size - size` is also in bounds.
-        self.optimistic_dealloc(data_end_offset, remaining);
-      }
-
-      let mut allocated = Meta::new(self.ptr as _, segment_node.ptr_offset, memory_size);
-      allocated.ptr_offset = segment_node.data_offset;
-      allocated.ptr_size = size;
-      if self.zeroed {
-        unsafe {
-          allocated.clear(self);
-        }
-      }
-      return Ok(allocated);
-    }
+    #[cfg(feature = "tracing")]
+    tracing::debug!(
+      "allocate {} bytes at offset {} from segment",
+      allocated.ptr_size,
+      allocated.ptr_offset
+    );
+    Ok(Some(allocated))
   }
 
   fn discard_freelist_in(&self) -> u32 {
-    let backoff = Backoff::new();
+    let guard = self.lock_freelist();
     let header = self.header();
+    let mut head = Link::load(&header.sentinel);
+    let mut offset = head.next;
     let mut discarded = 0;
-    loop {
-      let sentinel = header.sentinel.load(Ordering::Acquire);
-      let (sentinel_node_size, head_node_offset) = decode_segment_node(sentinel);
-
-      // free list is empty
-      if sentinel_node_size == SENTINEL_SEGMENT_NODE_SIZE
-        && head_node_offset == SENTINEL_SEGMENT_NODE_OFFSET
-      {
-        return discarded;
-      }
-
-      if head_node_offset == REMOVED_SEGMENT_NODE {
-        // the head node is marked as removed, wait other thread to make progress.
-        backoff.snooze();
-        continue;
-      }
-
-      let head = self.get_segment_node(head_node_offset);
-      let head_node_size_and_next_node_offset = head.load(Ordering::Acquire);
-      let (head_node_size, next_node_offset) =
-        decode_segment_node(head_node_size_and_next_node_offset);
-
-      if head_node_size == REMOVED_SEGMENT_NODE {
-        // Help unlink the removed head: CAS sentinel to skip past it.
-        let _ = header.sentinel.compare_exchange_weak(
-          sentinel,
-          encode_segment_node(sentinel_node_size, next_node_offset),
-          Ordering::AcqRel,
-          Ordering::Relaxed,
-        );
-        backoff.spin();
-        continue;
-      }
-
-      // Safety: the `next` and `node_size` are valid, because they just come from the sentinel.
-      let segment_node = unsafe { Segment::from_offset(self, head_node_offset, head_node_size) };
-
-      // CAS to remove the current head
-      let removed_head = encode_segment_node(REMOVED_SEGMENT_NODE, next_node_offset);
-      if head
-        .compare_exchange_weak(
-          head_node_size_and_next_node_offset,
-          removed_head,
-          Ordering::AcqRel,
-          Ordering::Relaxed,
-        )
-        .is_err()
-      {
-        // wait other thread to make progress.
-        backoff.snooze();
-        continue;
-      }
-
-      // We have successfully marked the head as removed. Complete the unlink.
-      loop {
-        let current_sentinel = header.sentinel.load(Ordering::Acquire);
-        let (current_sentinel_size, current_head_offset) = decode_segment_node(current_sentinel);
-
-        if current_head_offset != head_node_offset {
-          break;
-        }
-
-        if header
-          .sentinel
-          .compare_exchange_weak(
-            current_sentinel,
-            encode_segment_node(current_sentinel_size, next_node_offset),
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-          )
-          .is_ok()
-        {
-          break;
-        }
-        backoff.spin();
-      }
-
-      // increase the discarded memory.
-      self.increase_discarded(segment_node.data_size);
-      discarded += segment_node.data_size;
+    while offset != SENTINEL_SEGMENT_NODE_OFFSET {
+      let node = guard.link(offset);
+      discarded += node.size;
+      offset = node.next;
     }
-  }
-
-  /// Returns `true` if this offset and size is valid for a segment node.
-  #[inline]
-  fn validate_segment(&self, offset: u32, size: u32) -> bool {
-    if offset == 0 || size == 0 {
-      return false;
+    if head.next != SENTINEL_SEGMENT_NODE_OFFSET {
+      head.set_next(SENTINEL_SEGMENT_NODE_OFFSET);
+      header.discarded.fetch_add(discarded, Ordering::Release);
     }
-
-    let aligned_offset = align_offset::<AtomicU64>(offset) as usize;
-    let padding = aligned_offset - offset as usize;
-    let segmented_node_size = padding + SEGMENT_NODE_SIZE;
-    if segmented_node_size >= size as usize {
-      return false;
-    }
-
-    let available_bytes = size - segmented_node_size as u32;
-    available_bytes >= self.header().min_segment_size.load(Ordering::Acquire)
+    drop(guard);
+    #[cfg(feature = "tracing")]
+    tracing::debug!("discard {discarded} bytes");
+    discarded
   }
 
   #[inline]
   fn try_new_segment(&self, offset: u32, size: u32) -> Option<Segment> {
-    if offset == 0 || size == 0 {
+    if size <= SEGMENT_NODE_SIZE as u32 {
       return None;
     }
 
-    let aligned_offset = align_offset::<AtomicU64>(offset) as usize;
-    let padding = aligned_offset - offset as usize;
-    let segmented_node_size = padding + SEGMENT_NODE_SIZE;
-    if segmented_node_size >= size as usize {
-      self.increase_discarded(size);
+    let ptr_offset = align_offset::<SegmentNode>(offset);
+    let overhead = ptr_offset - offset + SEGMENT_NODE_SIZE as u32;
+    if size <= overhead {
       return None;
     }
 
-    let available_bytes = size - segmented_node_size as u32;
-    if available_bytes < self.header().min_segment_size.load(Ordering::Acquire) {
-      self.increase_discarded(size);
-      return None;
-    }
-
-    Some(Segment {
-      ptr: self.ptr,
-      ptr_offset: aligned_offset as u32,
-      data_offset: (aligned_offset + SEGMENT_NODE_SIZE) as u32,
-      data_size: available_bytes,
+    let data_size = size - overhead;
+    (data_size >= self.minimum_segment_size()).then_some(Segment {
+      ptr_offset,
+      data_size,
     })
-  }
-
-  #[inline]
-  fn get_segment_node(&self, offset: u32) -> &AtomicU64 {
-    // Safety: the offset is in bounds and well aligned.
-    unsafe {
-      let ptr = self.ptr.add(offset as usize);
-      &*(ptr as *const _)
-    }
-  }
-
-  #[inline]
-  fn pad<T>() -> usize {
-    let size = mem::size_of::<T>();
-    let align = mem::align_of::<T>();
-    size + align - 1
   }
 
   // #[cfg(test)]
@@ -1717,28 +1180,18 @@ impl Arena {
   #[cfg(feature = "std")]
   #[allow(dead_code)]
   pub(super) fn print_segment_list(&self) {
-    let header = self.header();
-    let mut current: &AtomicU64 = &header.sentinel;
-
-    loop {
-      let current_node = current.load(Ordering::Acquire);
-      let (node_size, next_node_offset) = decode_segment_node(current_node);
-
-      if node_size == SENTINEL_SEGMENT_NODE_SIZE {
-        if next_node_offset == SENTINEL_SEGMENT_NODE_OFFSET {
-          break;
-        }
-
-        current = self.get_segment_node(next_node_offset);
-        continue;
+    let mut nodes = Vec::new();
+    {
+      let guard = self.lock_freelist();
+      let mut offset = Link::load(&self.header().sentinel).next;
+      while offset != SENTINEL_SEGMENT_NODE_OFFSET {
+        let node = guard.link(offset);
+        nodes.push((node.size, node.next));
+        offset = node.next;
       }
-
-      std::println!("node_size: {node_size}, next_node_offset: {next_node_offset}",);
-
-      if next_node_offset == SENTINEL_SEGMENT_NODE_OFFSET {
-        break;
-      }
-      current = self.get_segment_node(next_node_offset);
+    }
+    for (node_size, next_node_offset) in nodes {
+      std::println!("node_size: {node_size}, next_node_offset: {next_node_offset}");
     }
   }
 }

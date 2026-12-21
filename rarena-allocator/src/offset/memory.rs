@@ -38,6 +38,9 @@ enum MemoryBackend<P: PathRefCounter> {
 
 pub(crate) struct Memory<R, P: PathRefCounter, H> {
   refs: R,
+  // Shared by all sync::Arena clones, outside both the mapped header and the data.
+  #[cfg(target_has_atomic = "64")]
+  pub(super) freelist_locked: AtomicBool,
   reserved: usize,
   cap: u32,
   data_offset: usize,
@@ -301,6 +304,8 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
         header_offset: header_ptr_offset,
         reserved: opts.reserved() as usize,
         refs: R::new(1),
+        #[cfg(target_has_atomic = "64")]
+        freelist_locked: AtomicBool::new(false),
         flag: MemoryFlags::empty(),
         ptr,
         header_ptr: header,
@@ -443,6 +448,8 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
           header_ptr: Either::Left(header_ptr_offset as _),
           ptr,
           refs: R::new(1),
+          #[cfg(target_has_atomic = "64")]
+          freelist_locked: AtomicBool::new(false),
           data_offset,
           unify: true,
           magic_version,
@@ -583,6 +590,8 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
           header_ptr: Either::Left(header_ptr_offset as u32),
           ptr: ptr as _,
           refs: R::new(1),
+          #[cfg(target_has_atomic = "64")]
+          freelist_locked: AtomicBool::new(false),
           data_offset,
           unify: true,
           magic_version,
@@ -656,6 +665,8 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
           cap: map_cap as u32,
           backend: MemoryBackend::AnonymousMmap { buf: mmap, opts },
           refs: R::new(1),
+          #[cfg(target_has_atomic = "64")]
+          freelist_locked: AtomicBool::new(false),
           data_offset,
           header_ptr: header,
           ptr,
