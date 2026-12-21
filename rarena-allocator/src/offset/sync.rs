@@ -558,6 +558,10 @@ impl Allocator for Arena {
   }
 
   unsafe fn rewind(&self, pos: ArenaPosition) {
+    if self.ro {
+      return;
+    }
+
     let header = self.header();
     let allocated = header.allocated.load(Ordering::Acquire);
     let data_offset = self.data_offset;
@@ -565,19 +569,13 @@ impl Allocator for Arena {
     let final_offset = match pos {
       ArenaPosition::Start(offset) => offset.max(data_offset).min(cap),
       ArenaPosition::Current(offset) => {
-        let offset = allocated as i64 + offset;
-        #[allow(clippy::comparison_chain)]
-        if offset > 0 {
-          if offset >= (cap as i64) {
-            cap
-          } else {
-            let offset = offset as u32;
-            offset.max(data_offset).min(cap)
-          }
-        } else if offset < 0 {
+        let offset = (allocated as i64).saturating_add(offset);
+        if offset <= data_offset as i64 {
           data_offset
+        } else if offset >= cap as i64 {
+          cap
         } else {
-          return;
+          offset as u32
         }
       }
       ArenaPosition::End(offset) => match cap.checked_sub(offset) {
@@ -585,6 +583,12 @@ impl Allocator for Arena {
         None => data_offset,
       },
     };
+
+    if final_offset < allocated
+      && matches!(self.freelist, Freelist::Optimistic | Freelist::Pessimistic)
+    {
+      self.lock_freelist().prune_above(final_offset);
+    }
 
     header.allocated.store(final_offset, Ordering::Release);
   }
@@ -701,6 +705,37 @@ impl FreelistGuard<'_> {
       .discarded
       .fetch_add(segment.overhead, Ordering::Release);
     true
+  }
+
+  fn prune_above(&mut self, limit: u32) {
+    let mut prev = Link::load(&self.arena.header().sentinel);
+    let mut discarded = 0u32;
+    while prev.next != SENTINEL_SEGMENT_NODE_OFFSET {
+      let offset = prev.next;
+      let node = self.link(offset);
+      if node.size == REMOVED_SEGMENT_NODE {
+        prev.set_next(node.next);
+        continue;
+      }
+
+      let data_offset = offset + SEGMENT_NODE_SIZE as u32;
+      let node_end = data_offset + node.size;
+      if node_end > limit {
+        prev.set_next(node.next);
+        if limit > data_offset {
+          discarded += limit - data_offset;
+        }
+      } else {
+        prev = node;
+      }
+    }
+    if discarded > 0 {
+      self
+        .arena
+        .header()
+        .discarded
+        .fetch_add(discarded, Ordering::Release);
+    }
   }
 
   fn allocate<T>(&mut self, requested: u32) -> Result<Meta, Error> {

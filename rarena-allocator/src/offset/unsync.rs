@@ -543,26 +543,23 @@ impl Allocator for Arena {
   }
 
   unsafe fn rewind(&self, pos: ArenaPosition) {
+    if self.ro {
+      return;
+    }
+
     let data_offset = self.data_offset;
     let cap = self.cap;
-    let header = self.header_mut();
-    let allocated = header.allocated;
+    let allocated = self.header().allocated;
     let final_offset = match pos {
       ArenaPosition::Start(offset) => offset.max(data_offset).min(cap),
       ArenaPosition::Current(offset) => {
-        let offset = allocated as i64 + offset;
-        #[allow(clippy::comparison_chain)]
-        if offset > 0 {
-          if offset >= (cap as i64) {
-            cap
-          } else {
-            let offset = offset as u32;
-            offset.max(data_offset).min(cap)
-          }
-        } else if offset < 0 {
+        let offset = (allocated as i64).saturating_add(offset);
+        if offset <= data_offset as i64 {
           data_offset
+        } else if offset >= cap as i64 {
+          cap
         } else {
-          return;
+          offset as u32
         }
       }
       ArenaPosition::End(offset) => match cap.checked_sub(offset) {
@@ -571,7 +568,13 @@ impl Allocator for Arena {
       },
     };
 
-    header.allocated = final_offset;
+    if final_offset < allocated
+      && matches!(self.freelist, Freelist::Optimistic | Freelist::Pessimistic)
+    {
+      self.prune_freelist_above(final_offset);
+    }
+
+    self.header_mut().allocated = final_offset;
   }
 
   #[inline]
@@ -1223,6 +1226,44 @@ impl Arena {
     let mut allocated = Meta::new(self.ptr as _, segment_node.data_offset, memory_size);
     allocated.ptr_size = needed;
     Ok(allocated)
+  }
+
+  fn prune_freelist_above(&self, limit: u32) {
+    let mut discarded = 0u32;
+    {
+      let header = self.header();
+      let mut current: &UnsafeCell<u64> = &header.sentinel;
+      let (mut current_node_size, mut next_offset) = decode_segment_node(*current.as_inner_ref());
+
+      while next_offset != SENTINEL_SEGMENT_NODE_OFFSET {
+        let next = self.get_segment_node(next_offset);
+        let (next_node_size, next_next_offset) = decode_segment_node(*next.as_inner_ref());
+
+        if next_node_size == REMOVED_SEGMENT_NODE {
+          *current.as_inner_ref_mut() = encode_segment_node(current_node_size, next_next_offset);
+          next_offset = next_next_offset;
+          continue;
+        }
+
+        let data_offset = next_offset + SEGMENT_NODE_SIZE as u32;
+        let node_end = data_offset + next_node_size;
+        if node_end > limit {
+          *current.as_inner_ref_mut() = encode_segment_node(current_node_size, next_next_offset);
+          if limit > data_offset {
+            discarded += limit - data_offset;
+          }
+          next_offset = next_next_offset;
+        } else {
+          current = next;
+          current_node_size = next_node_size;
+          next_offset = next_next_offset;
+        }
+      }
+    }
+
+    if discarded > 0 {
+      self.increase_discarded(discarded);
+    }
   }
 
   #[inline]

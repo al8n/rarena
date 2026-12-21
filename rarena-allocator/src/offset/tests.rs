@@ -701,6 +701,12 @@ macro_rules! common_unit_tests {
 
     #[test]
     #[cfg(not(all(loom, test)))]
+    fn rewind_prunes_reclaimed_freelist_nodes() {
+      $crate::offset::tests::reuse::rewind_prunes_freelist::<$ty>();
+    }
+
+    #[test]
+    #[cfg(not(all(loom, test)))]
     fn zeroed_after_bump_rollback() {
       $crate::offset::tests::reuse::bump::<$ty>();
     }
@@ -3392,6 +3398,74 @@ pub(crate) mod reuse {
     assert_eq!(arena.discard_freelist().unwrap(), 36);
   }
 
+  pub(crate) fn rewind_prunes_freelist<A: Allocator>() {
+    for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
+      let arena = Options::new()
+        .with_capacity(256)
+        .with_unify(true)
+        .with_maximum_alignment(16)
+        .with_minimum_segment_size(1)
+        .with_freelist(policy)
+        .alloc::<A>()
+        .unwrap();
+
+      let keep_unaligned = arena.alloc_bytes(40).unwrap();
+      let straddle_aligned = arena.alloc_bytes(40).unwrap();
+      let above = arena.alloc_bytes(48).unwrap();
+      let mut tail = arena.alloc_bytes(16).unwrap();
+      // SAFETY: `tail` stays detached and is reclaimed by the quiescent rewind below.
+      unsafe { tail.detach() };
+      assert_eq!(arena.allocated(), 176);
+
+      drop(above);
+      drop(straddle_aligned);
+      drop(keep_unaligned);
+      assert_eq!(arena.discarded(), 24);
+
+      // SAFETY: Exclusive quiescent access; no live references into `[96..176)` exist.
+      unsafe { arena.rewind(ArenaPosition::Start(96)) };
+      assert_eq!(arena.allocated(), 96);
+      assert_eq!(arena.discarded(), 40);
+
+      let mut reclaimed = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+      assert_eq!(reclaimed.offset(), 96);
+      assert_eq!(reclaimed.capacity(), 160);
+      reclaimed.set_len(160);
+      reclaimed.fill(0xAA);
+      assert_eq!(arena.remaining(), 0);
+
+      // The aligned node at offset 72..112 straddled 96 and was pruned, so scanning
+      // past the misaligned 32-byte node at 32..72 must not hand out overlapping storage.
+      assert!(matches!(
+        arena.alloc_aligned_bytes::<Align16Zst>(32),
+        Err(Error::InsufficientSpace { .. })
+      ));
+
+      let mut kept = arena.alloc_bytes(24).unwrap();
+      assert_eq!(kept.offset(), 40);
+      assert_eq!(kept.buffer_offset(), 40);
+      assert_eq!(kept.buffer_offset() + kept.buffer_capacity(), 72);
+      kept.set_len(24);
+      kept.fill(0x55);
+      assert!(reclaimed.iter().all(|&b| b == 0xAA));
+      assert_eq!(arena.discard_freelist().unwrap(), 0);
+
+      drop(kept);
+      drop(reclaimed);
+
+      // Rewinding all the way back with `Current(-allocated)` and saturating large positive offsets.
+      let allocated = arena.allocated() as i64;
+      // SAFETY: Exclusive quiescent access with no live allocations.
+      unsafe { arena.rewind(ArenaPosition::Current(-allocated)) };
+      assert_eq!(arena.allocated(), arena.data_offset());
+      assert_eq!(arena.discard_freelist().unwrap(), 0);
+
+      // SAFETY: Exclusive quiescent access with no live allocations.
+      unsafe { arena.rewind(ArenaPosition::Current(i64::MAX)) };
+      assert_eq!(arena.allocated(), arena.capacity());
+    }
+  }
+
   fn check_bump<A: Allocator, T: Copy + Default>(arena: &A, request: Request) {
     let mut dirty = arena.alloc_bytes(64).unwrap();
     dirty.set_len(64);
@@ -4535,6 +4609,55 @@ mod persisted_freelist {
     {
       check_interior_pessimistic::<sync::Arena>(&path);
       check_interior_optimistic::<sync::Arena>(&path);
+    }
+  }
+
+  #[test]
+  fn rewind_prunes_freelist_for_reopen_and_ignores_read_only() {
+    fn check<A: Allocator>(path: &Path, policy: Freelist) {
+      let opts = OPTIONS.with_freelist(policy).with_minimum_segment_size(1);
+      {
+        // SAFETY: Fresh exclusive temporary file for this test.
+        let arena = unsafe { opts.with_create_new(true).map_mut::<A, _>(path) }.unwrap();
+        let keep = arena.alloc_bytes(40).unwrap();
+        let straddle = arena.alloc_bytes(40).unwrap();
+        let above = arena.alloc_bytes(48).unwrap();
+        let mut tail = arena.alloc_bytes(16).unwrap();
+        // SAFETY: `tail` stays detached and is reclaimed by the quiescent rewind below.
+        unsafe { tail.detach() };
+        drop(above);
+        drop(straddle);
+        drop(keep);
+
+        // SAFETY: Exclusive quiescent access with no live references into `[96..176)`.
+        unsafe { arena.rewind(ArenaPosition::Start(96)) };
+        assert_eq!(arena.allocated(), 96);
+        arena.flush().unwrap();
+      }
+
+      // SAFETY: Reopening the flushed file read-only; `rewind` must be a no-op.
+      let ro = unsafe { opts.map::<A, _>(path) }.unwrap();
+      assert_eq!(ro.allocated(), 96);
+      // SAFETY: Read-only arena ignores `rewind`.
+      unsafe { ro.rewind(ArenaPosition::Start(ro.data_offset() as u32)) };
+      assert_eq!(ro.allocated(), 96);
+      drop(ro);
+
+      // SAFETY: Reopening the flushed file mutably must pass `validate_freelist`.
+      let reopened = unsafe { opts.map_mut::<A, _>(path) }.unwrap();
+      assert_eq!(reopened.allocated(), 96);
+      assert_eq!(reopened.discard_freelist().unwrap(), 32);
+      drop(reopened);
+
+      fs::remove_file(path).unwrap();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rewind_reopen");
+    for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
+      check::<unsync::Arena>(&path, policy);
+      #[cfg(target_has_atomic = "64")]
+      check::<sync::Arena>(&path, policy);
     }
   }
 }
