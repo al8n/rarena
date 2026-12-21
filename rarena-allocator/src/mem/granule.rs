@@ -301,6 +301,7 @@ pub(crate) struct Span {
 
 /// The root keeps the provenance of the entire, exclusively borrowed region.
 /// Moving this control structure never moves any of the pointed-to storage.
+#[repr(C)]
 pub(crate) struct GranuleSpanPool<const PAGE_SHIFT: u32> {
   root: NonNull<u8>,
   layout: MetadataLayout,

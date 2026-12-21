@@ -643,7 +643,7 @@ fn c4_r63_r71_descriptor_lifo_rollback_and_generation_wrap() {
     // SAFETY: each offset is live and fits layout.
     unsafe { epoch.deallocate(&mut pool, off, layout) };
   }
-  assert_eq!(epoch.epoch_region_live_allocs, 0);
+  assert_eq!(epoch.epoch_region_live_allocs(), 0);
   pool.verify_invariants();
 }
 

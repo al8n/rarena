@@ -14,7 +14,7 @@ use super::{
   error::{InitError, ResetError},
   granule::{DESC_NONE, DescriptorPool, GranuleSpanPool, MetadataLayout, Span, TagMode},
   math::{
-    abs_align_pad, bytes_to_granules_ceil, checked_align_up, granule_size, granules_to_bytes,
+    abs_align_pad, bytes_to_granules_ceil, granule_size, granules_to_bytes,
     meta_granules_for_descriptors,
   },
   options::EpochOptions,
@@ -68,51 +68,51 @@ impl ChunkMeta {
 
 #[derive(Clone, Copy)]
 struct Placement {
-  offset: usize,
+  // Both endpoints are relative to the chunk base.
+  start: usize,
   end: usize,
 }
 
 #[inline]
-fn placement(
-  root: usize,
-  offset: usize,
-  cursor: usize,
-  cap: usize,
-  layout: Layout,
-) -> Option<Placement> {
-  let candidate = offset.checked_add(cursor)?;
-  let pad = abs_align_pad(root, candidate, layout.align())?;
-  let end = cursor.checked_add(pad)?.checked_add(layout.size())?;
-  if end > cap {
-    return None;
-  }
-  Some(Placement {
-    offset: candidate.checked_add(pad)?,
-    end,
-  })
+fn placement(base: usize, cursor: usize, cap: usize, layout: Layout) -> Option<Placement> {
+  let start = cursor.checked_add(abs_align_pad(base, cursor, layout.align())?)?;
+  let end = start.checked_add(layout.size())?;
+  (end <= cap).then_some(Placement { start, end })
 }
 
+/// # Safety
+/// The caller exclusively owns len bytes at the root-derived block.
+#[cold]
+#[inline(never)]
+unsafe fn scrub(block: NonNull<u8>, len: usize) {
+  // SAFETY: The caller relinquishes these bytes before their storage is reused.
+  unsafe { block.as_ptr().write_bytes(0, len) };
+}
+
+#[repr(C)]
 pub(crate) struct EpochCore<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool> {
   // The active range is disjoint from all other spans. A zero capacity means
   // no active chunk, so a nonzero bump or a range test always misses in that case.
-  active: Option<u32>,
-  active_offset: usize,
+  active_base: NonNull<u8>,
   active_cap: usize,
   active_cursor: usize,
   active_live_allocs: usize,
-  pub(crate) epoch_region_live_allocs: usize,
-  chunk_cap: usize,
   zero_on_free: bool,
+  release_excess_chunks: bool,
+  chunk_granules: u32,
+  active: Option<u32>,
+  // Sum of live allocations in Sealed and Oversize chunks. Only detachment,
+  // oversize acquisition and inactive frees change it.
+  inactive_live_allocs: usize,
+  chunk_cap: usize,
   idle_head: u32,
-  idle_len: usize,
   sealed_empty_head: u32,
+  idle_len: usize,
   owned_ordinary_chunks: usize,
   owned_oversize_chunks: usize,
   next_generation: u64,
-  chunk_granules: u32,
   initial_chunks: usize,
   max_chunks: Option<usize>,
-  release_excess_chunks: bool,
   descriptors: DescriptorPool<ChunkMeta>,
 }
 
@@ -167,24 +167,24 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     let chunk_cap =
       granules_to_bytes(chunk_granules, PAGE_SHIFT).ok_or(InitError::CapacityTooSmall)?;
     Ok(Self {
-      active: None,
-      active_offset: 0,
+      active_base: NonNull::dangling(),
       active_cap: 0,
       active_cursor: 0,
       active_live_allocs: 0,
-      epoch_region_live_allocs: 0,
-      chunk_cap,
       zero_on_free,
+      release_excess_chunks: opts.release_excess_chunks,
+      chunk_granules,
+      active: None,
+      inactive_live_allocs: 0,
+      chunk_cap,
       idle_head: DESC_NONE,
-      idle_len: 0,
       sealed_empty_head: DESC_NONE,
+      idle_len: 0,
       owned_ordinary_chunks: 0,
       owned_oversize_chunks: 0,
       next_generation: 1,
-      chunk_granules,
       initial_chunks: opts.initial_chunks,
       max_chunks: opts.max_chunks,
-      release_excess_chunks: opts.release_excess_chunks,
       // SAFETY: The constructor owns the fresh first directory exclusively.
       descriptors: unsafe { DescriptorPool::new(pool, 0, 1 << 30)? },
     })
@@ -196,12 +196,25 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
         .acquire_ordinary(pool, None)
         .map_err(|_| InitError::AllocationFailed)?;
       if i == 0 {
-        self.activate(id);
+        self.activate(pool, id);
       } else {
         self.push_idle(id);
       }
     }
     Ok(self)
+  }
+
+  #[inline]
+  pub(crate) fn epoch_region_live_allocs(&self) -> usize {
+    // Each nonzero allocation occupies at least one disjoint byte of the
+    // isize-bounded window, including any conservatively retained frees.
+    self.active_live_allocs + self.inactive_live_allocs
+  }
+
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  #[inline]
+  pub(crate) fn zero_on_free(&self) -> bool {
+    self.zero_on_free
   }
 
   #[inline]
@@ -239,11 +252,8 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
       granule_size(PAGE_SHIFT),
       TagMode::BumpEpoch,
       |span| match first {
-        Some(layout) => placement(root, span.offset, 0, span.bytes, layout).ok_or(AllocError),
-        None => Ok(Placement {
-          offset: span.offset,
-          end: 0,
-        }),
+        Some(layout) => placement(root + span.offset, 0, span.bytes, layout).ok_or(AllocError),
+        None => Ok(Placement { start: 0, end: 0 }),
       },
       |span, _| ChunkMeta::new(span, ChunkState::Idle, 0, 0),
     )?;
@@ -271,13 +281,13 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     )?;
     self.next_generation = generation.wrapping_add(1);
     self.owned_oversize_chunks += 1;
-    self.epoch_region_live_allocs += 1;
+    self.inactive_live_allocs += 1;
     // SAFETY: The aligned span just committed contains the entire request.
     let ptr = unsafe { pool.ptr_at(offset) };
     Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
   }
 
-  fn activate(&mut self, id: u32) {
+  fn activate(&mut self, pool: &GranuleSpanPool<PAGE_SHIFT>, id: u32) {
     let generation = self.next_generation;
     self.next_generation = generation.wrapping_add(1);
     // SAFETY: Only a detached Live ordinary chunk is passed to activate.
@@ -287,7 +297,9 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     chunk.cursor = 0;
     chunk.live_allocs = 0;
     chunk.generation = generation;
-    self.active_offset = chunk.offset;
+    // SAFETY: This live chunk owns the checked span [offset, offset + cap).
+    // Cache a pointer derived from the root, never from a caller's allocation.
+    self.active_base = unsafe { pool.ptr_at(chunk.offset) };
     self.active_cap = chunk.cap;
     self.active_cursor = 0;
     self.active_live_allocs = 0;
@@ -305,8 +317,9 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
 
   fn detach_active(&mut self) -> Option<u32> {
     let id = self.sync_active()?;
+    self.inactive_live_allocs += self.active_live_allocs;
     self.active = None;
-    self.active_offset = 0;
+    self.active_base = NonNull::dangling();
     self.active_cap = 0;
     self.active_cursor = 0;
     self.active_live_allocs = 0;
@@ -372,18 +385,11 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   }
 
   #[inline]
-  fn commit_bump(
-    &mut self,
-    pool: &GranuleSpanPool<PAGE_SHIFT>,
-    place: Placement,
-    size: usize,
-  ) -> NonNull<[u8]> {
-    // Every live allocation occupies at least one disjoint byte of the window.
+  fn commit_bump(&mut self, place: Placement, size: usize) -> NonNull<[u8]> {
     self.active_cursor = place.end;
     self.active_live_allocs += 1;
-    self.epoch_region_live_allocs += 1;
-    // SAFETY: The checked placement is inside the root's committed window.
-    NonNull::slice_from_raw_parts(unsafe { pool.ptr_at(place.offset) }, size)
+    // SAFETY: The checked, nonempty placement lies inside the active chunk.
+    NonNull::slice_from_raw_parts(unsafe { self.active_base.byte_add(place.start) }, size)
   }
 
   /// The public surface has already handled zero-size operations and admission.
@@ -393,21 +399,22 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     pool: &mut GranuleSpanPool<PAGE_SHIFT>,
     layout: Layout,
   ) -> Result<NonNull<[u8]>, AllocError> {
-    // Both the usable root and every span offset are granule aligned, so any
-    // smaller layout alignment can be satisfied using the relative cursor alone.
-    let size = layout.size();
-    if layout.align() <= granule_size(PAGE_SHIFT)
-      && size <= self.chunk_cap
-      && let Some(start) = checked_align_up(self.active_cursor, layout.align())
-      && let Some(end) = start.checked_add(size)
-      && end <= self.active_cap
-    {
-      // offset + cap is bounded by the checked usable length of the pool.
-      let place = Placement {
-        offset: self.active_offset + start,
-        end,
-      };
-      return Ok(self.commit_bump(pool, place, size));
+    if layout.align() <= granule_size(PAGE_SHIFT) {
+      // An active chunk's base and cap are granule multiples. Layout's
+      // power-of-two alignment divides both, so rounding cursor <= cap up
+      // still gives start <= cap (also true for an absent chunk at 0/0).
+      // Cursor and mask each fit in isize, hence the wrapping addition is
+      // exact. Fitting here also excludes oversize.
+      let mask = layout.align() - 1;
+      let start = self.active_cursor.wrapping_add(mask) & !mask;
+      let size = layout.size();
+      if size <= self.active_cap - start {
+        let place = Placement {
+          start,
+          end: start + size,
+        };
+        return Ok(self.commit_bump(place, size));
+      }
     }
     self.allocate_slow(pool, layout)
   }
@@ -430,28 +437,27 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     // Only over-aligned requests have yet to try the active chunk.
     if slack != 0
       && let Some(place) = placement(
-        pool.root_addr(),
-        self.active_offset,
+        self.active_base.addr().get(),
         self.active_cursor,
         self.active_cap,
         layout,
       )
     {
-      return Ok(self.commit_bump(pool, place, layout.size()));
+      return Ok(self.commit_bump(place, layout.size()));
     }
 
     let (id, place) = if self.idle_head != DESC_NONE {
       // SAFETY: A nonempty idle list points only to Live, empty ordinary chunks.
       let chunk = unsafe { self.descriptors.get(self.idle_head) };
       let place =
-        placement(pool.root_addr(), chunk.offset, 0, chunk.cap, layout).ok_or(AllocError)?;
+        placement(pool.root_addr() + chunk.offset, 0, chunk.cap, layout).ok_or(AllocError)?;
       (self.pop_idle(), place)
     } else {
       self.acquire_ordinary(pool, Some(layout))?
     };
     self.advance_epoch(pool);
-    self.activate(id);
-    Ok(self.commit_bump(pool, place, layout.size()))
+    self.activate(pool, id);
+    Ok(self.commit_bump(place, layout.size()))
   }
 
   #[inline]
@@ -470,49 +476,59 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   /// independent of TAIL_LIFO and does not count as a rewind.
   ///
   /// # Safety
-  /// off and old identify a nonzero, live allocation owned by this epoch.
+  /// addr and old identify a nonzero, live allocation owned by this epoch.
   /// The caller relinquishes all access to it.
   #[inline]
-  pub(crate) unsafe fn deallocate(
+  pub(crate) unsafe fn deallocate_addr(
     &mut self,
     pool: &mut GranuleSpanPool<PAGE_SHIFT>,
-    off: usize,
+    addr: usize,
     old: Layout,
   ) -> bool {
-    let rel = off.wrapping_sub(self.active_offset);
+    let rel = addr.wrapping_sub(self.active_base.addr().get());
+    if rel >= self.active_cap {
+      // SAFETY: This live region block is outside the disjoint active range.
+      unsafe { self.deallocate_inactive(pool, addr, old) };
+      return false;
+    }
     if self.zero_on_free {
       // SAFETY: Epoch returns exactly the requested size, so old covers all
       // relinquished bytes without entering any neighboring live allocation.
-      unsafe { pool.ptr_at(off).as_ptr().write_bytes(0, old.size()) };
+      unsafe { scrub(self.active_base.byte_add(rel), old.size()) };
     }
-    if rel < self.active_cap {
-      self.active_live_allocs -= 1;
-      self.epoch_region_live_allocs -= 1;
-      if AUTO_RESET && self.active_live_allocs == 0 {
-        self.active_cursor = 0;
-      } else if TAIL_LIFO && rel.checked_add(old.size()) == Some(self.active_cursor) {
-        self.active_cursor = rel;
-        return true;
-      }
-    } else {
-      // SAFETY: This live block is outside the disjoint active range.
-      unsafe { self.deallocate_inactive(pool, off) };
+    self.active_live_allocs -= 1;
+    // The live block ends within this chunk, so rel + old.size() is exact.
+    if AUTO_RESET && self.active_live_allocs == 0 {
+      self.active_cursor = 0;
+    } else if TAIL_LIFO && rel.wrapping_add(old.size()) == self.active_cursor {
+      self.active_cursor = rel;
+      return true;
     }
     false
   }
 
   /// # Safety
-  /// The caller relinquished a live Sealed or Oversize allocation at off.
+  /// The caller relinquished a live Sealed or Oversize allocation at addr.
   #[cold]
   #[inline(never)]
-  unsafe fn deallocate_inactive(&mut self, pool: &mut GranuleSpanPool<PAGE_SHIFT>, off: usize) {
+  unsafe fn deallocate_inactive(
+    &mut self,
+    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    addr: usize,
+    old: Layout,
+  ) {
+    let off = addr - pool.root_addr();
     let Some(id) = pool.epoch_id(off) else {
       return;
     };
+    if self.zero_on_free {
+      // SAFETY: This live block still owns exactly old.size() bytes at off.
+      unsafe { scrub(pool.ptr_at(off), old.size()) };
+    }
     // SAFETY: Every page of this live allocation names its Live descriptor.
     let chunk = unsafe { self.descriptors.get_mut(id) };
     chunk.live_allocs -= 1;
-    self.epoch_region_live_allocs -= 1;
+    self.inactive_live_allocs -= 1;
     match chunk.state {
       ChunkState::Sealed if chunk.live_allocs == 0 => self.emptied_sealed(pool, id),
       ChunkState::Oversize => {
@@ -523,35 +539,32 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   }
 
   /// # Safety
-  /// off and old identify an exclusively owned, live allocation. Both layouts
+  /// addr and old identify an exclusively owned, live allocation. Both layouts
   /// are nonzero. None leaves the whole old allocation unchanged for relocation.
   #[inline]
-  unsafe fn resize_in_place(
+  pub(crate) unsafe fn resize_in_place(
     &mut self,
-    pool: &GranuleSpanPool<PAGE_SHIFT>,
-    off: usize,
+    addr: usize,
     old: Layout,
     new: Layout,
     grow_zeroed: bool,
   ) -> Option<NonNull<[u8]>> {
-    let rel = off.wrapping_sub(self.active_offset);
-    if !TAIL_LIFO || rel >= self.active_cap || rel.checked_add(old.size())? != self.active_cursor {
+    let rel = addr.wrapping_sub(self.active_base.addr().get());
+    // Check membership before adding a size. A block in an adjacent sealed
+    // chunk can end at the active base, but it cannot be an active tail.
+    if !TAIL_LIFO || rel >= self.active_cap || rel.wrapping_add(old.size()) != self.active_cursor {
       return None;
     }
-    let end = rel.checked_add(new.size())?;
-    // SAFETY: off identifies a live payload inside the active range.
-    let block = unsafe { pool.ptr_at(off) };
-    if end > self.active_cap || block.addr().get() & (new.align() - 1) != 0 {
+    // rel and each Layout size are at most isize::MAX, so both sums fit usize.
+    let end = rel.wrapping_add(new.size());
+    if end > self.active_cap || addr & (new.align() - 1) != 0 {
       return None;
     }
+    // SAFETY: rel identifies the live payload within this root-derived chunk.
+    let block = unsafe { self.active_base.byte_add(rel) };
     if self.zero_on_free && new.size() < old.size() {
       // SAFETY: The tail belongs to the source until the cursor rewinds.
-      unsafe {
-        block
-          .byte_add(new.size())
-          .as_ptr()
-          .write_bytes(0, old.size() - new.size())
-      };
+      unsafe { scrub(block.byte_add(new.size()), old.size() - new.size()) };
     }
     self.active_cursor = end;
     if grow_zeroed && old.size() < new.size() {
@@ -564,48 +577,6 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
       };
     }
     Some(NonNull::slice_from_raw_parts(block, new.size()))
-  }
-
-  /// # Safety
-  /// The block is live and exclusively owned. The nonzero layouts satisfy grow.
-  #[inline]
-  pub(crate) unsafe fn grow(
-    &mut self,
-    pool: &GranuleSpanPool<PAGE_SHIFT>,
-    off: usize,
-    old: Layout,
-    new: Layout,
-  ) -> Option<NonNull<[u8]>> {
-    // SAFETY: Delegated with the caller's live block and fitting layouts.
-    unsafe { self.resize_in_place(pool, off, old, new, false) }
-  }
-
-  /// # Safety
-  /// The block is live and exclusively owned. The nonzero layouts satisfy grow_zeroed.
-  #[inline]
-  pub(crate) unsafe fn grow_zeroed(
-    &mut self,
-    pool: &GranuleSpanPool<PAGE_SHIFT>,
-    off: usize,
-    old: Layout,
-    new: Layout,
-  ) -> Option<NonNull<[u8]>> {
-    // SAFETY: Delegated with the caller's live block and fitting layouts.
-    unsafe { self.resize_in_place(pool, off, old, new, true) }
-  }
-
-  /// # Safety
-  /// The block is live and exclusively owned. The nonzero layouts satisfy shrink.
-  #[inline]
-  pub(crate) unsafe fn shrink(
-    &mut self,
-    pool: &GranuleSpanPool<PAGE_SHIFT>,
-    off: usize,
-    old: Layout,
-    new: Layout,
-  ) -> Option<NonNull<[u8]>> {
-    // SAFETY: Delegated with the caller's live block and fitting layouts.
-    unsafe { self.resize_in_place(pool, off, old, new, false) }
   }
 
   /// Sealing is lazy. A replacement is not required until the next allocation.
@@ -648,10 +619,9 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     &mut self,
     pool: &mut GranuleSpanPool<PAGE_SHIFT>,
   ) -> Result<(), ResetError> {
-    if self.epoch_region_live_allocs != 0 {
-      return Err(ResetError::Busy {
-        live_allocs: self.epoch_region_live_allocs,
-      });
+    let live_allocs = self.epoch_region_live_allocs();
+    if live_allocs != 0 {
+      return Err(ResetError::Busy { live_allocs });
     }
     self.reset_idle(pool);
     Ok(())
@@ -684,7 +654,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
       owned_ordinary_chunks: self.owned_ordinary_chunks,
       owned_oversize_chunks: self.owned_oversize_chunks,
       idle_chunks: self.idle_len,
-      epoch_region_live_allocs: self.epoch_region_live_allocs,
+      epoch_region_live_allocs: self.epoch_region_live_allocs(),
       ..EpochStats::default()
     };
     if let Some(id) = self.active {
@@ -723,6 +693,19 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     self.next_generation = generation;
   }
 
+  /// # Safety
+  /// off is the pool-relative offset of a live block fitting old.
+  pub(crate) unsafe fn deallocate(
+    &mut self,
+    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    off: usize,
+    old: Layout,
+  ) -> bool {
+    let addr = pool.root_addr() + off;
+    // SAFETY: The caller transfers ownership of that live block.
+    unsafe { self.deallocate_addr(pool, addr, old) }
+  }
+
   pub(crate) fn descriptors_mut(&mut self) -> &mut DescriptorPool<ChunkMeta> {
     let _ = self.sync_active();
     &mut self.descriptors
@@ -759,6 +742,12 @@ fn c4_active_replacement_rollback_and_sealed_frees() {
   let old_id = epoch.active.unwrap();
   let before = epoch.stats(&pool);
   assert_eq!(before.active_cursor_bytes, 4096);
+  assert_eq!(before.epoch_region_live_allocs, 2);
+  // The relative end can exceed isize::MAX even for a valid new Layout.
+  let huge = Layout::from_size_align(isize::MAX as usize, 1).unwrap();
+  // SAFETY: second is the live tail and huge satisfies the grow size relation.
+  assert!(unsafe { epoch.resize_in_place(pool.root_addr() + second, half, huge, false) }.is_none());
+  assert_eq!(epoch.stats(&pool), before);
   // Inject directly so this test never flushes the active cache before sealing.
   epoch.descriptors.fail_at(FaultPoint::Validated, 0);
   assert!(epoch.allocate(&mut pool, small).is_err());
@@ -768,13 +757,21 @@ fn c4_active_replacement_rollback_and_sealed_frees() {
 
   let next = offset(epoch.allocate(&mut pool, small).unwrap());
   assert_eq!(second + half.size(), next);
+  assert_eq!(epoch.inactive_live_allocs, 2);
+  assert_eq!(epoch.epoch_region_live_allocs(), 3);
+  assert_eq!(
+    epoch.try_reset_all(&mut pool),
+    Err(ResetError::Busy { live_allocs: 3 })
+  );
   // SAFETY: Both allocations in the original chunk are still live.
   let old = unsafe { epoch.descriptors.get(old_id) };
   assert_eq!(old.state, ChunkState::Sealed);
   assert_eq!((old.cursor, old.live_allocs), (4096, 2));
   let stricter = Layout::from_size_align(128, 8192).unwrap();
   // SAFETY: next is the new active tail. Its address is 4096 modulo 8192.
-  assert!(unsafe { epoch.grow(&pool, next, small, stricter) }.is_none());
+  assert!(
+    unsafe { epoch.resize_in_place(pool.root_addr() + next, small, stricter, false) }.is_none()
+  );
   // SAFETY: These disjoint blocks are live with their original layouts.
   unsafe {
     epoch.deallocate(&mut pool, first, half);
@@ -784,18 +781,26 @@ fn c4_active_replacement_rollback_and_sealed_frees() {
   let larger = Layout::new::<[u8; 2049]>();
   // SAFETY: second is still live. Its end coincides with the empty active
   // cursor, but its start is outside the active range.
-  assert!(unsafe { epoch.grow(&pool, second, half, larger) }.is_none());
+  assert!(
+    unsafe { epoch.resize_in_place(pool.root_addr() + second, half, larger, false) }.is_none()
+  );
   epoch.advance_epoch(&mut pool);
   assert_eq!(epoch.stats(&pool).active_capacity_bytes, 0);
+  assert_eq!(
+    epoch.try_reset_all(&mut pool),
+    Err(ResetError::Busy { live_allocs: 1 })
+  );
   // SAFETY: Sealing the empty chunk did not invalidate second.
-  assert!(unsafe { epoch.grow(&pool, second, half, larger) }.is_none());
+  assert!(
+    unsafe { epoch.resize_in_place(pool.root_addr() + second, half, larger, false) }.is_none()
+  );
   let reused = offset(epoch.allocate(&mut pool, small).unwrap());
   assert_eq!(reused, next);
   // SAFETY: The original sealed chunk still owns second.
   unsafe { epoch.deallocate(&mut pool, second, half) };
   assert_eq!(epoch.active_live_allocs, 1);
   assert_eq!(epoch.stats(&pool).active_cursor_bytes, small.size());
-  assert_eq!(epoch.epoch_region_live_allocs, 1);
+  assert_eq!(epoch.epoch_region_live_allocs(), 1);
   // SAFETY: The new active allocation survived the sealed chunk's last free.
   unsafe { epoch.deallocate(&mut pool, reused, small) };
   epoch.try_reset_all(&mut pool).unwrap();

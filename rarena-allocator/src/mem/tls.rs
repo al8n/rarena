@@ -203,13 +203,10 @@ impl<A: LocalArenaBackend + 'static> TlsSlot<A> {
       TlsControlError::ThreadTeardown => DestroyError::ThreadTeardown,
     })?;
     // SAFETY: Ready owns an initialized, unborrowed backend. This read ends before detach.
-    let counts = unsafe { ptr.as_ref() }.counts();
-    if !self.observers().can_destroy(counts) {
+    let live_allocs = unsafe { ptr.as_ref() }.total_live_allocs();
+    if !self.observers().can_destroy(live_allocs) {
       // Retained frees remain in the live gauges. They independently veto destruction
       // but must not be added a second time to the number of live allocations.
-      let live_allocs = counts
-        .region_live_allocs
-        .saturating_add(counts.fallback_live_allocs);
       return Err(DestroyError::Busy { live_allocs });
     }
     self.close();
@@ -241,7 +238,7 @@ impl<A: LocalArenaBackend + 'static> Drop for TlsSlot<A> {
       TlsState::Ready => {
         if let Some(ptr) = self.arena.get()
           // SAFETY: the Ready backend is attached and unborrowed during this read.
-          && self.observers().can_destroy(unsafe { ptr.as_ref() }.counts())
+          && self.observers().can_destroy(unsafe { ptr.as_ref() }.total_live_allocs())
         {
           self.close();
         } else {
@@ -262,6 +259,26 @@ pub struct TlsKey<A: LocalArenaBackend + 'static> {
   _marker: PhantomData<*mut A>,
 }
 
+// Even a const-initialized slot with Drop can call std's opaque TLS destructor
+// registration routine on first access. Confine the non-unwinding ABI to that
+// lookup. An unexpected unwind in std would abort here. The callback only takes
+// an address, so admission, arena operations and Box destruction all remain
+// outside this boundary and visible to the no-panic checks.
+//
+// The caller must pass a pointer derived from a &'static LocalKey<TlsSlot<A>>
+// with the same A as this invocation.
+#[inline(never)]
+unsafe extern "C" fn lookup_slot<A: LocalArenaBackend + 'static>(
+  key: *const core::ffi::c_void,
+) -> *const core::ffi::c_void {
+  // SAFETY: The caller guarantees the original key type and static lifetime.
+  let key = unsafe { &*key.cast::<LocalKey<TlsSlot<A>>>() };
+  key
+    .try_with(core::ptr::from_ref)
+    .unwrap_or(core::ptr::null())
+    .cast()
+}
+
 impl<A: LocalArenaBackend + 'static> TlsKey<A> {
   /// Bind a generated handle to its private native TLS key.
   ///
@@ -280,10 +297,19 @@ impl<A: LocalArenaBackend + 'static> TlsKey<A> {
     if is_terminated() {
       return Err(TlsControlError::ThreadTeardown);
     }
-    self
-      .slot
-      .try_with(f)
-      .map_err(|_| TlsControlError::ThreadTeardown)
+    // SAFETY: self.slot is a static reference to the key for this exact A.
+    // The pointer casts preserve the provenance of the key and returned slot.
+    let ptr =
+      unsafe { lookup_slot::<A>(core::ptr::from_ref(self.slot).cast()) }.cast::<TlsSlot<A>>();
+    // SAFETY: On the native TLS targets above, a successful lookup of our
+    // private const slot points to stable storage on this thread until its TLS
+    // destructor runs. That destructor cannot interleave with this synchronous
+    // call on the same thread. Explicit destruction only detaches the backend,
+    // never the slot. Reentry shares the slot via Cells and must still pass
+    // admission to access the backend. The pointer is neither cached nor sent
+    // across threads, and f's result cannot borrow its short-lived argument.
+    let slot = unsafe { ptr.as_ref() }.ok_or(TlsControlError::ThreadTeardown)?;
+    Ok(f(slot))
   }
 
   /// Initialize this thread's slot with a new owned arena.

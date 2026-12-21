@@ -49,21 +49,26 @@ pub trait Backend: Sized {
   #[cfg(any(feature = "std", feature = "alloc"))]
   fn zero_on_free(&self) -> bool;
   fn bounds(&self) -> (NonNull<u8>, usize);
+  #[inline]
+  fn in_region(&self, addr: usize) -> bool {
+    let (root, len) = self.bounds();
+    addr.wrapping_sub(root.addr().get()) < len
+  }
   fn leak_backing(&mut self);
-  fn counts(&self) -> &Accounting<Self::Tracker>;
+  fn total_live_allocs(&self) -> usize;
   fn counts_mut(&mut self) -> &mut Accounting<Self::Tracker>;
   fn stats(&self) -> ArenaStats;
   fn purge(&mut self, mode: PurgeMode) -> PurgeReport;
   fn allocate_region(&mut self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError>;
   /// # Safety
-  /// The offset must identify a live, exclusively owned region block fitting old.
-  unsafe fn deallocate_region(&mut self, off: usize, old: Layout) -> bool;
+  /// The address must identify a live, exclusively owned region block fitting old.
+  unsafe fn deallocate_region(&mut self, addr: usize, old: Layout) -> bool;
   /// # Safety
   /// Both layouts are nonempty and satisfy the requested allocator operation
-  /// for a live, exclusively owned region block at off.
+  /// for a live, exclusively owned region block at addr.
   unsafe fn resize_in_place(
     &mut self,
-    off: usize,
+    addr: usize,
     old: Layout,
     new: Layout,
     kind: Resize,
@@ -88,16 +93,23 @@ pub enum Resize {
 #[doc(hidden)]
 #[derive(Default)]
 pub struct Accounting<M> {
-  pub(super) region_live_allocs: usize,
-  pub(super) fallback_live_allocs: usize,
+  fallback_live_allocs: usize,
   diagnostics: DiagnosticsCounters,
   metrics: M,
+}
+
+impl<M: MetricsTracker> Accounting<M> {
+  #[inline]
+  fn tracks_metrics(&self) -> bool {
+    M::ENABLED
+  }
 }
 
 /// Engine state used as the backend parameter of local views and TLS handles.
 ///
 /// The region and all the structures addressing it move together. No pointer in
 /// those structures points to the address of this value.
+#[repr(C)]
 pub struct LocalEpochInner<
   'a,
   const PAGE_SHIFT: u32 = 16,
@@ -107,12 +119,11 @@ pub struct LocalEpochInner<
   M: MetricsPolicy = NoMetrics,
 > {
   epoch: EpochCore<PAGE_SHIFT, TAIL_LIFO, AUTO_RESET>,
-  pool: GranuleSpanPool<PAGE_SHIFT>,
-  region: Region<'a>,
   counts: Accounting<M::Storage>,
-  #[cfg(any(feature = "std", feature = "alloc"))]
-  zero_on_free: bool,
+  region: Region<'a>,
   _policy: PhantomData<O>,
+  // Keep the large free-run index behind the active chunk and accounting.
+  pool: GranuleSpanPool<PAGE_SHIFT>,
 }
 
 impl<'a, const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy>
@@ -133,12 +144,10 @@ impl<'a, const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPol
     }
     Ok(Self {
       epoch,
-      pool,
-      region,
       counts,
-      #[cfg(any(feature = "std", feature = "alloc"))]
-      zero_on_free: opts.memory.zero_on_free,
+      region,
       _policy: PhantomData,
+      pool,
     })
   }
 }
@@ -176,7 +185,7 @@ impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy>
   #[cfg(any(feature = "std", feature = "alloc"))]
   #[inline]
   fn zero_on_free(&self) -> bool {
-    self.zero_on_free
+    self.epoch.zero_on_free()
   }
 
   #[inline]
@@ -189,8 +198,13 @@ impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy>
   }
 
   #[inline]
-  fn counts(&self) -> &Accounting<Self::Tracker> {
-    &self.counts
+  fn total_live_allocs(&self) -> usize {
+    // Every region allocation in this standalone arena is an epoch allocation.
+    // Use the same authoritative gauge for stats, reset and destruction.
+    self
+      .epoch
+      .epoch_region_live_allocs()
+      .saturating_add(self.counts.fallback_live_allocs)
   }
 
   #[inline]
@@ -216,7 +230,7 @@ impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy>
         locked_bytes: region.locked_len,
       },
       epoch: Some(self.epoch.stats(&self.pool)),
-      region_live_allocs: self.counts.region_live_allocs,
+      region_live_allocs: self.epoch.epoch_region_live_allocs(),
       fallback_live_allocs: self.counts.fallback_live_allocs,
       retained_region_frees: 0,
       retained_fallback_frees: 0,
@@ -259,26 +273,24 @@ impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy>
   }
 
   #[inline]
-  unsafe fn deallocate_region(&mut self, off: usize, old: Layout) -> bool {
-    // SAFETY: off and old identify the caller's live epoch block in this pool.
-    unsafe { self.epoch.deallocate(&mut self.pool, off, old) }
+  unsafe fn deallocate_region(&mut self, addr: usize, old: Layout) -> bool {
+    // SAFETY: addr and old identify the caller's live epoch block in this pool.
+    unsafe { self.epoch.deallocate_addr(&mut self.pool, addr, old) }
   }
 
   #[inline]
   unsafe fn resize_in_place(
     &mut self,
-    off: usize,
+    addr: usize,
     old: Layout,
     new: Layout,
     kind: Resize,
   ) -> Option<NonNull<[u8]>> {
     // SAFETY: the caller guarantees a live block, fitting old layout and valid resize direction.
     unsafe {
-      match kind {
-        Resize::Grow => self.epoch.grow(&self.pool, off, old, new),
-        Resize::GrowZeroed => self.epoch.grow_zeroed(&self.pool, off, old, new),
-        Resize::Shrink => self.epoch.shrink(&self.pool, off, old, new),
-      }
+      self
+        .epoch
+        .resize_in_place(addr, old, new, kind == Resize::GrowZeroed)
     }
   }
 }
@@ -315,7 +327,8 @@ pub(super) struct Observers<'a> {
 }
 
 impl Observers<'_> {
-  #[inline]
+  #[cold]
+  #[inline(never)]
   pub(super) fn reject(&self, free: Option<NonNull<u8>>, root: usize, len: usize) {
     self
       .reentry_rejected_events
@@ -330,22 +343,23 @@ impl Observers<'_> {
     }
   }
 
-  pub(super) fn can_destroy<M>(&self, counts: &Accounting<M>) -> bool {
-    counts.region_live_allocs == 0
-      && counts.fallback_live_allocs == 0
+  pub(super) fn can_destroy(&self, live_allocs: usize) -> bool {
+    // The saturating sum is zero iff both live gauges are zero.
+    live_allocs == 0
       && self.retained_region_frees.get() == 0
       && self.retained_fallback_frees.get() == 0
   }
 }
 
+#[repr(C)]
 pub(crate) struct LocalCell<A: LocalArenaBackend> {
   state: Cell<LocalBorrowState>,
+  inner: UnsafeCell<A>,
   region_root_addr: usize,
   region_usable_len: usize,
   retained_region_frees: Cell<usize>,
   retained_fallback_frees: Cell<usize>,
   reentry_rejected_events: Cell<u64>,
-  inner: UnsafeCell<A>,
 }
 
 impl<A: LocalArenaBackend> LocalCell<A> {
@@ -353,12 +367,12 @@ impl<A: LocalArenaBackend> LocalCell<A> {
     let (root, len) = inner.bounds();
     Self {
       state: Cell::new(LocalBorrowState::Ready),
+      inner: UnsafeCell::new(inner),
       region_root_addr: root.addr().get(),
       region_usable_len: len,
       retained_region_frees: Cell::new(0),
       retained_fallback_frees: Cell::new(0),
       reentry_rejected_events: Cell::new(0),
-      inner: UnsafeCell::new(inner),
     }
   }
 
@@ -376,13 +390,13 @@ impl<A: LocalArenaBackend> Drop for LocalCell<A> {
   fn drop(&mut self) {
     // Last-owner access is exclusive. A forgotten owned allocation keeps its mapping
     // alive, while borrowed storage always returns to its original owner.
-    let counts = self.inner.get_mut().counts();
+    let live_allocs = self.inner.get_mut().total_live_allocs();
     let observers = Observers {
       retained_region_frees: &self.retained_region_frees,
       retained_fallback_frees: &self.retained_fallback_frees,
       reentry_rejected_events: &self.reentry_rejected_events,
     };
-    if !observers.can_destroy(counts) {
+    if !observers.can_destroy(live_allocs) {
       self.inner.get_mut().leak_backing();
     }
   }
@@ -484,10 +498,14 @@ impl<'a, E: Entry> Access<'a, E> {
     self.backend().counts_mut().diagnostics.take(reentry)
   }
 
-  #[inline]
-  fn failed(&mut self) -> Result<NonNull<[u8]>, AllocError> {
-    let counts = self.backend().counts_mut();
-    if Self::METRICS_ENABLED {
+  // Pass only the accounting state so the hot caller need not materialize
+  // the entire admission guard just to handle an allocation failure.
+  #[cold]
+  #[inline(never)]
+  fn failed(
+    counts: &mut Accounting<<E::Arena as Backend>::Tracker>,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    if counts.tracks_metrics() {
       counts.metrics.record_failed_alloc();
     }
     counts.diagnostics.record_oom();
@@ -498,8 +516,7 @@ impl<'a, E: Entry> Access<'a, E> {
   fn allocate(&mut self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
     if let Ok(block) = self.backend().allocate_region(layout, zeroed) {
       let counts = self.backend().counts_mut();
-      counts.region_live_allocs += 1;
-      if Self::METRICS_ENABLED {
+      if counts.tracks_metrics() {
         counts
           .metrics
           .record_region_alloc(layout.size(), block.len());
@@ -522,35 +539,22 @@ impl<'a, E: Entry> Access<'a, E> {
         }
         let counts = self.backend().counts_mut();
         counts.fallback_live_allocs += 1;
-        if Self::METRICS_ENABLED {
+        if counts.tracks_metrics() {
           counts.metrics.record_fallback_alloc(layout.size());
         }
         counts.diagnostics.record_fallback();
         return Ok(block);
       }
     }
-    self.failed()
+    Self::failed(self.backend().counts_mut())
   }
 
   #[inline]
   unsafe fn deallocate(&mut self, ptr: NonNull<u8>, old: Layout) {
-    let (root, len) = self.backend().bounds();
-    let off = ptr.addr().get().wrapping_sub(root.addr().get());
-    // With ReturnError every live nonzero block comes from the region.
-    if !Self::FALLBACK_GLOBAL || off < len {
-      // SAFETY: a fitting live region block belongs to the epoch engine.
-      let tail = unsafe { self.backend().deallocate_region(off, old) };
-      let counts = self.backend().counts_mut();
-      counts.region_live_allocs -= 1;
-      if Self::METRICS_ENABLED {
-        counts.metrics.record_region_dealloc(old.size());
-        if tail {
-          counts.metrics.record_tail_lifo_hit();
-        }
-      }
-    }
+    // Pass the absolute address. Only FallbackGlobal needs the region bounds.
+    let off = ptr.addr().get();
     #[cfg(any(feature = "std", feature = "alloc"))]
-    if Self::FALLBACK_GLOBAL && off >= len {
+    if Self::FALLBACK_GLOBAL && !self.backend().in_region(off) {
       if self.backend().zero_on_free() {
         // SAFETY: old fits this block and the caller transferred exclusive ownership.
         unsafe { ptr.as_ptr().write_bytes(0, old.size()) };
@@ -559,8 +563,19 @@ impl<'a, E: Entry> Access<'a, E> {
       self.external(|| unsafe { Global.deallocate(ptr, old) });
       let counts = self.backend().counts_mut();
       counts.fallback_live_allocs -= 1;
-      if Self::METRICS_ENABLED {
+      if counts.tracks_metrics() {
         counts.metrics.record_fallback_dealloc();
+      }
+      return;
+    }
+    // SAFETY: every live nonzero block under ReturnError is a region block.
+    // Under FallbackGlobal we excluded Global blocks above.
+    let tail = unsafe { self.backend().deallocate_region(off, old) };
+    let counts = self.backend().counts_mut();
+    if counts.tracks_metrics() {
+      counts.metrics.record_region_dealloc(old.size());
+      if tail {
+        counts.metrics.record_tail_lifo_hit();
       }
     }
   }
@@ -573,9 +588,8 @@ impl<'a, E: Entry> Access<'a, E> {
     new: Layout,
     kind: Resize,
   ) -> Result<NonNull<[u8]>, AllocError> {
-    let (root, len) = self.backend().bounds();
-    let off = ptr.addr().get().wrapping_sub(root.addr().get());
-    if Self::FALLBACK_GLOBAL && off >= len {
+    let addr = ptr.addr().get();
+    if Self::FALLBACK_GLOBAL && !self.backend().in_region(addr) {
       #[cfg(any(feature = "std", feature = "alloc"))]
       {
         // SAFETY: Global owns this exact incoming pointer. The caller guarantees
@@ -598,10 +612,10 @@ impl<'a, E: Entry> Access<'a, E> {
           return Ok(block);
         }
       }
-      return self.failed();
+      return Self::failed(self.backend().counts_mut());
     }
-    // SAFETY: the valid source lies in the region. Only its numerical offset reaches the backend.
-    if let Some(block) = unsafe { self.backend().resize_in_place(off, old, new, kind) } {
+    // SAFETY: the source lies in the region. Only its numerical address reaches the backend.
+    if let Some(block) = unsafe { self.backend().resize_in_place(addr, old, new, kind) } {
       if Self::METRICS_ENABLED {
         let metrics = &mut self.backend().counts_mut().metrics;
         metrics.record_region_to_region_realloc(old.size(), new.size(), block.len());
@@ -614,17 +628,16 @@ impl<'a, E: Entry> Access<'a, E> {
     }
 
     // SAFETY: a missed in-place resize leaves the entire live region block unchanged.
-    unsafe { self.relocate(root, off, old, new, kind) }
+    unsafe { self.relocate(addr, old, new, kind) }
   }
 
   /// # Safety
-  /// The exclusively owned region block at root + off fits old. Both layouts
+  /// The exclusively owned region block at absolute address off fits old. Both layouts
   /// are nonzero and satisfy the size relation for kind.
   #[cold]
   #[inline(never)]
   unsafe fn relocate(
     &mut self,
-    root: NonNull<u8>,
     off: usize,
     old: Layout,
     new: Layout,
@@ -636,17 +649,19 @@ impl<'a, E: Entry> Access<'a, E> {
       #[cfg(any(feature = "std", feature = "alloc"))]
       Err(_) if Self::FALLBACK_GLOBAL => match self.external(|| Global.allocate(new)) {
         Ok(block) => (block, true),
-        Err(_) => return self.failed(),
+        Err(_) => return Self::failed(self.backend().counts_mut()),
       },
-      Err(_) => return self.failed(),
+      Err(_) => return Self::failed(self.backend().counts_mut()),
     };
+    let (root, _) = self.backend().bounds();
+    let src_offset = off - root.addr().get();
     let dst = block.cast::<u8>();
     // SAFETY: the live source covers old.size() bytes from the checked offset.
     // Both the new region allocation and a Global allocation are disjoint from
     // it and cover new.size(). Each pointer retains its own backing's provenance.
     unsafe {
       ptr::copy_nonoverlapping(
-        root.byte_add(off).as_ptr(),
+        root.byte_add(src_offset).as_ptr(),
         dst.as_ptr(),
         old.size().min(new.size()),
       );
@@ -661,11 +676,10 @@ impl<'a, E: Entry> Access<'a, E> {
     let tail = unsafe { self.backend().deallocate_region(off, old) };
     let counts = self.backend().counts_mut();
     if fallback {
-      counts.region_live_allocs -= 1;
       counts.fallback_live_allocs += 1;
       counts.diagnostics.record_fallback();
     }
-    if Self::METRICS_ENABLED {
+    if counts.tracks_metrics() {
       if tail {
         counts.metrics.record_tail_lifo_hit();
       }
@@ -807,16 +821,17 @@ impl<H: LocalOwner> Entry for H {
   where
     Self: 'a;
 
-  #[inline]
+  #[inline(always)]
   fn with_access<U>(
     &self,
     free: Option<NonNull<u8>>,
     f: impl FnOnce(&mut Access<'_, Self>) -> U,
   ) -> Result<U, ControlError> {
     let cell = self.cell();
-    let observers = cell.observers();
     if cell.state.get() != LocalBorrowState::Ready {
-      observers.reject(free, cell.region_root_addr, cell.region_usable_len);
+      cell
+        .observers()
+        .reject(free, cell.region_root_addr, cell.region_usable_len);
       return Err(ControlError::InFlight);
     }
     // SAFETY: this Ready cell is single-threaded. No callback runs between the
@@ -825,7 +840,7 @@ impl<H: LocalOwner> Entry for H {
       Access::<Self>::borrow(
         NonNull::new_unchecked(cell.inner.get()),
         &cell.state,
-        observers,
+        cell.observers(),
         self.access_owner(),
       )
     };
