@@ -1209,15 +1209,22 @@ impl Arena {
 
     let mut attempts = 1;
     let (mut allocated, from_memory) = loop {
-      // Release the guard before rechecking bump space, clearing payload, or
-      // calling tracing subscribers, which may themselves use the arena.
-      let result = self.lock_freelist().allocate::<T>(requested);
+      // Hold the freelist guard across both the freelist scan and bump recheck
+      // so concurrent freelist insertions and tail rollbacks cannot alternate
+      // past us. Release the guard before alignment, clearing, or tracing.
+      let mut guard = self.lock_freelist();
+      let result = guard.allocate::<T>(requested);
       match result {
-        Ok(allocated) => break (allocated, false),
+        Ok(allocated) => {
+          drop(guard);
+          break (allocated, false);
+        }
         Err(e) => {
           if let Some(bumped) = try_bump() {
+            drop(guard);
             break (bumped, true);
           }
+          drop(guard);
           if attempts >= self.max_retries {
             return Err(e);
           }

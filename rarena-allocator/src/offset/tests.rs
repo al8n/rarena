@@ -5055,6 +5055,87 @@ mod persisted_freelist {
       check::<sync::Arena>(&path, policy);
     }
   }
+
+  #[test]
+  fn rejects_invalid_mmap_capacity_without_modifying_file() {
+    assert_eq!(
+      crate::offset::memory::validate_mmap_capacity_with_max(0x8000_0000, 32, i32::MAX as u64)
+        .unwrap_err()
+        .kind(),
+      ErrorKind::InvalidInput
+    );
+    assert_eq!(
+      crate::offset::memory::validate_mmap_capacity_with_max(u32::MAX as u64 + 1, 32, u64::MAX)
+        .unwrap_err()
+        .kind(),
+      ErrorKind::InvalidInput
+    );
+    assert_eq!(
+      crate::offset::memory::validate_mmap_capacity_with_max(31, 32, i32::MAX as u64)
+        .unwrap_err()
+        .kind(),
+      ErrorKind::InvalidInput
+    );
+    assert_eq!(
+      crate::offset::memory::validate_mmap_capacity_with_max(32, 32, i32::MAX as u64).unwrap(),
+      32
+    );
+    assert_eq!(
+      crate::offset::memory::validate_mmap_capacity_with_max(i32::MAX as u64, 32, i32::MAX as u64)
+        .unwrap(),
+      i32::MAX as u32
+    );
+
+    fn check<A: Allocator + core::fmt::Debug>(dir: &Path) {
+      let existing = dir.join("existing");
+      let bytes = image(OPTIONS);
+      fs::write(&existing, &bytes).unwrap();
+
+      for cap in [0u32, 16, 31] {
+        // SAFETY: Rejected before opening or modifying the file.
+        let err = unsafe { OPTIONS.with_capacity(cap).map_mut::<A, _>(&existing) }.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&existing).unwrap(), bytes);
+
+        let anon_err = OPTIONS
+          .with_unify(true)
+          .with_capacity(cap)
+          .map_anon::<A>()
+          .unwrap_err();
+        assert_eq!(anon_err.kind(), ErrorKind::InvalidInput);
+      }
+
+      #[cfg(target_pointer_width = "32")]
+      {
+        // SAFETY: Rejected before opening or extending the file past isize::MAX.
+        let err = unsafe {
+          OPTIONS
+            .with_capacity(isize::MAX as u32 + 1)
+            .map_mut::<A, _>(&existing)
+        }
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&existing).unwrap(), bytes);
+      }
+
+      let fresh = dir.join("never_created");
+      // SAFETY: Rejected before creating the file.
+      let err = unsafe {
+        OPTIONS
+          .with_create_new(true)
+          .with_capacity(16)
+          .map_mut::<A, _>(&fresh)
+      }
+      .unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::InvalidInput);
+      assert!(!fresh.exists());
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    check::<unsync::Arena>(dir.path());
+    #[cfg(target_has_atomic = "64")]
+    check::<sync::Arena>(dir.path());
+  }
 }
 
 #[cfg(all(

@@ -298,8 +298,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn truncate(&mut self, allocated: usize, size: usize) -> std::io::Result<()> {
-    let size_u32 =
-      u32::try_from(size).map_err(|_| invalid_input("arena capacity exceeds u32::MAX"))?;
+    let size_u32 = validate_mmap_capacity(size as u64, self.data_offset as u64)?;
     match &mut self.backend {
       MemoryBackend::Vec(aligned_vec, _) => {
         let new = AlignedVec::new::<H>(size, aligned_vec.align);
@@ -515,6 +514,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     let target_len = opts
       .capacity
       .map(|cap| {
+        validate_mmap_capacity(cap as u64, prefix_size)?;
         opts
           .offset
           .checked_add(cap as u64)
@@ -530,11 +530,12 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     let magic_version = opts.magic_version();
     let lock_meta = opts.lock_meta();
 
-    if !create_new && original_available < prefix_size {
-      return Err(invalid_input("file is not in a valid layout"));
-    }
-    if !create_new && opts.capacity.is_none() && original_available > u32::MAX as u64 {
-      return Err(invalid_input("arena capacity exceeds u32::MAX"));
+    if !create_new {
+      if opts.capacity.is_none() {
+        validate_mmap_capacity(original_available, prefix_size)?;
+      } else if original_available < prefix_size {
+        return Err(invalid_input("file is not in a valid layout"));
+      }
     }
 
     if let Some(target_len) = target_len
@@ -568,8 +569,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
 
     unsafe {
       f(opts.to_mmap_options(), &file).and_then(|mut mmap| {
-        let cap_u32 = u32::try_from(mmap.len())
-          .map_err(|_| invalid_input("arena capacity exceeds u32::MAX"))?;
+        let cap_u32 = validate_mmap_capacity(mmap.len() as u64, prefix_size)?;
         let cap = cap_u32 as usize;
 
         let header_ptr_offset = check_capacity::<H>(reserved, true, cap).map_err(invalid_input)?;
@@ -718,12 +718,10 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
       return Err(invalid_input("file is not in a valid layout"));
     };
     let prefix_size = prefix_size as u64;
-    if available < prefix_size {
-      return Err(invalid_input("file is not in a valid layout"));
-    }
-    if opts.capacity.is_none() && available > u32::MAX as u64 {
-      return Err(invalid_input("arena capacity exceeds u32::MAX"));
-    }
+    let mapped_len = opts
+      .capacity
+      .map_or(available, |cap| available.min(cap as u64));
+    validate_mmap_capacity(mapped_len, prefix_size)?;
 
     let mmap_opts = {
       let mut mopts = MmapOptions::new();
@@ -743,8 +741,7 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
 
     unsafe {
       f(mmap_opts, &file).and_then(|mmap| {
-        let len_u32 = u32::try_from(mmap.len())
-          .map_err(|_| invalid_input("arena capacity exceeds u32::MAX"))?;
+        let len_u32 = validate_mmap_capacity(mmap.len() as u64, prefix_size)?;
         let len = len_u32 as usize;
         let reserved = reserved as usize;
 
@@ -813,13 +810,16 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   pub(crate) fn map_anon(opts: Options) -> std::io::Result<Self> {
     let unify = opts.unify();
     let reserved = opts.reserved();
-    if header_meta::<H>(reserved as usize, unify).is_none() {
+    let Some((_, prefix_size)) = header_meta::<H>(reserved as usize, unify) else {
       return Err(invalid_input("file is not in a valid layout"));
+    };
+    let prefix_size = prefix_size as u64;
+    if let Some(cap) = opts.capacity {
+      validate_mmap_capacity(cap as u64, prefix_size)?;
     }
 
     opts.to_mmap_options().map_anon().and_then(|mut mmap| {
-      let map_cap_u32 =
-        u32::try_from(mmap.len()).map_err(|_| invalid_input("arena capacity exceeds u32::MAX"))?;
+      let map_cap_u32 = validate_mmap_capacity(mmap.len() as u64, prefix_size)?;
       let map_cap = map_cap_u32 as usize;
 
       let alignment = opts.maximum_alignment().max(mem::align_of::<H>());
@@ -1304,6 +1304,31 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
       }
     }
   }
+}
+
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+#[inline]
+pub(super) fn validate_mmap_capacity_with_max(
+  cap: u64,
+  prefix_size: u64,
+  max_isize: u64,
+) -> std::io::Result<u32> {
+  let cap_u32 = u32::try_from(cap).map_err(|_| invalid_input("arena capacity exceeds u32::MAX"))?;
+  if cap > max_isize || usize::try_from(cap_u32).is_err() {
+    return Err(invalid_input("arena capacity exceeds isize::MAX"));
+  }
+  if cap < prefix_size {
+    return Err(invalid_input(
+      "arena capacity is smaller than layout prefix",
+    ));
+  }
+  Ok(cap_u32)
+}
+
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+#[inline]
+fn validate_mmap_capacity(cap: u64, prefix_size: u64) -> std::io::Result<u32> {
+  validate_mmap_capacity_with_max(cap, prefix_size, isize::MAX as u64)
 }
 
 #[inline]

@@ -679,6 +679,55 @@ mod loom_freelist {
       });
     }
   }
+
+  #[test]
+  fn alternating_freelist_and_bump_never_exhausts() {
+    for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+      let mut builder = loom::model::Builder::new();
+      builder.preemption_bound = Some(3);
+      builder.check(move || {
+        let arena = Options::new()
+          .with_capacity(512)
+          .with_unify(true)
+          .with_minimum_segment_size(1)
+          .with_maximum_retries(1)
+          .with_freelist(freelist)
+          .alloc::<Arena>()
+          .unwrap();
+        let seg_a = arena.alloc_bytes(72 + NODE).unwrap();
+        let mut fill = arena.alloc_bytes(arena.remaining() as u32 - 64).unwrap();
+        // SAFETY: Keep the middle range live for the lifetime of this arena.
+        unsafe { fill.detach() };
+        drop(fill);
+        let tail = arena.alloc_bytes_owned(64).unwrap();
+        assert_eq!(arena.remaining(), 0);
+        drop(seg_a);
+        // Saturate discarded ahead of the race so worker reinsertion avoids extra CAS branches.
+        arena.increase_discarded(u32::MAX);
+
+        let other = arena.clone();
+        let worker = loom::thread::spawn(move || {
+          drop(tail);
+          if let Ok(seg) = other.alloc_bytes(72) {
+            drop(seg);
+            if let Ok(mut bump) = other.alloc_bytes(64) {
+              // SAFETY: Keep detached so Loom focuses on the alternating-space race.
+              unsafe { bump.detach() };
+            }
+          }
+        });
+
+        // At least 64 bytes remain continuously available across either the freelist
+        // or the bump tail under every interleaving.
+        let mut got = arena.alloc_bytes(64).unwrap();
+        assert_eq!(got.capacity(), 64);
+        // SAFETY: Detach before join to avoid extra post-race freelist contention.
+        unsafe { got.detach() };
+        drop(got);
+        worker.join().unwrap();
+      });
+    }
+  }
 }
 
 /// Test SegmentNode Debug impl for sync Arena
