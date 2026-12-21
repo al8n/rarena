@@ -664,6 +664,36 @@ macro_rules! common_unit_tests {
 
     #[test]
     #[cfg(not(all(loom, test)))]
+    fn freelist_byte_extents() {
+      $crate::offset::tests::reuse::bytes::<$ty>();
+    }
+
+    #[test]
+    #[cfg(not(all(loom, test)))]
+    fn aligned_writes_use_visible_range() {
+      $crate::offset::tests::reuse::aligned_writes::<$ty>();
+    }
+
+    #[test]
+    #[cfg(not(all(loom, test)))]
+    fn zeroed_after_bump_rollback() {
+      $crate::offset::tests::reuse::bump::<$ty>();
+    }
+
+    #[test]
+    #[cfg(not(all(loom, test)))]
+    fn aligned_bytes_overflow_preserves_arena() {
+      $crate::offset::tests::reuse::overflow::<$ty>();
+    }
+
+    #[test]
+    #[cfg(all(feature = "allocator_api2", not(all(loom, test))))]
+    fn allocator_api2_skips_freelist_node() {
+      $crate::offset::tests::reuse::api2::<$ty>();
+    }
+
+    #[test]
+    #[cfg(not(all(loom, test)))]
     fn freelist_discarded_accounts_for_alignment_padding_and_split() {
       $crate::offset::tests::run(|| {
         for (unify, freelist) in [
@@ -704,6 +734,8 @@ macro_rules! common_unit_tests {
           assert_eq!(arena.discarded(), overhead1);
 
           let sub = arena.alloc_bytes(13).unwrap();
+          assert_eq!(sub.buffer_offset(), data1_off as usize);
+          assert_eq!(sub.offset(), sub.buffer_offset());
           let rem_off = data1_off + 13;
           let rem_size = data1_size - 13;
           let aligned2 = $crate::offset::align_offset::<$segment_node>(rem_off);
@@ -2956,6 +2988,282 @@ pub(crate) fn alloc_bytes<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
+pub(crate) mod reuse {
+  use super::*;
+
+  // The bump region starts at 12, so the first node needs four bytes of
+  // padding and its data needs a further eight for a 16-byte alignment.
+  const OPTIONS: Options = Options::new()
+    .with_capacity(256)
+    .with_reserved(11)
+    .with_maximum_alignment(16)
+    .with_minimum_segment_size(1)
+    .with_zeroed(true);
+  const NODE: usize = 16;
+  const DATA: usize = NODE + 8;
+  const DIRTY: u8 = 0xa5;
+
+  #[repr(C, align(16))]
+  #[derive(Clone, Copy, Default)]
+  struct Align16([u8; 16]);
+
+  fn dirty_segment<A: Allocator>(arena: &A, available: usize) -> BytesRefMut<'_, A> {
+    let overhead = DATA - arena.data_offset();
+    let mut block = arena.alloc_bytes((overhead + available) as u32).unwrap();
+    block.set_len(block.capacity());
+    block.fill(DIRTY);
+    let fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+    drop(block);
+    assert_eq!(arena.remaining(), 0);
+    assert_eq!(arena.discarded() as usize, overhead);
+    fill
+  }
+
+  #[derive(Clone, Copy)]
+  enum Request {
+    Bytes,
+    Aligned,
+    Typed,
+  }
+
+  impl Request {
+    fn extra(self) -> usize {
+      if matches!(self, Self::Aligned) { 8 } else { 0 }
+    }
+
+    fn check<A: Allocator, T: Copy + Default>(
+      self,
+      arena: &A,
+      start: usize,
+      backing: usize,
+      while_live: impl FnOnce(),
+    ) {
+      let size = mem::size_of::<T>() + self.extra();
+      let offset = start.next_multiple_of(mem::align_of::<T>());
+      let capacity = match self {
+        Self::Aligned => start + backing - offset,
+        Self::Bytes | Self::Typed => size,
+      };
+      let check_buffer = |buf: &dyn Buffer, ptr: *const u8| {
+        assert_eq!(buf.buffer_offset(), start);
+        assert_eq!(buf.buffer_capacity(), backing);
+        assert_eq!(buf.offset(), offset);
+        assert_eq!(buf.capacity(), capacity);
+        assert!(buf.capacity() >= size);
+        assert!(buf.offset() + buf.capacity() <= buf.buffer_offset() + buf.buffer_capacity());
+        assert_eq!(ptr, arena.raw_ptr().wrapping_add(offset));
+        assert!(ptr.cast::<T>().is_aligned());
+
+        // SAFETY: The original block initialized every byte of this live backing range.
+        let bytes = unsafe { arena.get_bytes(start, backing) };
+        let padding = offset - start;
+        assert!(bytes[..padding].iter().all(|&b| b == DIRTY));
+        assert!(bytes[padding..padding + capacity].iter().all(|&b| b == 0));
+        assert!(bytes[padding + capacity..].iter().all(|&b| b == DIRTY));
+        while_live();
+      };
+
+      match self {
+        Self::Bytes => {
+          let buf = arena.alloc_bytes(size as u32).unwrap();
+          check_buffer(&buf, buf.as_ptr());
+        }
+        Self::Aligned => {
+          let buf = arena.alloc_aligned_bytes::<T>(self.extra() as u32).unwrap();
+          check_buffer(&buf, buf.as_ptr());
+        }
+        Self::Typed => {
+          // SAFETY: These inline values have no destructor and live in a heap-backed arena.
+          let mut value = unsafe { arena.alloc::<T>() }.unwrap();
+          let ptr = value.as_mut_ptr().cast::<u8>().as_ptr();
+          check_buffer(&value, ptr);
+          value.write(T::default());
+        }
+      }
+    }
+  }
+
+  fn check_segment<A: Allocator, T: Copy + Default>(freelist: Freelist, request: Request) {
+    let reservation = mem::size_of::<T>() + request.extra() + mem::align_of::<T>() - 1;
+    for split in [false, true] {
+      let arena = OPTIONS.with_freelist(freelist).alloc::<A>().unwrap();
+      // Five dirty bytes cannot hold a node. A larger suffix must be split.
+      let available = reservation + if split { 64 } else { 5 };
+      let _fill = dirty_segment(&arena, available);
+      let original_size = DATA - arena.data_offset() + available;
+      let backing = if split { reservation } else { available };
+      request.check::<A, T>(&arena, DATA, backing, || {
+        let free = if split {
+          DATA + available - ((DATA + reservation).next_multiple_of(8) + 8)
+        } else {
+          0
+        };
+        assert_eq!(arena.discard_freelist().unwrap() as usize, free);
+        assert_eq!(arena.discarded() as usize + backing, original_size);
+      });
+
+      // Dropping returns only the backing range. Any new node consumes its first eight bytes.
+      assert_eq!(
+        arena.discard_freelist().unwrap() as usize,
+        backing.saturating_sub(8)
+      );
+      assert_eq!(arena.discarded() as usize, original_size);
+    }
+  }
+
+  pub(crate) fn bytes<A: Allocator>() {
+    for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+      check_segment::<A, [u8; 13]>(freelist, Request::Bytes);
+    }
+  }
+
+  pub(crate) fn typed<A: Allocator>(freelist: Freelist) {
+    check_segment::<A, u32>(freelist, Request::Typed);
+    check_segment::<A, u64>(freelist, Request::Typed);
+    check_segment::<A, Align16>(freelist, Request::Typed);
+  }
+
+  pub(crate) fn aligned<A: Allocator>(freelist: Freelist) {
+    check_segment::<A, u64>(freelist, Request::Aligned);
+    check_segment::<A, Align16>(freelist, Request::Aligned);
+  }
+
+  pub(crate) fn aligned_writes<A: Allocator>() {
+    macro_rules! check {
+      ($freelist:expr, $allocate:ident) => {{
+        let arena = OPTIONS.with_freelist($freelist).alloc::<A>().unwrap();
+        let _fill = dirty_segment(&arena, 55);
+        let mut buf = arena.$allocate::<Align16>(24).unwrap();
+        assert_eq!(buf.buffer_offset(), DATA);
+        assert_eq!(buf.offset(), 32);
+        assert_eq!(buf.capacity(), 47);
+        let payload = buf.as_mut_ptr();
+        let ptr = buf.align_to::<Align16>().unwrap();
+        assert_eq!(ptr.as_ptr().cast::<u8>(), payload);
+        assert_eq!(buf.len(), 0);
+
+        // SAFETY: Align16 contains only bytes and has no destructor.
+        let value = unsafe { buf.put_aligned(Align16([7; 16])) }.unwrap();
+        assert_eq!(value.0, [7; 16]);
+        assert_eq!(buf.len(), 16);
+        buf.put_u8(1).unwrap();
+
+        // Padding fits, but the next value would extend one byte past the payload.
+        assert!(unsafe { buf.put_aligned(Align16::default()) }.is_err());
+        assert_eq!(buf.len(), 17);
+        let ptr = buf.align_to::<Align16>().unwrap();
+        assert_eq!(ptr.as_ptr().cast::<u8>(), payload.wrapping_add(32));
+        assert_eq!(buf.len(), 32);
+        assert!(unsafe { buf.put_aligned(Align16::default()) }.is_err());
+        assert_eq!(buf.len(), 32);
+      }};
+    }
+
+    for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+      check!(freelist, alloc_aligned_bytes);
+      check!(freelist, alloc_aligned_bytes_owned);
+    }
+  }
+
+  fn check_bump<A: Allocator, T: Copy + Default>(arena: &A, request: Request) {
+    let mut dirty = arena.alloc_bytes(64).unwrap();
+    dirty.set_len(64);
+    dirty.fill(DIRTY);
+    drop(dirty);
+    let start = arena.data_offset();
+    assert_eq!(arena.allocated(), start);
+    let end = start.next_multiple_of(mem::align_of::<T>()) + mem::size_of::<T>() + request.extra();
+    request.check::<A, T>(arena, start, end - start, || {
+      assert_eq!(arena.allocated(), end)
+    });
+    assert_eq!(arena.allocated(), start);
+    assert_eq!(arena.discarded(), 0);
+  }
+
+  pub(crate) fn bump<A: Allocator>() {
+    for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+      let arena = OPTIONS.with_freelist(freelist).alloc::<A>().unwrap();
+      check_bump::<A, [u8; 13]>(&arena, Request::Bytes);
+      check_bump::<A, u64>(&arena, Request::Aligned);
+      check_bump::<A, Align16>(&arena, Request::Aligned);
+      check_bump::<A, u64>(&arena, Request::Typed);
+      check_bump::<A, Align16>(&arena, Request::Typed);
+    }
+  }
+
+  #[test]
+  fn aligned_bump_end_checks_padding() {
+    assert_eq!(
+      aligned_bytes_end::<Align16>(u32::MAX - 7, 16, u32::MAX),
+      None
+    );
+    assert_eq!(
+      aligned_bytes_end::<Align16>(u32::MAX - 31, 16, u32::MAX),
+      Some(u32::MAX - 15)
+    );
+  }
+
+  pub(crate) fn overflow<A: Allocator>() {
+    for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+      let arena = OPTIONS.with_freelist(freelist).alloc::<A>().unwrap();
+      let _fill = dirty_segment(&arena, 64);
+      let discarded = arena.discarded();
+      // Overflow the payload, the padded reservation, then only the bump end.
+      for extra in [u32::MAX, u32::MAX - 16, u32::MAX - 31] {
+        assert!(matches!(
+          arena.alloc_aligned_bytes::<Align16>(extra),
+          Err(Error::InsufficientSpace { .. })
+        ));
+      }
+      // Only the type parameter is oversized. No array is constructed.
+      #[cfg(target_pointer_width = "64")]
+      assert!(matches!(
+        arena.alloc_aligned_bytes::<[u8; u32::MAX as usize + 1]>(0),
+        Err(Error::InsufficientSpace { .. })
+      ));
+      assert_eq!(arena.allocated(), arena.capacity());
+      assert_eq!(arena.discarded(), discarded);
+      assert_eq!(arena.discard_freelist().unwrap(), 64);
+    }
+  }
+
+  #[cfg(feature = "allocator_api2")]
+  pub(crate) fn api2<A: Allocator + allocator_api2::alloc::Allocator>() {
+    use allocator_api2::alloc::Allocator as Api2Allocator;
+    use core::alloc::Layout;
+
+    let layout = Layout::from_size_align(32, 8).unwrap();
+    let header = mem::size_of::<[u32; 2]>();
+    let available = header + layout.size() + layout.align() - 1 + 5;
+    for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+      let arena = OPTIONS.with_freelist(freelist).alloc::<A>().unwrap();
+      let _fill = dirty_segment(&arena, available);
+      let node = arena.get_u64_le(NODE).unwrap();
+      let block = Api2Allocator::allocate(&arena, layout).unwrap();
+      assert_eq!(block.len(), layout.size());
+      assert_eq!(
+        block.cast::<u8>().as_ptr(),
+        arena.raw_mut_ptr().wrapping_add(DATA + header)
+      );
+      assert_eq!(arena.get_u64_le(NODE).unwrap(), node);
+      assert_eq!(arena.get_u32_le(DATA).unwrap(), (DATA as u32).to_le());
+      assert_eq!(
+        arena.get_u32_le(DATA + 4).unwrap(),
+        (available as u32).to_le()
+      );
+      // SAFETY: Return the live allocation using its original layout.
+      unsafe { Api2Allocator::deallocate(&arena, block.cast(), layout) };
+      assert_eq!(arena.get_u64_le(NODE).unwrap(), node);
+      assert_eq!(arena.discard_freelist().unwrap() as usize, available - 8);
+      assert_eq!(
+        arena.discarded() as usize,
+        DATA - arena.data_offset() + available
+      );
+    }
+  }
+}
+
+#[cfg(not(all(loom, test)))]
 pub(crate) fn alloc_offset_and_size<A: Allocator>(a: A) {
   use core::marker::PhantomData;
 
@@ -3166,7 +3474,7 @@ mod persisted_freelist {
         // short of an eight-byte boundary, exposing i686 u64 alignment.
         assert_eq!(arena.discarded(), 12);
         let mut part = arena.alloc_bytes(12).unwrap();
-        assert_eq!(part.buffer_offset(), data + 8);
+        assert_eq!(part.buffer_offset(), data + 16);
         assert_eq!(part.offset() + part.capacity(), data + 28);
         assert_eq!(arena.discarded(), 24);
         // SAFETY: Keep the bump region full and only the split suffix reusable.
@@ -3182,7 +3490,7 @@ mod persisted_freelist {
       let arena = unsafe { opts.map_mut::<Reader, _>(&path) }.unwrap();
       assert_eq!(arena.remaining(), 0);
       let reused = arena.alloc_bytes(16).unwrap();
-      assert_eq!(reused.buffer_offset(), data + 32);
+      assert_eq!(reused.buffer_offset(), data + 40);
       assert_eq!(reused.offset(), data + 40);
       assert_eq!(arena.discard_freelist().unwrap(), 72);
       assert_eq!(arena.discarded() + 12 + 16, 132);

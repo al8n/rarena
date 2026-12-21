@@ -22,91 +22,25 @@ fn test_meta_eq() {
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_type_in_slow_path_optimistic() {
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
-      .with_capacity(2048)
-      .with_freelist(crate::offset::Freelist::Optimistic)
-      .alloc::<Arena>()
-      .unwrap();
-
-    // Create segments large enough to hold typed allocations after node overhead
-    for i in 1..=5 {
-      let _ = arena.alloc_bytes(i * 100).unwrap();
-    }
-    let remaining = arena.remaining();
-    let _ = arena.alloc_bytes(remaining as u32).unwrap();
-
-    // Now allocate typed objects (goes through alloc_in slow path)
-    for _ in 0..3 {
-      let _ = unsafe { arena.alloc::<u32>() };
-    }
-  });
+  crate::offset::tests::reuse::typed::<Arena>(Freelist::Optimistic);
 }
 
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_type_in_slow_path_pessimistic() {
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
-      .with_capacity(2048)
-      .with_freelist(crate::offset::Freelist::Pessimistic)
-      .alloc::<Arena>()
-      .unwrap();
-
-    for i in 1..=5 {
-      let _ = arena.alloc_bytes(i * 100).unwrap();
-    }
-    let remaining = arena.remaining();
-    let _ = arena.alloc_bytes(remaining as u32).unwrap();
-
-    for _ in 0..3 {
-      let _ = unsafe { arena.alloc::<u32>() };
-    }
-  });
+  crate::offset::tests::reuse::typed::<Arena>(Freelist::Pessimistic);
 }
 
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_aligned_in_slow_path_optimistic() {
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
-      .with_capacity(2048)
-      .with_freelist(crate::offset::Freelist::Optimistic)
-      .alloc::<Arena>()
-      .unwrap();
-
-    for i in 1..=5 {
-      let _ = arena.alloc_bytes(i * 100).unwrap();
-    }
-    let remaining = arena.remaining();
-    let _ = arena.alloc_bytes(remaining as u32).unwrap();
-
-    for _ in 0..3 {
-      arena.alloc_aligned_bytes::<u64>(8).unwrap();
-    }
-  });
+  crate::offset::tests::reuse::aligned::<Arena>(Freelist::Optimistic);
 }
 
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_aligned_in_slow_path_pessimistic() {
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
-      .with_capacity(2048)
-      .with_freelist(crate::offset::Freelist::Pessimistic)
-      .alloc::<Arena>()
-      .unwrap();
-
-    for i in 1..=5 {
-      let _ = arena.alloc_bytes(i * 100).unwrap();
-    }
-    let remaining = arena.remaining();
-    let _ = arena.alloc_bytes(remaining as u32).unwrap();
-
-    for _ in 0..3 {
-      arena.alloc_aligned_bytes::<u64>(8).unwrap();
-    }
-  });
+  crate::offset::tests::reuse::aligned::<Arena>(Freelist::Pessimistic);
 }
 
 #[cfg(all(not(all(loom, test)), feature = "std"))]
@@ -561,7 +495,7 @@ fn test_concurrent_slow_path_alloc_pessimistic() {
 
 #[test]
 #[cfg(not(all(loom, test)))]
-fn aligned_reuse_overwrites_node_and_preserves_split_tail() {
+fn aligned_reuse_skips_node_and_preserves_split_tail() {
   for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
     let arena = Options::new()
       .with_capacity(256)
@@ -577,7 +511,8 @@ fn aligned_reuse_overwrites_node_and_preserves_split_tail() {
     drop(block);
 
     let mut aligned = arena.alloc_aligned_bytes::<u64>(24).unwrap();
-    assert_eq!(aligned.offset(), offset);
+    assert_eq!(aligned.buffer_offset(), offset + SEGMENT_NODE_SIZE);
+    assert_eq!(aligned.offset(), aligned.buffer_offset());
     // SAFETY: The whole aligned allocation is live, initialized and exclusively ours.
     let contents = unsafe { arena.get_bytes(aligned.offset(), aligned.capacity()) };
     assert!(contents.iter().all(|&byte| byte == 0));
@@ -588,7 +523,7 @@ fn aligned_reuse_overwrites_node_and_preserves_split_tail() {
     assert_eq!(&*aligned, &[0x5a; 32]);
     drop(aligned);
     let reused = arena.alloc_bytes(24).unwrap();
-    assert_eq!(reused.buffer_offset(), offset);
+    assert_eq!(reused.buffer_offset(), offset + 2 * SEGMENT_NODE_SIZE);
   }
 }
 
@@ -638,15 +573,18 @@ mod loom_freelist {
       let other = arena.clone();
       let worker = loom::thread::spawn(move || {
         let block = other.alloc_bytes(96).unwrap();
-        assert_eq!(block.buffer_offset() as u32, b);
+        assert_eq!(block.buffer_offset() as u32, b + NODE);
         drop(block);
       });
       let block = arena.alloc_bytes(64).unwrap();
-      assert_eq!(block.buffer_offset() as u32, a);
+      assert_eq!(block.buffer_offset() as u32, a + NODE);
       drop(block);
       worker.join().unwrap();
 
-      assert_list(&arena, &[(prev, 24), (a, 64 - NODE), (b, 96 - NODE)]);
+      assert_list(
+        &arena,
+        &[(prev, 24), (a + NODE, 64 - NODE), (b + NODE, 96 - NODE)],
+      );
     });
   }
 
@@ -659,7 +597,7 @@ mod loom_freelist {
       let worker = loom::thread::spawn(move || other.discard_freelist().unwrap());
       let reused = match arena.alloc_bytes(96) {
         Ok(block) => {
-          assert_eq!(block.buffer_offset() as u32, head);
+          assert_eq!(block.buffer_offset() as u32, head + NODE);
           drop(block);
           true
         }
@@ -673,7 +611,7 @@ mod loom_freelist {
         assert_list(&arena, &[]);
       } else if discarded == 56 {
         // Discard ran after removal and before reinsertion.
-        assert_list(&arena, &[(head, 96 - NODE)]);
+        assert_list(&arena, &[(head + NODE, 96 - NODE)]);
       } else {
         assert_eq!(discarded, 96 - NODE + 56);
         assert_list(&arena, &[]);

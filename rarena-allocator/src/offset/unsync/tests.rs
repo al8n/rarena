@@ -102,92 +102,46 @@ fn test_truncate_map_anon_unify() {
 
 #[test]
 #[cfg(not(all(loom, test)))]
+fn tiny_tail_is_rejected_before_node_alignment() {
+  let arena = Options::new().with_capacity(128).alloc::<Arena>().unwrap();
+  // These segment checks reject the range without accessing storage at the offset.
+  let last_aligned = u32::MAX - 7;
+  for (offset, size, charge) in [
+    (0, 1, 0),
+    (last_aligned, 0, 0),
+    (last_aligned, 1, 1),
+    (last_aligned - 1, 8, 8),
+  ] {
+    let before = arena.discarded();
+    assert!(!arena.validate_segment(offset, size));
+    assert_eq!(arena.discarded(), before);
+    assert!(arena.try_new_segment(offset, size).is_none());
+    assert_eq!(arena.discarded(), before + charge);
+  }
+}
+
+#[test]
+#[cfg(not(all(loom, test)))]
 fn test_alloc_type_in_slow_path() {
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
-      .with_capacity(2048)
-      .with_freelist(crate::offset::Freelist::Optimistic)
-      .alloc::<Arena>()
-      .unwrap();
-
-    // Create segments (non-detached allocs become segments when main is full)
-    for i in 1..=5 {
-      let _ = arena.alloc_bytes(i * 100).unwrap();
-    }
-    let remaining = arena.remaining();
-    let _ = arena.alloc_bytes(remaining as u32).unwrap();
-
-    // Now allocate typed objects from segments (slow path)
-    for _ in 0..3 {
-      let _ = unsafe { arena.alloc::<u32>() };
-    }
-  });
+  crate::offset::tests::reuse::typed::<Arena>(Freelist::Optimistic);
 }
 
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_type_in_slow_path_pessimistic() {
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
-      .with_capacity(2048)
-      .with_freelist(crate::offset::Freelist::Pessimistic)
-      .alloc::<Arena>()
-      .unwrap();
-
-    for i in 1..=5 {
-      let _ = arena.alloc_bytes(i * 100).unwrap();
-    }
-    let remaining = arena.remaining();
-    let _ = arena.alloc_bytes(remaining as u32).unwrap();
-
-    for _ in 0..3 {
-      let _ = unsafe { arena.alloc::<u32>() };
-    }
-  });
+  crate::offset::tests::reuse::typed::<Arena>(Freelist::Pessimistic);
 }
 
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_aligned_in_slow_path() {
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
-      .with_capacity(2048)
-      .with_freelist(crate::offset::Freelist::Optimistic)
-      .alloc::<Arena>()
-      .unwrap();
-
-    for i in 1..=5 {
-      let _ = arena.alloc_bytes(i * 100).unwrap();
-    }
-    let remaining = arena.remaining();
-    let _ = arena.alloc_bytes(remaining as u32).unwrap();
-
-    for _ in 0..3 {
-      let _ = arena.alloc_aligned_bytes::<u64>(8);
-    }
-  });
+  crate::offset::tests::reuse::aligned::<Arena>(Freelist::Optimistic);
 }
 
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_aligned_in_slow_path_pessimistic() {
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
-      .with_capacity(2048)
-      .with_freelist(crate::offset::Freelist::Pessimistic)
-      .alloc::<Arena>()
-      .unwrap();
-
-    for i in 1..=5 {
-      let _ = arena.alloc_bytes(i * 100).unwrap();
-    }
-    let remaining = arena.remaining();
-    let _ = arena.alloc_bytes(remaining as u32).unwrap();
-
-    for _ in 0..3 {
-      let _ = arena.alloc_aligned_bytes::<u64>(8);
-    }
-  });
+  crate::offset::tests::reuse::aligned::<Arena>(Freelist::Pessimistic);
 }
 
 #[test]

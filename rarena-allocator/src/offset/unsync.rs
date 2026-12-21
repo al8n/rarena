@@ -804,21 +804,7 @@ impl Arena {
       return Ok(Some(allocated));
     }
 
-    // allocate through slow path
-    match self.freelist {
-      Freelist::None | Freelist::Discard => Err(Error::InsufficientSpace {
-        requested: size,
-        available: self.remaining() as u32,
-      }),
-      Freelist::Optimistic => match self.alloc_slow_path_optimistic(size) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) => Err(e),
-      },
-      Freelist::Pessimistic => match self.alloc_slow_path_pessimistic(size) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) => Err(e),
-      },
-    }
+    self.alloc_slow_path(size, size, |_| {})
   }
 
   // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -897,18 +883,16 @@ impl Arena {
       return self.alloc_bytes_in(extra);
     }
 
+    let size = aligned_bytes_size::<T>(self, extra)?;
     let header = self.header_mut();
-    let allocated = header.allocated;
-    let aligned_offset = align_offset::<T>(allocated);
-    let size = mem::size_of::<T>() as u32;
-    let want = aligned_offset + size + extra;
-
-    if want <= self.cap {
-      // break size + extra;
+    if let Some(want) = aligned_bytes_end::<T>(header.allocated, size, self.cap) {
       let offset = header.allocated;
       header.allocated = want;
       let mut allocated = Meta::new(self.ptr as _, offset, want - offset);
       allocated.align_bytes_to::<T>();
+      if self.zeroed {
+        unsafe { allocated.clear(self) };
+      }
       #[cfg(feature = "tracing")]
       tracing::debug!(
         "allocate {} bytes at offset {} from memory",
@@ -918,31 +902,13 @@ impl Arena {
       return Ok(Some(allocated));
     }
 
-    // allocate through slow path
-    match self.freelist {
-      Freelist::None | Freelist::Discard => Err(Error::InsufficientSpace {
-        requested: size + extra,
+    let reservation = size
+      .checked_add(mem::align_of::<T>() as u32 - 1)
+      .ok_or_else(|| Error::InsufficientSpace {
+        requested: size,
         available: self.remaining() as u32,
-      }),
-      Freelist::Optimistic => {
-        match self.alloc_slow_path_optimistic(Self::pad::<T>() as u32 + extra) {
-          Ok(mut bytes) => {
-            bytes.align_bytes_to::<T>();
-            Ok(Some(bytes))
-          }
-          Err(e) => Err(e),
-        }
-      }
-      Freelist::Pessimistic => {
-        match self.alloc_slow_path_pessimistic(Self::pad::<T>() as u32 + extra) {
-          Ok(mut bytes) => {
-            bytes.align_bytes_to::<T>();
-            Ok(Some(bytes))
-          }
-          Err(e) => Err(e),
-        }
-      }
-    }
+      })?;
+    self.alloc_slow_path(size, reservation, Meta::align_bytes_to::<T>)
   }
 
   // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -1039,27 +1005,7 @@ impl Arena {
       return Ok(Some(allocated));
     }
 
-    // allocate through slow path
-    match self.freelist {
-      Freelist::None | Freelist::Discard => Err(Error::InsufficientSpace {
-        requested: want,
-        available: self.remaining() as u32,
-      }),
-      Freelist::Optimistic => match self.alloc_slow_path_optimistic(Self::pad::<T>() as u32) {
-        Ok(mut allocated) => {
-          allocated.align_to::<T>();
-          Ok(Some(allocated))
-        }
-        Err(e) => Err(e),
-      },
-      Freelist::Pessimistic => match self.alloc_slow_path_pessimistic(Self::pad::<T>() as u32) {
-        Ok(mut allocated) => {
-          allocated.align_to::<T>();
-          Ok(Some(allocated))
-        }
-        Err(e) => Err(e),
-      },
-    }
+    self.alloc_slow_path(want, Self::pad::<T>() as u32, Meta::align_to::<T>)
   }
 
   // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -1125,6 +1071,32 @@ impl Arena {
   //   })
   // }
 
+  fn alloc_slow_path(
+    &self,
+    requested: u32,
+    reservation: u32,
+    align: impl FnOnce(&mut Meta),
+  ) -> Result<Option<Meta>, Error> {
+    let mut allocated = match self.freelist {
+      Freelist::None | Freelist::Discard => {
+        return Err(Error::InsufficientSpace {
+          requested,
+          available: self.remaining() as u32,
+        });
+      }
+      Freelist::Optimistic => self.alloc_slow_path_optimistic(reservation)?,
+      Freelist::Pessimistic => self.alloc_slow_path_pessimistic(reservation)?,
+    };
+
+    // Aligned bytes expose the entire suffix, including any unsplittable tail.
+    align(&mut allocated);
+    if self.zeroed {
+      // SAFETY: The unlinked segment's data belongs exclusively to this allocation.
+      unsafe { allocated.clear(self) };
+    }
+    Ok(Some(allocated))
+  }
+
   #[inline]
   fn alloc_slow_path_pessimistic(&self, size: u32) -> Result<Meta, Error> {
     if self.ro {
@@ -1156,7 +1128,7 @@ impl Arena {
     tracing::debug!(
       "allocate {} bytes at offset {} from segment",
       size,
-      next_node_offset
+      segment_node.data_offset
     );
 
     let mut memory_size = next_node_size;
@@ -1172,14 +1144,8 @@ impl Arena {
       self.pessimistic_dealloc(data_end_offset, remaining);
     }
 
-    let mut allocated = Meta::new(self.ptr as _, segment_node.ptr_offset, memory_size);
-    allocated.ptr_offset = segment_node.data_offset;
+    let mut allocated = Meta::new(self.ptr as _, segment_node.data_offset, memory_size);
     allocated.ptr_size = size;
-    if self.zeroed {
-      unsafe {
-        allocated.clear(self);
-      }
-    }
     Ok(allocated)
   }
 
@@ -1245,14 +1211,8 @@ impl Arena {
       self.optimistic_dealloc(data_end_offset, remaining);
     }
 
-    let mut allocated = Meta::new(self.ptr as _, segment_node.ptr_offset, memory_size);
-    allocated.ptr_offset = segment_node.data_offset;
+    let mut allocated = Meta::new(self.ptr as _, segment_node.data_offset, memory_size);
     allocated.ptr_size = size;
-    if self.zeroed {
-      unsafe {
-        allocated.clear(self);
-      }
-    }
     Ok(allocated)
   }
 
@@ -1295,7 +1255,7 @@ impl Arena {
   /// Returns `true` if this offset and size is valid for a segment node.
   #[inline]
   fn validate_segment(&self, offset: u32, size: u32) -> bool {
-    if offset == 0 || size == 0 {
+    if offset == 0 || size <= SEGMENT_NODE_SIZE as u32 {
       return false;
     }
 
@@ -1313,6 +1273,11 @@ impl Arena {
   #[inline]
   fn try_new_segment(&self, offset: u32, size: u32) -> Option<Segment<'_>> {
     if offset == 0 || size == 0 {
+      return None;
+    }
+    // A tiny tail can be too close to u32::MAX to round up for a node.
+    if size <= SEGMENT_NODE_SIZE as u32 {
+      self.increase_discarded(size);
       return None;
     }
 

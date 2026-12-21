@@ -730,8 +730,8 @@ impl FreelistGuard<'_> {
       available
     };
 
-    let mut allocated = Meta::new(self.arena.ptr, offset, memory_size);
-    allocated.ptr_offset = data_offset;
+    // Insertion already charged the node and its leading padding to discarded.
+    let mut allocated = Meta::new(self.arena.ptr, data_offset, memory_size);
     allocated.ptr_size = size;
     Ok(allocated)
   }
@@ -867,26 +867,24 @@ impl Arena {
       return self.alloc_bytes_in(extra);
     }
 
+    let size = aligned_bytes_size::<T>(self, extra)?;
     let header = self.header();
     let mut allocated = header.allocated.load(Ordering::Acquire);
 
-    let want = loop {
-      let aligned_offset = align_offset::<T>(allocated);
-      let size = mem::size_of::<T>() as u32;
-      let want = aligned_offset + size + extra;
-      if want > self.cap {
-        break size + extra;
-      }
-
+    while let Some(want) = aligned_bytes_end::<T>(allocated, size, self.cap) {
+      // Acquire a rollback even when it restored the cursor after our load.
       match header.allocated.compare_exchange_weak(
         allocated,
         want,
-        Ordering::Release,
+        Ordering::AcqRel,
         Ordering::Acquire,
       ) {
         Ok(offset) => {
           let mut allocated = Meta::new(self.ptr as _, offset, want - offset);
           allocated.align_bytes_to::<T>();
+          if self.zeroed {
+            unsafe { allocated.clear(self) };
+          }
           #[cfg(feature = "tracing")]
           tracing::debug!(
             "allocate {} bytes at offset {} from memory",
@@ -897,9 +895,9 @@ impl Arena {
         }
         Err(x) => allocated = x,
       }
-    };
+    }
 
-    self.alloc_slow_path::<T>(want, Meta::align_bytes_to::<T>)
+    self.alloc_slow_path::<T>(size, Meta::align_bytes_to::<T>)
   }
 
   // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -1124,7 +1122,8 @@ impl Arena {
       }
     };
 
-    // Alignment can place the payload over the old node itself.
+    // Alignment consumes at most align_of::<T>() - 1 bytes after the node.
+    // Clear the final payload, including any unsplittable tail exposed by aligned bytes.
     align(&mut allocated);
     if self.zeroed {
       // SAFETY: The selected range is exclusively ours after physical unlink.

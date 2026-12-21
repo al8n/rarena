@@ -296,6 +296,26 @@ pub const fn align_offset<T>(current_offset: u32) -> u32 {
   (current_offset + alignment - 1) & !(alignment - 1)
 }
 
+#[inline]
+fn aligned_bytes_size<T>(arena: &impl Allocator, extra: u32) -> Result<u32, Error> {
+  u32::try_from(mem::size_of::<T>())
+    .ok()
+    .and_then(|size| size.checked_add(extra))
+    .ok_or_else(|| Error::InsufficientSpace {
+      requested: u32::MAX,
+      available: arena.remaining() as u32,
+    })
+}
+
+// An overflowing bump end can still leave room for the request in a lower segment.
+#[inline]
+fn aligned_bytes_end<T>(allocated: u32, size: u32, cap: u32) -> Option<u32> {
+  allocated
+    .checked_next_multiple_of(mem::align_of::<T>() as u32)?
+    .checked_add(size)
+    .filter(|&end| end <= cap)
+}
+
 #[cfg(feature = "std")]
 macro_rules! write_byte_order {
   ($write_name:ident::$put_name:ident::$converter:ident($ty:ident, $endian:literal)) => {
@@ -399,25 +419,32 @@ macro_rules! put_varint {
 
 macro_rules! impl_bytes_mut_utils {
   (align) => {
-    /// Add paddings to the buffer according to the alignment of `T`.
+    /// Advance the buffer length by the padding needed to align `T`.
     ///
-    /// Returns a well-aligned pointer for `T`
+    /// Returns an aligned pointer without reserving space for the value.
     #[inline]
     pub fn align_to<T>(&mut self) -> Result<core::ptr::NonNull<T>, InsufficientSpace> {
+      self.aligned_ptr::<T>(0)
+    }
+
+    #[inline]
+    fn aligned_ptr<T>(&mut self, size: usize) -> Result<core::ptr::NonNull<T>, InsufficientSpace> {
       if mem::size_of::<T>() == 0 {
         return Ok(core::ptr::NonNull::dangling());
       }
 
-      let align_offset = crate::offset::align_offset::<T>(self.allocated.memory_offset + self.len as u32);
-
-      if align_offset > self.allocated.memory_offset + self.allocated.memory_size {
-        return Err(InsufficientSpace::new(NonZeroUsize::new(align_offset as usize - self.len - self.allocated.memory_offset as usize).unwrap(), self.allocated.memory_size as usize - self.len));
+      let cursor = self.as_mut_ptr().wrapping_add(self.len);
+      let padding = cursor.align_offset(mem::align_of::<T>());
+      let available = self.capacity() - self.len;
+      if padding > available || size > available - padding {
+        let needed = NonZeroUsize::new(padding.saturating_add(size)).unwrap();
+        return Err(InsufficientSpace::new(needed, available));
       }
 
-      self.len = (align_offset - self.allocated.memory_offset) as usize;
-      // SAFETY: We have checked the buffer size, and apply the align
+      self.len += padding;
+      // SAFETY: The aligned cursor is within the visible buffer or at its end.
       Ok(unsafe {
-        core::ptr::NonNull::new_unchecked(self.as_mut_ptr().add(self.len).cast::<T>())
+        core::ptr::NonNull::new_unchecked(cursor.add(padding).cast::<T>())
       })
     }
 
@@ -486,10 +513,11 @@ macro_rules! impl_bytes_mut_utils {
     ///   2. Pointers are not recoverable, like `*const T`, `*mut T`, `NonNull` and any structs contains pointers,
     ///      although those types are on stack, but they cannot be recovered, when reopens the file.
     pub unsafe fn put_aligned<T>(&mut self, val: T) -> Result<&mut T, InsufficientSpace> { unsafe {
-      let mut ptr = self.align_to::<T>()?;
+      let size = mem::size_of::<T>();
+      let mut ptr = self.aligned_ptr::<T>(size)?;
 
       ptr.as_ptr().write(val);
-      self.len += ::core::mem::size_of::<T>();
+      self.len += size;
       Ok(ptr.as_mut())
     }}
   };
