@@ -346,7 +346,7 @@ fn test_core_allocator_aligned() {
     for align in [1, 2, 4, 8, 16, 32, 64] {
       let layout = Layout::from_size_align(64, align).unwrap();
       let ptr = arena.allocate(layout).unwrap();
-      assert!(ptr.as_ptr().cast::<u8>() as usize % align == 0);
+      assert!((ptr.as_ptr().cast::<u8>() as usize).is_multiple_of(align));
       unsafe { arena.deallocate(ptr.cast(), layout) };
     }
   });
@@ -398,7 +398,7 @@ fn test_allocator_api2_aligned() {
     for align in [1, 2, 4, 8, 16, 32, 64] {
       let layout = Layout::from_size_align(64, align).unwrap();
       let ptr = arena.allocate(layout).unwrap();
-      assert!(ptr.as_ptr().cast::<u8>() as usize % align == 0);
+      assert!((ptr.as_ptr().cast::<u8>() as usize).is_multiple_of(align));
       unsafe { arena.deallocate(ptr.cast(), layout) };
     }
   });

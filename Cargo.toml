@@ -10,7 +10,6 @@ resolver = "3"
 edition = "2024"
 rust-version = "1.100.0"
 repository = "https://github.com/al8n/rarena"
-homepage = "https://github.com/al8n/rarena"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]

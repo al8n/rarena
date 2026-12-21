@@ -26,7 +26,9 @@ fn bump_thread_allocs() {
   let _ = THREAD_ALLOC_CALLS.try_with(|c| c.set(c.get().wrapping_add(1)));
 }
 
-fn run_hook(slot: &'static std::thread::LocalKey<Cell<Option<fn()>>>) {
+type HookSlot = std::thread::LocalKey<Cell<Option<fn()>>>;
+
+fn run_hook(slot: &'static HookSlot) {
   let _ = IN_HOOK.try_with(|in_hook| {
     if in_hook.get() {
       return;

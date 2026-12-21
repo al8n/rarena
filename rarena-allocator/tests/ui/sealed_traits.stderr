@@ -1,0 +1,123 @@
+error[E0277]: the trait bound `BadOom: rarena_allocator::mem::sealed::Sealed` is not satisfied
+ --> tests/ui/sealed_traits.rs:4:20
+  |
+4 | impl OomPolicy for BadOom {
+  |                    ^^^^^^ unsatisfied trait bound
+  |
+help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `BadOom`
+ --> tests/ui/sealed_traits.rs:3:1
+  |
+3 | struct BadOom;
+  | ^^^^^^^^^^^^^
+  = help: the following other types implement trait `rarena_allocator::mem::sealed::Sealed`:
+            DetailedMetrics
+            FallbackGlobal
+            LocalEpochInner<'_, P, T, R, O, M>
+            NoMetrics
+            ReturnError
+note: required by a bound in `OomPolicy`
+ --> src/mem/options.rs
+  |
+  | pub trait OomPolicy: sealed::Sealed + 'static {
+  |                      ^^^^^^^^^^^^^^ required by this bound in `OomPolicy`
+  = note: `OomPolicy` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::mem::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+  = help: the following types implement the trait:
+            rarena_allocator::mem::LocalEpochInner<'_, P, T, R, O, M>
+            rarena_allocator::mem::ReturnError
+            rarena_allocator::mem::FallbackGlobal
+            rarena_allocator::mem::NoMetrics
+            rarena_allocator::mem::DetailedMetrics
+
+error[E0046]: not all trait items implemented, missing: `Storage`
+ --> tests/ui/sealed_traits.rs:9:1
+  |
+9 | impl MetricsPolicy for BadMetrics {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `Storage` in implementation
+  |
+  = help: implement the missing item: `type Storage = /* Type */;`
+
+error[E0277]: the trait bound `BadMetrics: rarena_allocator::mem::sealed::Sealed` is not satisfied
+ --> tests/ui/sealed_traits.rs:9:24
+  |
+9 | impl MetricsPolicy for BadMetrics {
+  |                        ^^^^^^^^^^ unsatisfied trait bound
+  |
+help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `BadMetrics`
+ --> tests/ui/sealed_traits.rs:8:1
+  |
+8 | struct BadMetrics;
+  | ^^^^^^^^^^^^^^^^^
+  = help: the following other types implement trait `rarena_allocator::mem::sealed::Sealed`:
+            DetailedMetrics
+            FallbackGlobal
+            LocalEpochInner<'_, P, T, R, O, M>
+            NoMetrics
+            ReturnError
+note: required by a bound in `MetricsPolicy`
+ --> src/mem/options.rs
+  |
+  | pub trait MetricsPolicy: sealed::Sealed + 'static {
+  |                          ^^^^^^^^^^^^^^ required by this bound in `MetricsPolicy`
+  = note: `MetricsPolicy` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::mem::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+  = help: the following types implement the trait:
+            rarena_allocator::mem::LocalEpochInner<'_, P, T, R, O, M>
+            rarena_allocator::mem::ReturnError
+            rarena_allocator::mem::FallbackGlobal
+            rarena_allocator::mem::NoMetrics
+            rarena_allocator::mem::DetailedMetrics
+
+error[E0277]: the trait bound `BadBackend: rarena_allocator::mem::local::Backend` is not satisfied
+  --> tests/ui/sealed_traits.rs:14:28
+   |
+14 | impl LocalArenaBackend for BadBackend {}
+   |                            ^^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `rarena_allocator::mem::local::Backend` is not implemented for `BadBackend`
+  --> tests/ui/sealed_traits.rs:13:1
+   |
+13 | struct BadBackend;
+   | ^^^^^^^^^^^^^^^^^
+help: the trait `rarena_allocator::mem::local::Backend` is implemented for `LocalEpochInner<'_, P, T, R, O, M>`
+  --> src/mem/local.rs
+   |
+   | / impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy> Backend
+   | |   for LocalEpochInner<'_, P, T, R, O, M>
+   | |________________________________________^
+note: required by a bound in `LocalArenaBackend`
+  --> src/mem/local.rs
+   |
+   | pub trait LocalArenaBackend: sealed::Sealed + Backend {}
+   |                                               ^^^^^^^ required by this bound in `LocalArenaBackend`
+   = note: `LocalArenaBackend` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::mem::local::Backend`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+   = help: the following type implements the trait:
+             rarena_allocator::mem::LocalEpochInner<'_, P, T, R, O, M>
+
+error[E0277]: the trait bound `BadBackend: rarena_allocator::mem::sealed::Sealed` is not satisfied
+  --> tests/ui/sealed_traits.rs:14:28
+   |
+14 | impl LocalArenaBackend for BadBackend {}
+   |                            ^^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `BadBackend`
+  --> tests/ui/sealed_traits.rs:13:1
+   |
+13 | struct BadBackend;
+   | ^^^^^^^^^^^^^^^^^
+   = help: the following other types implement trait `rarena_allocator::mem::sealed::Sealed`:
+             DetailedMetrics
+             FallbackGlobal
+             LocalEpochInner<'_, P, T, R, O, M>
+             NoMetrics
+             ReturnError
+note: required by a bound in `LocalArenaBackend`
+  --> src/mem/local.rs
+   |
+   | pub trait LocalArenaBackend: sealed::Sealed + Backend {}
+   |                              ^^^^^^^^^^^^^^ required by this bound in `LocalArenaBackend`
+   = note: `LocalArenaBackend` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::mem::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+   = help: the following types implement the trait:
+             rarena_allocator::mem::LocalEpochInner<'_, P, T, R, O, M>
+             rarena_allocator::mem::ReturnError
+             rarena_allocator::mem::FallbackGlobal
+             rarena_allocator::mem::NoMetrics
+             rarena_allocator::mem::DetailedMetrics

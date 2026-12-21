@@ -1601,7 +1601,7 @@ macro_rules! common_unit_tests {
     ))]
     fn test_truncate_anon_mmap() {
       $crate::offset::tests::run(|| {
-        $crate::offset::tests::truncate_anon_mmap::<$ty>();
+        $crate::offset::tests::truncate_anon_mmap();
       });
     }
 
@@ -2932,7 +2932,7 @@ pub(crate) fn discard_freelist<A: Allocator>(l: A) {
   // make some segments
   for i in 1..=5 {
     let bytes = l.alloc_bytes_owned(i * 50).unwrap();
-    let _ = allocated.push(bytes);
+    allocated.push(bytes);
   }
 
   let remaining = l.remaining();
@@ -3614,7 +3614,7 @@ pub(crate) fn rewind_all_positions<A: Allocator>(a: A) {
 
   // Test ArenaPosition::Start
   unsafe {
-    a.rewind(ArenaPosition::Start(data_offset as u32));
+    a.rewind(ArenaPosition::Start(data_offset));
   }
   assert_eq!(a.allocated(), data_offset as usize);
 
@@ -4338,13 +4338,14 @@ pub(crate) fn path_builder_operations<A: Allocator>(prefix: &str) {
   }
 }
 
+#[test]
 #[cfg(all(
   feature = "memmap",
   feature = "std",
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn remove_on_drop<A: Allocator>(_prefix: &str) {
+fn test_remove_on_drop() {
   // This test is only valid for concrete types with set_remove_on_drop
   // Test using unsync::Arena directly
   let dir = tempfile::tempdir().unwrap();
@@ -4635,6 +4636,7 @@ pub(crate) fn reserved_slice_operations<A: Allocator>(a: A) {
 
 #[cfg(not(all(loom, test)))]
 pub(crate) fn bytes_owned_write_io<A: Allocator>(a: A) {
+  let _ = &a;
   // Test std::io::Write on BytesMut (owned)
   #[cfg(feature = "std")]
   {
@@ -4750,7 +4752,7 @@ pub(crate) fn bytes_read_write_more<A: Allocator>(a: A) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn truncate_anon_mmap<A: Allocator>() {
+pub(crate) fn truncate_anon_mmap() {
   // Test truncate on anonymous mmap using unsync::Arena directly
   let mut arena = Options::new()
     .with_capacity(1024)
@@ -5308,7 +5310,7 @@ pub(crate) fn alloc_type_slow_path_with_freelist<A: Allocator>(a: A) {
 
 /// Exercises error Display implementations.
 #[cfg(all(not(all(loom, test)), feature = "std"))]
-pub(crate) fn error_display_formats<A: Allocator + core::fmt::Debug>(a: A) {
+pub(crate) fn error_display_formats<A: Allocator + core::fmt::Debug>(_a: A) {
   // Test InsufficientSpace error Display
   let err = Options::new().with_capacity(0).alloc::<A>().unwrap_err();
   let display = std::format!("{err}");

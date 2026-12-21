@@ -343,20 +343,20 @@ impl Options {
     if self.memory.virtual_capacity == 0 {
       return Err(InitError::CapacityTooSmall);
     }
-    match self.memory.backing {
-      BackingKind::AnonymousMmap => {
-        #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
-        {
-          return Err(InitError::UnsupportedOption);
+    #[cfg(not(any(feature = "std", feature = "alloc")))]
+    {
+      Err(InitError::UnsupportedOption)
+    }
+    #[cfg(any(feature = "std", feature = "alloc"))]
+    {
+      match self.memory.backing {
+        BackingKind::AnonymousMmap => {
+          #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
+          {
+            return Err(InitError::UnsupportedOption);
+          }
         }
-      }
-      BackingKind::AlignedHeap => {
-        #[cfg(not(any(feature = "std", feature = "alloc")))]
-        {
-          return Err(InitError::UnsupportedOption);
-        }
-        #[cfg(any(feature = "std", feature = "alloc"))]
-        {
+        BackingKind::AlignedHeap => {
           if self.memory.mlock {
             return Err(InitError::UnsupportedOption);
           }
@@ -365,8 +365,8 @@ impl Options {
           }
         }
       }
+      self.validate_epoch_common::<PAGE_SHIFT>()
     }
-    self.validate_epoch_common::<PAGE_SHIFT>()
   }
 
   /// Validates option invariants for a caller-supplied external slice backing (`try_from_slice`).
