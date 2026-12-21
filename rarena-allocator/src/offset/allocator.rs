@@ -1123,7 +1123,13 @@ pub trait Allocator: sealed::Sealed {
   }
 
   /// Calculates the checksum of the allocated memory (excluding the reserved memory specified by users through [`Options::with_reserved`]) of the allocator.
-  fn checksum<S: BuildHasher>(&self, cks: &S) -> u64 {
+  ///
+  /// # Safety
+  /// - No concurrent writes or mutations to the arena's allocated memory or unified header may
+  ///   occur on other threads while `checksum` is executing.
+  /// - `cks` and the `Hasher` it produces must not reentrantly mutate, truncate, or remap this
+  ///   arena during `checksum`.
+  unsafe fn checksum<S: BuildHasher>(&self, cks: &S) -> u64 {
     let allocated_memory = self.allocated_memory();
     let reserved = self.reserved_slice().len();
     let data = &allocated_memory[reserved..];

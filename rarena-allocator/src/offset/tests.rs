@@ -511,7 +511,8 @@ macro_rules! common_unit_tests {
         rand::rng().fill(&mut *buf);
 
         let cks = BuildHasherDefault::<crc32fast::Hasher>::default();
-        let checksum = arena.checksum(&cks);
+        // SAFETY: `arena` is not shared across threads and `crc32fast::Hasher` does not touch `arena`.
+        let checksum = unsafe { arena.checksum(&cks) };
 
         let mut expected = cks.build_hasher();
         expected.write(arena.allocated_memory());
@@ -542,7 +543,8 @@ macro_rules! common_unit_tests {
         rand::rng().fill(&mut *buf);
 
         let cks = BuildHasherDefault::<crc32fast::Hasher>::default();
-        let checksum = arena.checksum(&cks);
+        // SAFETY: `arena` is not shared across threads and `crc32fast::Hasher` does not touch `arena`.
+        let checksum = unsafe { arena.checksum(&cks) };
 
         let mut expected = cks.build_hasher();
         expected.write(&arena.allocated_memory()[5..]);
