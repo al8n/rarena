@@ -1,0 +1,145 @@
+//! MSRV 1.100.0 checked arithmetic and alignment helpers for the `mem` allocator surface.
+
+use super::options::PreFault;
+
+/// Maximum number of granules representable in the 28-bit `PageMapEntry` payload (`2^28 - 1`).
+pub(crate) const MAX_GRANULES: u32 = (1u32 << 28) - 1;
+
+/// Minimum supported `PAGE_SHIFT` (`4 KiB` granules).
+pub(crate) const MIN_PAGE_SHIFT: u32 = 12;
+
+/// Maximum supported `PAGE_SHIFT` (`1 MiB` granules).
+pub(crate) const MAX_PAGE_SHIFT: u32 = 20;
+
+/// Returns `true` if `page_shift` lies in the supported range `12..=20`.
+#[inline]
+pub(crate) const fn is_valid_page_shift(page_shift: u32) -> bool {
+  page_shift >= MIN_PAGE_SHIFT && page_shift <= MAX_PAGE_SHIFT
+}
+
+/// Returns the granule size in bytes (`1 << page_shift`).
+#[inline]
+pub(crate) const fn granule_size(page_shift: u32) -> usize {
+  1usize << page_shift
+}
+
+/// Returns the number of 64-byte metadata descriptors that fit in one granule.
+#[inline]
+pub(crate) const fn metas_per_granule(page_shift: u32) -> usize {
+  (1usize << page_shift) / 64
+}
+
+/// Rounds `val` up to the next multiple of power-of-two `align`, returning `None` on overflow.
+#[inline]
+pub(crate) const fn checked_align_up(val: usize, align: usize) -> Option<usize> {
+  if align == 0 || !align.is_power_of_two() {
+    return None;
+  }
+  match val.checked_add(align - 1) {
+    Some(v) => Some(v & !(align - 1)),
+    None => None,
+  }
+}
+
+/// Rounds `val` down to a multiple of power-of-two `align`.
+#[inline]
+pub(crate) const fn align_down(val: usize, align: usize) -> usize {
+  val & !(align - 1)
+}
+
+/// Widens `g: u32` to `usize` before scaling and verifies the exact byte count fits in `isize::MAX`.
+#[inline]
+pub(crate) const fn granules_to_bytes(g: u32, page_shift: u32) -> Option<usize> {
+  if !is_valid_page_shift(page_shift) {
+    return None;
+  }
+  let g_bytes = 1usize << page_shift;
+  match (g as usize).checked_mul(g_bytes) {
+    Some(bytes) if bytes <= isize::MAX as usize => Some(bytes),
+    _ => None,
+  }
+}
+
+/// Checked ceiling division of a non-zero byte count into a `u32` granule count (`1..=MAX_GRANULES`).
+#[inline]
+pub(crate) const fn bytes_to_granules_ceil(bytes: usize, page_shift: u32) -> Option<u32> {
+  if bytes == 0 || !is_valid_page_shift(page_shift) {
+    return None;
+  }
+  let g_size = 1usize << page_shift;
+  let rounded = match bytes.checked_add(g_size - 1) {
+    Some(v) => v,
+    None => return None,
+  };
+  let count = rounded >> page_shift;
+  if count > MAX_GRANULES as usize {
+    return None;
+  }
+  Some(count as u32)
+}
+
+/// Computes the checked data-relative byte range `[rel_start, rel_end)` for `[g_start, g_start + g_count)`.
+#[inline]
+pub(crate) fn granule_range_bytes(
+  g_start: u32,
+  g_count: u32,
+  page_shift: u32,
+  data_base_addr: usize,
+  data_len: usize,
+) -> Option<(usize, usize)> {
+  let g_end = g_start.checked_add(g_count)?;
+  let rel_start = granules_to_bytes(g_start, page_shift)?;
+  let rel_end = granules_to_bytes(g_end, page_shift)?;
+  if rel_end > data_len {
+    return None;
+  }
+  let _ = data_base_addr.checked_add(rel_end)?;
+  Some((rel_start, rel_end))
+}
+
+/// Returns the padding bytes needed so `(root_addr + cand_off + pad) % align == 0`.
+#[inline]
+pub(crate) fn abs_align_pad(root_addr: usize, cand_off: usize, align: usize) -> Option<usize> {
+  if align == 0 || !align.is_power_of_two() {
+    return None;
+  }
+  let cand_addr = root_addr.checked_add(cand_off)?;
+  let rem = cand_addr & (align - 1);
+  Some(if rem == 0 { 0 } else { align - rem })
+}
+
+/// Computes the overflow-proof exclusive end offset for prefaulting and locking `[meta .. end)`.
+#[inline]
+pub(crate) const fn bounded_prefault_end(
+  meta: usize,
+  policy: PreFault,
+  usable_len: usize,
+) -> usize {
+  match policy {
+    PreFault::None => 0,
+    PreFault::All => usable_len,
+    PreFault::Bytes(n) => {
+      let sum = meta.saturating_add(n);
+      if sum < usable_len { sum } else { usable_len }
+    }
+  }
+}
+
+/// Returns the number of `InternalMeta` granules needed to hold `desc_count` 64-byte descriptors.
+#[inline]
+pub(crate) const fn meta_granules_for_descriptors(
+  desc_count: usize,
+  page_shift: u32,
+) -> Option<usize> {
+  if !is_valid_page_shift(page_shift) {
+    return None;
+  }
+  if desc_count == 0 {
+    return Some(0);
+  }
+  let m = metas_per_granule(page_shift);
+  match desc_count.checked_add(m - 1) {
+    Some(v) => Some(v / m),
+    None => None,
+  }
+}

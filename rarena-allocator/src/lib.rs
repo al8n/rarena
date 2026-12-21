@@ -25,3 +25,23 @@ pub mod mem;
   doc(cfg(all(feature = "offset", any(feature = "std", feature = "alloc"))))
 )]
 pub mod offset;
+
+/// Caller-driven `tracing` snapshot export (`emit_stats`, `emit_purge`, `emit_diagnostics`).
+#[cfg(all(
+  feature = "mem",
+  feature = "tracing",
+  any(feature = "std", feature = "alloc"),
+  target_has_atomic = "ptr"
+))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(
+    feature = "mem",
+    feature = "tracing",
+    any(feature = "std", feature = "alloc"),
+    target_has_atomic = "ptr"
+  )))
+)]
+pub mod tracing {
+  pub use crate::mem::tracing_export::{emit_diagnostics, emit_purge, emit_stats};
+}
