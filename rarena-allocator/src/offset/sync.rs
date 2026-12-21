@@ -33,6 +33,7 @@ mod sealed {
     pub(super) allocated: AtomicU32,
     pub(super) min_segment_size: AtomicU32,
     pub(super) discarded: AtomicU32,
+    #[cfg(not(all(loom, test)))]
     _pad: [u8; 4],
   }
 
@@ -55,6 +56,7 @@ mod sealed {
         sentinel: SegmentNode::sentinel(),
         min_segment_size: AtomicU32::new(min_segment_size),
         discarded: AtomicU32::new(0),
+        #[cfg(not(all(loom, test)))]
         _pad: [0; 4],
       }
     }
