@@ -11,7 +11,10 @@ use super::{
     map_granule_insert, map_granule_search,
   },
   math::{MAX_GRANULES, bounded_prefault_end, granule_size, metas_per_granule},
-  options::{EpochOptions, MemoryOptions, PreFault},
+  options::{
+    BackingKind, EpochOptions, HugePageFallback, HugePagePolicy, MemoryOptions, Options, PreFault,
+    is_valid_explicit_shift,
+  },
   region::{Region, run_physical_purge_with_advisor},
 };
 
@@ -736,4 +739,87 @@ fn c5_prefault_saturation_and_modeled_physical_purge() {
   assert_eq!(unsup.scanned_free_bytes(), 4 * 4096);
   assert_eq!(unsup.skipped_bytes(), 4 * 4096);
   assert_eq!(unsup.advised_attempted_bytes(), 0);
+}
+
+#[test]
+fn huge_page_policy_explicit_shift_validation() {
+  const MAX_SHIFT: u8 = (usize::BITS - 2) as u8;
+  const TOO_LARGE_SHIFT: u8 = (usize::BITS - 1) as u8;
+
+  const P_4K: Option<HugePagePolicy> = HugePagePolicy::explicit_bytes(4096);
+  const P_64K: Option<HugePagePolicy> = HugePagePolicy::explicit_bytes(64 * 1024);
+  const P_2M: Option<HugePagePolicy> = HugePagePolicy::explicit_bytes(2 << 20);
+  const P_32M: Option<HugePagePolicy> = HugePagePolicy::explicit_bytes(32 << 20);
+  const P_1G: Option<HugePagePolicy> = HugePagePolicy::explicit_bytes(1 << 30);
+  const P_MAX: Option<HugePagePolicy> = HugePagePolicy::explicit_bytes(1usize << MAX_SHIFT);
+
+  assert_eq!(P_4K, Some(HugePagePolicy::ExplicitShift(12)));
+  assert_eq!(P_64K, Some(HugePagePolicy::ExplicitShift(16)));
+  assert_eq!(P_2M, Some(HugePagePolicy::ExplicitShift(21)));
+  assert_eq!(P_32M, Some(HugePagePolicy::ExplicitShift(25)));
+  assert_eq!(P_1G, Some(HugePagePolicy::ExplicitShift(30)));
+  assert_eq!(P_MAX, Some(HugePagePolicy::ExplicitShift(MAX_SHIFT)));
+
+  for invalid in [
+    0usize,
+    1,
+    2048,
+    4095,
+    4097,
+    6000,
+    (1usize << 20) + 1,
+    (isize::MAX as usize) + 1,
+    usize::MAX,
+  ] {
+    assert_eq!(HugePagePolicy::explicit_bytes(invalid), None);
+  }
+
+  for valid in [12u8, 16, 21, 25, 30, MAX_SHIFT] {
+    assert!(is_valid_explicit_shift(valid));
+  }
+  for invalid in [0u8, 11, TOO_LARGE_SHIFT, 63, 64, 255] {
+    assert!(!is_valid_explicit_shift(invalid));
+  }
+
+  for shift in [0u8, 11, TOO_LARGE_SHIFT, 63, 255] {
+    let opts = Options::new().with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AnonymousMmap)
+        .with_huge_pages(HugePagePolicy::ExplicitShift(shift))
+        .with_huge_page_fallback(HugePageFallback::Regular),
+    );
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    assert_eq!(opts.validate::<16>(), Err(InitError::InvalidOptions));
+    #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
+    assert_eq!(opts.validate::<16>(), Err(InitError::UnsupportedOption));
+  }
+
+  for shift in [12u8, 16, 21, 25, 30, MAX_SHIFT] {
+    let opts = Options::new().with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AnonymousMmap)
+        .with_huge_pages(HugePagePolicy::ExplicitShift(shift)),
+    );
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    assert_eq!(opts.validate::<16>(), Ok(()));
+    #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
+    assert_eq!(opts.validate::<16>(), Err(InitError::UnsupportedOption));
+  }
+
+  let heap_opts = Options::new().with_memory(
+    MemoryOptions::new()
+      .with_backing(BackingKind::AlignedHeap)
+      .with_huge_pages(HugePagePolicy::ExplicitShift(21)),
+  );
+  assert_eq!(
+    heap_opts.validate::<16>(),
+    Err(InitError::UnsupportedOption)
+  );
+
+  let slice_opts = Options::new()
+    .with_memory(MemoryOptions::new().with_huge_pages(HugePagePolicy::ExplicitShift(21)));
+  assert_eq!(
+    slice_opts.validate_external_slice::<16>(),
+    Err(InitError::UnsupportedOption)
+  );
 }

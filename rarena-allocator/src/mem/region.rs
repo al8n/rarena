@@ -10,7 +10,7 @@ use std::alloc::Global;
 #[cfg(any(feature = "std", feature = "alloc"))]
 use super::options::BackingKind;
 #[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
-use super::options::{HugePageFallback, HugePagePolicy};
+use super::options::{HugePageFallback, HugePagePolicy, is_valid_explicit_shift};
 use super::{
   error::InitError,
   math::{abs_align_pad, align_down, bounded_prefault_end, checked_align_up},
@@ -101,7 +101,9 @@ impl Region<'static> {
       BackingKind::AnonymousMmap => {
         let explicit = matches!(
           opts.huge_pages(),
-          HugePagePolicy::Explicit2MiB | HugePagePolicy::Explicit1GiB
+          HugePagePolicy::Explicit2MiB
+            | HugePagePolicy::Explicit1GiB
+            | HugePagePolicy::ExplicitShift(_)
         );
         if explicit {
           match Self::map(opts, align, true) {
@@ -430,8 +432,17 @@ where
 
 #[cfg(all(feature = "std", unix, not(target_family = "wasm")))]
 mod vm {
-  use super::{HugePagePolicy, InitError, NonNull};
+  use super::{HugePagePolicy, InitError, NonNull, is_valid_explicit_shift};
   use rustix::mm::{self, MapFlags, ProtFlags};
+
+  #[cfg(target_os = "linux")]
+  const MAP_HUGE_SHIFT: u32 = 26;
+
+  #[cfg(target_os = "linux")]
+  const _: () = {
+    assert!(MapFlags::HUGE_2MB.bits() == (21u32 << MAP_HUGE_SHIFT));
+    assert!(MapFlags::HUGE_1GB.bits() == (30u32 << MAP_HUGE_SHIFT));
+  };
 
   pub(super) fn allocation_granularity(page: usize) -> usize {
     page
@@ -441,6 +452,11 @@ mod vm {
     match policy {
       HugePagePolicy::Explicit2MiB if cfg!(target_os = "linux") => Ok(2 << 20),
       HugePagePolicy::Explicit1GiB if cfg!(target_os = "linux") => Ok(1 << 30),
+      HugePagePolicy::ExplicitShift(shift)
+        if cfg!(target_os = "linux") && is_valid_explicit_shift(shift) =>
+      {
+        Ok(1usize << shift)
+      }
       _ => Err(InitError::HugePageUnsupported),
     }
   }
@@ -456,6 +472,9 @@ mod vm {
       let huge = match policy {
         HugePagePolicy::Explicit2MiB => MapFlags::HUGE_2MB,
         HugePagePolicy::Explicit1GiB => MapFlags::HUGE_1GB,
+        HugePagePolicy::ExplicitShift(shift) if is_valid_explicit_shift(shift) => {
+          MapFlags::from_bits_retain(u32::from(shift) << MAP_HUGE_SHIFT)
+        }
         _ => return Err(InitError::HugePageUnsupported),
       };
       flags | MapFlags::HUGETLB | huge
@@ -501,7 +520,7 @@ mod vm {
 
 #[cfg(all(feature = "std", windows))]
 mod vm {
-  use super::{HugePagePolicy, InitError, NonNull};
+  use super::{HugePagePolicy, InitError, NonNull, is_valid_explicit_shift};
   use windows_sys::Win32::System::{
     Memory::{
       GetLargePageMinimum, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RELEASE, MEM_RESERVE, MEM_RESET,
@@ -521,9 +540,21 @@ mod vm {
     system_info().dwAllocationGranularity as usize
   }
 
-  pub(super) fn huge_page_size(_policy: HugePagePolicy) -> Result<usize, InitError> {
+  pub(super) fn huge_page_size(policy: HugePagePolicy) -> Result<usize, InitError> {
     // SAFETY: this capability query takes no arguments.
-    Ok(unsafe { GetLargePageMinimum() })
+    let min = unsafe { GetLargePageMinimum() };
+    if !min.is_power_of_two() {
+      return Err(InitError::HugePageUnsupported);
+    }
+    match policy {
+      HugePagePolicy::Explicit2MiB | HugePagePolicy::Explicit1GiB => Ok(min),
+      HugePagePolicy::ExplicitShift(shift)
+        if is_valid_explicit_shift(shift) && (1usize << shift) == min =>
+      {
+        Ok(min)
+      }
+      _ => Err(InitError::HugePageUnsupported),
+    }
   }
 
   pub(super) fn reserve(

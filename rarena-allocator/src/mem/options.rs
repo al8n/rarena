@@ -98,6 +98,7 @@ pub enum PreFault {
 /// OS huge-page / large-page reservation policy for `AnonymousMmap` backings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum HugePagePolicy {
   /// Regular OS pages.
   None,
@@ -107,6 +108,33 @@ pub enum HugePagePolicy {
   Explicit2MiB,
   /// Explicit 1 GiB huge pages (`MAP_HUGETLB | MAP_HUGE_1GB` on Linux).
   Explicit1GiB,
+  /// Explicit OS huge pages of size `1usize << shift` bytes (`MAP_HUGETLB | (shift << 26)` on
+  /// Linux; matches `GetLargePageMinimum()` on Windows).
+  ///
+  /// Valid shifts satisfy `12 <= shift`, `(shift as u32) < usize::BITS - 1`, and `shift <= 63`.
+  ExplicitShift(u8),
+}
+
+#[inline]
+pub(crate) const fn is_valid_explicit_shift(shift: u8) -> bool {
+  shift >= 12 && (shift as u32) < usize::BITS - 1 && shift <= 63
+}
+
+impl HugePagePolicy {
+  /// Constructs an explicit huge-page policy for a power-of-two size in bytes.
+  ///
+  /// Returns `None` if `bytes` is not a power of two, is smaller than `4096`, or exceeds
+  /// `isize::MAX`.
+  #[inline]
+  pub const fn explicit_bytes(bytes: usize) -> Option<Self> {
+    if bytes.is_power_of_two() && bytes >= 4096 && bytes <= (isize::MAX as usize) {
+      let shift = bytes.trailing_zeros() as u8;
+      if is_valid_explicit_shift(shift) {
+        return Some(Self::ExplicitShift(shift));
+      }
+    }
+    None
+  }
 }
 
 /// Fallback behavior when explicit huge pages / large pages cannot be reserved.
@@ -268,6 +296,12 @@ impl Options {
           #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
           {
             return Err(InitError::UnsupportedOption);
+          }
+          #[cfg(all(feature = "std", not(target_family = "wasm")))]
+          if let HugePagePolicy::ExplicitShift(shift) = self.memory.huge_pages
+            && !is_valid_explicit_shift(shift)
+          {
+            return Err(InitError::InvalidOptions);
           }
         }
         BackingKind::AlignedHeap => {

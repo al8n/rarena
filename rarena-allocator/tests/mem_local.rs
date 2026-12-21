@@ -652,6 +652,80 @@ fn c5_mmap_prefault_mlock_hugepage_and_physical_purge() {
     assert_eq!(hp_diag.hugepage_fallback_events(), 1);
   }
 
+  // HugePagePolicy::ExplicitShift(25) (32 MiB): Regular fallback vs Error.
+  let shift25 = HugePagePolicy::explicit_bytes(32 << 20).expect("32 MiB shift");
+  assert_eq!(shift25, HugePagePolicy::ExplicitShift(25));
+  let shift25_regular = Options::new()
+    .with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AnonymousMmap)
+        .with_virtual_capacity(256 * 1024)
+        .with_huge_pages(shift25)
+        .with_huge_page_fallback(HugePageFallback::Regular),
+    )
+    .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024));
+  let shift25_arena =
+    LocalEpochArena::<16, true, true, ReturnError, NoMetrics>::try_new(shift25_regular)
+      .expect("explicit shift 25 fallback regular");
+  let shift25_diag = shift25_arena.take_diagnostics().unwrap();
+  if shift25_arena.stats().unwrap().pool().usable_window_bytes() < (32 << 20) {
+    assert_eq!(shift25_diag.hugepage_fallback_events(), 1);
+  }
+
+  let shift25_error = Options::new()
+    .with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AnonymousMmap)
+        .with_virtual_capacity(256 * 1024)
+        .with_huge_pages(shift25)
+        .with_huge_page_fallback(HugePageFallback::Error),
+    )
+    .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024));
+  match LocalEpochArena::<16, true, true, ReturnError, NoMetrics>::try_new(shift25_error) {
+    Err(InitError::HugePageUnsupported) => {}
+    Ok(a) => {
+      assert!(a.stats().unwrap().pool().usable_window_bytes() >= (32 << 20));
+      assert_eq!(a.take_diagnostics().unwrap().hugepage_fallback_events(), 0);
+    }
+    Err(other) => panic!("unexpected explicit shift 25 error: {other:?}"),
+  }
+
+  // ExplicitShift(12) (4 KiB) is smaller than PAGE_SHIFT = 16 (64 KiB granule alignment),
+  // so explicit reservation fails and follows the configured fallback policy on every platform.
+  let shift12_error = Options::new()
+    .with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AnonymousMmap)
+        .with_virtual_capacity(256 * 1024)
+        .with_huge_pages(HugePagePolicy::ExplicitShift(12))
+        .with_huge_page_fallback(HugePageFallback::Error),
+    )
+    .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024));
+  assert_eq!(
+    LocalEpochArena::<16, true, true, ReturnError, NoMetrics>::try_new(shift12_error).err(),
+    Some(InitError::HugePageUnsupported)
+  );
+
+  let shift12_regular = Options::new()
+    .with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AnonymousMmap)
+        .with_virtual_capacity(256 * 1024)
+        .with_huge_pages(HugePagePolicy::ExplicitShift(12))
+        .with_huge_page_fallback(HugePageFallback::Regular),
+    )
+    .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024));
+  let shift12_arena =
+    LocalEpochArena::<16, true, true, ReturnError, NoMetrics>::try_new(shift12_regular)
+      .expect("explicit shift 12 regular fallback");
+  assert_eq!(
+    shift12_arena
+      .take_diagnostics()
+      .unwrap()
+      .hugepage_fallback_events(),
+    1
+  );
+
   let _ = ControlError::InFlight;
 }
 
@@ -764,6 +838,265 @@ fn c9_serde_trait_bounds() {
   assert_ser::<MetricsSnapshot>();
   assert_ser::<DiagnosticsSnapshot>();
   assert_ser::<PurgeReport>();
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn c9_serde_huge_page_policy_explicit_shift_roundtrip() {
+  use rarena_allocator::mem::HugePagePolicy;
+  use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{self, DeserializeSeed, EnumAccess, IntoDeserializer, VariantAccess, Visitor, value},
+    ser::{self, Impossible},
+  };
+
+  #[derive(Debug, PartialEq, Eq)]
+  enum Token {
+    NewtypeVariant {
+      name: &'static str,
+      variant: &'static str,
+      payload: u8,
+    },
+    U8(u8),
+  }
+
+  struct CaptureSer;
+
+  impl Serializer for CaptureSer {
+    type Ok = Token;
+    type Error = value::Error;
+    type SerializeSeq = Impossible<Token, value::Error>;
+    type SerializeTuple = Impossible<Token, value::Error>;
+    type SerializeTupleStruct = Impossible<Token, value::Error>;
+    type SerializeTupleVariant = Impossible<Token, value::Error>;
+    type SerializeMap = Impossible<Token, value::Error>;
+    type SerializeStruct = Impossible<Token, value::Error>;
+    type SerializeStructVariant = Impossible<Token, value::Error>;
+
+    fn serialize_u8(self, v: u8) -> Result<Self::Ok, Self::Error> {
+      Ok(Token::U8(v))
+    }
+
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+      self,
+      name: &'static str,
+      _variant_index: u32,
+      variant: &'static str,
+      value: &T,
+    ) -> Result<Self::Ok, Self::Error> {
+      match value.serialize(CaptureSer)? {
+        Token::U8(payload) => Ok(Token::NewtypeVariant {
+          name,
+          variant,
+          payload,
+        }),
+        other => Err(ser::Error::custom(format!("unexpected payload: {other:?}"))),
+      }
+    }
+
+    fn serialize_bool(self, _: bool) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_i8(self, _: i8) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_i16(self, _: i16) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_i32(self, _: i32) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_i64(self, _: i64) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_u16(self, _: u16) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_u32(self, _: u32) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_u64(self, _: u64) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_f32(self, _: f32) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_f64(self, _: f64) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_char(self, _: char) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_str(self, _: &str) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_bytes(self, _: &[u8]) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_unit_variant(
+      self,
+      _: &'static str,
+      _: u32,
+      _: &'static str,
+    ) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+      self,
+      _: &'static str,
+      _: &T,
+    ) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_tuple_struct(
+      self,
+      _: &'static str,
+      _: usize,
+    ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_tuple_variant(
+      self,
+      _: &'static str,
+      _: u32,
+      _: &'static str,
+      _: usize,
+    ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_struct(
+      self,
+      _: &'static str,
+      _: usize,
+    ) -> Result<Self::SerializeStruct, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_struct_variant(
+      self,
+      _: &'static str,
+      _: u32,
+      _: &'static str,
+      _: usize,
+    ) -> Result<Self::SerializeStructVariant, Self::Error> {
+      unreachable!()
+    }
+  }
+
+  struct NewtypeVariantDe {
+    variant: &'static str,
+    payload: u8,
+  }
+
+  impl<'de> Deserializer<'de> for NewtypeVariantDe {
+    type Error = value::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+      Err(de::Error::custom("expected enum"))
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+      self,
+      _name: &'static str,
+      _variants: &'static [&'static str],
+      visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+      visitor.visit_enum(self)
+    }
+
+    serde::forward_to_deserialize_any! {
+      bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+      bytes byte_buf option unit unit_struct newtype_struct seq tuple
+      tuple_struct map struct identifier ignored_any
+    }
+  }
+
+  impl<'de> EnumAccess<'de> for NewtypeVariantDe {
+    type Error = value::Error;
+    type Variant = PayloadVariantAccess;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+      self,
+      seed: V,
+    ) -> Result<(V::Value, Self::Variant), Self::Error> {
+      let key = seed.deserialize(self.variant.into_deserializer())?;
+      Ok((key, PayloadVariantAccess(self.payload)))
+    }
+  }
+
+  struct PayloadVariantAccess(u8);
+
+  impl<'de> VariantAccess<'de> for PayloadVariantAccess {
+    type Error = value::Error;
+
+    fn unit_variant(self) -> Result<(), Self::Error> {
+      Err(de::Error::custom("expected newtype variant"))
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(
+      self,
+      seed: T,
+    ) -> Result<T::Value, Self::Error> {
+      seed.deserialize(self.0.into_deserializer())
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(self, _: usize, _: V) -> Result<V::Value, Self::Error> {
+      Err(de::Error::custom("expected newtype variant"))
+    }
+
+    fn struct_variant<V: Visitor<'de>>(
+      self,
+      _: &'static [&'static str],
+      _: V,
+    ) -> Result<V::Value, Self::Error> {
+      Err(de::Error::custom("expected newtype variant"))
+    }
+  }
+
+  let policy = HugePagePolicy::ExplicitShift(25);
+  let serialized = policy
+    .serialize(CaptureSer)
+    .expect("serialize ExplicitShift(25)");
+  assert_eq!(
+    serialized,
+    Token::NewtypeVariant {
+      name: "HugePagePolicy",
+      variant: "ExplicitShift",
+      payload: 25,
+    }
+  );
+  let Token::NewtypeVariant {
+    name,
+    variant,
+    payload,
+  } = serialized
+  else {
+    unreachable!();
+  };
+  assert_eq!(name, "HugePagePolicy");
+  let roundtripped = HugePagePolicy::deserialize(NewtypeVariantDe { variant, payload })
+    .expect("deserialize ExplicitShift(25)");
+  assert_eq!(roundtripped, policy);
 }
 
 #[cfg(not(feature = "std"))]
@@ -901,4 +1234,81 @@ fn options_const_accessors_builders_and_setters() {
   assert_eq!(opts.epoch().initial_chunks(), 4);
   assert_eq!(opts.epoch().max_chunks(), None);
   assert!(opts.epoch().release_excess_chunks());
+}
+
+#[test]
+fn huge_page_policy_explicit_bytes_and_validation() {
+  use rarena_allocator::mem::HugePagePolicy;
+
+  assert_eq!(
+    HugePagePolicy::explicit_bytes(4096),
+    Some(HugePagePolicy::ExplicitShift(12))
+  );
+  assert_eq!(
+    HugePagePolicy::explicit_bytes(64 * 1024),
+    Some(HugePagePolicy::ExplicitShift(16))
+  );
+  assert_eq!(
+    HugePagePolicy::explicit_bytes(32 << 20),
+    Some(HugePagePolicy::ExplicitShift(25))
+  );
+  assert_eq!(
+    HugePagePolicy::explicit_bytes(1 << 30),
+    Some(HugePagePolicy::ExplicitShift(30))
+  );
+  assert_eq!(HugePagePolicy::explicit_bytes(0), None);
+  assert_eq!(HugePagePolicy::explicit_bytes(2048), None);
+  assert_eq!(HugePagePolicy::explicit_bytes(6000), None);
+  assert_eq!(
+    HugePagePolicy::explicit_bytes((isize::MAX as usize) + 1),
+    None
+  );
+
+  // ExternalSlice rejects ExplicitShift(21) with UnsupportedOption across all feature tiers.
+  let mut backing = AlignedBacking::new(8, 0);
+  let slice_opts = Options::new()
+    .with_memory(MemoryOptions::new().with_huge_pages(HugePagePolicy::ExplicitShift(21)))
+    .with_epoch(EpochOptions::new().with_chunk_size(4096));
+  assert_eq!(
+    LocalEpochArena::<12>::try_from_slice(backing.as_mut_slice(), slice_opts).err(),
+    Some(InitError::UnsupportedOption)
+  );
+
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  {
+    let heap_opts = Options::new()
+      .with_memory(
+        MemoryOptions::new()
+          .with_backing(BackingKind::AlignedHeap)
+          .with_virtual_capacity(16 * 4096)
+          .with_huge_pages(HugePagePolicy::ExplicitShift(21)),
+      )
+      .with_epoch(EpochOptions::new().with_chunk_size(4096));
+    assert_eq!(
+      LocalEpochArena::<12>::try_new(heap_opts).err(),
+      Some(InitError::UnsupportedOption)
+    );
+  }
+
+  #[cfg(all(feature = "std", not(target_family = "wasm")))]
+  {
+    use rarena_allocator::mem::HugePageFallback;
+
+    for shift in [0u8, 11, (usize::BITS - 1) as u8, 63, 255] {
+      let opts = Options::new()
+        .with_memory(
+          MemoryOptions::new()
+            .with_backing(BackingKind::AnonymousMmap)
+            .with_virtual_capacity(256 * 1024)
+            .with_huge_pages(HugePagePolicy::ExplicitShift(shift))
+            .with_huge_page_fallback(HugePageFallback::Regular),
+        )
+        .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024));
+      assert_eq!(opts.validate::<16>(), Err(InitError::InvalidOptions));
+      assert_eq!(
+        LocalEpochArena::<16>::try_new(opts).err(),
+        Some(InitError::InvalidOptions)
+      );
+    }
+  }
 }
