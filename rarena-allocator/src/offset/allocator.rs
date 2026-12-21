@@ -1,6 +1,7 @@
-use core::ptr::NonNull;
-
-use dbutils::checksum::{BuildChecksumer, Checksumer};
+use core::{
+  hash::{BuildHasher, Hasher},
+  ptr::NonNull,
+};
 
 use super::*;
 
@@ -1122,36 +1123,31 @@ pub trait Allocator: sealed::Sealed {
   }
 
   /// Calculates the checksum of the allocated memory (excluding the reserved memory specified by users through [`Options::with_reserved`]) of the allocator.
-  fn checksum<S: BuildChecksumer>(&self, cks: &S) -> u64 {
-    let allocated_memory = self.allocated_memory(); // Get the memory to be checksummed
+  fn checksum<S: BuildHasher>(&self, cks: &S) -> u64 {
+    let allocated_memory = self.allocated_memory();
     let reserved = self.reserved_slice().len();
     let data = &allocated_memory[reserved..];
 
-    let page_size = self.page_size(); // Get the size of each page
+    let page_size = self.page_size();
 
-    let total_len = data.len(); // Total length of the allocated memory
-    let full_pages = total_len / page_size; // Calculate how many full pages there are
-    let remaining_bytes = total_len % page_size; // Calculate the number of remaining bytes
+    let total_len = data.len();
+    let full_pages = total_len / page_size;
+    let remaining_bytes = total_len % page_size;
 
-    let mut hasher = cks.build_checksumer(); // Create the hasher
+    let mut hasher = cks.build_hasher();
 
-    // Iterate over each full page
     for page_id in 0..full_pages {
       let start = page_id * page_size;
       let end = start + page_size;
-
-      // Feed each page's slice into the hasher
-      hasher.update(&data[start..end]);
+      hasher.write(&data[start..end]);
     }
 
-    // Handle any remaining bytes that don’t fill a full page
     if remaining_bytes > 0 {
       let start = full_pages * page_size;
-      hasher.update(&data[start..total_len]); // Process the remaining bytes
+      hasher.write(&data[start..total_len]);
     }
 
-    // Finalize and return the checksum
-    hasher.digest()
+    hasher.finish()
   }
 
   /// Returns the minimum segment size of the allocator.

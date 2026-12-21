@@ -14,10 +14,30 @@ mod tests;
 use core::{mem, num::NonZeroUsize};
 
 pub use allocator::Allocator;
-pub use dbutils::checksum;
 pub use either;
 pub use error::*;
 pub use options::*;
+
+#[cold]
+#[inline(never)]
+fn abort() -> ! {
+  #[cfg(feature = "std")]
+  {
+    std::process::abort()
+  }
+
+  #[cfg(not(feature = "std"))]
+  {
+    struct AbortOnDrop;
+    impl Drop for AbortOnDrop {
+      fn drop(&mut self) {
+        panic!();
+      }
+    }
+    let _guard = AbortOnDrop;
+    panic!("reference count overflow");
+  }
+}
 
 const FREELIST_OFFSET: usize = 1;
 const FREELIST_SIZE: usize = mem::size_of::<Freelist>();

@@ -17,9 +17,7 @@ default = ["std", "mem"]
 # Independent capability tiers (never implied by any other feature)
 alloc = [
   "allocator-api2?/alloc",
-  "dbutils?/alloc",
   "serde?/alloc",
-  "varing?/alloc",
   "vitrina?/alloc",
 ]
 std = [
@@ -30,7 +28,6 @@ std = [
   "bitflags?/std",
   "byteorder?/std",
   "crossbeam-utils?/std",
-  "dbutils?/std",
   "either?/default",
   "serde?/std",
   "tracing?/std",
@@ -44,7 +41,6 @@ offset = [
   "dep:bitflags",
   "dep:byteorder",
   "dep:crossbeam-utils",
-  "dep:dbutils",
   "dep:either",
   "dep:paste",
   "dep:varing",
@@ -59,7 +55,6 @@ allocator-api2 = { version = "0.4", optional = true, default-features = false }
 bitflags = { version = "2", default-features = false, optional = true }
 byteorder = { version = "1", default-features = false, optional = true }
 crossbeam-utils = { workspace = true, optional = true }
-dbutils = { version = "0.17", default-features = false, optional = true, features = ["crc32fast"] }
 either = { version = "1", default-features = false, optional = true }
 fs4 = { version = "1", default-features = false, optional = true, features = ["sync"] }
 memmap2 = { version = "0.9", default-features = false, optional = true }

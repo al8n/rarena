@@ -23,6 +23,15 @@ fn loom_cfg_witness_active() {
   });
 }
 
+#[cfg(all(not(feature = "std"), not(all(loom, test))))]
+#[test]
+fn offset_varint_errors_remain_const_without_std() {
+  const DECODE: DecodeError = DecodeError::other("bad varint");
+  const ENCODE: EncodeError = EncodeError::other("short buf");
+  assert_eq!(DECODE, DecodeError::Other("bad varint"));
+  assert_eq!(ENCODE, EncodeError::Other("short buf"));
+}
+
 macro_rules! common_unit_tests {
   ($prefix: literal: $ty:ty {
     type Header = $header:ty;
@@ -489,7 +498,7 @@ macro_rules! common_unit_tests {
     #[cfg_attr(miri, ignore)]
     fn checksum() {
       $crate::offset::tests::run(|| {
-        use dbutils::checksum::{BuildChecksumer, Crc32};
+        use core::hash::{BuildHasher, BuildHasherDefault, Hasher};
         use rand::RngExt;
 
         let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
@@ -501,12 +510,15 @@ macro_rules! common_unit_tests {
         buf.set_len(arena.page_size() * 2);
         rand::rng().fill(&mut *buf);
 
-        let cks = Crc32::new();
+        let cks = BuildHasherDefault::<crc32fast::Hasher>::default();
         let checksum = arena.checksum(&cks);
 
+        let mut expected = cks.build_hasher();
+        expected.write(arena.allocated_memory());
+        assert_eq!(checksum, expected.finish());
         assert_eq!(
           checksum,
-          Crc32::new().checksum_one(arena.allocated_memory())
+          u64::from(crc32fast::hash(arena.allocated_memory()))
         );
       });
     }
@@ -516,7 +528,7 @@ macro_rules! common_unit_tests {
     #[cfg_attr(miri, ignore)]
     fn checksum_with_reserved() {
       $crate::offset::tests::run(|| {
-        use dbutils::checksum::{BuildChecksumer, Crc32};
+        use core::hash::{BuildHasher, BuildHasherDefault, Hasher};
         use rand::RngExt;
 
         let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
@@ -529,12 +541,15 @@ macro_rules! common_unit_tests {
         buf.set_len(arena.page_size() * 2);
         rand::rng().fill(&mut *buf);
 
-        let cks = Crc32::new();
+        let cks = BuildHasherDefault::<crc32fast::Hasher>::default();
         let checksum = arena.checksum(&cks);
 
+        let mut expected = cks.build_hasher();
+        expected.write(&arena.allocated_memory()[5..]);
+        assert_eq!(checksum, expected.finish());
         assert_eq!(
           checksum,
-          Crc32::new().checksum_one(&arena.allocated_memory()[5..])
+          u64::from(crc32fast::hash(&arena.allocated_memory()[5..]))
         );
       });
     }
