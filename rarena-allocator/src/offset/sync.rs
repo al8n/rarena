@@ -463,11 +463,25 @@ impl Allocator for Arena {
         if offset == 0 || size == 0 {
           return false;
         }
-        let inserted = self.lock_freelist().try_insert(offset, size);
-        if !inserted {
+        let mut guard = self.lock_freelist();
+        // Sample segment eligibility before retrying the tail CAS so observing
+        // a raised minimum_segment_size synchronizes with any preceding tail rollback.
+        let segment = self.try_new_segment(offset, size);
+        if header
+          .allocated
+          .compare_exchange(end, offset, Ordering::AcqRel, Ordering::Acquire)
+          .is_ok()
+        {
+          drop(guard);
+          return true;
+        }
+        let Some(segment) = segment else {
+          drop(guard);
           self.increase_discarded(size);
           return false;
-        }
+        };
+        guard.insert_segment(segment);
+        drop(guard);
         #[cfg(feature = "tracing")]
         tracing::debug!("create segment from {size} bytes at {offset}");
         true
@@ -706,12 +720,7 @@ impl FreelistGuard<'_> {
     (prev, None)
   }
 
-  fn try_insert(&mut self, offset: u32, size: u32) -> bool {
-    // No list operation can intervene between sampling the minimum size
-    // and publishing the segment.
-    let Some(segment) = self.arena.try_new_segment(offset, size) else {
-      return false;
-    };
+  fn insert_segment(&mut self, segment: Segment) {
     let (mut prev, _) = self.find(|_, size| match self.arena.freelist {
       Freelist::Optimistic => segment.data_size >= size,
       Freelist::Pessimistic => segment.data_size <= size,
@@ -734,6 +743,15 @@ impl FreelistGuard<'_> {
     }
     prev.set_next(segment.ptr_offset);
     self.arena.add_discarded(segment.overhead);
+  }
+
+  fn try_insert(&mut self, offset: u32, size: u32) -> bool {
+    // No list operation can intervene between sampling the minimum size
+    // and publishing the segment.
+    let Some(segment) = self.arena.try_new_segment(offset, size) else {
+      return false;
+    };
+    self.insert_segment(segment);
     true
   }
 

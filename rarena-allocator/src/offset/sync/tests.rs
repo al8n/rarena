@@ -766,6 +766,53 @@ mod loom_freelist {
       });
     }
   }
+
+  #[test]
+  fn dealloc_rechecks_tail_after_sampling_minimum_segment_size() {
+    for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+      loom::model(move || {
+        let arena = Options::new()
+          .with_capacity(512)
+          .with_unify(true)
+          .with_minimum_segment_size(16)
+          .with_maximum_retries(1)
+          .with_freelist(freelist)
+          .alloc::<Arena>()
+          .unwrap();
+        let align = mem::align_of::<SegmentNode>() as u32;
+        let block_size = 120 + NODE;
+        let base_fill = arena.remaining() as u32 - block_size - 8;
+        let block_start = (arena.allocated() as u32 + base_fill) & !(align - 1);
+        let fill_size = block_start - arena.allocated() as u32;
+        let mut fill = arena.alloc_bytes(fill_size).unwrap();
+        // SAFETY: Keep the prefix live for the lifetime of this arena.
+        unsafe { fill.detach() };
+        drop(fill);
+        let block = arena.alloc_bytes_owned(block_size).unwrap();
+        assert_eq!(block.buffer_offset() % mem::align_of::<SegmentNode>(), 0);
+        let tail = arena.alloc_bytes_owned(arena.remaining() as u32).unwrap();
+        assert_eq!(arena.remaining(), 0);
+        // Saturate discarded ahead of the race so freelist insertion avoids CAS branches.
+        arena.increase_discarded(u32::MAX);
+
+        let other = arena.clone();
+        let worker = loom::thread::spawn(move || {
+          drop(tail);
+          other.set_minimum_segment_size(121);
+        });
+
+        drop(block);
+        worker.join().unwrap();
+
+        // Every sequential ordering leaves at least 120 bytes reclaimable, either
+        // via the freelist or via tail rollback.
+        let mut got = arena.alloc_bytes(120).unwrap();
+        assert_eq!(got.capacity(), 120);
+        // SAFETY: Detach so Loom does not explore post-assertion teardown.
+        unsafe { got.detach() };
+      });
+    }
+  }
 }
 
 /// Test SegmentNode Debug impl for sync Arena
