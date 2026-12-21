@@ -4903,7 +4903,7 @@ mod persisted_freelist {
           }
         }
         .unwrap();
-        assert_eq!(arena.freelist(), expected_policy);
+        assert_eq!(arena.as_ref().freelist(), expected_policy);
         // SAFETY: The live range is inside the allocated prefix and disjoint
         // from the persisted free segment. A read-only arena must reject it.
         assert!(!unsafe { arena.dealloc(72, 24) });
