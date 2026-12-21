@@ -67,8 +67,13 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-bench-check-
       - name: Compile all benchmarks
         run: cargo bench -p rarena-allocator --all-features --benches --no-run
-      - name: Verify W3 portable checksum and negative controls
-        run: cargo bench -p rarena-allocator --bench w3_epoch -- --verify
+      - name: Verify W3, W4, and W5 portable checksums, op-counters, and negative controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo bench -p rarena-allocator --bench w3_epoch -- --verify
+          cargo bench -p rarena-allocator --bench w4_tlsf -- --verify
+          cargo bench -p rarena-allocator --bench w5_overaligned -- --verify
       - name: Selftest benchmark Python evaluators
         if: matrix.label == 'ubuntu-x86_64'
         shell: bash
@@ -140,12 +145,80 @@ jobs:
           path: ${{ runner.temp }}/w3/
           retention-days: 30
 
+  w4-w5-abba:
+    name: w4-w5-abba (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: ubuntu-x86_64
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            label: ubuntu-aarch64
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C llvm-args=-align-all-functions=6 -C target-cpu=native
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C llvm-args=-align-all-functions=6 -C target-cpu=native
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust MSRV
+        run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
+      - name: Cache cargo registry
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-w4-w5-reg-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-w4-w5-reg-
+      - name: Build W4 and W5 benchmark binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          w4_bin="$(cargo bench -p rarena-allocator --bench w4_tlsf --target "${{ matrix.target }}" --no-run --message-format=json \
+            | python3 -c 'import json,sys; exes=[m["executable"] for line in sys.stdin if (m:=json.loads(line)).get("reason")=="compiler-artifact" and m.get("executable") and m.get("target",{}).get("name")=="w4_tlsf"]; assert exes, "w4_tlsf binary not found"; print(exes[-1])')"
+          w5_bin="$(cargo bench -p rarena-allocator --bench w5_overaligned --target "${{ matrix.target }}" --no-run --message-format=json \
+            | python3 -c 'import json,sys; exes=[m["executable"] for line in sys.stdin if (m:=json.loads(line)).get("reason")=="compiler-artifact" and m.get("executable") and m.get("target",{}).get("name")=="w5_overaligned"]; assert exes, "w5_overaligned binary not found"; print(exes[-1])')"
+          echo "W4_BIN=$w4_bin" >> "$GITHUB_ENV"
+          echo "W5_BIN=$w5_bin" >> "$GITHUB_ENV"
+      - name: Run W4 and W5 ABBA contender gates (rlsf + informational system)
+        shell: bash
+        env:
+          BLOCKS: ${{ inputs.blocks || '10' }}
+          SAMPLES: ${{ inputs.samples || '100' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/w4-w5"
+          {
+            echo "## W4 & W5 TLSF ABBA Results (${{ matrix.label }})"
+            echo ""
+            echo "| Comparison | Geom Mean | 95% CI | Gate | Verdict |"
+            echo "| :--- | :---: | :---: | :---: | :---: |"
+          } > "$RUNNER_TEMP/w4-w5/summary.md"
+          python3 ci/abba_w3.py --bench-bin "$W4_BIN" --workload W4_mixed_snapshot_burst --label W4 --contender rlsf --threshold 1.05 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w4_rlsf.json" --enforce | tee -a "$RUNNER_TEMP/w4-w5/summary.md"
+          python3 ci/abba_w3.py --bench-bin "$W5_BIN" --workload W5_overaligned --label W5 --contender rlsf --threshold 1.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w5_rlsf.json" --enforce | tee -a "$RUNNER_TEMP/w4-w5/summary.md"
+          python3 ci/abba_w3.py --bench-bin "$W5_BIN" --workload W5_overaligned --label W5 --contender system --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w5_system.json" | tee -a "$RUNNER_TEMP/w4-w5/summary.md"
+          cat "$RUNNER_TEMP/w4-w5/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload W4 and W5 ABBA artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: w4-w5-abba-${{ matrix.label }}
+          path: ${{ runner.temp }}/w4-w5/
+          retention-days: 30
+
   nometrics-callgrind-parity:
     name: nometrics-callgrind-parity
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
       - name: Install Rust MSRV and valgrind
         shell: bash
         run: |
@@ -161,8 +234,18 @@ jobs:
           key: ubuntu-callgrind-reg-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: |
             ubuntu-callgrind-reg-
-      - name: Verify 0-instruction and 0-byte NoMetrics parity via Callgrind
+      - name: Verify 0-instruction and 0-byte NoMetrics parity (W3/W4/W5) and W3 Ir regression via Callgrind
         shell: bash
         run: |
           set -euo pipefail
-          python3 ci/check_nometrics_parity.py --repo-root . --work-dir "$RUNNER_TEMP/nometrics-parity" --summary-out "$GITHUB_STEP_SUMMARY"
+          base_arg=()
+          if [ -n "${{ github.event.pull_request.base.sha }}" ]; then
+            base_dir="$RUNNER_TEMP/merge-base"
+            rm -rf "$base_dir"
+            git worktree add --detach "$base_dir" "${{ github.event.pull_request.base.sha }}"
+            base_arg=(--base-dir "$base_dir")
+          fi
+          python3 ci/check_nometrics_parity.py --repo-root . "${base_arg[@]}" --work-dir "$RUNNER_TEMP/nometrics-parity" --summary-out "$GITHUB_STEP_SUMMARY"
+          if [ -n "${{ github.event.pull_request.base.sha }}" ]; then
+            git worktree remove --force "$RUNNER_TEMP/merge-base"
+          fi

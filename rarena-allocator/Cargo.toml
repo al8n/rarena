@@ -79,6 +79,7 @@ crossbeam-queue = "0.3"
 criterion = "0.8"
 parking_lot = "0.12"
 rand = "0.10"
+rlsf = "0.2"
 tempfile = "3"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 trybuild = "1"
@@ -95,6 +96,16 @@ required-features = ["std", "offset"]
 
 [[bench]]
 name = "w3_epoch"
+harness = false
+required-features = ["std", "mem"]
+
+[[bench]]
+name = "w4_tlsf"
+harness = false
+required-features = ["std", "mem"]
+
+[[bench]]
+name = "w5_overaligned"
 harness = false
 required-features = ["std", "mem"]
 

@@ -85,7 +85,7 @@ def parse_callgrind_ir(path: pathlib.Path) -> int:
     raise ValueError(f"Missing Callgrind summary line in {path}")
 
 
-def build_w3_bench(manifest_dir: pathlib.Path) -> pathlib.Path:
+def build_bench(manifest_dir: pathlib.Path, bench_name: str) -> pathlib.Path:
     proc = subprocess.run(
         [
             "cargo",
@@ -93,7 +93,7 @@ def build_w3_bench(manifest_dir: pathlib.Path) -> pathlib.Path:
             "-p",
             "rarena-allocator",
             "--bench",
-            "w3_epoch",
+            bench_name,
             "--no-run",
             "--message-format=json",
         ],
@@ -111,11 +111,11 @@ def build_w3_bench(manifest_dir: pathlib.Path) -> pathlib.Path:
         if (
             msg.get("reason") == "compiler-artifact"
             and msg.get("executable")
-            and msg.get("target", {}).get("name") == "w3_epoch"
+            and msg.get("target", {}).get("name") == bench_name
         ):
             exes.append(pathlib.Path(msg["executable"]))
     if not exes:
-        raise RuntimeError(f"w3_epoch binary not found in {manifest_dir}")
+        raise RuntimeError(f"{bench_name} binary not found in {manifest_dir}")
     return exes[-1]
 
 
@@ -165,6 +165,7 @@ def main(argv: Sequence[str]) -> int:
     ap = argparse.ArgumentParser(description="Check 0-byte and 0-Ir NoMetrics parity")
     ap.add_argument("--selftest", action="store_true", help="Run offline selftests")
     ap.add_argument("--repo-root", default=".", help="Workspace root directory")
+    ap.add_argument("--base-dir", help="Optional merge-base checkout directory for W3 Ir regression check (<= 1.02)")
     ap.add_argument("--work-dir", help="Temporary directory for uninstrumented build and outputs")
     ap.add_argument("--summary-out", help="Optional Markdown file to append summary table to")
     args = ap.parse_args(argv)
@@ -193,60 +194,103 @@ def main(argv: Sequence[str]) -> int:
         encoding="utf-8",
     )
 
-    real_bin = build_w3_bench(repo_root)
-    uninstr_bin = build_w3_bench(uninstr_dir)
+    real_w3 = build_bench(repo_root, "w3_epoch")
+    uninstr_w3 = build_bench(uninstr_dir, "w3_epoch")
+    real_w4 = build_bench(repo_root, "w4_tlsf")
+    uninstr_w4 = build_bench(uninstr_dir, "w4_tlsf")
+    real_w5 = build_bench(repo_root, "w5_overaligned")
+    uninstr_w5 = build_bench(uninstr_dir, "w5_overaligned")
 
-    size_real = measure_size(real_bin)
-    size_uninstr = measure_size(uninstr_bin)
-    size_delta = size_real - size_uninstr
+    w3_size_real = measure_size(real_w3)
+    w3_size_uninstr = measure_size(uninstr_w3)
+    w3_size_delta = w3_size_real - w3_size_uninstr
 
-    ir_nometrics = run_callgrind(
-        real_bin,
-        "rarena_w3_hot_nometrics",
-        "--callgrind-nometrics",
-        work_dir / "callgrind.nometrics.out",
-    )
-    ir_uninstr = run_callgrind(
-        uninstr_bin,
-        "rarena_w3_hot_nometrics",
-        "--callgrind-nometrics",
-        work_dir / "callgrind.uninstrumented.out",
-    )
-    ir_detailed = run_callgrind(
-        real_bin,
-        "rarena_w3_hot_detailed",
-        "--callgrind-detailed",
-        work_dir / "callgrind.detailed.out",
-    )
-    ir_delta = ir_nometrics - ir_uninstr
+    w4_size_real = measure_size(real_w4)
+    w4_size_uninstr = measure_size(uninstr_w4)
+    w4_size_delta = w4_size_real - w4_size_uninstr
 
-    table = "\n".join(
-        [
-            "## NoMetrics Callgrind `Ir` & `size_of` Parity",
-            "",
-            "| Metric | `NoMetrics` | Uninstrumented | `DetailedMetrics` | Delta (`NoMetrics - Uninstr`) |",
-            "| :--- | ---: | ---: | ---: | ---: |",
-            f"| `size_of::<LocalEpochArena>()` (bytes) | {size_real} | {size_uninstr} | — | {size_delta} |",
-            f"| Callgrind `Ir` (W3 64 frames) | {ir_nometrics} | {ir_uninstr} | {ir_detailed} | {ir_delta} |",
-            "",
-        ]
+    w3_ir_nm = run_callgrind(
+        real_w3, "rarena_w3_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w3.nm.out"
     )
+    w3_ir_un = run_callgrind(
+        uninstr_w3, "rarena_w3_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w3.un.out"
+    )
+    w3_ir_det = run_callgrind(
+        real_w3, "rarena_w3_hot_detailed", "--callgrind-detailed", work_dir / "cg.w3.det.out"
+    )
+    w3_ir_delta = w3_ir_nm - w3_ir_un
+
+    w4_ir_nm = run_callgrind(
+        real_w4, "rarena_w4_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w4.nm.out"
+    )
+    w4_ir_un = run_callgrind(
+        uninstr_w4, "rarena_w4_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w4.un.out"
+    )
+    w4_ir_det = run_callgrind(
+        real_w4, "rarena_w4_hot_detailed", "--callgrind-detailed", work_dir / "cg.w4.det.out"
+    )
+    w4_ir_delta = w4_ir_nm - w4_ir_un
+
+    w5_ir_nm = run_callgrind(
+        real_w5, "rarena_w5_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w5.nm.out"
+    )
+    w5_ir_un = run_callgrind(
+        uninstr_w5, "rarena_w5_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w5.un.out"
+    )
+    w5_ir_det = run_callgrind(
+        real_w5, "rarena_w5_hot_detailed", "--callgrind-detailed", work_dir / "cg.w5.det.out"
+    )
+    w5_ir_delta = w5_ir_nm - w5_ir_un
+
+    rows = [
+        "## NoMetrics Callgrind `Ir` & `size_of` Parity",
+        "",
+        "| Metric | `NoMetrics` | Uninstrumented | `DetailedMetrics` | Delta (`NoMetrics - Uninstr`) |",
+        "| :--- | ---: | ---: | ---: | ---: |",
+        f"| `size_of::<LocalEpochArena>()` (bytes) | {w3_size_real} | {w3_size_uninstr} | — | {w3_size_delta} |",
+        f"| `size_of::<LocalTlsfArena>()` (bytes) | {w4_size_real} | {w4_size_uninstr} | — | {w4_size_delta} |",
+        f"| Callgrind `Ir` (W3 Epoch 64 frames) | {w3_ir_nm} | {w3_ir_un} | {w3_ir_det} | {w3_ir_delta} |",
+        f"| Callgrind `Ir` (W4 TLSF 2 cycles) | {w4_ir_nm} | {w4_ir_un} | {w4_ir_det} | {w4_ir_delta} |",
+        f"| Callgrind `Ir` (W5 TLSF 1024 ops) | {w5_ir_nm} | {w5_ir_un} | {w5_ir_det} | {w5_ir_delta} |",
+    ]
+
+    errors = []
+    if w3_size_delta != 0:
+        errors.append(f"LocalEpochArena NoMetrics size_of delta is non-zero: {w3_size_delta} bytes")
+    if w4_size_delta != 0:
+        errors.append(f"LocalTlsfArena NoMetrics size_of delta is non-zero: {w4_size_delta} bytes")
+    for name, nm, un, det, delta in [
+        ("W3", w3_ir_nm, w3_ir_un, w3_ir_det, w3_ir_delta),
+        ("W4", w4_ir_nm, w4_ir_un, w4_ir_det, w4_ir_delta),
+        ("W5", w5_ir_nm, w5_ir_un, w5_ir_det, w5_ir_delta),
+    ]:
+        if delta != 0:
+            errors.append(f"{name} NoMetrics Callgrind Ir delta is non-zero: {delta} ({nm} vs {un})")
+        if nm <= 0 or det <= nm:
+            errors.append(f"{name} expected 0 < Ir(NoMetrics) < Ir(DetailedMetrics), got {nm} vs {det}")
+
+    if args.base_dir:
+        base_root = pathlib.Path(args.base_dir).resolve()
+        if (base_root / "rarena-allocator" / "benches" / "w3_epoch.rs").exists():
+            base_w3 = build_bench(base_root, "w3_epoch")
+            w3_ir_base = run_callgrind(
+                base_w3, "rarena_w3_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w3.base.out"
+            )
+            ratio = w3_ir_nm / w3_ir_base
+            rows.append(
+                f"| W3 Regression `Ir` (`head / merge-base`, gate `<= 1.02`) | {w3_ir_nm} | {w3_ir_base} (base) | — | {ratio:.6f}x |"
+            )
+            if ratio > 1.02:
+                errors.append(
+                    f"W3 Callgrind Ir regression ratio {ratio:.6f} exceeds 1.02 ({w3_ir_nm} vs base {w3_ir_base})"
+                )
+
+    rows.append("")
+    table = "\n".join(rows)
     print(table)
     if args.summary_out:
         with open(args.summary_out, "a", encoding="utf-8") as f:
             f.write(table + "\n")
-
-    errors = []
-    if size_delta != 0:
-        errors.append(f"NoMetrics size_of delta is non-zero: {size_delta} bytes")
-    if ir_delta != 0:
-        errors.append(
-            f"NoMetrics Callgrind Ir delta is non-zero: {ir_delta} ({ir_nometrics} vs {ir_uninstr})"
-        )
-    if ir_nometrics <= 0 or ir_detailed <= ir_nometrics:
-        errors.append(
-            f"Expected 0 < Ir(NoMetrics) < Ir(DetailedMetrics), got {ir_nometrics} vs {ir_detailed}"
-        )
 
     if errors:
         for err in errors:
