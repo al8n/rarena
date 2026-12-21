@@ -117,13 +117,6 @@ pub struct Accounting<M> {
   metrics: M,
 }
 
-impl<M: MetricsTracker> Accounting<M> {
-  #[inline]
-  fn tracks_metrics(&self) -> bool {
-    M::ENABLED
-  }
-}
-
 /// Engine state used as the backend parameter of local views and TLS handles.
 ///
 /// The region and all the structures addressing it move together. No pointer in
@@ -359,9 +352,9 @@ pub struct LocalTlsfInner<
   in_place_grow: bool,
   zero_on_free: bool,
   _policy: PhantomData<O>,
-  counts: Accounting<M::Storage>,
   region: Region<'a>,
   core: TlsfCore<P>,
+  counts: Accounting<M::Storage>,
 }
 
 impl<'a, P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> LocalTlsfInner<'a, P, O, M> {
@@ -382,9 +375,9 @@ impl<'a, P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> LocalTlsfInner<'a, P, O
       in_place_grow: opts.tlsf.in_place_grow,
       zero_on_free: opts.memory.zero_on_free,
       _policy: PhantomData,
-      counts,
       region,
       core,
+      counts,
     })
   }
 }
@@ -741,7 +734,7 @@ impl<'a, E: Entry> Access<'a, E> {
   fn failed(
     counts: &mut Accounting<<E::Arena as Backend>::Tracker>,
   ) -> Result<NonNull<[u8]>, AllocError> {
-    if counts.tracks_metrics() {
+    if Self::METRICS_ENABLED {
       counts.metrics.record_failed_alloc();
     }
     counts.diagnostics.record_oom();
@@ -751,9 +744,10 @@ impl<'a, E: Entry> Access<'a, E> {
   #[inline]
   fn allocate(&mut self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
     if let Ok(block) = self.backend().allocate_region(layout, zeroed) {
-      let counts = self.backend().counts_mut();
-      if counts.tracks_metrics() {
-        counts
+      if Self::METRICS_ENABLED {
+        self
+          .backend()
+          .counts_mut()
           .metrics
           .record_region_alloc(layout.size(), block.len());
       }
@@ -775,7 +769,7 @@ impl<'a, E: Entry> Access<'a, E> {
         }
         let counts = self.backend().counts_mut();
         counts.fallback_live_allocs += 1;
-        if counts.tracks_metrics() {
+        if Self::METRICS_ENABLED {
           counts.metrics.record_fallback_alloc(layout.size());
         }
         counts.diagnostics.record_fallback();
@@ -799,7 +793,7 @@ impl<'a, E: Entry> Access<'a, E> {
       self.external(|| unsafe { Global.deallocate(ptr, old) });
       let counts = self.backend().counts_mut();
       counts.fallback_live_allocs -= 1;
-      if counts.tracks_metrics() {
+      if Self::METRICS_ENABLED {
         counts.metrics.record_fallback_dealloc();
       }
       return;
@@ -807,8 +801,8 @@ impl<'a, E: Entry> Access<'a, E> {
     // SAFETY: every live nonzero block under ReturnError is a region block.
     // Under FallbackGlobal we excluded Global blocks above.
     let outcome = unsafe { self.backend().deallocate_region(off, old) };
-    let counts = self.backend().counts_mut();
-    if counts.tracks_metrics() {
+    if Self::METRICS_ENABLED {
+      let counts = self.backend().counts_mut();
       counts.metrics.record_region_dealloc(outcome.prev_phys);
       if outcome.tail_lifo_hit {
         counts.metrics.record_tail_lifo_hit();
@@ -912,12 +906,13 @@ impl<'a, E: Entry> Access<'a, E> {
     }
     // SAFETY: copying succeeded and ownership of the source now returns to its engine.
     let outcome = unsafe { self.backend().deallocate_region(off, old) };
-    let counts = self.backend().counts_mut();
     if fallback {
+      let counts = self.backend().counts_mut();
       counts.fallback_live_allocs += 1;
       counts.diagnostics.record_fallback();
     }
-    if counts.tracks_metrics() {
+    if Self::METRICS_ENABLED {
+      let counts = self.backend().counts_mut();
       if outcome.tail_lifo_hit {
         counts.metrics.record_tail_lifo_hit();
       }

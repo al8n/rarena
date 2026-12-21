@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """Verify 0-byte and 0-instruction Callgrind Ir parity for NoMetrics (Revision 8 §7.2).
 
-Compiles the real workspace `w3_epoch` benchmark alongside a genuinely uninstrumented
-copy (with the `Accounting::metrics` field and every `metrics.record_*` call removed
-from `local.rs`) in a temporary directory, then compares:
-  1. `size_of` of `LocalEpochArena<..., NoMetrics>` vs uninstrumented (`0` bytes delta)
-  2. Callgrind `Ir` of `rarena_w3_hot_nometrics` vs uninstrumented (`0` instructions delta)
-  3. Callgrind `Ir` of `rarena_w3_hot_nometrics` < `rarena_w3_hot_detailed`
+Compiles the real workspace benchmarks alongside a genuinely uninstrumented copy
+(with the `Accounting::metrics` field and complete metrics guards removed from
+`local.rs`) in a temporary directory, then compares arena sizes and Callgrind
+`Ir` for W3, W4 and W5 against the uninstrumented and detailed variants.
 """
 
 from __future__ import annotations
@@ -21,6 +19,18 @@ import sys
 from typing import Sequence
 
 
+EXPECTED_METRICS_GUARDS = (
+    ("record_failed_alloc",),
+    ("record_region_alloc",),
+    ("record_fallback_alloc",),
+    ("record_fallback_dealloc",),
+    ("record_region_dealloc", "record_tail_lifo_hit"),
+    ("record_global_to_global_realloc",),
+    ("record_region_to_region_realloc", "record_tail_lifo_hit", "record_in_place_grow_hit"),
+    ("record_tail_lifo_hit", "record_region_to_global_realloc", "record_region_to_region_realloc"),
+)
+
+
 def strip_metrics_from_local_rs(source: str) -> str:
     """Produce a genuinely uninstrumented local.rs with zero MetricsTracker field or calls."""
     out = source
@@ -28,36 +38,35 @@ def strip_metrics_from_local_rs(source: str) -> str:
         raise ValueError("Expected exactly one Accounting metrics field")
     out = out.replace("  metrics: M,\n", "  _metrics: PhantomData<M>,\n", 1)
     snapshot = "      metrics: self.counts.metrics.snapshot(),\n"
-    if snapshot not in out:
-        raise ValueError("Expected at least one metrics snapshot")
+    if out.count(snapshot) != 2:
+        raise ValueError("Expected exactly two metrics snapshots")
     out = out.replace(snapshot, "      metrics: None,\n")
 
-    # Remove every metrics.record_* statement and empty conditional guard around them.
-    patterns = [
-        r"\n[ \t]*counts\.metrics\.record_failed_alloc\(\);",
-        r"\n[ \t]*counts\s*\n?[ \t]*\.metrics\s*\n?[ \t]*\.record_region_alloc\([^;]*\);",
-        r"\n[ \t]*counts\.metrics\.record_fallback_alloc\([^;]*\);",
-        r"\n[ \t]*counts\.metrics\.record_region_dealloc\([^;]*\);",
-        r"\n[ \t]*if outcome\.tail_lifo_hit \{\s*\n[ \t]*counts\.metrics\.record_tail_lifo_hit\(\);\s*\n[ \t]*\}",
-        r"\n[ \t]*counts\.metrics\.record_fallback_dealloc\(\);",
-        r"\n[ \t]*self\s*\n?[ \t]*\.backend\(\)\s*\n?[ \t]*\.counts_mut\(\)\s*\n?[ \t]*\.metrics\s*\n?[ \t]*\.record_global_to_global_realloc\([^;]*\);",
-        (
-            r"\n[ \t]*let metrics = &mut self\.backend\(\)\.counts_mut\(\)\.metrics;\s*"
-            r"\n[ \t]*metrics\.record_region_to_region_realloc\([^;]*\);\s*"
-            r"\n[ \t]*if outcome\.tail_lifo_hit \{\s*"
-            r"\n[ \t]*metrics\.record_tail_lifo_hit\(\);\s*"
-            r"\n[ \t]*\}\s*"
-            r"\n[ \t]*if new\.size\(\) > old\.size\(\) \{\s*"
-            r"\n[ \t]*metrics\.record_in_place_grow_hit\(\);\s*"
-            r"\n[ \t]*\}"
-        ),
-        r"\n[ \t]*counts\s*\n?[ \t]*\.metrics\s*\n?[ \t]*\.record_region_to_global_realloc\([^;]*\);",
-        r"\n[ \t]*counts\s*\n?[ \t]*\.metrics\s*\n?[ \t]*\.record_region_to_region_realloc\([^;]*\);",
-    ]
-    for pat in patterns:
-        out, n = re.subn(pat, "", out)
-        if n == 0:
-            raise ValueError(f"Expected to strip metrics pattern, matched 0 times:\n{pat}")
+    guards = []
+
+    def remove_guard(match: re.Match[str]) -> str:
+        calls = re.findall(r"\.\s*(record_[a-zA-Z0-9_]+)\s*\(", match.group("body"))
+        guards.append(tuple(calls))
+        return ""
+
+    pattern = (
+        r"(?m)^(?P<i> *)if Self::METRICS_ENABLED \{\n"
+        r"(?P<body>(?:(?P=i) [^\n]*\n)+)(?P=i)\}\n(?!\s*else\b)"
+    )
+    out, count = re.subn(pattern, remove_guard, out)
+    if count != len(EXPECTED_METRICS_GUARDS) or tuple(guards) != EXPECTED_METRICS_GUARDS:
+        raise ValueError(f"Unexpected metrics guards or recording calls: {guards}")
+    for required in (
+        "diagnostics", "fallback_live_allocs", "region_live_allocs", "deallocate_region",
+        "allocate_region", ".external(", "Global.",
+    ):
+        if out.count(required) != source.count(required):
+            raise ValueError(f"Metrics stripping removed required accounting or allocator code: {required}")
+
+    enabled = "  const METRICS_ENABLED: bool = <<E::Arena as Backend>::Tracker as MetricsTracker>::ENABLED;\n"
+    if out.count(enabled) != 1:
+        raise ValueError("Expected exactly one METRICS_ENABLED declaration")
+    out = out.replace(enabled, "", 1)
 
     # These results and fields are needed only for the removed accounting.
     outcome = "let outcome = unsafe { self.backend().deallocate_region(off, old) };"
@@ -70,8 +79,12 @@ def strip_metrics_from_local_rs(source: str) -> str:
             raise ValueError(f"Expected exactly one {name} declaration")
         out = out.replace(declaration, f"#[allow(dead_code)]\n{declaration}", 1)
 
-    if ".metrics" in out or "record_region_alloc" in out or "record_tail_lifo_hit" in out:
+    if re.search(r"\.\s*metrics\b|\bMETRICS_ENABLED\b|\btracks_metrics\b", out):
         raise ValueError("Residual metrics instrumentation remained after stripping local.rs")
+    records = set(re.findall(r"\.\s*(record_[a-zA-Z0-9_]+)\s*\(", out))
+    diagnostics = {"record_fallback", "record_hugepage_fallback", "record_oom", "record_purge"}
+    if records - diagnostics:
+        raise ValueError(f"Unexpected recording calls remained: {sorted(records - diagnostics)}")
     return out
 
 
@@ -143,11 +156,70 @@ def run_callgrind(bench_bin: pathlib.Path, toggle_fn: str, flag: str, out_file: 
 
 
 def run_selftest() -> int:
-    local_rs = pathlib.Path("rarena-allocator/src/mem/local.rs")
-    if local_rs.exists():
-        stripped = strip_metrics_from_local_rs(local_rs.read_text(encoding="utf-8"))
-        assert "_metrics: PhantomData<M>," in stripped
-        assert ".metrics" not in stripped
+    local_rs = pathlib.Path(__file__).resolve().parent.parent / "rarena-allocator/src/mem/local.rs"
+    source = local_rs.read_text(encoding="utf-8")
+    stripped = strip_metrics_from_local_rs(source)
+    assert "_metrics: PhantomData<M>," in stripped
+    assert ".metrics" not in stripped
+    assert "METRICS_ENABLED" not in stripped
+    assert "if outcome.tail_lifo_hit" not in stripped
+    assert "if new.size() > old.size()" not in stripped
+    assert stripped.count("let _ = unsafe { self.backend().deallocate_region(off, old) };") == 2
+    assert stripped.count("let counts = self.backend().counts_mut();") == (
+        source.count("let counts = self.backend().counts_mut();") - 2
+    )
+    for required in (
+        "counts.fallback_live_allocs += 1;",
+        "counts.fallback_live_allocs -= 1;",
+        "counts.diagnostics.record_oom();",
+        "counts.diagnostics.record_fallback();",
+    ):
+        assert stripped.count(required) == source.count(required) > 0
+
+    preserved = source.replace(
+        "    counts.diagnostics.record_oom();",
+        "    preserved_unrelated_statement();\n    counts.diagnostics.record_oom();",
+        1,
+    )
+    assert "preserved_unrelated_statement();" in strip_metrics_from_local_rs(preserved)
+
+    bad_sources = [
+        source.replace(
+            "counts.metrics.record_failed_alloc();",
+            "counts.fallback_live_allocs += 1;\n      counts.metrics.record_failed_alloc();",
+            1,
+        ),
+        source.replace(
+            "counts.metrics.record_failed_alloc();",
+            "self.backend().deallocate_region(off, old);\n      counts.metrics.record_failed_alloc();",
+            1,
+        ),
+        source.replace(
+            "counts.metrics.record_failed_alloc();",
+            "counts.metrics.record_failed_alloc();\n      counts.metrics.record_failed_alloc();",
+            1,
+        ),
+        source.replace(
+            "      counts.metrics.record_failed_alloc();\n    }",
+            "      counts.metrics.record_failed_alloc();",
+            1,
+        ),
+        source.replace(
+            "      counts.metrics.record_failed_alloc();\n    }",
+            "      counts.metrics.record_failed_alloc();\n    }\n    else { unexpected(); }",
+            1,
+        ),
+        source + "\nunexpected.record_new_metric();\n",
+        source + "\nif Self::METRICS_ENABLED {\n  counts.metrics.record_failed_alloc();\n}\n",
+    ]
+    for bad_source in bad_sources:
+        assert bad_source != source
+        try:
+            strip_metrics_from_local_rs(bad_source)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("stripper accepted unexpected or malformed instrumentation")
 
     sample = "# callgrind format\nevents: Ir\nsummary: 1234567\n"
     import tempfile

@@ -28,6 +28,8 @@ const SIZE_MASK: usize = !0b111;
 const INHERITED: usize = SPAN_FIRST_BIT | PREV_FREE_BIT;
 const PARTIAL_BIN_SCAN_LIMIT: usize = 64;
 
+type Bin = (usize, usize);
+
 #[cfg(rarena_asan_poison)]
 unsafe extern "C" {
   fn __asan_poison_memory_region(addr: *const u8, size: usize);
@@ -52,6 +54,30 @@ unsafe fn invalidate(start: NonNull<u8>, len: usize) {
 pub(crate) unsafe fn restore(start: NonNull<u8>, len: usize) {
   // SAFETY: The range remains backed throughout the change in accessibility.
   unsafe { __asan_unpoison_memory_region(start.as_ptr(), len) };
+}
+
+/// # Safety
+/// The caller owns all len accessible bytes at off, including any slack.
+#[cold]
+#[inline(never)]
+unsafe fn scrub(root: NonNull<u8>, off: usize, len: usize) {
+  // SAFETY: The exclusive range still belongs to the relinquished allocation.
+  unsafe { root.byte_add(off).as_ptr().write_bytes(0, len) };
+}
+
+/// # Safety
+/// The caller relinquishes this accessible payload or suffix before any
+/// free-block metadata is installed in it.
+#[inline]
+unsafe fn release_payload(root: NonNull<u8>, off: usize, len: usize, zero_on_free: bool) {
+  // SAFETY: Scrubbing precedes both poisoning and reuse for metadata.
+  unsafe {
+    if zero_on_free {
+      scrub(root, off, len);
+    }
+    #[cfg(rarena_asan_poison)]
+    invalidate(root.byte_add(off), len);
+  }
 }
 
 /// # Safety
@@ -164,8 +190,7 @@ fn search_size<P: TlsfProfile>(required: usize, align: usize) -> Option<usize> {
   required.checked_add(align.checked_sub(P::MIN_ALIGN)?.checked_add(align)?)
 }
 
-/// Sizes passed here lie between the profile's minimum and maximum block
-/// sizes. The rounded search key need not itself be a multiple of MIN_ALIGN.
+/// Physical block sizes lie between the profile's minimum and maximum.
 #[inline]
 pub(crate) fn mapping_insert<P: TlsfProfile>(size: usize) -> (usize, usize) {
   let raw = (usize::BITS - 1 - size.leading_zeros()) as usize;
@@ -181,15 +206,20 @@ pub(crate) fn mapping_insert<P: TlsfProfile>(size: usize) -> (usize, usize) {
 
 /// Round a representable search key up to the first guaranteed-fit bucket.
 #[inline]
-fn mapping_search<P: TlsfProfile>(size: usize) -> Option<(usize, usize)> {
+fn mapping_search<P: TlsfProfile>(size: usize) -> Option<Bin> {
   let raw = (usize::BITS - 1 - size.leading_zeros()) as usize;
   if P::SL_BITS > tlsf_fl_shift::<P>() && raw < P::SL_BITS {
     return Some((0, (size - tlsf_min_block_size::<P>()) / P::MIN_ALIGN));
   }
-  // SL_BITS <= raw <= FL_MAX < usize::BITS for the remaining classes.
-  let step = (1usize << (raw - P::SL_BITS)) - 1;
-  let rounded = size.checked_add(step)?;
-  (rounded <= tlsf_max_block_size::<P>()).then(|| mapping_insert::<P>(rounded))
+  // Round up within the row, carrying a full row into the next exponent.
+  // SL_BITS <= raw <= FL_MAX < usize::BITS for these classes.
+  let shift = raw - P::SL_BITS;
+  let step = (1usize << shift) - 1;
+  let mut fl = raw - tlsf_fl_shift::<P>();
+  let mut sl = ((size >> shift) & (P::SL_LEN - 1)) + usize::from((size & step) != 0);
+  fl += sl >> P::SL_BITS;
+  sl &= P::SL_LEN - 1;
+  (fl < P::FL_COUNT).then_some((fl, sl))
 }
 
 /// A prevalidated allocation plan. The caller keeps the free block linked,
@@ -201,6 +231,8 @@ struct Carve {
   flags: usize,
   aligned_hdr: usize,
   required: usize,
+  // Only the bitmap search guarantees that the candidate is a list head.
+  head_bin: Option<Bin>,
 }
 
 impl Carve {
@@ -237,6 +269,7 @@ impl Carve {
       flags: header & INHERITED,
       aligned_hdr,
       required,
+      head_bin: None,
     })
   }
 
@@ -259,6 +292,8 @@ struct Merged {
   end: usize,
   flags: usize,
   prev_phys: usize,
+  // Absorbing a free successor leaves the final PREV_FREE_BIT set already.
+  successor: Option<usize>,
 }
 
 /// The size-class index stores only region-relative offsets. The backing and
@@ -307,51 +342,95 @@ impl<P: TlsfProfile> TlsfCore<P> {
     core
   }
 
-  #[inline]
-  fn head(&self, (fl, sl): (usize, usize)) -> usize {
-    self
-      .blocks
-      .as_ref()
-      .get(fl)
-      .and_then(|row| row.as_ref().get(sl))
-      .copied()
-      .unwrap_or(NONE)
+  /// # Safety
+  /// fl is a mapped class or the index of a set first-level bit.
+  #[inline(always)]
+  unsafe fn row_bits(&self, fl: usize) -> u32 {
+    debug_assert!(fl < P::FL_COUNT);
+    // SAFETY: Each sealed profile has exactly FL_COUNT rows.
+    unsafe { *self.sl_bitmap.as_ref().get_unchecked(fl) }
   }
 
-  // Only this method changes the bitmaps. The sealed table dimensions
-  // guarantee that a valid slot has fl < 64 and sl < 32.
-  #[inline]
-  fn set_head(&mut self, (fl, sl): (usize, usize), head: usize) {
-    if let Some(slot) = self
-      .blocks
-      .as_mut()
-      .get_mut(fl)
-      .and_then(|row| row.as_mut().get_mut(sl))
-      && let Some(bits) = self.sl_bitmap.as_mut().get_mut(fl)
-    {
-      *slot = head;
-      if head == NONE {
-        *bits &= !(1u32 << sl);
-        if *bits == 0 {
-          self.fl_bitmap &= !(1u64 << fl);
-        }
-      } else {
-        *bits |= 1u32 << sl;
-        self.fl_bitmap |= 1u64 << fl;
-      }
+  /// # Safety
+  /// The bin comes from a representable size or set occupancy bits.
+  #[inline(always)]
+  unsafe fn head(&self, (fl, sl): Bin) -> usize {
+    debug_assert!(fl < P::FL_COUNT && sl < P::SL_LEN);
+    // SAFETY: The sealed table has FL_COUNT rows of SL_LEN offsets.
+    unsafe {
+      *self
+        .blocks
+        .as_ref()
+        .get_unchecked(fl)
+        .as_ref()
+        .get_unchecked(sl)
     }
   }
 
   /// # Safety
-  /// The caller owns the detached block `[hdr, hdr + size)`, size >= M. Its
-  /// successor must also be marked with PREV_FREE_BIT before publication.
+  /// The bin meets head's bounds. The caller must preserve occupancy or
+  /// update the corresponding bitmap bits before the next operation.
+  #[inline(always)]
+  unsafe fn head_mut(&mut self, (fl, sl): Bin) -> &mut usize {
+    debug_assert!(fl < P::FL_COUNT && sl < P::SL_LEN);
+    // SAFETY: The sealed table has FL_COUNT rows of SL_LEN offsets.
+    unsafe {
+      self
+        .blocks
+        .as_mut()
+        .get_unchecked_mut(fl)
+        .as_mut()
+        .get_unchecked_mut(sl)
+    }
+  }
+
+  /// # Safety
+  /// The bin meets head's bounds. The new head is NONE or a free node in it.
+  #[inline(always)]
+  unsafe fn set_head(&mut self, (fl, sl): Bin, head: usize) {
+    debug_assert!(fl < P::FL_COUNT);
+    // SAFETY: Both sealed tables have FL_COUNT rows. The bin also satisfies
+    // fl < 64 and sl < 32, so only valid occupancy bits can be set.
+    let bits = unsafe {
+      *self.head_mut((fl, sl)) = head;
+      self.sl_bitmap.as_mut().get_unchecked_mut(fl)
+    };
+    if head == NONE {
+      *bits &= !(1u32 << sl);
+      if *bits == 0 {
+        self.fl_bitmap &= !(1u64 << fl);
+      }
+    } else {
+      *bits |= 1u32 << sl;
+      self.fl_bitmap |= 1u64 << fl;
+    }
+  }
+
+  /// # Safety
+  /// The caller owns the detached block `[hdr, hdr + size)`, size >= M.
+  /// Its successor must have PREV_FREE_BIT set before the next operation.
+  /// A private carve may initialize the successor just after linking a prefix.
   #[inline]
   unsafe fn insert(&mut self, root: NonNull<u8>, hdr: usize, size: usize, flags: usize) {
-    let bin = mapping_insert::<P>(size);
-    let head = self.head(bin);
+    // SAFETY: The detached physical block has a representable size.
+    unsafe { self.insert_in_bin(root, hdr, size, flags, mapping_insert::<P>(size)) };
+  }
+
+  /// # Safety
+  /// The block meets insert's requirements, and bin is its mapped size class.
+  #[inline]
+  unsafe fn insert_in_bin(
+    &mut self,
+    root: NonNull<u8>,
+    hdr: usize,
+    size: usize,
+    flags: usize,
+    bin: Bin,
+  ) {
     // SAFETY: A minimum block has four disjoint word slots. Every linked
     // node is another free block in this same region.
     unsafe {
+      let head = self.head(bin);
       write_word(root, hdr, size | flags | FREE_BIT);
       write_word(root, hdr + W, head);
       write_word(root, hdr + 2 * W, NONE);
@@ -359,21 +438,45 @@ impl<P: TlsfProfile> TlsfCore<P> {
       if head != NONE {
         write_word(root, head + 2 * W, hdr);
       }
+      self.set_head(bin, hdr);
     }
-    self.set_head(bin, hdr);
+  }
+
+  /// # Safety
+  /// hdr is the first node of this nonempty bin in the same region.
+  #[inline(always)]
+  unsafe fn pop_head(&mut self, root: NonNull<u8>, hdr: usize, bin: Bin) {
+    // SAFETY: The head has no predecessor and its next link is initialized.
+    unsafe {
+      let next = read_word(root, hdr + W);
+      if next == NONE {
+        self.set_head(bin, NONE);
+      } else {
+        *self.head_mut(bin) = next;
+        write_word(root, next + 2 * W, NONE);
+      }
+    }
   }
 
   /// # Safety
   /// hdr is a currently linked free block of this size in this region.
   #[inline]
   unsafe fn unlink(&mut self, root: NonNull<u8>, hdr: usize, size: usize) {
+    // SAFETY: The linked block belongs to the bin for its physical size.
+    unsafe { self.unlink_in_bin(root, hdr, mapping_insert::<P>(size)) };
+  }
+
+  /// # Safety
+  /// hdr is a currently linked free node of bin in this region.
+  #[inline]
+  unsafe fn unlink_in_bin(&mut self, root: NonNull<u8>, hdr: usize, bin: Bin) {
     // SAFETY: Only free blocks have initialized links. A nonempty link
     // identifies the corresponding neighbor in the same bucket.
     unsafe {
       let next = read_word(root, hdr + W);
       let prev = read_word(root, hdr + 2 * W);
       if prev == NONE {
-        self.set_head(mapping_insert::<P>(size), next);
+        self.set_head(bin, next);
       } else {
         write_word(root, prev + W, next);
       }
@@ -384,22 +487,24 @@ impl<P: TlsfProfile> TlsfCore<P> {
   }
 
   #[inline]
-  fn guaranteed_candidate(&self, search: usize) -> Option<usize> {
+  fn guaranteed_candidate(&self, search: usize) -> Option<Bin> {
     let (fl, sl) = mapping_search::<P>(search)?;
-    let mask = *self.sl_bitmap.as_ref().get(fl)? & u32::MAX.checked_shl(sl as u32)?;
+    // SAFETY: The search mapped a representable row and sl < SL_LEN <= 32.
+    let mask = unsafe { self.row_bits(fl) } & (u32::MAX << (sl as u32));
     if mask != 0 {
-      return Some(self.head((fl, mask.trailing_zeros() as usize)));
+      return Some((fl, mask.trailing_zeros() as usize));
     }
     if fl + 1 >= P::FL_COUNT {
       return None;
     }
-    let higher = self.fl_bitmap & u64::MAX.checked_shl((fl + 1) as u32)?;
+    let higher = self.fl_bitmap & (u64::MAX << ((fl + 1) as u32));
     if higher == 0 {
       return None;
     }
     let fl = higher.trailing_zeros() as usize;
-    let row = *self.sl_bitmap.as_ref().get(fl)?;
-    (row != 0).then(|| self.head((fl, row.trailing_zeros() as usize)))
+    // SAFETY: Only set_head updates occupancy and it sets only valid rows.
+    let row = unsafe { self.row_bits(fl) };
+    (row != 0).then(|| (fl, row.trailing_zeros() as usize))
   }
 
   /// # Safety
@@ -412,12 +517,17 @@ impl<P: TlsfProfile> TlsfCore<P> {
     let search = search_size::<P>(required, align).filter(|&s| s <= tlsf_max_block_size::<P>());
     // Step A. A set bitmap bit identifies a linked, initialized free header.
     if let Some(size) = search
-      && let Some(hdr) = self.guaranteed_candidate(size)
-      // SAFETY: The selected nonempty bucket owns a free block at hdr.
-      && let Some(plan) =
-        Carve::check_fit::<P>(root, hdr, unsafe { read_word(root, hdr) }, required, align)
+      && let Some(bin) = self.guaranteed_candidate(size)
     {
-      return Some(plan);
+      // SAFETY: The selected nonempty bucket owns a free block at hdr.
+      let (hdr, header) = unsafe {
+        let hdr = self.head(bin);
+        (hdr, read_word(root, hdr))
+      };
+      if let Some(mut plan) = Carve::check_fit::<P>(root, hdr, header, required, align) {
+        plan.head_bin = Some(bin);
+        return Some(plan);
+      }
     }
 
     // Step B is reached on every miss, including rounding overflow and an
@@ -439,15 +549,18 @@ impl<P: TlsfProfile> TlsfCore<P> {
 
   /// # Safety
   /// root and the index meet find_candidate's requirements.
+  /// bin was mapped from a representable physical or search size.
   #[cold]
+  #[inline(never)]
   unsafe fn scan_bin(
     &self,
     root: NonNull<u8>,
-    bin: (usize, usize),
+    bin: Bin,
     required: usize,
     align: usize,
   ) -> Option<Carve> {
-    let mut hdr = self.head(bin);
+    // SAFETY: The mapped bin lies in the sealed table.
+    let mut hdr = unsafe { self.head(bin) };
     for _ in 0..PARTIAL_BIN_SCAN_LIMIT {
       if hdr == NONE {
         break;
@@ -463,12 +576,35 @@ impl<P: TlsfProfile> TlsfCore<P> {
     None
   }
 
+  /// # Safety
+  /// The detached extent can hold both the allocation and a full free block.
+  /// The initialized successor at end already has PREV_FREE_BIT set.
+  #[inline]
+  unsafe fn split(
+    &mut self,
+    root: NonNull<u8>,
+    hdr: usize,
+    end: usize,
+    flags: usize,
+    required: usize,
+  ) -> usize {
+    let tail = hdr + required;
+    // SAFETY: Both blocks have disjoint metadata and the suffix immediately
+    // follows an allocated block, so it inherits no flags.
+    unsafe {
+      write_word(root, hdr, required | flags);
+      self.insert(root, tail, end - tail, 0);
+    }
+    required - W
+  }
+
   /// Install an allocated block and optional maximal suffix. Return the
   /// actual usable byte count, including any absorbed remainder.
   ///
   /// # Safety
   /// `[hdr, end)` is a detached extent of at least required bytes in one
-  /// span, end is an initialized successor, and flags belong to hdr.
+  /// span, end is an initialized successor with PREV_FREE_BIT set, and
+  /// flags belong to hdr.
   #[inline]
   unsafe fn finish(
     &mut self,
@@ -479,19 +615,16 @@ impl<P: TlsfProfile> TlsfCore<P> {
     required: usize,
     split_threshold: usize,
   ) -> usize {
-    let tail = hdr + required;
-    let rem = end - tail;
-    // SAFETY: The caller checked the extent before unlinking. The successor
-    // can be a live block or the sentinel. Only its previous-free bit changes.
-    unsafe {
-      let successor = read_word(root, end);
-      if rem >= split_threshold.max(tlsf_min_block_size::<P>()) {
-        write_word(root, hdr, required | flags);
-        write_word(root, end, successor | PREV_FREE_BIT);
-        self.insert(root, tail, rem, 0);
-        required - W
-      } else {
-        let size = end - hdr;
+    let size = end - hdr;
+    if size - required >= split_threshold.max(tlsf_min_block_size::<P>()) {
+      // SAFETY: The remainder holds a free block. Its successor still
+      // follows free storage and needs no metadata change.
+      unsafe { self.split(root, hdr, end, flags, required) }
+    } else {
+      // SAFETY: Absorbing the remainder changes only the initialized
+      // successor's previous-free bit, including at the sentinel.
+      unsafe {
+        let successor = read_word(root, end);
         write_word(root, hdr, size | flags);
         write_word(root, end, successor & !PREV_FREE_BIT);
         size - W
@@ -500,8 +633,25 @@ impl<P: TlsfProfile> TlsfCore<P> {
   }
 
   /// # Safety
+  /// The new allocation owns exactly usable bytes following its header.
+  #[inline(always)]
+  unsafe fn payload(root: NonNull<u8>, hdr: usize, usable: usize, zeroed: bool) -> NonNull<[u8]> {
+    // SAFETY: Restore and optionally zero the entire returned range,
+    // including padding and absorbed slack, up to the next header.
+    unsafe {
+      let payload = root.byte_add(hdr + W);
+      #[cfg(rarena_asan_poison)]
+      restore(payload, usable);
+      if zeroed {
+        payload.as_ptr().write_bytes(0, usable);
+      }
+      NonNull::slice_from_raw_parts(payload, usable)
+    }
+  }
+
+  /// # Safety
   /// plan describes an exclusively owned, detached extent. The word at
-  /// plan.end is already initialized, even for a newly acquired span.
+  /// plan.end has PREV_FREE_BIT set, even for a newly acquired span.
   #[inline]
   unsafe fn carve(
     &mut self,
@@ -522,19 +672,12 @@ impl<P: TlsfProfile> TlsfCore<P> {
     // SAFETY: check_fit proved hdr + required <= end before any mutation.
     let usable = unsafe { self.finish(root, hdr, plan.end, flags, plan.required, split_threshold) };
     // SAFETY: The allocation owns exactly these bytes up to the next header.
-    unsafe {
-      let payload = root.byte_add(hdr + W);
-      #[cfg(rarena_asan_poison)]
-      restore(payload, usable);
-      if zeroed {
-        payload.as_ptr().write_bytes(0, usable);
-      }
-      NonNull::slice_from_raw_parts(payload, usable)
-    }
+    unsafe { Self::payload(root, hdr, usable, zeroed) }
   }
 
   /// # Safety
-  /// plan is an unchanged find_candidate result from this index and root.
+  /// plan is an unchanged find_candidate or scan_bin result from this
+  /// index and root.
   #[inline]
   unsafe fn allocate_from_block(
     &mut self,
@@ -546,7 +689,11 @@ impl<P: TlsfProfile> TlsfCore<P> {
     // SAFETY: The plan covers exactly the linked candidate and excludes
     // its initialized successor. Nothing after unlink can fail.
     unsafe {
-      self.unlink(root, plan.hdr, plan.end - plan.hdr);
+      if let Some(bin) = plan.head_bin {
+        self.pop_head(root, plan.hdr, bin);
+      } else {
+        self.unlink(root, plan.hdr, plan.end - plan.hdr);
+      }
       self.carve(root, plan, split_threshold, zeroed)
     }
   }
@@ -567,9 +714,125 @@ impl<P: TlsfProfile> TlsfCore<P> {
     unsafe {
       #[cfg(rarena_asan_poison)]
       invalidate(root.byte_add(plan.hdr), plan.end - plan.hdr + W);
-      write_word(root, plan.end, 0);
+      write_word(root, plan.end, PREV_FREE_BIT);
       self.carve(root, plan, split_threshold, zeroed)
     }
+  }
+
+  /// # Safety
+  /// bin is a nonempty guaranteed-fit class for required, and the requested
+  /// alignment is at most MIN_ALIGN. The index and root are paired.
+  #[inline(always)]
+  unsafe fn allocate_head(
+    &mut self,
+    root: NonNull<u8>,
+    bin: Bin,
+    required: usize,
+    split_threshold: usize,
+    zeroed: bool,
+  ) -> NonNull<[u8]> {
+    // SAFETY: The selected size class starts at or above required. All
+    // physical payloads already satisfy this alignment without a prefix.
+    let (hdr, header) = unsafe {
+      let hdr = self.head(bin);
+      (hdr, read_word(root, hdr))
+    };
+    let size = header & SIZE_MASK;
+    let end = hdr + size;
+    debug_assert!(size >= required);
+    let rem = size - required;
+    let min_split = split_threshold.max(tlsf_min_block_size::<P>());
+    let usable = if rem >= min_split {
+      let tail = hdr + required;
+      let new_bin = mapping_insert::<P>(rem);
+      // SAFETY: The suffix holds all four metadata words. Its successor
+      // already follows free storage, even if it is the span sentinel.
+      unsafe {
+        if new_bin == bin {
+          // The suffix takes the old head's place without changing occupancy.
+          let next = read_word(root, hdr + W);
+          *self.head_mut(bin) = tail;
+          write_word(root, hdr, required | (header & INHERITED));
+          write_word(root, tail, rem | FREE_BIT);
+          write_word(root, tail + W, next);
+          write_word(root, tail + 2 * W, NONE);
+          write_word(root, end - W, tail);
+          if next != NONE {
+            write_word(root, next + 2 * W, tail);
+          }
+        } else {
+          self.pop_head(root, hdr, bin);
+          write_word(root, hdr, required | (header & INHERITED));
+          self.insert_in_bin(root, tail, rem, 0, new_bin);
+        }
+      }
+      required - W
+    } else {
+      // SAFETY: The entire head becomes allocated. Its initialized successor
+      // can no longer use the old footer.
+      unsafe {
+        self.pop_head(root, hdr, bin);
+        write_word(root, hdr, size | (header & INHERITED));
+        let successor = read_word(root, end);
+        write_word(root, end, successor & !PREV_FREE_BIT);
+      }
+      size - W
+    };
+    // SAFETY: The chosen block has been detached and its extent committed.
+    unsafe { Self::payload(root, hdr, usable, zeroed) }
+  }
+
+  /// # Safety
+  /// The paired, nonempty request needs an alignment plan or missed the
+  /// guaranteed-fit search at the default alignment.
+  #[inline(never)]
+  unsafe fn allocate_planned(
+    &mut self,
+    root: NonNull<u8>,
+    layout: Layout,
+    split_threshold: usize,
+    zeroed: bool,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    let plan = if layout.align() <= P::MIN_ALIGN {
+      let required = req_block_size::<P>(layout.size()).ok_or(AllocError)?;
+      // SAFETY: With no alignment prefix only the original partial bin
+      // remains, including when rounding carried past the last row.
+      unsafe {
+        self.scan_bin(
+          root,
+          mapping_insert::<P>(required),
+          required,
+          layout.align(),
+        )
+      }
+    } else {
+      // SAFETY: The candidate remains linked until the alignment plan fits.
+      unsafe { self.find_candidate(root, layout) }
+    }
+    .ok_or(AllocError)?;
+    // SAFETY: The index and root stayed paired and unchanged through search.
+    Ok(unsafe { self.allocate_from_block(root, plan, split_threshold, zeroed) })
+  }
+
+  /// # Safety
+  /// root belongs to this standalone index. The layout is nonempty.
+  #[inline]
+  unsafe fn allocate_inner(
+    &mut self,
+    root: NonNull<u8>,
+    layout: Layout,
+    split_threshold: usize,
+    zeroed: bool,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    if layout.align() <= P::MIN_ALIGN {
+      let required = req_block_size::<P>(layout.size()).ok_or(AllocError)?;
+      if let Some(bin) = self.guaranteed_candidate(required) {
+        // SAFETY: The search found a nonempty bin whose smallest block fits.
+        return Ok(unsafe { self.allocate_head(root, bin, required, split_threshold, zeroed) });
+      }
+    }
+    // SAFETY: The index is unchanged. Only these cases require a carve plan.
+    unsafe { self.allocate_planned(root, layout, split_threshold, zeroed) }
   }
 
   /// # Safety
@@ -581,11 +844,8 @@ impl<P: TlsfProfile> TlsfCore<P> {
     layout: Layout,
     split_threshold: usize,
   ) -> Result<NonNull<[u8]>, AllocError> {
-    // SAFETY: The index and root stay paired and unmodified until commit.
-    unsafe {
-      let plan = self.find_candidate(root, layout).ok_or(AllocError)?;
-      Ok(self.allocate_from_block(root, plan, split_threshold, false))
-    }
+    // SAFETY: The caller supplies the paired backing and a nonempty layout.
+    unsafe { self.allocate_inner(root, layout, split_threshold, false) }
   }
 
   /// # Safety
@@ -597,12 +857,8 @@ impl<P: TlsfProfile> TlsfCore<P> {
     layout: Layout,
     split_threshold: usize,
   ) -> Result<NonNull<[u8]>, AllocError> {
-    // SAFETY: Carving grants exclusive access to all returned bytes, including
-    // padding and any absorbed suffix. Zero all of them before returning.
-    unsafe {
-      let plan = self.find_candidate(root, layout).ok_or(AllocError)?;
-      Ok(self.allocate_from_block(root, plan, split_threshold, true))
-    }
+    // SAFETY: The caller supplies the paired backing and a nonempty layout.
+    unsafe { self.allocate_inner(root, layout, split_threshold, true) }
   }
 
   /// Detach adjacent free blocks. The caller must either publish the result
@@ -628,19 +884,10 @@ impl<P: TlsfProfile> TlsfCore<P> {
       end: hdr.checked_add(size)?,
       flags: header & INHERITED,
       prev_phys: size.checked_sub(W)?,
+      successor: None,
     };
-    // SAFETY: No part of this relinquished payload holds valid metadata yet.
-    // Scrub it before any allocator link or footer can overwrite it.
-    unsafe {
-      if zero_on_free {
-        root
-          .byte_add(payload)
-          .as_ptr()
-          .write_bytes(0, merged.prev_phys);
-      }
-      #[cfg(rarena_asan_poison)]
-      invalidate(root.byte_add(payload), merged.prev_phys);
-    }
+    // SAFETY: The caller relinquishes the complete live payload.
+    unsafe { release_payload(root, payload, merged.prev_phys, zero_on_free) };
     if merged.flags & PREV_FREE_BIT != 0 && merged.flags & SPAN_FIRST_BIT == 0 {
       // SAFETY: Only PREV_FREE in a non-first block permits the footer read.
       // Its value names the linked block ending exactly at hdr.
@@ -660,6 +907,8 @@ impl<P: TlsfProfile> TlsfCore<P> {
         let next_size = next & SIZE_MASK;
         self.unlink(root, merged.end, next_size);
         merged.end += next_size;
+      } else {
+        merged.successor = Some(next);
       }
     }
     Some(merged)
@@ -669,11 +918,12 @@ impl<P: TlsfProfile> TlsfCore<P> {
   /// merged is the unpublished result of coalesce in this same region.
   #[inline]
   unsafe fn publish(&mut self, root: NonNull<u8>, merged: Merged) {
-    // SAFETY: Every absorbed neighbor was detached. The remaining successor
-    // has an initialized header, including at the end of the span.
+    // SAFETY: A live successor or sentinel is unchanged since coalescing.
+    // After absorbing a right neighbor its successor already follows free storage.
     unsafe {
-      let successor = read_word(root, merged.end);
-      write_word(root, merged.end, successor | PREV_FREE_BIT);
+      if let Some(successor) = merged.successor {
+        write_word(root, merged.end, successor | PREV_FREE_BIT);
+      }
       self.insert(root, merged.hdr, merged.end - merged.hdr, merged.flags);
     }
   }
@@ -689,16 +939,59 @@ impl<P: TlsfProfile> TlsfCore<P> {
     addr: usize,
     zero_on_free: bool,
   ) -> usize {
-    // SAFETY: The caller surrenders the block, and the standalone span is
-    // always retained. Publish the maximal free run exactly once.
+    let payload = addr - root.addr().get();
+    let hdr = payload - W;
+    // SAFETY: Every live payload follows its initialized physical header.
+    let header = unsafe { read_word(root, hdr) };
+    let size = header & SIZE_MASK;
+    let end = hdr + size;
+    let prev_phys = size - W;
+    // SAFETY: The caller surrenders the full payload. Its exclusive range
+    // ends at an initialized successor, possibly the permanently live sentinel.
+    let next = unsafe {
+      release_payload(root, payload, prev_phys, zero_on_free);
+      read_word(root, end)
+    };
+
+    let (start, mut total, flags) = if header & INHERITED == PREV_FREE_BIT {
+      // SAFETY: PREV_FREE in a non-first block grants a footer read. Its
+      // value names the linked free block ending exactly at this header.
+      unsafe {
+        let prev = read_word(root, hdr - W);
+        let prev_word = read_word(root, prev);
+        let prev_size = prev_word & SIZE_MASK;
+        let prev_bin = mapping_insert::<P>(prev_size);
+        let combined = prev_size + size;
+        let flags = prev_word & INHERITED;
+        if next & FREE_BIT == 0 && mapping_insert::<P>(combined) == prev_bin {
+          // The predecessor stays linked at the same offset in the same
+          // class. Only its extent, footer and successor change.
+          write_word(root, prev, combined | flags | FREE_BIT);
+          write_word(root, end - W, prev);
+          write_word(root, end, next | PREV_FREE_BIT);
+          return prev_phys;
+        }
+        self.unlink_in_bin(root, prev, prev_bin);
+        (prev, combined, flags)
+      }
+    } else {
+      (hdr, size, header & INHERITED)
+    };
+
+    // SAFETY: The sentinel cannot be free. A free successor is linked and
+    // its own successor already has PREV_FREE_BIT set. Otherwise the header
+    // we read above must now grant access to the new footer.
     unsafe {
-      let Some(merged) = self.coalesce(root, addr, zero_on_free) else {
-        return 0;
-      };
-      let previous = merged.prev_phys;
-      self.publish(root, merged);
-      previous
+      if next & FREE_BIT != 0 {
+        let next_size = next & SIZE_MASK;
+        self.unlink(root, end, next_size);
+        total += next_size;
+      } else {
+        write_word(root, end, next | PREV_FREE_BIT);
+      }
+      self.insert(root, start, total, flags);
     }
+    prev_phys
   }
 
   /// A miss leaves every byte of the old allocation intact for relocation.
@@ -751,22 +1044,13 @@ impl<P: TlsfProfile> TlsfCore<P> {
         // bytes, while they are still accessible and before writing metadata.
         // Unlink a free successor before inserting the joined suffix.
         unsafe {
-          if zero_on_free {
-            root.byte_add(tail).as_ptr().write_bytes(0, rem);
-          }
-          #[cfg(rarena_asan_poison)]
-          invalidate(root.byte_add(tail), rem);
+          release_payload(root, tail, rem, zero_on_free);
           if free {
             self.unlink(root, next, successor & SIZE_MASK);
+          } else {
+            write_word(root, next, successor | PREV_FREE_BIT);
           }
-          usable = self.finish(
-            root,
-            hdr,
-            end,
-            header & INHERITED,
-            required,
-            split_threshold,
-          );
+          usable = self.split(root, hdr, end, header & INHERITED, required);
         }
       }
     } else if new.size() > prev_phys {
@@ -846,13 +1130,13 @@ impl<P: TlsfProfile> TlsfCore<P> {
     while rows != 0 {
       let fl = rows.trailing_zeros() as usize;
       rows &= rows - 1;
-      let Some(mut bits) = self.sl_bitmap.as_ref().get(fl).copied() else {
-        break;
-      };
+      // SAFETY: Every set first-level bit identifies a valid nonempty row.
+      let mut bits = unsafe { self.row_bits(fl) };
       while bits != 0 {
         let sl = bits.trailing_zeros() as usize;
         bits &= bits - 1;
-        let mut hdr = self.head((fl, sl));
+        // SAFETY: The two set occupancy bits identify a valid nonempty bin.
+        let mut hdr = unsafe { self.head((fl, sl)) };
         while hdr != NONE {
           // SAFETY: Each free node owns both its header and initialized next
           // link. The sum of their disjoint sizes is bounded by the region.
