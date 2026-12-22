@@ -139,9 +139,11 @@ jobs:
           {
             echo "## W1 & W2 Slab ABBA Results (${{ matrix.label }})"
             echo ""
+            echo "CPU: $(bash ci/cpu_model.sh)"
+            echo ""
             echo "| Comparison | Geom Mean | 95% CI | Gate | Verdict |"
             echo "| :--- | :---: | :---: | :---: | :---: |"
-          } > "$RUNNER_TEMP/w1-w2/summary.md"
+          } | tee "$RUNNER_TEMP/w1-w2/summary.md"
           rc=0
           python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Freelist]" --variant freelist --contender mimalloc3 --threshold 1.05 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_fl_mimalloc3.json" --enforce | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Freelist]" --variant freelist --contender jemalloc --threshold 1.00 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_fl_jemalloc.json" --enforce | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
@@ -221,9 +223,11 @@ jobs:
           {
             echo "## W3_json_packvec_frame ABBA Results (${{ matrix.label }})"
             echo ""
+            echo "CPU: $(bash ci/cpu_model.sh)"
+            echo ""
             echo "| Comparison | Geom Mean | 95% CI | Gate | Verdict |"
             echo "| :--- | :---: | :---: | :---: | :---: |"
-          } > "$RUNNER_TEMP/w3/summary.md"
+          } | tee "$RUNNER_TEMP/w3/summary.md"
           rc=0
           python3 ci/abba_w3.py --bench-bin "$W3_BIN" --label "W3[Epoch]" --variant epoch --contender system --threshold 0.33 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w3/epoch_system.json" --enforce | tee -a "$RUNNER_TEMP/w3/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W3_BIN" --label "W3[Epoch]" --variant epoch --contender mimalloc3 --threshold 0.67 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w3/epoch_mimalloc3.json" --enforce | tee -a "$RUNNER_TEMP/w3/summary.md" || rc=1
@@ -294,9 +298,11 @@ jobs:
           {
             echo "## W4 & W5 TLSF & Hybrid ABBA Results (${{ matrix.label }})"
             echo ""
+            echo "CPU: $(bash ci/cpu_model.sh)"
+            echo ""
             echo "| Comparison | Geom Mean | 95% CI | Gate | Verdict |"
             echo "| :--- | :---: | :---: | :---: | :---: |"
-          } > "$RUNNER_TEMP/w4-w5/summary.md"
+          } | tee "$RUNNER_TEMP/w4-w5/summary.md"
           rc=0
           python3 ci/abba_w3.py --bench-bin "$W4_BIN" --workload W4_mixed_snapshot_burst --label "W4[TLSF]" --variant tlsf --contender rlsf --threshold 1.05 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w4_tlsf_rlsf.json" --enforce | tee -a "$RUNNER_TEMP/w4-w5/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W4_BIN" --workload W4_mixed_snapshot_burst --label "W4[TLSF]" --variant tlsf --contender mimalloc3 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w4_tlsf_mimalloc3.json" | tee -a "$RUNNER_TEMP/w4-w5/summary.md" || rc=1
@@ -369,9 +375,11 @@ jobs:
           {
             echo "## W6a Concurrent Mix ABBA Results (${{ matrix.label }})"
             echo ""
+            echo "CPU: $(bash ci/cpu_model.sh)"
+            echo ""
             echo "| Comparison | Geom Mean | 95% CI | Gate | Verdict |"
             echo "| :--- | :---: | :---: | :---: | :---: |"
-          } > "$RUNNER_TEMP/w6/summary.md"
+          } | tee "$RUNNER_TEMP/w6/summary.md"
           rc=0
           python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --label "W6a[SyncHybrid]" --variant sync_hybrid --contender system --threshold 0.75 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_hyb_system.json" --enforce | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --label "W6a[SyncHybrid]" --variant sync_hybrid --contender mimalloc3 --threshold 1.35 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_hyb_mimalloc3.json" --enforce | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
@@ -480,9 +488,11 @@ jobs:
           {
             echo "## Offset O1-O4 ABBA Results (${{ matrix.label }})"
             echo ""
+            echo "CPU: $(bash ci/cpu_model.sh)"
+            echo ""
             echo "| Comparison | Geom Mean | 95% CI | Gate | Verdict |"
             echo "| :--- | :---: | :---: | :---: | :---: |"
-          } > "$RUNNER_TEMP/offset-abba/summary.md"
+          } | tee "$RUNNER_TEMP/offset-abba/summary.md"
           rc=0
           python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O1_single_bump_uninit --label O1 --contender o1_vs_v07 --threshold 0.45 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o1_vs_v07.json" --enforce | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O1_single_bump_uninit --label O1-unsync --contender o1_unsync_vs_v07 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o1_unsync_vs_v07.json" | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1

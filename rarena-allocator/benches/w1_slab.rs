@@ -825,6 +825,67 @@ fn run_callgrind_hybrid(detailed: bool) {
   }
 }
 
+/// The same trace through a thread-local handle: what finding the slot costs beside a direct owner.
+#[cfg(all(
+  target_os = "linux",
+  target_pointer_width = "64",
+  any(target_env = "gnu", target_env = "musl"),
+  any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod tls_handle {
+  use super::*;
+  use rarena_allocator::mem::{LocalHybridInner, tls::define_tls_arena};
+
+  define_tls_arena!(
+    pub struct HybridTls: LocalHybridInner<'static, DefaultSlabClasses, IntrusiveFreelist, DefaultTlsfProfile, 16, 13, true, true, ReturnError, NoMetrics>;
+  );
+
+  impl W1Target for HybridTls {
+    #[inline(always)]
+    fn alloc(&mut self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
+      Allocator::allocate(self, layout).map(NonNull::cast)
+    }
+
+    #[inline(always)]
+    unsafe fn dealloc(&mut self, ptr: NonNull<u8>, layout: Layout) {
+      // SAFETY: forwarded unchanged to the handle's own slot.
+      unsafe { Allocator::deallocate(self, ptr, layout) };
+    }
+  }
+
+  #[unsafe(no_mangle)]
+  #[inline(never)]
+  pub fn rarena_w1_tls_hybrid_hot_nometrics(
+    handle: &mut HybridTls,
+    stack: &mut Vec<W1Entry>,
+  ) -> u64 {
+    run_w1_iter::<_, 1_000, false>(handle, stack).expect("callgrind nometrics W1 TLS hybrid")
+  }
+
+  pub fn run_callgrind() {
+    let opts = Options::new()
+      .with_memory(
+        MemoryOptions::new()
+          .with_backing(BackingKind::AlignedHeap)
+          .with_virtual_capacity(4 * 1024 * 1024 + 65536),
+      )
+      .with_epoch(
+        EpochOptions::new()
+          .with_chunk_size(64 * 1024)
+          .with_initial_chunks(1),
+      )
+      .with_tlsf(TlsfOptions::new().with_span_size(256 * 1024));
+    HybridTls::init(opts).expect("TLS hybrid arena");
+    let mut stack = Vec::with_capacity(1_000);
+    let cks = black_box(rarena_w1_tls_hybrid_hot_nometrics(
+      &mut HybridTls::new(),
+      &mut stack,
+    ));
+    assert_ne!(cks, 0);
+    HybridTls::try_destroy().expect("every block was freed");
+  }
+}
+
 fn main() {
   let args: Vec<String> = std::env::args().skip(1).collect();
   if args.iter().any(|a| a == "--print-nometrics-size") {
@@ -895,6 +956,16 @@ fn main() {
   }
   if args.iter().any(|a| a == "--callgrind-hybrid-detailed") {
     run_callgrind_hybrid(true);
+    return;
+  }
+  #[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+  ))]
+  if args.iter().any(|a| a == "--callgrind-tls-nometrics") {
+    tls_handle::run_callgrind();
     return;
   }
   if args.iter().any(|a| a == "--abba-json") {

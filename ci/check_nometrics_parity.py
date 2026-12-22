@@ -212,23 +212,23 @@ def strip_metrics_from_sync_rs(source: str) -> str:
             1,
         ),
         (
-            "            let prev_phys = unsafe {\n",
-            "            let _ = unsafe {\n",
+            "                let prev_phys = unsafe {\n",
+            "                let _ = unsafe {\n",
             2,
         ),
         (
-            "            let tail_lifo_hit = match unsafe { inner.engine.try_dealloc_epoch_active(addr, old) } {\n",
-            "            let _ = match unsafe { inner.engine.try_dealloc_epoch_active(addr, old) } {\n",
+            "                let tail_lifo_hit =\n",
+            "                let _ =\n",
             1,
         ),
         (
-            "        if let Some((block, tail_lifo_hit)) = in_place {\n",
-            "        if let Some((block, _)) = in_place {\n",
+            "            let (block, tail_lifo_hit) = in_place?;\n",
+            "            let (block, _) = in_place?;\n",
             1,
         ),
         (
-            "        let (prev_phys, tail_lifo_hit) = match owner {\n",
-            "        let (_, _) = match owner {\n",
+            "            let (prev_phys, tail_lifo_hit) = match owner {\n",
+            "            let (_, _) = match owner {\n",
             1,
         ),
         (
@@ -269,11 +269,11 @@ def strip_metrics_from_sync_rs(source: str) -> str:
 
     # Remove metrics-only prev_phys read in resize_impl
     prev_phys_pat = re.compile(
-        r"(?m)^        let prev_phys = if Self::METRICS_ENABLED \{\n"
-        r"(?:          [^\n]*\n)+"
-        r"        \} else \{\n"
-        r"          0\n"
-        r"        \};\n"
+        r"(?m)^            let prev_phys = if Self::METRICS_ENABLED \{\n"
+        r"(?:              [^\n]*\n)+"
+        r"            \} else \{\n"
+        r"              0\n"
+        r"            \};\n"
     )
     out, n_prev = prev_phys_pat.subn("", out)
     if n_prev != 1:
@@ -281,11 +281,11 @@ def strip_metrics_from_sync_rs(source: str) -> str:
 
     # Remove stats() shard metrics aggregation guard
     stats_agg_pat = re.compile(
-        r"(?m)^      if Self::METRICS_ENABLED\n"
-        r"        && let \(Some\(acc\), Some\(snap\)\) = \(shard_metrics\.as_mut\(\), inner\.metrics\.snapshot\(\)\)\n"
-        r"      \{\n"
-        r"(?:        [^\n]*\n)+"
-        r"      \}\n"
+        r"(?m)^        if Self::METRICS_ENABLED\n"
+        r"          && let \(Some\(acc\), Some\(snap\)\) = \(shard_metrics\.as_mut\(\), inner\.metrics\.snapshot\(\)\)\n"
+        r"        \{\n"
+        r"(?:          [^\n]*\n)+"
+        r"        \}\n"
     )
     out, n_agg = stats_agg_pat.subn("", out)
     if n_agg != 1:
@@ -332,8 +332,8 @@ def strip_metrics_from_sync_rs(source: str) -> str:
         r"(?P<body>(?:(?P=i) [^\n]*\n)+)(?P=i)\}\n(?!\s*else\b)"
     )
     out, n_guards = guard_pat.subn(remove_sync_guard, out)
-    if n_guards != 30:
-        raise ValueError(f"Expected 30 metrics guards in sync.rs, removed {n_guards}")
+    if n_guards != 24:
+        raise ValueError(f"Expected 24 metrics guards in sync.rs, removed {n_guards}")
 
     cell_start = out.index("impl<A: SyncArenaBackend> SyncCell<A> {")
     cell_tail = out[cell_start:]
@@ -797,6 +797,12 @@ def main(argv: Sequence[str]) -> int:
     )
     w1_hyb_ir_delta = w1_hyb_ir_nm - w1_hyb_ir_un
 
+    # The same trace through a thread-local handle: 1,000 pairs, so 2,000 slot lookups.
+    w1_tls_ir_nm = run_callgrind(
+        real_w1, "rarena_w1_tls_hybrid_hot_nometrics", "--callgrind-tls-nometrics", work_dir / "cg.w1tls.nm.out"
+    )
+    w1_tls_ir_per_op = (w1_tls_ir_nm - w1_hyb_ir_nm) / 2000
+
     w2_fl_ir_nm = run_callgrind(
         real_w2, "rarena_w2_freelist_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w2fl.nm.out"
     )
@@ -921,6 +927,7 @@ def main(argv: Sequence[str]) -> int:
         f"| Callgrind `Ir` (W1 Slab Freelist 1k LIFO) | {w1_fl_ir_nm} | {w1_fl_ir_un} | {w1_fl_ir_det} | {w1_fl_ir_delta} |",
         f"| Callgrind `Ir` (W1 Slab Bitmap 1k LIFO) | {w1_bm_ir_nm} | {w1_bm_ir_un} | {w1_bm_ir_det} | {w1_bm_ir_delta} |",
         f"| Callgrind `Ir` (W1 Hybrid 1k LIFO) | {w1_hyb_ir_nm} | {w1_hyb_ir_un} | {w1_hyb_ir_det} | {w1_hyb_ir_delta} |",
+        f"| Callgrind `Ir` (W1 Hybrid 1k LIFO, TLS handle) | {w1_tls_ir_nm} | — | — | {w1_tls_ir_per_op:+.1f} per operation against a direct owner |",
         f"| Callgrind `Ir` (W2 Slab Freelist 2k churn) | {w2_fl_ir_nm} | {w2_fl_ir_un} | {w2_fl_ir_det} | {w2_fl_ir_delta} |",
         f"| Callgrind `Ir` (W2 Slab Bitmap 2k churn) | {w2_bm_ir_nm} | {w2_bm_ir_un} | {w2_bm_ir_det} | {w2_bm_ir_delta} |",
         f"| Callgrind `Ir` (W2 Hybrid 2k churn) | {w2_hyb_ir_nm} | {w2_hyb_ir_un} | {w2_hyb_ir_det} | {w2_hyb_ir_delta} |",
@@ -966,6 +973,9 @@ def main(argv: Sequence[str]) -> int:
             )
         if nm <= 0 or det <= nm:
             errors.append(f"{name} expected 0 < Ir(NoMetrics) < Ir(DetailedMetrics), got {nm} vs {det}")
+
+    if w1_tls_ir_nm <= 0:
+        errors.append(f"W1[Hybrid, TLS handle] expected Ir above 0, got {w1_tls_ir_nm}")
 
     if args.base_dir:
         base_root = pathlib.Path(args.base_dir).resolve()
