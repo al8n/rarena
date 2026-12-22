@@ -11,7 +11,7 @@ use std::{fs, io::ErrorKind, num::NonZeroU32, path::PathBuf};
 #[cfg(target_has_atomic = "64")]
 use rarena_allocator::offset::sync;
 use rarena_allocator::offset::{
-  Allocator, ContiguousLayout, FormatVersion, Freelist, LegacyV0Policy, Options, unsync,
+  Allocator, Buffer, ContiguousLayout, FormatVersion, Freelist, LegacyV0Policy, Options, unsync,
 };
 
 fn fixture_path(name: &str) -> PathBuf {

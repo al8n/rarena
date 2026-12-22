@@ -1186,7 +1186,7 @@ impl Arena {
       });
     }
 
-    let (mut allocated, remainder_event) = match self.format_version {
+    let (allocated, remainder_event) = match self.format_version {
       FormatVersion::V1 => {
         let remaining = self.remaining() as u32;
         let (meta, _steps) = self.with_segregated_index(|idx| {

@@ -641,24 +641,24 @@ macro_rules! impl_bytes_mut_utils {
   ($($ty:ident), +$(,)?) => {
     $(
       paste::paste! {
-        put_byte_order!([< put_ $ty _be>]::to_be_bytes($ty, "big-endian"));
-        put_byte_order!([< put_ $ty _le >]::to_le_bytes($ty, "little-endian"));
-        put_byte_order!([< put_ $ty _ne >]::to_ne_bytes($ty, "native-endian"));
+        $crate::offset::put_byte_order!([< put_ $ty _be>]::to_be_bytes($ty, "big-endian"));
+        $crate::offset::put_byte_order!([< put_ $ty _le >]::to_le_bytes($ty, "little-endian"));
+        $crate::offset::put_byte_order!([< put_ $ty _ne >]::to_ne_bytes($ty, "native-endian"));
         #[cfg(feature="std")]
-        write_byte_order!([< write_ $ty _be>]::[< put_ $ty _be>]::to_be_bytes($ty, "big-endian"));
+        $crate::offset::write_byte_order!([< write_ $ty _be>]::[< put_ $ty _be>]::to_be_bytes($ty, "big-endian"));
         #[cfg(feature="std")]
-        write_byte_order!([< write_ $ty _le >]::[< put_ $ty _le >]::to_le_bytes($ty, "little-endian"));
+        $crate::offset::write_byte_order!([< write_ $ty _le >]::[< put_ $ty _le >]::to_le_bytes($ty, "little-endian"));
         #[cfg(feature="std")]
-        write_byte_order!([< write_ $ty _ne >]::[< put_ $ty _ne >]::to_ne_bytes($ty, "native-endian"));
+        $crate::offset::write_byte_order!([< write_ $ty _ne >]::[< put_ $ty _ne >]::to_ne_bytes($ty, "native-endian"));
       }
     )*
   };
   (leb($($ty:ident), +$(,)?)) => {
     $(
       paste::paste! {
-        put_varint!([< put_ $ty _varint>]($ty));
+        $crate::offset::put_varint!([< put_ $ty _varint>]($ty));
         #[cfg(feature="std")]
-        write_varint!([< write_ $ty _varint>]::[< put_ $ty _varint>]($ty));
+        $crate::offset::write_varint!([< write_ $ty _varint>]::[< put_ $ty _varint>]($ty));
       }
     )*
   };
@@ -823,16 +823,16 @@ macro_rules! impl_bytes_utils {
   ($($ty:ident), +$(,)?) => {
     $(
       paste::paste! {
-        get_byte_order!([< get_ $ty _be >]::from_be_bytes($ty, "big-endian"));
-        get_byte_order!([< get_ $ty _le >]::from_le_bytes($ty, "little-endian"));
-        get_byte_order!([< get_ $ty _ne >]::from_ne_bytes($ty, "native-endian"));
+        $crate::offset::get_byte_order!([< get_ $ty _be >]::from_be_bytes($ty, "big-endian"));
+        $crate::offset::get_byte_order!([< get_ $ty _le >]::from_le_bytes($ty, "little-endian"));
+        $crate::offset::get_byte_order!([< get_ $ty _ne >]::from_ne_bytes($ty, "native-endian"));
       }
     )*
   };
   (leb($($ty:ident), +$(,)?)) => {
     $(
       paste::paste! {
-        get_varint!([< get_ $ty _varint >]($ty));
+        $crate::offset::get_varint!([< get_ $ty _varint >]($ty));
       }
     )*
   };
@@ -901,20 +901,30 @@ macro_rules! impl_write {
   ($ident: ident<A>) => {
     #[cfg(feature = "std")]
     impl<A: $crate::offset::Allocator> std::io::Write for $ident<A> {
-      impl_write_in!();
+      $crate::offset::impl_write_in!();
     }
   };
   ($ident: ident<'a, A>) => {
     #[cfg(feature = "std")]
     impl<A: $crate::offset::Allocator> std::io::Write for $ident<'_, A> {
-      impl_write_in!();
+      $crate::offset::impl_write_in!();
     }
   };
 }
 
+pub(crate) use get_byte_order;
+pub(crate) use get_varint;
 pub(crate) use impl_bytes_mut_utils;
 pub(crate) use impl_bytes_utils;
 pub(crate) use impl_write;
+#[cfg(feature = "std")]
+pub(crate) use impl_write_in;
+pub(crate) use put_byte_order;
+pub(crate) use put_varint;
+#[cfg(feature = "std")]
+pub(crate) use write_byte_order;
+#[cfg(feature = "std")]
+pub(crate) use write_varint;
 
 /// Metadata describing an allocated region within an `offset` arena.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]

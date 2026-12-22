@@ -1122,7 +1122,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     if !opts.offset.is_multiple_of(8) {
       return Err(invalid_input("unaligned arena header"));
     }
-    if (opts.reserved as u64)
+    if (opts.reserved() as u64)
       .checked_add(PREAMBLE_SIZE as u64)
       .is_none_or(|e| e > u32::MAX as u64)
     {
@@ -1431,7 +1431,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       return Err(invalid_input("unaligned arena header"));
     }
     let reserved = opts.reserved() as usize;
-    let min_preamble = (opts.reserved as u64)
+    let min_preamble = (opts.reserved() as u64)
       .checked_add(PREAMBLE_SIZE as u64)
       .filter(|&e| e <= u32::MAX as u64)
       .ok_or_else(|| invalid_input("file is not in a valid layout"))?;

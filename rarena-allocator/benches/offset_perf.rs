@@ -107,7 +107,7 @@ unsafe fn read_u64_unaligned(base: *const u8, offset: u32) -> u64 {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct O1Req {
+pub struct O1Req {
   sz: u32,
   tag: u64,
 }
@@ -265,7 +265,7 @@ struct SklNode {
 struct TowerSlot(u64);
 
 #[derive(Clone, Copy)]
-struct O2Spec {
+pub struct O2Spec {
   height: u32,
   key_len: u32,
   val_len: u32,
@@ -273,7 +273,7 @@ struct O2Spec {
 }
 
 #[derive(Clone, Copy, Default)]
-struct O2Handle {
+pub struct O2Handle {
   node_off: u32,
   tower_off: u32,
   key_off: u32,
@@ -769,13 +769,13 @@ impl Drop for O3Pool {
 // --- O4: O(1) segregated freelist vs O(N) sorted list churn ---
 
 #[derive(Clone, Copy)]
-struct O4Req {
+pub struct O4Req {
   sz: u32,
   tag: u64,
 }
 
 #[derive(Clone, Copy, Default)]
-struct O4Slot {
+pub struct O4Slot {
   ptr_off: u32,
   mem_off: u32,
   mem_sz: u32,

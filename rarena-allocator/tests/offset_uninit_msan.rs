@@ -9,7 +9,7 @@ use std::{
 #[cfg(target_has_atomic = "64")]
 use rarena_allocator::offset::sync;
 use rarena_allocator::offset::{
-  Allocator, Buffer, ContiguousLayout, Error, Freelist, LayoutError, Options, unsync,
+  Allocator, ContiguousLayout, Error, Freelist, LayoutError, Options, unsync,
 };
 
 #[repr(C)]

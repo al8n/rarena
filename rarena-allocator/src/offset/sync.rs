@@ -1274,7 +1274,7 @@ impl Arena {
     }
 
     let mut attempts = 1;
-    let (mut allocated, from_memory) = loop {
+    let (allocated, from_memory) = loop {
       let mut guard = self.lock_freelist();
       if let Some(mut bumped) = self.try_bump_aligned_raw(requested, align) {
         drop(guard);

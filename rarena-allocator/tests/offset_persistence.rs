@@ -11,7 +11,7 @@ use std::{fs, io::ErrorKind, path::Path};
 #[cfg(target_has_atomic = "64")]
 use rarena_allocator::offset::sync;
 use rarena_allocator::offset::{
-  Allocator, Error, FormatVersion, Freelist, Options, RecoveryMode, unsync,
+  Allocator, Buffer, Error, FormatVersion, Freelist, Options, RecoveryMode, unsync,
 };
 
 const SENTINEL: u32 = u32::MAX;

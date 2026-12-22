@@ -166,9 +166,9 @@ pub struct ContiguousPublished {
   memory_size: u32,
   /// Number of parts in this allocation.
   part_count: u8,
-  #[view(ignore)]
+  #[view(skip)]
   part_offsets: [u32; MAX_CONTIGUOUS_PARTS],
-  #[view(ignore)]
+  #[view(skip)]
   part_lens: [u32; MAX_CONTIGUOUS_PARTS],
 }
 

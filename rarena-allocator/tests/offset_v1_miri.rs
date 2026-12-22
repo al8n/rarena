@@ -2,12 +2,13 @@
 
 use std::num::NonZeroU32;
 
-#[cfg(target_has_atomic = "64")]
-use rarena_allocator::offset::sync;
+#[cfg(any(target_has_atomic = "64", feature = "serde"))]
+use rarena_allocator::offset::FormatVersion;
 use rarena_allocator::offset::{
-  Allocator, ArenaPosition, ContiguousLayout, Error, FormatVersion, Freelist, LayoutError, Options,
-  SubBump, SubBumpOwned, unsync,
+  Allocator, ArenaPosition, ContiguousLayout, Error, Freelist, LayoutError, Options, unsync,
 };
+#[cfg(target_has_atomic = "64")]
+use rarena_allocator::offset::{SubBump, SubBumpOwned, sync};
 
 const fn assert_send<T: Send>() {}
 
