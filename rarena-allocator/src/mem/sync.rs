@@ -885,12 +885,6 @@ impl<S, M: Default> OwnedShards<S, M> {
   }
 
   #[inline]
-  fn as_mut_slice(&mut self) -> &mut [ShardSlot<S, M>] {
-    // SAFETY: Exclusive `&mut self` grants unique access to all `self.len` elements.
-    unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
-  }
-
-  #[inline]
   fn leak(&mut self) {
     self.leaked = true;
   }
@@ -913,75 +907,58 @@ impl<S, M> Drop for OwnedShards<S, M> {
   }
 }
 
-/// Bounded-stack ascending shard-barrier guard for `try_reset_all()`.
+/// The shards of an arena while [`Self::with`] holds all their locks, for `try_reset_all()`.
 #[cfg(not(all(loom, test)))]
-struct ShardPrefixLockGuard<'a, S, M> {
+struct LockedShards<'a, S, M> {
   shards: &'a [ShardSlot<S, M>],
-  locked_count: usize,
 }
 
 #[cfg(not(all(loom, test)))]
-impl<'a, S, M> ShardPrefixLockGuard<'a, S, M> {
-  fn lock_all(shards: &'a [ShardSlot<S, M>]) -> Self {
-    let mut guard = Self {
-      shards,
-      locked_count: 0,
-    };
+impl<S, M> LockedShards<'_, S, M> {
+  /// Runs `f` while holding every lock. As in [`SyncLock::with`], `f` must not unwind.
+  fn with<R>(shards: &[ShardSlot<S, M>], f: impl FnOnce(&mut LockedShards<'_, S, M>) -> R) -> R {
     for slot in shards {
       // SAFETY: Acquiring `shard[0..=max_shards]` in strictly ascending index order obeys the
-      // global lock hierarchy; `Drop` releases every locked shard in reverse order.
+      // global lock hierarchy; every lock is released below, in reverse order.
       unsafe { slot.lock.raw_lock() };
-      guard.locked_count += 1;
     }
-    guard
+    let result = f(&mut LockedShards { shards });
+    for slot in shards.iter().rev() {
+      // SAFETY: Matches the `raw_lock` above, and `f` cannot keep a reference to a payload.
+      unsafe { slot.lock.raw_unlock() };
+    }
+    result
   }
 
   #[inline]
   fn get(&self, idx: usize) -> Option<&ShardInner<S, M>> {
     let slot = self.shards.get(idx)?;
-    if idx >= self.locked_count {
-      return None;
-    }
-    // SAFETY: `idx < locked_count` guarantees this guard exclusively holds `slot.lock`.
+    // SAFETY: `with` is the only constructor and holds `slot.lock` for the life of `self`.
     Some(unsafe { &*slot.lock.data_ptr() })
   }
 
   #[inline]
   fn get_mut(&mut self, idx: usize) -> Option<&mut ShardInner<S, M>> {
     let slot = self.shards.get(idx)?;
-    if idx >= self.locked_count {
-      return None;
-    }
-    // SAFETY: `idx < locked_count` and `&mut self` guarantee exclusive mutable access.
+    // SAFETY: As in `get`, and `&mut self` rules out a second reference.
     Some(unsafe { &mut *slot.lock.data_ptr() })
   }
 }
 
-#[cfg(not(all(loom, test)))]
-impl<S, M> Drop for ShardPrefixLockGuard<'_, S, M> {
-  fn drop(&mut self) {
-    for idx in (0..self.locked_count).rev() {
-      if let Some(slot) = self.shards.get(idx) {
-        // SAFETY: Matches the ascending `raw_lock` performed by `lock_all`.
-        unsafe { slot.lock.raw_unlock() };
-      }
-    }
-  }
-}
-
 #[cfg(all(loom, test))]
-struct ShardPrefixLockGuard<'a, S, M> {
+struct LockedShards<'a, S, M> {
   guards: std::vec::Vec<lock::SyncLockGuard<'a, ShardInner<S, M>>>,
 }
 
 #[cfg(all(loom, test))]
-impl<'a, S, M> ShardPrefixLockGuard<'a, S, M> {
-  fn lock_all(shards: &'a [ShardSlot<S, M>]) -> Self {
-    let mut guards = std::vec::Vec::with_capacity(shards.len());
-    for slot in shards {
-      guards.push(slot.lock.lock());
-    }
-    Self { guards }
+impl<S, M> LockedShards<'_, S, M> {
+  fn with<R>(shards: &[ShardSlot<S, M>], f: impl FnOnce(&mut LockedShards<'_, S, M>) -> R) -> R {
+    let mut locked = LockedShards {
+      guards: shards.iter().map(|slot| slot.lock.lock()).collect(),
+    };
+    let result = f(&mut locked);
+    while locked.guards.pop().is_some() {}
+    result
   }
 
   #[inline]
@@ -992,13 +969,6 @@ impl<'a, S, M> ShardPrefixLockGuard<'a, S, M> {
   #[inline]
   fn get_mut(&mut self, idx: usize) -> Option<&mut ShardInner<S, M>> {
     self.guards.get_mut(idx).map(|g| &mut **g)
-  }
-}
-
-#[cfg(all(loom, test))]
-impl<S, M> Drop for ShardPrefixLockGuard<'_, S, M> {
-  fn drop(&mut self) {
-    while self.guards.pop().is_some() {}
   }
 }
 
@@ -2077,62 +2047,71 @@ impl<A: SyncArenaBackend> SyncCell<A> {
   #[cold]
   #[inline(never)]
   fn scavenge_all_shards(&self, seen_epoch: u64) {
-    let mut guard = self.scavenge_lock.0.lock();
-    if *guard != seen_epoch {
-      return;
-    }
-    self.diagnostics.record_scavenge();
-    let shards = self.shards.as_slice();
-    for (i, slot) in shards.iter().enumerate() {
-      let mut inner = slot.lock.lock();
-      if i < self.max_shards as usize
-        && let Some(state_word) = self.presence.state(i as u16)
-      {
-        let cur = state_word.load(Ordering::Acquire);
-        if unpack_presence_state(cur) == SHARD_STATE_ABANDONED {
-          let pm_gen = unpack_presence_gen(cur);
-          let wrap = unpack_presence_wrap_epoch(cur);
-          let reaping = pack_presence_word(SHARD_STATE_REAPING, pm_gen, wrap);
-          if state_word
-            .compare_exchange(cur, reaping, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-          {
-            let drain = self.drain_remote(slot, &mut inner, usize::MAX);
-            if A::HAS_SLAB {
-              let _ = inner.engine.trim_slab_empty(&self.pool.0, 0);
-            }
-            if A::HAS_TLSF {
-              let _ = inner.engine.trim_tlsf_empty(&self.pool.0, 0);
-            }
-            if A::HAS_EPOCH {
-              let _ = inner.engine.epoch_scavenge_all(&self.pool.0);
-            }
-            let quiescent =
-              drain == DrainOutcome::Empty && inner.engine.is_completely_empty_and_quiescent();
-            let next_word = if quiescent {
-              self.presence.next_free_or_exhausted(pm_gen, wrap)
-            } else {
-              pack_presence_word(SHARD_STATE_ABANDONED, pm_gen, wrap)
-            };
-            state_word.store(next_word, Ordering::Release);
-            continue;
+    self.scavenge_lock.0.with(|epoch| {
+      if *epoch != seen_epoch {
+        return;
+      }
+      self.diagnostics.record_scavenge();
+      for (i, slot) in self.shards.as_slice().iter().enumerate() {
+        slot.lock.with(|inner| self.scavenge_shard(i, slot, inner));
+      }
+      let next = epoch.wrapping_add(1);
+      *epoch = next;
+      self.scavenge_completed.0.store(next, Ordering::Release);
+    });
+  }
+
+  /// Flushes the locked shard `i`, and frees its slot if its thread has gone and left it empty.
+  fn scavenge_shard(
+    &self,
+    i: usize,
+    slot: &ShardSlot<A::Shard, <A::Metrics as MetricsPolicy>::Storage>,
+    inner: &mut ShardInner<A::Shard, <A::Metrics as MetricsPolicy>::Storage>,
+  ) {
+    if i < self.max_shards as usize
+      && let Some(state_word) = self.presence.state(i as u16)
+    {
+      let cur = state_word.load(Ordering::Acquire);
+      if unpack_presence_state(cur) == SHARD_STATE_ABANDONED {
+        let pm_gen = unpack_presence_gen(cur);
+        let wrap = unpack_presence_wrap_epoch(cur);
+        let reaping = pack_presence_word(SHARD_STATE_REAPING, pm_gen, wrap);
+        if state_word
+          .compare_exchange(cur, reaping, Ordering::AcqRel, Ordering::Acquire)
+          .is_ok()
+        {
+          let drain = self.drain_remote(slot, inner, usize::MAX);
+          if A::HAS_SLAB {
+            let _ = inner.engine.trim_slab_empty(&self.pool.0, 0);
           }
+          if A::HAS_TLSF {
+            let _ = inner.engine.trim_tlsf_empty(&self.pool.0, 0);
+          }
+          if A::HAS_EPOCH {
+            let _ = inner.engine.epoch_scavenge_all(&self.pool.0);
+          }
+          let quiescent =
+            drain == DrainOutcome::Empty && inner.engine.is_completely_empty_and_quiescent();
+          let next_word = if quiescent {
+            self.presence.next_free_or_exhausted(pm_gen, wrap)
+          } else {
+            pack_presence_word(SHARD_STATE_ABANDONED, pm_gen, wrap)
+          };
+          state_word.store(next_word, Ordering::Release);
+          return;
         }
       }
-      let _ = self.drain_remote(slot, &mut inner, usize::MAX);
-      if A::HAS_SLAB {
-        let _ = inner.engine.trim_slab_empty(&self.pool.0, 0);
-      }
-      if A::HAS_TLSF {
-        let _ = inner.engine.trim_tlsf_empty(&self.pool.0, 0);
-      }
-      if A::HAS_EPOCH {
-        let _ = inner.engine.epoch_scavenge_all(&self.pool.0);
-      }
     }
-    let next = guard.wrapping_add(1);
-    *guard = next;
-    self.scavenge_completed.0.store(next, Ordering::Release);
+    let _ = self.drain_remote(slot, inner, usize::MAX);
+    if A::HAS_SLAB {
+      let _ = inner.engine.trim_slab_empty(&self.pool.0, 0);
+    }
+    if A::HAS_TLSF {
+      let _ = inner.engine.trim_tlsf_empty(&self.pool.0, 0);
+    }
+    if A::HAS_EPOCH {
+      let _ = inner.engine.epoch_scavenge_all(&self.pool.0);
+    }
   }
 
   /// Internal raw allocation helper. When `RECORD_ALLOC` is `true`, updates per-shard or global
@@ -2157,10 +2136,7 @@ impl<A: SyncArenaBackend> SyncCell<A> {
     let mut scavenged = false;
 
     if !EPOCH_VIEW && A::HAS_HUGE && layout.size() >= self.huge_direct_threshold {
-      let res = {
-        let mut pool = self.pool.0.lock();
-        pool.alloc_huge(layout, zeroed)
-      };
+      let res = self.pool.0.with(|pool| pool.alloc_huge(layout, zeroed));
       if let Ok(block) = res {
         self.huge_live_allocs.0.fetch_add(1, Ordering::Relaxed);
         if RECORD_ALLOC && Self::METRICS_ENABLED {
@@ -2174,10 +2150,7 @@ impl<A: SyncArenaBackend> SyncCell<A> {
         let seen = self.scavenge_completed.0.load(Ordering::Acquire);
         self.scavenge_all_shards(seen);
         scavenged = true;
-        let retry = {
-          let mut pool = self.pool.0.lock();
-          pool.alloc_huge(layout, zeroed)
-        };
+        let retry = self.pool.0.with(|pool| pool.alloc_huge(layout, zeroed));
         if let Ok(block) = retry {
           self.huge_live_allocs.0.fetch_add(1, Ordering::Relaxed);
           if RECORD_ALLOC && Self::METRICS_ENABLED {
@@ -2200,172 +2173,130 @@ impl<A: SyncArenaBackend> SyncCell<A> {
     };
 
     loop {
-      let mut inner = slot.lock.lock();
-      if (A::HAS_SLAB || A::HAS_TLSF) && self.remote_drain_batch != 0 {
-        if inner.drain_countdown == 0 {
-          inner.drain_countdown = self.remote_drain_batch - 1;
-          self.drain_remote_fast(slot, &mut inner, self.remote_drain_batch as usize);
-        } else {
-          inner.drain_countdown -= 1;
+      let may_scavenge = self.scavenge_on_oom && !scavenged;
+      let attempt = slot.lock.with(
+        #[inline(always)]
+        |inner| -> Result<NonNull<[u8]>, Option<u64>> {
+          let shard = (shard_idx, pagemap_gen);
+          let block = self.allocate_in_shard::<EPOCH_VIEW>(
+            slot,
+            inner,
+            shard,
+            layout,
+            zeroed,
+            may_scavenge,
+          )?;
+          if RECORD_ALLOC && Self::METRICS_ENABLED {
+            inner
+              .metrics
+              .record_region_alloc(layout.size(), block.len());
+            self.global_metrics.add_live(block.len());
+          }
+          Ok(block)
+        },
+      );
+      match attempt {
+        Ok(block) => return Ok(block),
+        Err(None) => return Err(AllocError),
+        Err(Some(seen)) => {
+          self.scavenge_all_shards(seen);
+          scavenged = true;
         }
       }
+    }
+  }
 
-      if EPOCH_VIEW || (!A::HAS_SLAB && !A::HAS_TLSF && A::HAS_EPOCH) {
-        match inner.engine.alloc_epoch(
+  /// Makes one attempt in the locked shard.
+  ///
+  /// `Err(Some(epoch))` stands for an exhausted pool, and only if `may_scavenge`. The caller passes
+  /// the epoch to [`Self::scavenge_all_shards`] once the lock is released, and tries again.
+  #[inline(always)]
+  fn allocate_in_shard<const EPOCH_VIEW: bool>(
+    &self,
+    slot: &ShardSlot<A::Shard, <A::Metrics as MetricsPolicy>::Storage>,
+    inner: &mut ShardInner<A::Shard, <A::Metrics as MetricsPolicy>::Storage>,
+    (shard_idx, pagemap_gen): (u16, u32),
+    layout: Layout,
+    zeroed: bool,
+    may_scavenge: bool,
+  ) -> Result<NonNull<[u8]>, Option<u64>> {
+    if (A::HAS_SLAB || A::HAS_TLSF) && self.remote_drain_batch != 0 {
+      if inner.drain_countdown == 0 {
+        inner.drain_countdown = self.remote_drain_batch - 1;
+        self.drain_remote_fast(slot, inner, self.remote_drain_batch as usize);
+      } else {
+        inner.drain_countdown -= 1;
+      }
+    }
+
+    let exhausted = || may_scavenge.then(|| self.scavenge_completed.0.load(Ordering::Acquire));
+
+    if EPOCH_VIEW || (!A::HAS_SLAB && !A::HAS_TLSF && A::HAS_EPOCH) {
+      return inner
+        .engine
+        .alloc_epoch(
           &self.pool.0,
           &self.next_epoch_generation,
           pagemap_gen,
           shard_idx,
           layout,
           zeroed,
-        ) {
-          Ok(block) => {
-            if RECORD_ALLOC && Self::METRICS_ENABLED {
-              inner
-                .metrics
-                .record_region_alloc(layout.size(), block.len());
-              self.global_metrics.add_live(block.len());
-            }
-            return Ok(block);
-          }
-          Err(ShardAllocErr::NotEligible) => return Err(AllocError),
-          Err(ShardAllocErr::PoolExhausted) => {
-            if self.scavenge_on_oom && !scavenged {
-              let seen = self.scavenge_completed.0.load(Ordering::Acquire);
-              drop(inner);
-              self.scavenge_all_shards(seen);
-              scavenged = true;
-              continue;
-            }
-            return Err(AllocError);
-          }
-        }
-      }
-
-      let mut pool_exhausted = false;
-      if A::HAS_SLAB {
-        match inner.engine.try_alloc_slab_cached(layout, zeroed) {
-          Ok(block) => {
-            if RECORD_ALLOC && Self::METRICS_ENABLED {
-              inner
-                .metrics
-                .record_region_alloc(layout.size(), block.len());
-              self.global_metrics.add_live(block.len());
-            }
-            return Ok(block);
-          }
-          Err(ShardAllocErr::NotEligible) => {}
-          Err(ShardAllocErr::PoolExhausted) => {
-            let _ = self.drain_remote(slot, &mut inner, usize::MAX);
-            match inner.engine.try_alloc_slab_cached(layout, zeroed) {
-              Ok(block) => {
-                if RECORD_ALLOC && Self::METRICS_ENABLED {
-                  inner
-                    .metrics
-                    .record_region_alloc(layout.size(), block.len());
-                  self.global_metrics.add_live(block.len());
-                }
-                return Ok(block);
-              }
-              Err(ShardAllocErr::NotEligible) => {}
-              Err(ShardAllocErr::PoolExhausted) => {
-                match inner.engine.alloc_slab_fresh(
-                  &self.pool.0,
-                  pagemap_gen,
-                  shard_idx,
-                  layout,
-                  zeroed,
-                ) {
-                  Ok(block) => {
-                    if RECORD_ALLOC && Self::METRICS_ENABLED {
-                      inner
-                        .metrics
-                        .record_region_alloc(layout.size(), block.len());
-                      self.global_metrics.add_live(block.len());
-                    }
-                    return Ok(block);
-                  }
-                  Err(ShardAllocErr::NotEligible) => {}
-                  Err(ShardAllocErr::PoolExhausted) => {
-                    if self.scavenge_on_oom && !scavenged {
-                      let seen = self.scavenge_completed.0.load(Ordering::Acquire);
-                      drop(inner);
-                      self.scavenge_all_shards(seen);
-                      scavenged = true;
-                      continue;
-                    }
-                    pool_exhausted = true;
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-
-      if A::HAS_TLSF {
-        match inner.engine.try_alloc_tlsf_cached(layout, zeroed) {
-          Ok(block) => {
-            if RECORD_ALLOC && Self::METRICS_ENABLED {
-              inner
-                .metrics
-                .record_region_alloc(layout.size(), block.len());
-              self.global_metrics.add_live(block.len());
-            }
-            return Ok(block);
-          }
-          Err(_) => {
-            let _ = self.drain_remote(slot, &mut inner, usize::MAX);
-            if let Ok(block) = inner.engine.try_alloc_tlsf_cached(layout, zeroed) {
-              if RECORD_ALLOC && Self::METRICS_ENABLED {
-                inner
-                  .metrics
-                  .record_region_alloc(layout.size(), block.len());
-                self.global_metrics.add_live(block.len());
-              }
-              return Ok(block);
-            }
-            match inner.engine.alloc_tlsf_fresh(
-              &self.pool.0,
-              pagemap_gen,
-              shard_idx,
-              layout,
-              zeroed,
-            ) {
-              Ok(block) => {
-                if RECORD_ALLOC && Self::METRICS_ENABLED {
-                  inner
-                    .metrics
-                    .record_region_alloc(layout.size(), block.len());
-                  self.global_metrics.add_live(block.len());
-                }
-                return Ok(block);
-              }
-              Err(ShardAllocErr::NotEligible) => return Err(AllocError),
-              Err(ShardAllocErr::PoolExhausted) => {
-                if self.scavenge_on_oom && !scavenged {
-                  let seen = self.scavenge_completed.0.load(Ordering::Acquire);
-                  drop(inner);
-                  self.scavenge_all_shards(seen);
-                  scavenged = true;
-                  continue;
-                }
-                return Err(AllocError);
-              }
-            }
-          }
-        }
-      }
-
-      if pool_exhausted && self.scavenge_on_oom && !scavenged {
-        let seen = self.scavenge_completed.0.load(Ordering::Acquire);
-        drop(inner);
-        self.scavenge_all_shards(seen);
-        scavenged = true;
-        continue;
-      }
-      return Err(AllocError);
+        )
+        .map_err(|err| match err {
+          ShardAllocErr::NotEligible => None,
+          ShardAllocErr::PoolExhausted => exhausted(),
+        });
     }
+
+    if A::HAS_SLAB {
+      match inner.engine.try_alloc_slab_cached(layout, zeroed) {
+        Ok(block) => return Ok(block),
+        Err(ShardAllocErr::NotEligible) => {}
+        Err(ShardAllocErr::PoolExhausted) => {
+          let _ = self.drain_remote(slot, inner, usize::MAX);
+          match inner.engine.try_alloc_slab_cached(layout, zeroed) {
+            Ok(block) => return Ok(block),
+            Err(ShardAllocErr::NotEligible) => {}
+            Err(ShardAllocErr::PoolExhausted) => {
+              match inner.engine.alloc_slab_fresh(
+                &self.pool.0,
+                pagemap_gen,
+                shard_idx,
+                layout,
+                zeroed,
+              ) {
+                Ok(block) => return Ok(block),
+                Err(ShardAllocErr::NotEligible) => {}
+                Err(ShardAllocErr::PoolExhausted) => {
+                  if let Some(seen) = exhausted() {
+                    return Err(Some(seen));
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if A::HAS_TLSF {
+      if let Ok(block) = inner.engine.try_alloc_tlsf_cached(layout, zeroed) {
+        return Ok(block);
+      }
+      let _ = self.drain_remote(slot, inner, usize::MAX);
+      if let Ok(block) = inner.engine.try_alloc_tlsf_cached(layout, zeroed) {
+        return Ok(block);
+      }
+      return inner
+        .engine
+        .alloc_tlsf_fresh(&self.pool.0, pagemap_gen, shard_idx, layout, zeroed)
+        .map_err(|err| match err {
+          ShardAllocErr::NotEligible => None,
+          ShardAllocErr::PoolExhausted => exhausted(),
+        });
+    }
+
+    Err(None)
   }
 
   /// Internal raw allocation helper trying region view first, then `Global` if `FALLBACK_GLOBAL`
@@ -2497,10 +2428,10 @@ impl<A: SyncArenaBackend> SyncCell<A> {
         if Self::METRICS_ENABLED {
           self.global_metrics.record_global_region_dealloc(old_bytes);
         }
-        {
-          let mut pool = self.pool.0.lock();
-          pool.deallocate_huge_after_scrub(start, count);
-        }
+        self
+          .pool
+          .0
+          .with(|pool| pool.deallocate_huge_after_scrub(start, count));
         self.huge_live_allocs.0.fetch_sub(1, Ordering::Release);
       }
       SyncPageOwner::SmallSlab {
@@ -2510,20 +2441,25 @@ impl<A: SyncArenaBackend> SyncCell<A> {
       } => {
         if self.tls_peek_matches(owner_shard, pagemap_gen) {
           if let Some(slot) = self.shards.as_slice().get(owner_shard as usize) {
-            let mut inner = slot.lock.lock();
-            // SAFETY: `desc_id` came from `PageMap` for this live allocation owned by `owner_shard`.
-            let prev_phys = unsafe {
-              inner.engine.dealloc_slab(
-                &self.pool.0,
-                &self.slab_empty_page_cache_limit,
-                desc_id,
-                addr,
-              )
-            };
-            if Self::METRICS_ENABLED {
-              self.global_metrics.sub_live(prev_phys);
-              inner.metrics.record_region_dealloc(prev_phys);
-            }
+            slot.lock.with(
+              #[inline(always)]
+              |inner| {
+                // SAFETY: `desc_id` came from `PageMap` for this live allocation owned by
+                // `owner_shard`.
+                let prev_phys = unsafe {
+                  inner.engine.dealloc_slab(
+                    &self.pool.0,
+                    &self.slab_empty_page_cache_limit,
+                    desc_id,
+                    addr,
+                  )
+                };
+                if Self::METRICS_ENABLED {
+                  self.global_metrics.sub_live(prev_phys);
+                  inner.metrics.record_region_dealloc(prev_phys);
+                }
+              },
+            );
           }
         } else {
           if self.zero_on_free {
@@ -2548,20 +2484,25 @@ impl<A: SyncArenaBackend> SyncCell<A> {
       } => {
         if self.tls_peek_matches(owner_shard, pagemap_gen) {
           if let Some(slot) = self.shards.as_slice().get(owner_shard as usize) {
-            let mut inner = slot.lock.lock();
-            // SAFETY: `desc_id` came from `PageMap` for this live allocation owned by `owner_shard`.
-            let prev_phys = unsafe {
-              inner.engine.dealloc_tlsf(
-                &self.pool.0,
-                &self.tlsf_empty_span_cache_limit,
-                desc_id,
-                addr,
-              )
-            };
-            if Self::METRICS_ENABLED {
-              self.global_metrics.sub_live(prev_phys);
-              inner.metrics.record_region_dealloc(prev_phys);
-            }
+            slot.lock.with(
+              #[inline(always)]
+              |inner| {
+                // SAFETY: `desc_id` came from `PageMap` for this live allocation owned by
+                // `owner_shard`.
+                let prev_phys = unsafe {
+                  inner.engine.dealloc_tlsf(
+                    &self.pool.0,
+                    &self.tlsf_empty_span_cache_limit,
+                    desc_id,
+                    addr,
+                  )
+                };
+                if Self::METRICS_ENABLED {
+                  self.global_metrics.sub_live(prev_phys);
+                  inner.metrics.record_region_dealloc(prev_phys);
+                }
+              },
+            );
           }
         } else {
           if self.zero_on_free {
@@ -2586,27 +2527,32 @@ impl<A: SyncArenaBackend> SyncCell<A> {
       } => {
         if self.tls_peek_matches(owner_shard, pagemap_gen) {
           if let Some(slot) = self.shards.as_slice().get(owner_shard as usize) {
-            let mut inner = slot.lock.lock();
-            // SAFETY: Live epoch allocation owned by `owner_shard`.
-            let tail_lifo_hit = match unsafe { inner.engine.try_dealloc_epoch_active(addr, old) } {
-              Some(hit) => hit,
-              None => {
-                // SAFETY: Live inactive epoch allocation owned by `owner_shard`.
-                unsafe {
-                  inner
-                    .engine
-                    .dealloc_epoch_inactive(&self.pool.0, desc_id, addr, old);
+            slot.lock.with(
+              #[inline(always)]
+              |inner| {
+                // SAFETY: Live epoch allocation owned by `owner_shard`.
+                let tail_lifo_hit =
+                  match unsafe { inner.engine.try_dealloc_epoch_active(addr, old) } {
+                    Some(hit) => hit,
+                    None => {
+                      // SAFETY: Live inactive epoch allocation owned by `owner_shard`.
+                      unsafe {
+                        inner
+                          .engine
+                          .dealloc_epoch_inactive(&self.pool.0, desc_id, addr, old);
+                      }
+                      false
+                    }
+                  };
+                if Self::METRICS_ENABLED {
+                  self.global_metrics.sub_live(old.size());
+                  inner.metrics.record_region_dealloc(old.size());
+                  if tail_lifo_hit {
+                    inner.metrics.record_tail_lifo_hit();
+                  }
                 }
-                false
-              }
-            };
-            if Self::METRICS_ENABLED {
-              self.global_metrics.sub_live(old.size());
-              inner.metrics.record_region_dealloc(old.size());
-              if tail_lifo_hit {
-                inner.metrics.record_tail_lifo_hit();
-              }
-            }
+              },
+            );
           }
         } else if let Some(epoch_dir) = self.epoch_dir {
           // SAFETY: `desc_id` was published via `PageMap` `Release` after `epoch_dir` `Release`.
@@ -2710,59 +2656,70 @@ impl<A: SyncArenaBackend> SyncCell<A> {
     if owner_shard == my_shard && pagemap_gen == my_gen {
       // Try local in-place resize first under `shard[my_shard].lock`.
       if let Some(slot) = self.shards.as_slice().get(my_shard as usize) {
-        let mut inner = slot.lock.lock();
-        let prev_phys = if Self::METRICS_ENABLED {
-          match owner {
-            // SAFETY: Live allocation owned by `my_shard`.
-            SyncPageOwner::SmallSlab { desc_id, .. } => unsafe {
-              inner.engine.live_slab_phys_len(desc_id)
-            },
-            // SAFETY: Live allocation owned by `my_shard`.
-            SyncPageOwner::TlsfSpan { .. } => unsafe { inner.engine.live_tlsf_phys_len(addr) },
-            SyncPageOwner::BumpEpoch { .. } => old.size(),
-            SyncPageOwner::HugeSpan { .. } => 0,
-          }
-        } else {
-          0
-        };
-        let in_place = match owner {
-          SyncPageOwner::SmallSlab { desc_id, .. } => {
-            // SAFETY: Live slab slot owned by `my_shard` fitting `old`.
-            unsafe {
+        let resized = slot.lock.with(
+          #[inline(always)]
+          |inner| {
+            let prev_phys = if Self::METRICS_ENABLED {
+              match owner {
+                // SAFETY: Live allocation owned by `my_shard`.
+                SyncPageOwner::SmallSlab { desc_id, .. } => unsafe {
+                  inner.engine.live_slab_phys_len(desc_id)
+                },
+                // SAFETY: Live allocation owned by `my_shard`.
+                SyncPageOwner::TlsfSpan { .. } => unsafe { inner.engine.live_tlsf_phys_len(addr) },
+                SyncPageOwner::BumpEpoch { .. } => old.size(),
+                SyncPageOwner::HugeSpan { .. } => 0,
+              }
+            } else {
+              0
+            };
+            let in_place = match owner {
+              SyncPageOwner::SmallSlab { desc_id, .. } => {
+                // SAFETY: Live slab slot owned by `my_shard` fitting `old`.
+                unsafe {
+                  inner.engine.resize_slab_in_place(
+                    desc_id,
+                    addr,
+                    old,
+                    new,
+                    kind == Resize::GrowZeroed,
+                  )
+                }
+                .map(|b| (b, false))
+              }
+              SyncPageOwner::TlsfSpan { .. } => {
+                // SAFETY: Live TLSF block owned by `my_shard` fitting `old`.
+                unsafe { inner.engine.resize_tlsf_in_place(addr, old, new, kind) }
+                  .map(|b| (b, false))
+              }
+              SyncPageOwner::BumpEpoch { .. } => {
+                // SAFETY: Live epoch block owned by `my_shard` fitting `old`.
+                unsafe {
+                  inner
+                    .engine
+                    .resize_epoch_in_place(addr, old, new, kind == Resize::GrowZeroed)
+                }
+                .map(|b| (b, true))
+              }
+              SyncPageOwner::HugeSpan { .. } => None,
+            };
+            let (block, tail_lifo_hit) = in_place?;
+            if Self::METRICS_ENABLED {
+              self.global_metrics.apply_net_delta(prev_phys, block.len());
               inner
-                .engine
-                .resize_slab_in_place(desc_id, addr, old, new, kind == Resize::GrowZeroed)
+                .metrics
+                .record_region_to_region_realloc(prev_phys, new.size(), block.len());
+              if tail_lifo_hit {
+                inner.metrics.record_tail_lifo_hit();
+              }
+              if new.size() > old.size() {
+                inner.metrics.record_in_place_grow_hit();
+              }
             }
-            .map(|b| (b, false))
-          }
-          SyncPageOwner::TlsfSpan { .. } => {
-            // SAFETY: Live TLSF block owned by `my_shard` fitting `old`.
-            unsafe { inner.engine.resize_tlsf_in_place(addr, old, new, kind) }.map(|b| (b, false))
-          }
-          SyncPageOwner::BumpEpoch { .. } => {
-            // SAFETY: Live epoch block owned by `my_shard` fitting `old`.
-            unsafe {
-              inner
-                .engine
-                .resize_epoch_in_place(addr, old, new, kind == Resize::GrowZeroed)
-            }
-            .map(|b| (b, true))
-          }
-          SyncPageOwner::HugeSpan { .. } => None,
-        };
-        if let Some((block, tail_lifo_hit)) = in_place {
-          if Self::METRICS_ENABLED {
-            self.global_metrics.apply_net_delta(prev_phys, block.len());
-            inner
-              .metrics
-              .record_region_to_region_realloc(prev_phys, new.size(), block.len());
-            if tail_lifo_hit {
-              inner.metrics.record_tail_lifo_hit();
-            }
-            if new.size() > old.size() {
-              inner.metrics.record_in_place_grow_hit();
-            }
-          }
+            Some(block)
+          },
+        );
+        if let Some(block) = resized {
           return Ok(block);
         }
       }
@@ -2798,68 +2755,74 @@ impl<A: SyncArenaBackend> SyncCell<A> {
         self.diagnostics.record_fallback();
       }
       if let Some(slot) = self.shards.as_slice().get(owner_shard as usize) {
-        let mut inner = slot.lock.lock();
-        let (prev_phys, tail_lifo_hit) = match owner {
-          SyncPageOwner::SmallSlab { desc_id, .. } => {
-            // SAFETY: Old block remained live and pinned to `owner_shard` throughout copy.
-            let p = unsafe {
-              inner.engine.dealloc_slab(
-                &self.pool.0,
-                &self.slab_empty_page_cache_limit,
-                desc_id,
-                addr,
-              )
-            };
-            (p, false)
-          }
-          SyncPageOwner::TlsfSpan { desc_id, .. } => {
-            // SAFETY: Old block remained live and pinned to `owner_shard` throughout copy.
-            let p = unsafe {
-              inner.engine.dealloc_tlsf(
-                &self.pool.0,
-                &self.tlsf_empty_span_cache_limit,
-                desc_id,
-                addr,
-              )
-            };
-            (p, false)
-          }
-          SyncPageOwner::BumpEpoch { desc_id, .. } => {
-            // SAFETY: Old block remained live and pinned to `owner_shard` throughout copy.
-            let hit = match unsafe { inner.engine.try_dealloc_epoch_active(addr, old) } {
-              Some(h) => h,
-              None => {
-                // SAFETY: Inactive epoch chunk owned by `owner_shard`.
-                unsafe {
-                  inner
-                    .engine
-                    .dealloc_epoch_inactive(&self.pool.0, desc_id, addr, old);
-                }
-                false
+        slot.lock.with(
+          #[inline(always)]
+          |inner| {
+            let (prev_phys, tail_lifo_hit) = match owner {
+              SyncPageOwner::SmallSlab { desc_id, .. } => {
+                // SAFETY: Old block remained live and pinned to `owner_shard` throughout copy.
+                let p = unsafe {
+                  inner.engine.dealloc_slab(
+                    &self.pool.0,
+                    &self.slab_empty_page_cache_limit,
+                    desc_id,
+                    addr,
+                  )
+                };
+                (p, false)
               }
+              SyncPageOwner::TlsfSpan { desc_id, .. } => {
+                // SAFETY: Old block remained live and pinned to `owner_shard` throughout copy.
+                let p = unsafe {
+                  inner.engine.dealloc_tlsf(
+                    &self.pool.0,
+                    &self.tlsf_empty_span_cache_limit,
+                    desc_id,
+                    addr,
+                  )
+                };
+                (p, false)
+              }
+              SyncPageOwner::BumpEpoch { desc_id, .. } => {
+                // SAFETY: Old block remained live and pinned to `owner_shard` throughout copy.
+                let hit = match unsafe { inner.engine.try_dealloc_epoch_active(addr, old) } {
+                  Some(h) => h,
+                  None => {
+                    // SAFETY: Inactive epoch chunk owned by `owner_shard`.
+                    unsafe {
+                      inner
+                        .engine
+                        .dealloc_epoch_inactive(&self.pool.0, desc_id, addr, old);
+                    }
+                    false
+                  }
+                };
+                (old.size(), hit)
+              }
+              SyncPageOwner::HugeSpan { .. } => (0, false),
             };
-            (old.size(), hit)
-          }
-          SyncPageOwner::HugeSpan { .. } => (0, false),
-        };
-        if Self::METRICS_ENABLED {
-          if fallback {
-            self.global_metrics.sub_live(prev_phys);
-            inner
-              .metrics
-              .record_region_to_global_realloc(prev_phys, new.size());
-          } else {
-            self
-              .global_metrics
-              .apply_net_delta(prev_phys, new_block.len());
-            inner
-              .metrics
-              .record_region_to_region_realloc(prev_phys, new.size(), new_block.len());
-          }
-          if tail_lifo_hit {
-            inner.metrics.record_tail_lifo_hit();
-          }
-        }
+            if Self::METRICS_ENABLED {
+              if fallback {
+                self.global_metrics.sub_live(prev_phys);
+                inner
+                  .metrics
+                  .record_region_to_global_realloc(prev_phys, new.size());
+              } else {
+                self
+                  .global_metrics
+                  .apply_net_delta(prev_phys, new_block.len());
+                inner.metrics.record_region_to_region_realloc(
+                  prev_phys,
+                  new.size(),
+                  new_block.len(),
+                );
+              }
+              if tail_lifo_hit {
+                inner.metrics.record_tail_lifo_hit();
+              }
+            }
+          },
+        );
       }
       return Ok(new_block);
     }
@@ -2992,10 +2955,10 @@ impl<A: SyncArenaBackend> SyncCell<A> {
               .write_bytes(0, old_bytes - new_bytes);
           }
         }
-        let shrunk = {
-          let mut pool = self.pool.0.lock();
-          pool.shrink_huge_after_scrub(start, old_g, new_g)
-        };
+        let shrunk = self
+          .pool
+          .0
+          .with(|pool| pool.shrink_huge_after_scrub(start, old_g, new_g));
         if let Some(block) = shrunk {
           if Self::METRICS_ENABLED {
             self.global_metrics.record_global_region_to_region_realloc(
@@ -3008,11 +2971,10 @@ impl<A: SyncArenaBackend> SyncCell<A> {
           return Ok(block);
         }
       } else if new_g >= old_g {
-        let in_place = {
-          let mut pool = self.pool.0.lock();
+        let in_place = self.pool.0.with(|pool| {
           // SAFETY: Live `HugeSpan` owned exclusively by caller.
           unsafe { pool.grow_or_same_huge_in_place(start, old, new, kind == Resize::GrowZeroed) }
-        };
+        });
         if let Some((block, prev_bytes)) = in_place {
           if Self::METRICS_ENABLED {
             self.global_metrics.record_global_region_to_region_realloc(
@@ -3053,10 +3015,10 @@ impl<A: SyncArenaBackend> SyncCell<A> {
         src.as_ptr().write_bytes(0, old_bytes);
       }
     }
-    {
-      let mut pool = self.pool.0.lock();
-      pool.deallocate_huge_after_scrub(start, old_g);
-    }
+    self
+      .pool
+      .0
+      .with(|pool| pool.deallocate_huge_after_scrub(start, old_g));
     if fallback {
       self.fallback_live_allocs.0.fetch_add(1, Ordering::Relaxed);
       self.diagnostics.record_fallback();
@@ -3083,23 +3045,20 @@ impl<A: SyncArenaBackend> SyncCell<A> {
   fn drain_and_count_live(&mut self) -> (usize, bool) {
     let mut live = 0usize;
     let mut any_stalled = false;
-    let shards_ptr = self.shards.as_mut_slice().as_mut_ptr();
-    let len = self.shards.len;
-    for i in 0..len {
-      // SAFETY: Exclusive `&mut self` grants unique access to each shard slot.
-      let slot = unsafe { &*shards_ptr.add(i) };
-      let mut inner = slot.lock.lock();
-      let outcome = self.drain_remote(slot, &mut inner, usize::MAX);
-      if outcome == DrainOutcome::Stalled {
-        any_stalled = true;
-      }
-      if A::HAS_EPOCH {
-        inner.engine.epoch_sweep_all(&self.pool.0);
-      }
-      live = live
-        .saturating_add(inner.engine.slab_live_allocs())
-        .saturating_add(inner.engine.tlsf_live_allocs())
-        .saturating_add(inner.engine.epoch_live_allocs());
+    for slot in self.shards.as_slice() {
+      slot.lock.with(|inner| {
+        let outcome = self.drain_remote(slot, inner, usize::MAX);
+        if outcome == DrainOutcome::Stalled {
+          any_stalled = true;
+        }
+        if A::HAS_EPOCH {
+          inner.engine.epoch_sweep_all(&self.pool.0);
+        }
+        live = live
+          .saturating_add(inner.engine.slab_live_allocs())
+          .saturating_add(inner.engine.tlsf_live_allocs())
+          .saturating_add(inner.engine.epoch_live_allocs());
+      });
     }
     live = live
       .saturating_add(self.huge_live_allocs.0.load(Ordering::Acquire))
@@ -3146,51 +3105,52 @@ impl<A: SyncArenaBackend> SyncCell<A> {
 
     let shards = self.shards.as_slice();
     for (i, slot) in shards.iter().enumerate() {
-      let mut inner = slot.lock.lock();
-      if self.drain_remote(slot, &mut inner, usize::MAX) == DrainOutcome::Stalled {
-        stalled_queues = stalled_queues.saturating_add(1);
-      }
-      let s_live = inner.engine.slab_live_allocs();
-      let t_live = inner.engine.tlsf_live_allocs();
-      let e_live = if let Some(ref mut ep) = epoch_agg {
-        inner.engine.accumulate_epoch_stats(ep)
-      } else {
-        0
-      };
-      if let Some(ref mut sl) = slab_agg {
-        inner.engine.accumulate_slab_stats(sl);
-      }
-      if let Some(ref mut tl) = tlsf_agg {
-        inner.engine.accumulate_tlsf_stats(tl);
-      }
-      let this_live = s_live.saturating_add(t_live).saturating_add(e_live);
-      region_live = region_live.saturating_add(this_live);
-      if i == self.max_shards as usize {
-        overflow_live = this_live;
-      }
-      if Self::METRICS_ENABLED
-        && let (Some(acc), Some(snap)) = (shard_metrics.as_mut(), inner.metrics.snapshot())
-      {
-        acc.alloc_count = acc.alloc_count.saturating_add(snap.alloc_count());
-        acc.dealloc_count = acc.dealloc_count.saturating_add(snap.dealloc_count());
-        acc.realloc_count = acc.realloc_count.saturating_add(snap.realloc_count());
-        acc.fallback_alloc_count = acc
-          .fallback_alloc_count
-          .saturating_add(snap.fallback_alloc_count());
-        acc.fallback_dealloc_count = acc
-          .fallback_dealloc_count
-          .saturating_add(snap.fallback_dealloc_count());
-        acc.failed_alloc_count = acc
-          .failed_alloc_count
-          .saturating_add(snap.failed_alloc_count());
-        acc.bytes_requested_total = acc
-          .bytes_requested_total
-          .saturating_add(snap.bytes_requested_total());
-        acc.tail_lifo_hits = acc.tail_lifo_hits.saturating_add(snap.tail_lifo_hits());
-        acc.in_place_grow_hits = acc
-          .in_place_grow_hits
-          .saturating_add(snap.in_place_grow_hits());
-      }
+      slot.lock.with(|inner| {
+        if self.drain_remote(slot, inner, usize::MAX) == DrainOutcome::Stalled {
+          stalled_queues = stalled_queues.saturating_add(1);
+        }
+        let s_live = inner.engine.slab_live_allocs();
+        let t_live = inner.engine.tlsf_live_allocs();
+        let e_live = if let Some(ref mut ep) = epoch_agg {
+          inner.engine.accumulate_epoch_stats(ep)
+        } else {
+          0
+        };
+        if let Some(ref mut sl) = slab_agg {
+          inner.engine.accumulate_slab_stats(sl);
+        }
+        if let Some(ref mut tl) = tlsf_agg {
+          inner.engine.accumulate_tlsf_stats(tl);
+        }
+        let this_live = s_live.saturating_add(t_live).saturating_add(e_live);
+        region_live = region_live.saturating_add(this_live);
+        if i == self.max_shards as usize {
+          overflow_live = this_live;
+        }
+        if Self::METRICS_ENABLED
+          && let (Some(acc), Some(snap)) = (shard_metrics.as_mut(), inner.metrics.snapshot())
+        {
+          acc.alloc_count = acc.alloc_count.saturating_add(snap.alloc_count());
+          acc.dealloc_count = acc.dealloc_count.saturating_add(snap.dealloc_count());
+          acc.realloc_count = acc.realloc_count.saturating_add(snap.realloc_count());
+          acc.fallback_alloc_count = acc
+            .fallback_alloc_count
+            .saturating_add(snap.fallback_alloc_count());
+          acc.fallback_dealloc_count = acc
+            .fallback_dealloc_count
+            .saturating_add(snap.fallback_dealloc_count());
+          acc.failed_alloc_count = acc
+            .failed_alloc_count
+            .saturating_add(snap.failed_alloc_count());
+          acc.bytes_requested_total = acc
+            .bytes_requested_total
+            .saturating_add(snap.bytes_requested_total());
+          acc.tail_lifo_hits = acc.tail_lifo_hits.saturating_add(snap.tail_lifo_hits());
+          acc.in_place_grow_hits = acc
+            .in_place_grow_hits
+            .saturating_add(snap.in_place_grow_hits());
+        }
+      });
     }
 
     let huge_live = self.huge_live_allocs.0.load(Ordering::Acquire);
@@ -3215,8 +3175,7 @@ impl<A: SyncArenaBackend> SyncCell<A> {
       }
     }
 
-    let pool_stats = {
-      let pool = self.pool.0.lock();
+    let pool_stats = self.pool.0.with(|pool| {
       let region = self.backend.region();
       PoolStats {
         requested_capacity: region.requested_capacity,
@@ -3233,7 +3192,7 @@ impl<A: SyncArenaBackend> SyncCell<A> {
         largest_free_span_granules: pool.largest_free_span_granules(),
         locked_bytes: region.locked_len,
       }
-    };
+    });
 
     let metrics = self.global_metrics.finalize_snapshot(shard_metrics);
 
@@ -3269,54 +3228,55 @@ impl<A: SyncArenaBackend> SyncCell<A> {
     let mut returned = 0usize;
     let shards = self.shards.as_slice();
     for (i, slot) in shards.iter().enumerate() {
-      let mut inner = slot.lock.lock();
-      let mut reaped_abandoned = false;
-      if i < self.max_shards as usize
-        && let Some(state_word) = self.presence.state(i as u16)
-      {
-        let cur = state_word.load(Ordering::Acquire);
-        if unpack_presence_state(cur) == SHARD_STATE_ABANDONED {
-          let pm_gen = unpack_presence_gen(cur);
-          let wrap = unpack_presence_wrap_epoch(cur);
-          let reaping = pack_presence_word(SHARD_STATE_REAPING, pm_gen, wrap);
-          if state_word
-            .compare_exchange(cur, reaping, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-          {
-            reaped_abandoned = true;
-            let drain = self.drain_remote(slot, &mut inner, usize::MAX);
-            if A::HAS_SLAB {
-              returned = returned.saturating_add(inner.engine.trim_slab_empty(&self.pool.0, 0));
+      slot.lock.with(|inner| {
+        let mut reaped_abandoned = false;
+        if i < self.max_shards as usize
+          && let Some(state_word) = self.presence.state(i as u16)
+        {
+          let cur = state_word.load(Ordering::Acquire);
+          if unpack_presence_state(cur) == SHARD_STATE_ABANDONED {
+            let pm_gen = unpack_presence_gen(cur);
+            let wrap = unpack_presence_wrap_epoch(cur);
+            let reaping = pack_presence_word(SHARD_STATE_REAPING, pm_gen, wrap);
+            if state_word
+              .compare_exchange(cur, reaping, Ordering::AcqRel, Ordering::Acquire)
+              .is_ok()
+            {
+              reaped_abandoned = true;
+              let drain = self.drain_remote(slot, inner, usize::MAX);
+              if A::HAS_SLAB {
+                returned = returned.saturating_add(inner.engine.trim_slab_empty(&self.pool.0, 0));
+              }
+              if A::HAS_TLSF {
+                returned = returned.saturating_add(inner.engine.trim_tlsf_empty(&self.pool.0, 0));
+              }
+              if A::HAS_EPOCH {
+                returned = returned.saturating_add(inner.engine.epoch_scavenge_all(&self.pool.0));
+              }
+              let quiescent =
+                drain == DrainOutcome::Empty && inner.engine.is_completely_empty_and_quiescent();
+              let next_word = if quiescent {
+                self.presence.next_free_or_exhausted(pm_gen, wrap)
+              } else {
+                pack_presence_word(SHARD_STATE_ABANDONED, pm_gen, wrap)
+              };
+              state_word.store(next_word, Ordering::Release);
             }
-            if A::HAS_TLSF {
-              returned = returned.saturating_add(inner.engine.trim_tlsf_empty(&self.pool.0, 0));
-            }
-            if A::HAS_EPOCH {
-              returned = returned.saturating_add(inner.engine.epoch_scavenge_all(&self.pool.0));
-            }
-            let quiescent =
-              drain == DrainOutcome::Empty && inner.engine.is_completely_empty_and_quiescent();
-            let next_word = if quiescent {
-              self.presence.next_free_or_exhausted(pm_gen, wrap)
-            } else {
-              pack_presence_word(SHARD_STATE_ABANDONED, pm_gen, wrap)
-            };
-            state_word.store(next_word, Ordering::Release);
           }
         }
-      }
-      if !reaped_abandoned {
-        let _ = self.drain_remote(slot, &mut inner, usize::MAX);
-        if A::HAS_SLAB {
-          returned = returned.saturating_add(inner.engine.trim_slab_empty(&self.pool.0, 0));
+        if !reaped_abandoned {
+          let _ = self.drain_remote(slot, inner, usize::MAX);
+          if A::HAS_SLAB {
+            returned = returned.saturating_add(inner.engine.trim_slab_empty(&self.pool.0, 0));
+          }
+          if A::HAS_TLSF {
+            returned = returned.saturating_add(inner.engine.trim_tlsf_empty(&self.pool.0, 0));
+          }
+          if A::HAS_EPOCH {
+            returned = returned.saturating_add(inner.engine.epoch_purge_active(&self.pool.0));
+          }
         }
-        if A::HAS_TLSF {
-          returned = returned.saturating_add(inner.engine.trim_tlsf_empty(&self.pool.0, 0));
-        }
-        if A::HAS_EPOCH {
-          returned = returned.saturating_add(inner.engine.epoch_purge_active(&self.pool.0));
-        }
-      }
+      });
     }
 
     let mut report = PurgeReport::default();
@@ -3324,19 +3284,20 @@ impl<A: SyncArenaBackend> SyncCell<A> {
     let _ = mode;
     #[cfg(feature = "std")]
     if mode == PurgeMode::ReleasePhysical {
-      let pool = self.pool.0.lock();
       let region = self.backend.region();
       let root = region.usable_base.addr().get();
       let meta = self.metadata_reserved_bytes;
       if let Some(data) = root.checked_add(meta) {
-        report = pool.run_physical_purge(
-          data,
-          region.usable_len - meta,
-          root,
-          region.locked_len,
-          region.release_granularity(),
-          |addr, len| region.advise_release(addr, len),
-        );
+        report = self.pool.0.with(|pool| {
+          pool.run_physical_purge(
+            data,
+            region.usable_len - meta,
+            root,
+            region.locked_len,
+            region.release_granularity(),
+            |addr, len| region.advise_release(addr, len),
+          )
+        });
       }
     }
     report.returned_to_pool_bytes = returned;
@@ -3352,19 +3313,20 @@ impl<A: SyncArenaBackend> SyncCell<A> {
   ) -> PurgeReport {
     let mut report = self.purge(PurgeMode::ToPool);
     if mode == PurgeMode::ReleasePhysical {
-      let pool = self.pool.0.lock();
       let region = self.backend.region();
       let root = region.usable_base.addr().get();
       let meta = self.metadata_reserved_bytes;
       if let Some(data) = root.checked_add(meta) {
-        let phys = pool.run_physical_purge(
-          data,
-          region.usable_len - meta,
-          root,
-          region.locked_len,
-          Some(granule_size(A::PAGE_SHIFT)),
-          &mut advise,
-        );
+        let phys = self.pool.0.with(|pool| {
+          pool.run_physical_purge(
+            data,
+            region.usable_len - meta,
+            root,
+            region.locked_len,
+            Some(granule_size(A::PAGE_SHIFT)),
+            &mut advise,
+          )
+        });
         let returned = report.returned_to_pool_bytes;
         report = phys;
         report.returned_to_pool_bytes = returned;
@@ -3378,9 +3340,10 @@ impl<A: SyncArenaBackend> SyncCell<A> {
       .slab_empty_page_cache_limit
       .swap(limit, Ordering::AcqRel);
     for slot in self.shards.as_slice() {
-      let mut inner = slot.lock.lock();
-      let target = self.slab_empty_page_cache_limit.load(Ordering::Acquire);
-      let _ = inner.engine.trim_slab_empty(&self.pool.0, target);
+      slot.lock.with(|inner| {
+        let target = self.slab_empty_page_cache_limit.load(Ordering::Acquire);
+        let _ = inner.engine.trim_slab_empty(&self.pool.0, target);
+      });
     }
     old
   }
@@ -3390,55 +3353,58 @@ impl<A: SyncArenaBackend> SyncCell<A> {
       .tlsf_empty_span_cache_limit
       .swap(limit, Ordering::AcqRel);
     for slot in self.shards.as_slice() {
-      let mut inner = slot.lock.lock();
-      let target = self.tlsf_empty_span_cache_limit.load(Ordering::Acquire);
-      let _ = inner.engine.trim_tlsf_empty(&self.pool.0, target);
+      slot.lock.with(|inner| {
+        let target = self.tlsf_empty_span_cache_limit.load(Ordering::Acquire);
+        let _ = inner.engine.trim_tlsf_empty(&self.pool.0, target);
+      });
     }
     old
   }
 
   pub(crate) fn advance_epoch(&self) {
     for slot in self.shards.as_slice() {
-      let mut inner = slot.lock.lock();
-      inner.engine.epoch_advance(&self.pool.0);
+      slot
+        .lock
+        .with(|inner| inner.engine.epoch_advance(&self.pool.0));
     }
   }
 
   pub(crate) fn reset_idle(&self) {
     for slot in self.shards.as_slice() {
-      let mut inner = slot.lock.lock();
-      inner.engine.epoch_reset_idle(&self.pool.0);
+      slot
+        .lock
+        .with(|inner| inner.engine.epoch_reset_idle(&self.pool.0));
     }
   }
 
   pub(crate) fn try_reset_all(&self) -> Result<(), ResetError> {
     let shards = self.shards.as_slice();
-    let mut barrier = ShardPrefixLockGuard::lock_all(shards);
-
-    // Phase 1: Verify zero live epoch allocations across all shards BEFORE any mutation.
-    let mut total_live = 0usize;
-    for i in 0..shards.len() {
-      if let Some(inner) = barrier.get(i) {
-        total_live = total_live.saturating_add(inner.engine.epoch_live_allocs());
+    LockedShards::with(shards, |locked| {
+      // Phase 1: Verify zero live epoch allocations across all shards BEFORE any mutation.
+      let mut total_live = 0usize;
+      for i in 0..shards.len() {
+        if let Some(inner) = locked.get(i) {
+          total_live = total_live.saturating_add(inner.engine.epoch_live_allocs());
+        }
       }
-    }
-    if total_live != 0 {
-      return Err(ResetError::Busy {
-        live_allocs: total_live,
-      });
-    }
-
-    // Phase 2: Commit reset on all shards.
-    for i in 0..shards.len() {
-      let abandoned = i < self.max_shards as usize
-        && self.presence.state(i as u16).is_some_and(|w| {
-          unpack_presence_state(w.load(Ordering::Acquire)) == SHARD_STATE_ABANDONED
+      if total_live != 0 {
+        return Err(ResetError::Busy {
+          live_allocs: total_live,
         });
-      if let Some(inner) = barrier.get_mut(i) {
-        inner.engine.epoch_commit_reset_all(&self.pool.0, abandoned);
       }
-    }
-    Ok(())
+
+      // Phase 2: Commit reset on all shards.
+      for i in 0..shards.len() {
+        let abandoned = i < self.max_shards as usize
+          && self.presence.state(i as u16).is_some_and(|w| {
+            unpack_presence_state(w.load(Ordering::Acquire)) == SHARD_STATE_ABANDONED
+          });
+        if let Some(inner) = locked.get_mut(i) {
+          inner.engine.epoch_commit_reset_all(&self.pool.0, abandoned);
+        }
+      }
+      Ok(())
+    })
   }
 }
 

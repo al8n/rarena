@@ -113,7 +113,7 @@ pub(crate) unsafe fn poison_fresh_page(page_base: NonNull<u8>, geom: ClassGeom, 
 /// The caller exclusively owns `[block, block + len)`.
 #[cold]
 #[inline(never)]
-unsafe fn scrub(block: NonNull<u8>, len: usize) {
+pub(crate) unsafe fn scrub(block: NonNull<u8>, len: usize) {
   // SAFETY: The caller relinquished these bytes before metadata update or reuse.
   unsafe { block.as_ptr().write_bytes(0, len) };
 }
@@ -306,13 +306,10 @@ impl SlabAccess {
 
   /// Out-of-line 3-level Tier C bitmap slot allocation (`4,097..=262,144` slots/page).
   ///
-  /// `PAGE_SHIFT` is there only to have it compiled beside its callers: shared arenas call it under
-  /// a lock (see `sync::lock`).
-  ///
   /// # Safety
   /// `meta` is a Live `TierC` bitmap descriptor with initialized `l1`/`l2` arrays at `page_base`.
   #[inline(never)]
-  unsafe fn alloc_bitmap_tier_c<const PAGE_SHIFT: u32>(self, meta: &mut SlabMeta) -> Option<usize> {
+  unsafe fn alloc_bitmap_tier_c(self, meta: &mut SlabMeta) -> Option<usize> {
     let l0 = meta.inline_bits;
     if l0 == 0 {
       return None;
@@ -350,12 +347,10 @@ impl SlabAccess {
 
   /// Out-of-line 3-level Tier C bitmap slot release (`4,097..=262,144` slots/page).
   ///
-  /// `PAGE_SHIFT` is there for the same reason as in [`Self::alloc_bitmap_tier_c`].
-  ///
   /// # Safety
   /// `meta` is a Live `TierC` bitmap descriptor and `slot_idx < meta.slot_cap`.
   #[inline(never)]
-  unsafe fn free_bitmap_tier_c<const PAGE_SHIFT: u32>(self, meta: &mut SlabMeta, slot_idx: usize) {
+  unsafe fn free_bitmap_tier_c(self, meta: &mut SlabMeta, slot_idx: usize) {
     let w = slot_idx >> 6;
     let b2 = slot_idx & 63;
     let s = w >> 6;
@@ -438,7 +433,7 @@ impl SlabAccess {
       }
       BitmapTier::TierC => {
         // SAFETY: `meta` is a Live `TierC` descriptor with initialized page-start arrays.
-        unsafe { self.alloc_bitmap_tier_c::<PAGE_SHIFT>(meta) }
+        unsafe { self.alloc_bitmap_tier_c(meta) }
       }
     }
   }
@@ -492,7 +487,7 @@ impl SlabAccess {
       }
       BitmapTier::TierC => {
         // SAFETY: `slot_idx < meta.slot_cap` for this live `TierC` allocation.
-        unsafe { self.free_bitmap_tier_c::<PAGE_SHIFT>(meta, slot_idx) };
+        unsafe { self.free_bitmap_tier_c(meta, slot_idx) };
       }
     }
   }

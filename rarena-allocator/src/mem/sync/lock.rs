@@ -3,12 +3,10 @@
 //! Avoids `std::sync::Mutex` in production so locking never performs hidden heap allocations,
 //! carries no poison state, and exposes zero panic paths under `panic = "unwind"`.
 //!
-//! Whatever runs under a lock is generic or `#[inline]`, cold paths included. An arena is compiled in
-//! the crate that names its type, and there a call to a function that this crate has compiled counts
-//! as one that may unwind. The caller then keeps a landing pad that unlocks, and the callers of that
-//! caller cannot be proven free of panics.
-
-use core::ops::{Deref, DerefMut};
+//! A critical section is a closure passed to `SyncLock::with`; only the Loom model has a guard. A
+//! guard gives each function that holds one a landing pad that unlocks, for a panic that never
+//! comes. LLVM does not see through several layers of these pads, so it could not prove the arenas
+//! free of panics.
 
 /// 128-byte cache-line padding wrapper isolating contended atomics and locks against false
 /// sharing across both 64-byte x86_64 and 128-byte ARM64 spatial prefetch pairs.
@@ -24,7 +22,7 @@ impl<T> CachePad128<T> {
 
 #[cfg(all(loom, test))]
 mod imp {
-  use super::*;
+  use core::ops::{Deref, DerefMut};
 
   pub struct SyncLock<T> {
     inner: loom::sync::Mutex<T>,
@@ -49,6 +47,11 @@ mod imp {
         Err(poisoned) => poisoned.into_inner(),
       };
       SyncLockGuard { guard }
+    }
+
+    #[inline]
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+      f(&mut self.lock())
     }
 
     #[inline]
@@ -79,7 +82,6 @@ mod imp {
 
 #[cfg(not(all(loom, test)))]
 mod imp {
-  use super::*;
   use core::cell::UnsafeCell;
 
   #[cfg(all(
@@ -133,7 +135,7 @@ mod imp {
       }
 
       #[cold]
-      #[inline]
+      #[inline(never)]
       fn lock_contended(&self) {
         let mut state = self.spin();
         if state == UNLOCKED {
@@ -162,7 +164,7 @@ mod imp {
       }
 
       #[cold]
-      #[inline]
+      #[inline(never)]
       fn wake_one(&self) {
         let _ = rustix::thread::futex::wake(&self.state, rustix::thread::futex::Flags::PRIVATE, 1);
       }
@@ -250,7 +252,7 @@ mod imp {
       }
 
       #[cold]
-      #[inline]
+      #[inline(never)]
       fn lock_contended(&self) {
         let mut spins = 0u32;
         loop {
@@ -292,10 +294,6 @@ mod imp {
   // SAFETY: Exclusive lock acquisition serializes all accesses to `T`.
   unsafe impl<T: Send> Sync for SyncLock<T> {}
 
-  pub(crate) struct SyncLockGuard<'a, T> {
-    lock: &'a SyncLock<T>,
-  }
-
   impl<T> SyncLock<T> {
     #[inline]
     pub(crate) fn new(data: T) -> Self {
@@ -305,13 +303,23 @@ mod imp {
       }
     }
 
-    #[inline]
-    pub(crate) fn lock(&self) -> SyncLockGuard<'_, T> {
+    /// Runs `f` on the payload while holding the lock.
+    ///
+    /// `f` must not unwind. The lock would stay locked, because the payload may be half updated and
+    /// nothing marks it as poisoned.
+    ///
+    /// On the path of an operation, `f` is `#[inline(always)]`. LLVM takes a call behind several
+    /// checks for cold and would leave `f` out of line.
+    #[inline(always)]
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
       self.raw.lock();
-      SyncLockGuard { lock: self }
+      // SAFETY: The lock is held until `f` has returned, and `f` cannot keep this reference.
+      let result = f(unsafe { &mut *self.data.get() });
+      self.raw.unlock();
+      result
     }
 
-    /// Acquires the raw mutex without forming a guard.
+    /// Acquires the raw mutex, for a caller that holds several locks at once.
     ///
     /// # Safety
     /// Every successful `raw_lock` must be paired with exactly one matching `raw_unlock` on the
@@ -338,31 +346,6 @@ mod imp {
     #[inline]
     pub(crate) unsafe fn data_ptr(&self) -> *mut T {
       self.data.get()
-    }
-  }
-
-  impl<T> Deref for SyncLockGuard<'_, T> {
-    type Target = T;
-
-    #[inline]
-    fn deref(&self) -> &T {
-      // SAFETY: Holding this guard guarantees exclusive ownership of `data`.
-      unsafe { &*self.lock.data.get() }
-    }
-  }
-
-  impl<T> DerefMut for SyncLockGuard<'_, T> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut T {
-      // SAFETY: Holding this guard guarantees exclusive ownership of `data`.
-      unsafe { &mut *self.lock.data.get() }
-    }
-  }
-
-  impl<T> Drop for SyncLockGuard<'_, T> {
-    #[inline]
-    fn drop(&mut self) {
-      self.lock.raw.unlock();
     }
   }
 }

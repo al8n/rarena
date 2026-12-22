@@ -329,7 +329,6 @@ impl<'a> Region<'a> {
   }
 
   #[cfg(feature = "std")]
-  #[inline]
   pub(crate) fn release_granularity(&self) -> Option<usize> {
     match self.backing {
       #[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
@@ -339,11 +338,7 @@ impl<'a> Region<'a> {
   }
 
   /// Issue advice only for a free run selected by the pool's exclusive purge pass.
-  ///
-  /// Inline down to the system call, because a shared pool calls it under its lock (see
-  /// `sync::lock`).
   #[cfg(feature = "std")]
-  #[inline]
   pub(crate) fn advise_release(&self, abs_start: usize, len: usize) -> Result<(), ()> {
     let granularity = self.release_granularity().ok_or(())?;
     let off = abs_start
@@ -537,7 +532,6 @@ mod vm {
   }
 
   #[cfg(target_os = "linux")]
-  #[inline]
   pub(super) unsafe fn release(ptr: NonNull<u8>, len: usize) -> Result<(), ()> {
     // SAFETY: the caller selected only free, unlocked, aligned anonymous pages.
     unsafe { mm::madvise(ptr.as_ptr().cast(), len, mm::Advice::LinuxDontNeed) }.map_err(|_| ())
@@ -604,7 +598,6 @@ mod vm {
     unsafe { VirtualLock(ptr.as_ptr().cast(), len) != 0 }
   }
 
-  #[inline]
   pub(super) unsafe fn release(ptr: NonNull<u8>, len: usize) -> Result<(), ()> {
     // SAFETY: these regular committed pages are free and unlocked.
     let result = unsafe { VirtualAlloc(ptr.as_ptr().cast(), len, MEM_RESET, PAGE_READWRITE) };

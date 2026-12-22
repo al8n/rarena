@@ -56,6 +56,15 @@ pub(crate) unsafe fn restore(start: NonNull<u8>, len: usize) {
   unsafe { __asan_unpoison_memory_region(start.as_ptr(), len) };
 }
 
+/// # Safety
+/// The caller owns all len accessible bytes at off, including any slack.
+#[cold]
+#[inline(never)]
+unsafe fn scrub(root: NonNull<u8>, off: usize, len: usize) {
+  // SAFETY: The exclusive range still belongs to the relinquished allocation.
+  unsafe { root.byte_add(off).as_ptr().write_bytes(0, len) };
+}
+
 impl<P: TlsfProfile> TlsfCore<P> {
   // Metadata lives in the backing, disjoint from the head tables. Copy the
   // access policy so a checked head slot can stay borrowed across a read.
@@ -84,18 +93,6 @@ impl<P: TlsfProfile> TlsfCore<P> {
     unsafe { self.words(root).write(off, value) }
   }
 
-  /// A method and not a free function, only to have it compiled beside its
-  /// callers: shared arenas call it under a lock (see `sync::lock`).
-  ///
-  /// # Safety
-  /// The caller owns all len accessible bytes at off, including any slack.
-  #[cold]
-  #[inline(never)]
-  unsafe fn scrub(root: NonNull<u8>, off: usize, len: usize) {
-    // SAFETY: The exclusive range still belongs to the relinquished allocation.
-    unsafe { root.byte_add(off).as_ptr().write_bytes(0, len) };
-  }
-
   /// # Safety
   /// The caller relinquishes this accessible payload or suffix before any
   /// free-block metadata is installed in it.
@@ -104,7 +101,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
     // SAFETY: Scrubbing precedes both poisoning and reuse for metadata.
     unsafe {
       if zero_on_free {
-        Self::scrub(root, off, len);
+        scrub(root, off, len);
       }
       #[cfg(rarena_asan_poison)]
       if self.poison {
