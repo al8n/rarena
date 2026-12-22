@@ -336,13 +336,12 @@ fn verify_o2_reads(
   Ok(acc)
 }
 
-fn run_o2_v08_sub_bump<const CORRUPT: bool>(
+fn insert_o2_v08_sub_bump<const CORRUPT: bool>(
   arena: &sync::Arena,
   sb: &mut rarena_allocator::offset::SubBump<'_, sync::Arena>,
   specs: &[O2Spec],
-  reads: &[usize],
   handles: &mut [u32; O2_NODES],
-) -> Result<u64, String> {
+) -> Result<(), String> {
   let base = arena.raw_mut_ptr();
   for (i, &spec) in specs.iter().enumerate() {
     let (layout, p_node) = ContiguousLayout::new().push_typed::<SklNode>().unwrap();
@@ -392,7 +391,18 @@ fn run_o2_v08_sub_bump<const CORRUPT: bool>(
     let _ = res.commit();
     handles[i] = node_off;
   }
-  verify_o2_reads(base, handles, reads)
+  Ok(())
+}
+
+fn run_o2_v08_sub_bump<const CORRUPT: bool>(
+  arena: &sync::Arena,
+  sb: &mut rarena_allocator::offset::SubBump<'_, sync::Arena>,
+  specs: &[O2Spec],
+  reads: &[usize],
+  handles: &mut [u32; O2_NODES],
+) -> Result<u64, String> {
+  insert_o2_v08_sub_bump::<CORRUPT>(arena, sb, specs, handles)?;
+  verify_o2_reads(arena.raw_ptr(), handles, reads)
 }
 
 fn run_o2_v08_direct<const CORRUPT: bool>(
@@ -453,12 +463,11 @@ fn run_o2_v08_direct<const CORRUPT: bool>(
   verify_o2_reads(base, handles, reads)
 }
 
-fn run_o2_v07_3way<const CORRUPT: bool>(
+fn insert_o2_v07_3way<const CORRUPT: bool>(
   arena: &sync::Arena,
   specs: &[O2Spec],
-  reads: &[usize],
   handles: &mut [u32; O2_NODES],
-) -> Result<u64, String> {
+) -> Result<(), String> {
   const BATCH: usize = 64;
   let base = arena.raw_mut_ptr();
   let mut key_offs = [0u32; BATCH];
@@ -516,7 +525,17 @@ fn run_o2_v07_3way<const CORRUPT: bool>(
       handles[base_idx + j] = node_off;
     }
   }
-  verify_o2_reads(base, handles, reads)
+  Ok(())
+}
+
+fn run_o2_v07_3way<const CORRUPT: bool>(
+  arena: &sync::Arena,
+  specs: &[O2Spec],
+  reads: &[usize],
+  handles: &mut [u32; O2_NODES],
+) -> Result<u64, String> {
+  insert_o2_v07_3way::<CORRUPT>(arena, specs, handles)?;
+  verify_o2_reads(arena.raw_ptr(), handles, reads)
 }
 
 // --- O3: 4-thread persistent-worker SubBump throughput ---
@@ -1105,6 +1124,29 @@ pub fn callgrind_o1_v07(arena: &sync::Arena, reqs: &[O1Req]) -> u64 {
 
 #[unsafe(no_mangle)]
 #[inline(never)]
+pub fn callgrind_o2_insert_v08(
+  arena: &sync::Arena,
+  sb: &mut rarena_allocator::offset::SubBump<'_, sync::Arena>,
+  specs: &[O2Spec],
+  handles: &mut [u32; O2_NODES],
+) -> u32 {
+  insert_o2_v08_sub_bump::<false>(arena, sb, specs, handles).unwrap();
+  black_box(handles[O2_NODES - 1])
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn callgrind_o2_insert_v07(
+  arena: &sync::Arena,
+  specs: &[O2Spec],
+  handles: &mut [u32; O2_NODES],
+) -> u32 {
+  insert_o2_v07_3way::<false>(arena, specs, handles).unwrap();
+  black_box(handles[O2_NODES - 1])
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
 pub fn callgrind_o2_v08(
   arena: &sync::Arena,
   sb: &mut rarena_allocator::offset::SubBump<'_, sync::Arena>,
@@ -1492,6 +1534,58 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
         },
       );
     }
+    "o2_insert_vs_v07" => {
+      let (specs, reads) = build_o2_workload();
+      let mut handles_a = Box::new([0u32; O2_NODES]);
+      let mut handles_b = Box::new([0u32; O2_NODES]);
+      let a_arena = Options::new()
+        .with_capacity(O2_ARENA_CAP)
+        .with_freelist(Freelist::Discard)
+        .alloc::<sync::Arena>()
+        .unwrap();
+      let mut a_sb = a_arena
+        .sub_bump(NonZeroU32::new(16 * 1024).unwrap())
+        .unwrap();
+      let b_arena = Options::new()
+        .with_capacity(O2_ARENA_CAP)
+        .with_format_version(FormatVersion::V0)
+        .with_zeroed(true)
+        .with_freelist(Freelist::Discard)
+        .alloc::<sync::Arena>()
+        .unwrap();
+      collect_abba_json(
+        O2_REF_CHECKSUM,
+        max_blocks,
+        samples,
+        || {
+          let mut dt = 0.0;
+          for _ in 0..4 {
+            let _ = a_sb.flush();
+            // SAFETY: Exclusive untimed per-sample reset.
+            unsafe { a_arena.clear().unwrap() };
+            let t0 = Instant::now();
+            insert_o2_v08_sub_bump::<false>(&a_arena, &mut a_sb, &specs, &mut handles_a).unwrap();
+            dt += t0.elapsed().as_nanos() as f64;
+            let cks = verify_o2_reads(a_arena.raw_ptr(), &handles_a, &reads).unwrap();
+            assert_eq!(cks, O2_REF_CHECKSUM);
+          }
+          dt
+        },
+        || {
+          let mut dt = 0.0;
+          for _ in 0..4 {
+            // SAFETY: Exclusive untimed per-sample reset.
+            unsafe { b_arena.clear().unwrap() };
+            let t0 = Instant::now();
+            insert_o2_v07_3way::<false>(&b_arena, &specs, &mut handles_b).unwrap();
+            dt += t0.elapsed().as_nanos() as f64;
+            let cks = verify_o2_reads(b_arena.raw_ptr(), &handles_b, &reads).unwrap();
+            assert_eq!(cks, O2_REF_CHECKSUM);
+          }
+          dt
+        },
+      );
+    }
     "o2_vs_v07" => {
       let (specs, reads) = build_o2_workload();
       let mut handles_a = Box::new([0u32; O2_NODES]);
@@ -1586,14 +1680,14 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
         samples,
         || {
           let mut dt = 0.0;
-          for _ in 0..4 {
+          for _ in 0..8 {
             dt += pool.sample_ns(false).0;
           }
           dt
         },
         || {
           let mut dt = 0.0;
-          for _ in 0..4 {
+          for _ in 0..8 {
             dt += pool.sample_ns(true).0;
           }
           dt
@@ -1608,14 +1702,14 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
         samples,
         || {
           let mut dt = 0.0;
-          for _ in 0..4 {
+          for _ in 0..8 {
             dt += pool.sample_ns(false).0;
           }
           dt
         },
         || {
           let mut dt = 0.0;
-          for _ in 0..4 {
+          for _ in 0..8 {
             dt += pool.sample_ns(true).0;
           }
           dt
@@ -1652,21 +1746,27 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
         max_blocks,
         samples,
         || {
-          prepopulate_o4(&a_arena, &wl, &mut pre_spans_a, &mut ring_a, false);
-          let t0 = Instant::now();
-          let mid = run_o4_churn_timed(&a_arena, &wl.churn_reqs, &mut ring_a).unwrap();
-          let dt = t0.elapsed().as_nanos() as f64;
-          let final_acc = drain_o4(&a_arena, &ring_a, mid).unwrap();
-          assert_eq!(final_acc, O4_REF_CHECKSUM);
+          let mut dt = 0.0;
+          for _ in 0..4 {
+            prepopulate_o4(&a_arena, &wl, &mut pre_spans_a, &mut ring_a, false);
+            let t0 = Instant::now();
+            let mid = run_o4_churn_timed(&a_arena, &wl.churn_reqs, &mut ring_a).unwrap();
+            dt += t0.elapsed().as_nanos() as f64;
+            let final_acc = drain_o4(&a_arena, &ring_a, mid).unwrap();
+            assert_eq!(final_acc, O4_REF_CHECKSUM);
+          }
           dt
         },
         || {
-          prepopulate_o4(&b_arena, &wl, &mut pre_spans_b, &mut ring_b, false);
-          let t0 = Instant::now();
-          let mid = run_o4_churn_timed(&b_arena, &wl.churn_reqs, &mut ring_b).unwrap();
-          let dt = t0.elapsed().as_nanos() as f64;
-          let final_acc = drain_o4(&b_arena, &ring_b, mid).unwrap();
-          assert_eq!(final_acc, O4_REF_CHECKSUM);
+          let mut dt = 0.0;
+          for _ in 0..4 {
+            prepopulate_o4(&b_arena, &wl, &mut pre_spans_b, &mut ring_b, false);
+            let t0 = Instant::now();
+            let mid = run_o4_churn_timed(&b_arena, &wl.churn_reqs, &mut ring_b).unwrap();
+            dt += t0.elapsed().as_nanos() as f64;
+            let final_acc = drain_o4(&b_arena, &ring_b, mid).unwrap();
+            assert_eq!(final_acc, O4_REF_CHECKSUM);
+          }
           dt
         },
       );
@@ -1697,6 +1797,37 @@ fn run_callgrind_case(case: &str) {
         .alloc::<sync::Arena>()
         .unwrap();
       assert_eq!(callgrind_o1_v07(&arena, &reqs), O1_REF_CHECKSUM);
+    }
+    "o2_insert_v08" => {
+      let (specs, reads) = build_o2_workload();
+      let mut handles = Box::new([0u32; O2_NODES]);
+      let arena = Options::new()
+        .with_capacity(O2_ARENA_CAP)
+        .with_freelist(Freelist::Discard)
+        .alloc::<sync::Arena>()
+        .unwrap();
+      let mut sb = arena.sub_bump(NonZeroU32::new(16 * 1024).unwrap()).unwrap();
+      let _ = callgrind_o2_insert_v08(&arena, &mut sb, &specs, &mut handles);
+      assert_eq!(
+        verify_o2_reads(arena.raw_ptr(), &handles, &reads).unwrap(),
+        O2_REF_CHECKSUM
+      );
+    }
+    "o2_insert_v07" => {
+      let (specs, reads) = build_o2_workload();
+      let mut handles = Box::new([0u32; O2_NODES]);
+      let arena = Options::new()
+        .with_capacity(O2_ARENA_CAP)
+        .with_format_version(FormatVersion::V0)
+        .with_zeroed(true)
+        .with_freelist(Freelist::Discard)
+        .alloc::<sync::Arena>()
+        .unwrap();
+      let _ = callgrind_o2_insert_v07(&arena, &specs, &mut handles);
+      assert_eq!(
+        verify_o2_reads(arena.raw_ptr(), &handles, &reads).unwrap(),
+        O2_REF_CHECKSUM
+      );
     }
     "o2_v08" => {
       let (specs, reads) = build_o2_workload();
