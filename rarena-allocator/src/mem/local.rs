@@ -20,7 +20,7 @@ use super::{
   },
   epoch::EpochCore,
   error::{ControlError, InitError, ResetError},
-  granule::{GranuleSpanPool, MetadataLayout, PageOwner},
+  granule::{GranuleSpanPool, MetadataLayout, PageMapEntry, PageOwner},
   math::{checked_align_up, granule_size, granules_to_bytes},
   options::{MetricsPolicy, NoMetrics, OomPolicy, Options, PurgeMode, ReturnError},
   region::Region,
@@ -1001,6 +1001,7 @@ impl<
     })
   }
 
+  #[cold]
   #[inline(never)]
   fn allocate_non_slab(
     &mut self,
@@ -1016,9 +1017,10 @@ impl<
     self.tlsf.allocate(&mut self.pool, layout, zeroed)
   }
 
+  #[cold]
   #[inline(never)]
-  unsafe fn deallocate_non_slab(&mut self, owner: Option<PageOwner>, addr: usize) {
-    match owner {
+  unsafe fn deallocate_non_slab(&mut self, granule: u32, entry: PageMapEntry, addr: usize) {
+    match entry.owner(granule) {
       Some(PageOwner::TlsfSpan(id)) => {
         // SAFETY: `id` came from `PageMapEntry::TlsfSpan(id)` for this live block.
         unsafe { self.tlsf.deallocate_with_id(&mut self.pool, id, addr) };
@@ -1035,13 +1037,14 @@ impl<
   #[inline(never)]
   unsafe fn resize_in_place_non_slab(
     &mut self,
-    owner: PageOwner,
+    granule: u32,
+    entry: PageMapEntry,
     addr: usize,
     old: Layout,
     new: Layout,
     kind: Resize,
   ) -> Option<(NonNull<[u8]>, bool)> {
-    let block = match owner {
+    let block = match entry.owner(granule)? {
       PageOwner::TlsfSpan(_) => {
         // SAFETY: `addr` names a live TLSF block fitting `old`.
         unsafe { self.tlsf.resize_in_place(addr, old, new, kind) }
@@ -1245,16 +1248,16 @@ impl<
 
   #[inline(always)]
   unsafe fn deallocate_region(&mut self, addr: usize, _old: Layout) -> bool {
-    match self.pool.owner_for_addr(addr) {
-      Some(PageOwner::SmallSlab(pid)) => {
-        // SAFETY: `pid` came from `PageMapEntry::SmallSlab(pid)` for this live slot.
-        unsafe { self.slab.deallocate_with_id(&mut self.pool, pid, addr) };
-      }
-      other => {
-        // SAFETY: `other` names the live TLSF or HugeSpan owner of `addr`.
-        unsafe { self.deallocate_non_slab(other, addr) };
-      }
+    let Some((granule, entry)) = self.pool.page_entry_for_addr(addr) else {
+      return false;
+    };
+    if let Some(pid) = entry.slab_id() {
+      // SAFETY: `pid` came from `PageMapEntry::SmallSlab(pid)` for this live slot.
+      unsafe { self.slab.deallocate_with_id(&mut self.pool, pid, addr) };
+      return false;
     }
+    // SAFETY: `entry` is the non-slab `PageMap` entry at `granule` for live block `addr`.
+    unsafe { self.deallocate_non_slab(granule, entry, addr) };
     false
   }
 
@@ -1266,21 +1269,18 @@ impl<
     new: Layout,
     kind: Resize,
   ) -> Option<(NonNull<[u8]>, bool)> {
-    match self.pool.owner_for_addr(addr)? {
-      PageOwner::SmallSlab(pid) => {
-        // SAFETY: `pid` names the live slab page owning `addr`.
-        unsafe {
-          self
-            .slab
-            .resize_in_place_by_id(pid, addr, old, new, kind == Resize::GrowZeroed)
-        }
-        .map(|b| (b, false))
+    let (granule, entry) = self.pool.page_entry_for_addr(addr)?;
+    if let Some(pid) = entry.slab_id() {
+      // SAFETY: `pid` names the live slab page owning `addr`.
+      return unsafe {
+        self
+          .slab
+          .resize_in_place_by_id(pid, addr, old, new, kind == Resize::GrowZeroed)
       }
-      other => {
-        // SAFETY: `other` names the live non-slab owner of `addr`.
-        unsafe { self.resize_in_place_non_slab(other, addr, old, new, kind) }
-      }
+      .map(|b| (b, false));
     }
+    // SAFETY: `entry` is the non-slab `PageMap` entry at `granule` for live block `addr`.
+    unsafe { self.resize_in_place_non_slab(granule, entry, addr, old, new, kind) }
   }
 }
 
@@ -1827,6 +1827,23 @@ impl<
 
   #[cold]
   #[inline(never)]
+  unsafe fn deallocate_non_slab(
+    &mut self,
+    granule: u32,
+    entry: PageMapEntry,
+    addr: usize,
+    old: Layout,
+  ) -> bool {
+    if matches!(entry.owner(granule), Some(PageOwner::BumpEpoch(_))) {
+      // SAFETY: `addr` and `old` identify a live epoch block in `self.pool`.
+      unsafe { self.epoch.deallocate_addr(&mut self.pool, addr, old) }
+    } else {
+      false
+    }
+  }
+
+  #[cold]
+  #[inline(never)]
   unsafe fn deallocate_epoch_cold(&mut self, addr: usize, old: Layout) -> bool {
     // SAFETY: Caller guarantees `addr` and `old` identify a live region block outside active epoch.
     unsafe { self.deallocate_region(addr, old) }
@@ -2048,18 +2065,16 @@ impl<
 
   #[inline(always)]
   unsafe fn deallocate_region(&mut self, addr: usize, old: Layout) -> bool {
-    match self.pool.owner_for_addr(addr) {
-      Some(PageOwner::SmallSlab(pid)) => {
-        // SAFETY: `pid` came from `PageMapEntry::SmallSlab(pid)` for this live slot.
-        unsafe { self.slab.deallocate_with_id(&mut self.pool, pid, addr) };
-        false
-      }
-      Some(PageOwner::BumpEpoch(_)) => {
-        // SAFETY: `addr` and `old` identify a live epoch block in `self.pool`.
-        unsafe { self.epoch.deallocate_addr(&mut self.pool, addr, old) }
-      }
-      _ => false,
+    let Some((granule, entry)) = self.pool.page_entry_for_addr(addr) else {
+      return false;
+    };
+    if let Some(pid) = entry.slab_id() {
+      // SAFETY: `pid` came from `PageMapEntry::SmallSlab(pid)` for this live slot.
+      unsafe { self.slab.deallocate_with_id(&mut self.pool, pid, addr) };
+      return false;
     }
+    // SAFETY: `entry` is the non-slab `PageMap` entry at `granule` for live block `addr`.
+    unsafe { self.deallocate_non_slab(granule, entry, addr, old) }
   }
 
   #[inline(always)]
@@ -2297,6 +2312,7 @@ impl<
     })
   }
 
+  #[cold]
   #[inline(never)]
   fn allocate_primary_large(
     &mut self,
@@ -2312,14 +2328,16 @@ impl<
     self.tlsf.allocate(&mut self.pool, layout, zeroed)
   }
 
+  #[cold]
   #[inline(never)]
   unsafe fn deallocate_non_slab(
     &mut self,
-    owner: Option<PageOwner>,
+    granule: u32,
+    entry: PageMapEntry,
     addr: usize,
     old: Layout,
   ) -> bool {
-    match owner {
+    match entry.owner(granule) {
       Some(PageOwner::TlsfSpan(id)) => {
         // SAFETY: `id` came from `PageMapEntry::TlsfSpan(id)` for this live block.
         unsafe { self.tlsf.deallocate_with_id(&mut self.pool, id, addr) };
@@ -2342,13 +2360,14 @@ impl<
   #[inline(never)]
   unsafe fn resize_in_place_non_slab(
     &mut self,
-    owner: PageOwner,
+    granule: u32,
+    entry: PageMapEntry,
     addr: usize,
     old: Layout,
     new: Layout,
     kind: Resize,
   ) -> Option<(NonNull<[u8]>, bool)> {
-    match owner {
+    match entry.owner(granule)? {
       PageOwner::TlsfSpan(_) => {
         // SAFETY: `addr` names a live TLSF block fitting `old`.
         unsafe { self.tlsf.resize_in_place(addr, old, new, kind) }.map(|b| (b, false))
@@ -2653,17 +2672,16 @@ impl<
 
   #[inline(always)]
   unsafe fn deallocate_region(&mut self, addr: usize, old: Layout) -> bool {
-    match self.pool.owner_for_addr(addr) {
-      Some(PageOwner::SmallSlab(pid)) => {
-        // SAFETY: `pid` came from `PageMapEntry::SmallSlab(pid)` for this live slot.
-        unsafe { self.slab.deallocate_with_id(&mut self.pool, pid, addr) };
-        false
-      }
-      other => {
-        // SAFETY: `other` identifies the live TLSF, HugeSpan, or Epoch owner of `addr`.
-        unsafe { self.deallocate_non_slab(other, addr, old) }
-      }
+    let Some((granule, entry)) = self.pool.page_entry_for_addr(addr) else {
+      return false;
+    };
+    if let Some(pid) = entry.slab_id() {
+      // SAFETY: `pid` came from `PageMapEntry::SmallSlab(pid)` for this live slot.
+      unsafe { self.slab.deallocate_with_id(&mut self.pool, pid, addr) };
+      return false;
     }
+    // SAFETY: `entry` is the non-slab `PageMap` entry at `granule` for live block `addr`.
+    unsafe { self.deallocate_non_slab(granule, entry, addr, old) }
   }
 
   #[inline(always)]
@@ -2684,21 +2702,18 @@ impl<
     new: Layout,
     kind: Resize,
   ) -> Option<(NonNull<[u8]>, bool)> {
-    match self.pool.owner_for_addr(addr)? {
-      PageOwner::SmallSlab(pid) => {
-        // SAFETY: `pid` names the live slab page owning `addr`.
-        unsafe {
-          self
-            .slab
-            .resize_in_place_by_id(pid, addr, old, new, kind == Resize::GrowZeroed)
-        }
-        .map(|b| (b, false))
+    let (granule, entry) = self.pool.page_entry_for_addr(addr)?;
+    if let Some(pid) = entry.slab_id() {
+      // SAFETY: `pid` names the live slab page owning `addr`.
+      return unsafe {
+        self
+          .slab
+          .resize_in_place_by_id(pid, addr, old, new, kind == Resize::GrowZeroed)
       }
-      other => {
-        // SAFETY: `other` names the live non-slab owner of `addr`.
-        unsafe { self.resize_in_place_non_slab(other, addr, old, new, kind) }
-      }
+      .map(|b| (b, false));
     }
+    // SAFETY: `entry` is the non-slab `PageMap` entry at `granule` for live block `addr`.
+    unsafe { self.resize_in_place_non_slab(granule, entry, addr, old, new, kind) }
   }
 
   #[inline(always)]

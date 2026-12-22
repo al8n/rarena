@@ -65,7 +65,7 @@ impl SpanLink {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
-struct PageMapEntry(u32);
+pub(crate) struct PageMapEntry(u32);
 
 impl PageMapEntry {
   const UNASSIGNED: Self = Self(0);
@@ -78,8 +78,8 @@ impl PageMapEntry {
     (self.0 != 0 && self.0 <= MAX_GRANULES).then_some(self.0)
   }
 
-  #[inline]
-  fn slab_id(self) -> Option<u32> {
+  #[inline(always)]
+  pub(crate) fn slab_id(self) -> Option<u32> {
     (self.0 >> 30 == 1).then_some(self.0 & 0x3fff_ffff)
   }
 
@@ -97,6 +97,24 @@ impl PageMapEntry {
   fn huge_len(self) -> Option<u32> {
     let count = self.0 & MAX_GRANULES;
     (self.0 >> 28 == 10 && count != 0).then_some(count)
+  }
+
+  /// Decodes the physical engine owner for this entry at operational granule index `granule`.
+  #[inline(always)]
+  pub(crate) fn owner(self, granule: u32) -> Option<PageOwner> {
+    match self.0 >> 28 {
+      4..=7 => Some(PageOwner::SmallSlab(self.0 & 0x3fff_ffff)),
+      8..=9 => Some(PageOwner::TlsfSpan(self.0 & 0x1fff_ffff)),
+      10 => {
+        let count = self.0 & MAX_GRANULES;
+        (count != 0).then_some(PageOwner::HugeSpan {
+          start: granule,
+          count,
+        })
+      }
+      12..=15 => Some(PageOwner::BumpEpoch(self.0 & 0x3fff_ffff)),
+      _ => None,
+    }
   }
 }
 
@@ -451,9 +469,10 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
     self.page(u32::try_from(g).ok()?).slab_id()
   }
 
-  /// Resolves a `SmallSlab` descriptor ID directly from an absolute byte address.
+  /// Loads the operational granule index and raw `PageMap` entry directly from an absolute
+  /// byte address in a single table load.
   #[inline(always)]
-  pub(crate) fn slab_id_for_addr(&self, addr: usize) -> Option<u32> {
+  pub(crate) fn page_entry_for_addr(&self, addr: usize) -> Option<(u32, PageMapEntry)> {
     let data_base = self
       .root
       .addr()
@@ -464,7 +483,13 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
       return None;
     }
     // SAFETY: `g < num_data_granules` lies within the initialized operational PageMap table.
-    unsafe { self.pages.as_ptr().add(g).read() }.slab_id()
+    Some((g as u32, unsafe { self.pages.as_ptr().add(g).read() }))
+  }
+
+  /// Resolves a `SmallSlab` descriptor ID directly from an absolute byte address.
+  #[inline(always)]
+  pub(crate) fn slab_id_for_addr(&self, addr: usize) -> Option<u32> {
+    self.page_entry_for_addr(addr)?.1.slab_id()
   }
 
   #[inline]
@@ -476,30 +501,8 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
   /// Resolves the physical engine owner directly from an absolute byte address in one table load.
   #[inline(always)]
   pub(crate) fn owner_for_addr(&self, addr: usize) -> Option<PageOwner> {
-    let data_base = self
-      .root
-      .addr()
-      .get()
-      .wrapping_add(self.layout.metadata_reserved_bytes);
-    let g = addr.checked_sub(data_base)? >> PAGE_SHIFT;
-    if g >= self.layout.num_data_granules as usize {
-      return None;
-    }
-    // SAFETY: `g < num_data_granules` lies within the initialized operational PageMap table.
-    let entry = unsafe { self.pages.as_ptr().add(g).read() };
-    match entry.0 >> 28 {
-      4..=7 => Some(PageOwner::SmallSlab(entry.0 & 0x3fff_ffff)),
-      8..=9 => Some(PageOwner::TlsfSpan(entry.0 & 0x1fff_ffff)),
-      10 => {
-        let count = entry.0 & MAX_GRANULES;
-        (count != 0).then_some(PageOwner::HugeSpan {
-          start: g as u32,
-          count,
-        })
-      }
-      12..=15 => Some(PageOwner::BumpEpoch(entry.0 & 0x3fff_ffff)),
-      _ => None,
-    }
+    let (g, entry) = self.page_entry_for_addr(addr)?;
+    entry.owner(g)
   }
 
   /// Look up an active or cached TLSF span by its usable-root-relative byte offset.
