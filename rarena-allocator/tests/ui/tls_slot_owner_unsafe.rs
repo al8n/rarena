@@ -1,6 +1,6 @@
 use rarena_allocator::mem::{
   LocalEpochInner,
-  tls::{TlsEpochHandle, TlsKey, TlsKeyToken, TlsSlotOwner},
+  tls::{TlsKey, TlsKeyToken, TlsSlotOwner},
 };
 
 #[derive(Clone, Copy)]
@@ -16,5 +16,4 @@ impl TlsSlotOwner for FakeOwner {
 
 fn main() {
   let _ = TlsKeyToken(());
-  let _ = TlsEpochHandle::<FakeOwner>::__new();
 }

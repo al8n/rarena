@@ -64,5 +64,6 @@ fn c3_n1_compile_fail_ui_tests() {
     t.compile_fail("tests/ui/tls_slab_tlsf_no_epoch_view.rs");
     t.compile_fail("tests/ui/tls_epoch_handle_not_send_sync.rs");
     t.compile_fail("tests/ui/tls_slot_owner_unsafe.rs");
+    t.compile_fail("tests/ui/tls_epoch_handle_new_unsafe.rs");
   }
 }
