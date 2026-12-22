@@ -1,7 +1,11 @@
 """SPIKE: instructions, sizes and build time of the benches with today's arenas and with the composite.
 
 Both trees have the same benches; only imports differ, so each function has the same callers in both.
+
+Each tree has a target directory of its own. Cargo names the files of a workspace member after its path
+inside the workspace, so in a common directory the second tree overwrites the binaries of the first.
 """
+import hashlib
 import os
 import pathlib
 import resource
@@ -18,7 +22,7 @@ from swap import INNER, LOCAL, SYNC, swap
 ROOT = pathlib.Path('.').resolve()
 WORK = pathlib.Path(os.environ['RUNNER_TEMP']) / 'composite'
 NEW = WORK / 'tree'
-os.environ['CARGO_TARGET_DIR'] = str(WORK / 'target')
+TREES = {'today': ROOT, 'new': NEW}
 BENCHES = ['w1_slab', 'w2_churn', 'w3_epoch', 'w4_tlsf', 'w5_overaligned', 'w6_concurrent']
 ROWS = [
   ('W1 slab', 'w1_slab', 'rarena_w1_freelist_hot_nometrics', '--callgrind-nometrics'),
@@ -42,21 +46,45 @@ ROWS = [
 ]
 
 
-def build(tree, bench):
+def build(side, bench):
+  os.environ['CARGO_TARGET_DIR'] = str(WORK / f'target-{side}')
   try:
-    return parity.build_bench(tree, bench)
+    return parity.build_bench(TREES[side], bench)
   except subprocess.CalledProcessError as err:
     print(err.stderr[-12000:], flush=True)
     return None
 
 
-def timed(tree, bench):
+def timed(side, bench):
   """Rebuilds one bench whose dependencies are built. Returns wall and CPU seconds."""
-  os.utime(tree / 'rarena-allocator/benches' / f'{bench}.rs')
+  os.utime(TREES[side] / 'rarena-allocator/benches' / f'{bench}.rs')
   before, start = resource.getrusage(resource.RUSAGE_CHILDREN), time.monotonic()
-  build(tree, bench)
+  build(side, bench)
   after, end = resource.getrusage(resource.RUSAGE_CHILDREN), time.monotonic()
   return end - start, (after.ru_utime + after.ru_stime) - (before.ru_utime + before.ru_stime)
+
+
+def symbols(binary):
+  return subprocess.check_output(['nm', str(binary)], text=True).splitlines()
+
+
+def must_differ(bench, today, new, names=symbols):
+  """Stops the job unless the two files are today's arenas and the composite."""
+  if today is None or new is None:
+    raise SystemExit(f'VOID: {bench} was not built on both sides: {today}, {new}')
+  if pathlib.Path(today).resolve() == pathlib.Path(new).resolve():
+    raise SystemExit(f'VOID: {bench} is one file on both sides: {today}')
+  sums = [hashlib.sha256(pathlib.Path(b).read_bytes()).hexdigest() for b in (today, new)]
+  if sums[0] == sums[1]:
+    raise SystemExit(f'VOID: the two files of {bench} have the same content: {sums[0]}')
+  # The prototype's modules are called `spike`. Its local backend is `Composite`, its shared one
+  # `SharedInner` with the shard `SharedShard`. Today's arenas have none of these names.
+  mark = ('SharedInner', 'SharedShard') if bench.startswith('w6') else ('Composite',)
+  only = [[n for n in names(b) if 'spike' in n and any(m in n for m in mark)] for b in (today, new)]
+  if only[0] or not only[1]:
+    print('names with `spike` in the new file:', *[n for n in names(new) if 'spike' in n][:8], sep='\n  ')
+    raise SystemExit(f'VOID: {bench}: {len(only[0])} symbols of the prototype in today\'s file, {len(only[1])} in the new one')
+  print(f'{bench}: {sums[0][:12]} {today}\n{"":{len(bench)}}  {sums[1][:12]} {new}, {len(only[1])} symbols like {only[1][0].split()[-1][:150]}', flush=True)
 
 
 def main():
@@ -64,20 +92,24 @@ def main():
   shutil.copytree(ROOT, NEW, ignore=shutil.ignore_patterns('target', '.git'))
   for bench in BENCHES:
     swap(NEW / 'rarena-allocator/benches' / f'{bench}.rs', LOCAL + INNER + SYNC)
-  bins = {(t, b): build(tree, b) for b in BENCHES for t, tree in (('today', ROOT), ('new', NEW))}
+  bins = {(t, b): build(t, b) for b in BENCHES for t in TREES}
 
   print('\n=== BUILD TIME of each bench, seconds (wall, CPU)', flush=True)
   total = {'today': [0.0, 0.0], 'new': [0.0, 0.0]}
   for bench in BENCHES:
     line = f'{bench:16}'
-    for t, tree in (('today', ROOT), ('new', NEW)):
+    for t in TREES:
       if bins[t, bench]:
-        wall, cpu = timed(tree, bench)
+        wall, cpu = timed(t, bench)
         total[t][0] += wall
         total[t][1] += cpu
         line += f'  {t} {wall:6.1f} {cpu:6.1f}'
     print(line, flush=True)
   print(f"{'together':16}  today {total['today'][0]:6.1f} {total['today'][1]:6.1f}  new {total['new'][0]:6.1f} {total['new'][1]:6.1f}")
+
+  print('\n=== THE TWO FILES of each bench', flush=True)
+  for bench in BENCHES:
+    must_differ(bench, bins['today', bench], bins['new', bench])
 
   lines, dearer = [], []
   for name, bench, symbol, flag in ROWS:

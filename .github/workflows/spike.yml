@@ -10,7 +10,9 @@ concurrency:
   group: spike-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  # Answered by run 51174336342; only the counts were void there.
   shape:
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -51,6 +53,7 @@ jobs:
       - name: Instructions, sizes and build time, today and with the composite
         run: python3 -u ci/spike/count.py
   proofs:
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
