@@ -355,7 +355,6 @@ impl Carve {
     })
   }
 
-  #[allow(dead_code, reason = "Used by the composite TLSF span manager")]
   fn fresh<P: TlsfProfile>(root: NonNull<u8>, bounds: SpanBounds, layout: Layout) -> Option<Self> {
     Self::check_fit::<P>(
       root,
@@ -953,7 +952,6 @@ impl<P: TlsfProfile> TlsfCore<P> {
   /// # Safety
   /// plan is a validated fresh span in this region whose descriptor has
   /// just committed. None of the span is currently indexed or user-owned.
-  #[allow(dead_code, reason = "Used by the composite TLSF span manager")]
   unsafe fn allocate_fresh(
     &mut self,
     root: NonNull<u8>,
@@ -1479,7 +1477,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
 // indexed free block. Its descriptor also links it into the eviction list.
 use super::{
   granule::{DESC_NONE, DescriptorPool, GranuleSpanPool, Span, TagMode},
-  math::{granule_size, granules_to_bytes},
+  math::{granule_size, granules_to_bytes, meta_granules_for_descriptors},
   options::TlsfOptions,
 };
 
@@ -1508,16 +1506,13 @@ const _: () = {
   assert!(align_of::<TlsfSpanMeta>() == 64);
 };
 
-#[allow(
-  dead_code,
-  reason = "Composite TLSF span manager is exercised independently before composite routing"
-)]
 pub(crate) struct CompositeTlsf<P: TlsfProfile, const PAGE_SHIFT: u32> {
   core: TlsfCore<P>,
   descriptors: DescriptorPool<TlsfSpanMeta>,
   root: NonNull<u8>,
   usable_len: usize,
   span_granules: u32,
+  live_allocs: usize,
   active_spans: usize,
   empty_span_list: u32,
   empty_spans_cached: usize,
@@ -1525,11 +1520,14 @@ pub(crate) struct CompositeTlsf<P: TlsfProfile, const PAGE_SHIFT: u32> {
   zero_on_free: bool,
 }
 
-#[allow(
-  dead_code,
-  reason = "Composite TLSF span manager is exercised independently before composite routing"
-)]
 impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
+  /// Minimum data granules required to hold one composite TLSF span plus one descriptor granule.
+  pub(crate) fn min_data_granules(span_granules: u32) -> Result<usize, InitError> {
+    meta_granules_for_descriptors(1, PAGE_SHIFT)
+      .and_then(|meta| meta.checked_add(span_granules as usize))
+      .ok_or(InitError::CapacityTooSmall)
+  }
+
   /// # Safety
   /// The caller assigns the fresh, zeroed directory exclusively to this
   /// engine and keeps the pool and backing alive for its entire lifetime.
@@ -1563,12 +1561,23 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
       root: unsafe { pool.ptr_at(0) },
       usable_len,
       span_granules,
+      live_allocs: 0,
       active_spans: 0,
       empty_span_list: DESC_NONE,
       empty_spans_cached: 0,
       options,
       zero_on_free,
     })
+  }
+
+  #[inline]
+  pub(crate) fn live_allocs(&self) -> usize {
+    self.live_allocs
+  }
+
+  #[inline]
+  pub(crate) fn internal_meta_active_bytes(&self) -> usize {
+    granules_to_bytes(self.descriptors.active_meta_granules(), PAGE_SHIFT).unwrap_or(0)
   }
 
   /// The outer allocator handles empty layouts and admission.
@@ -1600,6 +1609,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
     let meta = unsafe { self.descriptors.get_mut(id) };
     meta.live_allocs += 1;
     meta.cache_state = SpanState::Active;
+    self.live_allocs += 1;
     Ok(block)
   }
 
@@ -1634,6 +1644,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
       },
     )?;
     self.active_spans += 1;
+    self.live_allocs += 1;
     // SAFETY: This span was acquired exclusively and its complete carve
     // plan validated before the transaction's single descriptor write.
     Ok(unsafe {
@@ -1677,21 +1688,20 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
   }
 
   /// # Safety
-  /// The caller relinquishes the complete, live TLSF allocation at addr.
-  pub(crate) unsafe fn deallocate(
+  /// `id` came from `PageMapEntry::TlsfSpan(id)` for the complete, live TLSF allocation at `addr`.
+  pub(crate) unsafe fn deallocate_with_id(
     &mut self,
     pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    id: u32,
     addr: usize,
   ) -> usize {
-    let Some(id) = pool.tlsf_span_id(addr.wrapping_sub(pool.root_addr())) else {
-      return 0;
-    };
     // SAFETY: The live payload is ours again. Detach any free neighbors
     // before deciding whether to return the entire span to the pool.
     let Some(merged) = (unsafe { self.core.coalesce(self.root, addr, self.zero_on_free) }) else {
       return 0;
     };
     let previous = merged.prev_phys;
+    self.live_allocs -= 1;
     // SAFETY: The page map names the Active owner of the relinquished block.
     let meta = unsafe { self.descriptors.get_mut(id) };
     meta.live_allocs -= 1;
@@ -1723,6 +1733,21 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
       self.retire(pool, id);
     }
     previous
+  }
+
+  /// # Safety
+  /// The caller relinquishes the complete, live TLSF allocation at addr.
+  #[cfg(test)]
+  pub(crate) unsafe fn deallocate(
+    &mut self,
+    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    addr: usize,
+  ) -> usize {
+    let Some(id) = pool.tlsf_span_id(addr.wrapping_sub(pool.root_addr())) else {
+      return 0;
+    };
+    // SAFETY: `id` came from `PageMapEntry::TlsfSpan(id)` for this live allocation.
+    unsafe { self.deallocate_with_id(pool, id, addr) }
   }
 
   // Only cached, Live descriptors are passed here. Search can choose any
@@ -1872,7 +1897,14 @@ pub fn measure_tlsf_vs_pagemap_ops(granules: u32) -> (usize, usize) {
     let root = region.usable_base;
     // SAFETY: The scratch region is private to this call, aligned, checked
     // against this layout and initialized before installing the pool.
-    let mut pool = unsafe { GranuleSpanPool::<SHIFT>::new(root, prefix) };
+    let mut pool = unsafe {
+      GranuleSpanPool::<SHIFT>::new(
+        root,
+        prefix,
+        #[cfg(rarena_asan_poison)]
+        false,
+      )
+    };
     let span = pool.alloc_granules_aligned(granules, granule_size(SHIFT), TagMode::TlsfSpan(0))?;
     let end = span.offset.checked_add(span.bytes)?;
     let bounds =
@@ -1941,4 +1973,4 @@ pub fn measure_tlsf_vs_pagemap_ops(granules: u32) -> (usize, usize) {
 mod tests;
 
 #[cfg(test)]
-pub(crate) use tests::verify_standalone_invariants;
+pub(crate) use tests::{verify_composite_invariants, verify_standalone_invariants};

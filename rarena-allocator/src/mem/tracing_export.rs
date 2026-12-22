@@ -17,6 +17,8 @@ pub fn emit_stats(stats: &ArenaStats) {
   let tlsf_free_blocks = stats.tlsf().map_or(0, |t| t.free_blocks());
   let tlsf_free_bytes = stats.tlsf().map_or(0, |t| t.free_bytes());
   let tlsf_largest_free_block_bytes = stats.tlsf().map_or(0, |t| t.largest_free_block_bytes());
+  let tlsf_active_spans = stats.tlsf().map_or(0, |t| t.active_spans());
+  let tlsf_empty_cached_spans = stats.tlsf().map_or(0, |t| t.empty_cached_spans());
   let slab_partial_pages = stats.slab().map_or(0, |s| s.partial_pages());
   let slab_full_pages = stats.slab().map_or(0, |s| s.full_pages());
   let slab_empty_cached_pages = stats.slab().map_or(0, |s| s.empty_cached_pages());
@@ -45,6 +47,8 @@ pub fn emit_stats(stats: &ArenaStats) {
     tlsf_free_blocks = tlsf_free_blocks,
     tlsf_free_bytes = tlsf_free_bytes,
     tlsf_largest_free_block_bytes = tlsf_largest_free_block_bytes,
+    tlsf_active_spans = tlsf_active_spans,
+    tlsf_empty_cached_spans = tlsf_empty_cached_spans,
     slab_partial_pages = slab_partial_pages,
     slab_full_pages = slab_full_pages,
     slab_empty_cached_pages = slab_empty_cached_pages,

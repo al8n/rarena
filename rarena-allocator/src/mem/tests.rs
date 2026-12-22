@@ -62,7 +62,14 @@ fn init_pool<const PAGE_SHIFT: u32>(
     .expect("initialize");
   // SAFETY: backing is exclusively borrowed by region, aligned to granule_size(PAGE_SHIFT),
   // and metadata prefix was just zeroed by region.initialize.
-  let pool = unsafe { GranuleSpanPool::<PAGE_SHIFT>::new(region.usable_base, layout) };
+  let pool = unsafe {
+    GranuleSpanPool::<PAGE_SHIFT>::new(
+      region.usable_base,
+      layout,
+      #[cfg(rarena_asan_poison)]
+      false,
+    )
+  };
   pool.verify_invariants();
   (region, pool)
 }

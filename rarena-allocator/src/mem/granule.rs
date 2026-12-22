@@ -25,6 +25,30 @@ const LINK_NONE: u32 = u32::MAX;
 const PARTIAL_BIN_SCAN_LIMIT: usize = 64;
 const SLOT_BYTES: usize = 64;
 
+#[cfg(rarena_asan_poison)]
+unsafe extern "C" {
+  fn __asan_poison_memory_region(addr: *const u8, size: usize);
+  fn __asan_unpoison_memory_region(addr: *const u8, size: usize);
+}
+
+/// # Safety
+/// The caller transfers exclusive ownership of `[start, start + len)` to the pool.
+#[cfg(rarena_asan_poison)]
+#[inline]
+unsafe fn invalidate(start: NonNull<u8>, len: usize) {
+  // SAFETY: The range belongs exclusively to this allocator.
+  unsafe { __asan_poison_memory_region(start.as_ptr(), len) };
+}
+
+/// # Safety
+/// The range remains backed throughout the change in shadow accessibility.
+#[cfg(rarena_asan_poison)]
+#[inline]
+pub(crate) unsafe fn restore(start: NonNull<u8>, len: usize) {
+  // SAFETY: The range remains backed throughout the change in accessibility.
+  unsafe { __asan_unpoison_memory_region(start.as_ptr(), len) };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 struct SpanLink {
@@ -81,16 +105,21 @@ const _: () = {
   assert!(size_of::<PageMapEntry>() == 4 && align_of::<PageMapEntry>() == 4);
 };
 
+/// Physical owner resolved from a single `PageMap` entry for unified composite dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageOwner {
+  SmallSlab(u32),
+  TlsfSpan(u32),
+  HugeSpan { start: u32, count: u32 },
+  BumpEpoch(u32),
+}
+
 /// Tag a span according to its physical owner. Validate the payload before unlinking.
 #[derive(Clone, Copy)]
 pub(crate) enum TagMode {
   InternalMeta,
   SmallSlab(u32),
   TlsfSpan(u32),
-  #[allow(
-    dead_code,
-    reason = "Reserved for direct huge spans in composite arenas"
-  )]
   HugeSpan,
   BumpEpoch(u32),
 }
@@ -317,6 +346,8 @@ pub(crate) struct GranuleSpanPool<const PAGE_SHIFT: u32> {
   pages: NonNull<PageMapEntry>,
   bins: RunIndex,
   free_count: u32,
+  #[cfg(rarena_asan_poison)]
+  poison: bool,
 }
 
 impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
@@ -324,8 +355,12 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
   /// The region at root must match this layout and PAGE_SHIFT, be granule-aligned,
   /// nonwrapping and at most isize::MAX bytes long, with the prefix zeroed.
   /// The pool and its associated descriptor pools must have exclusive use of
-  /// that region for their entire lifetimes.
-  pub(crate) unsafe fn new(root: NonNull<u8>, layout: MetadataLayout) -> Self {
+  /// that region for their entire lifetimes. Manual ASan poisoning requires an owned backing.
+  pub(crate) unsafe fn new(
+    root: NonNull<u8>,
+    layout: MetadataLayout,
+    #[cfg(rarena_asan_poison)] poison: bool,
+  ) -> Self {
     // SAFETY: Both checked table ranges lie in the aligned zeroed prefix. Write
     // all-ones links only for operational granules. The unused suffix stays zero.
     let (links, pages) = unsafe {
@@ -345,8 +380,15 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
       pages,
       bins: RunIndex::EMPTY,
       free_count: 0,
+      #[cfg(rarena_asan_poison)]
+      poison,
     };
     pool.insert_run(0, layout.num_data_granules);
+    #[cfg(rarena_asan_poison)]
+    if poison && let Some(span) = pool.span(0, layout.num_data_granules) {
+      // SAFETY: All data granules start free in this exclusively owned region.
+      unsafe { invalidate(pool.ptr_at(span.offset), span.bytes) };
+    }
     pool
   }
 
@@ -429,6 +471,35 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
   pub(crate) fn epoch_id(&self, off: usize) -> Option<u32> {
     let g = off.checked_sub(self.metadata_reserved_bytes())? >> PAGE_SHIFT;
     self.page(u32::try_from(g).ok()?).epoch_id()
+  }
+
+  /// Resolves the physical engine owner directly from an absolute byte address in one table load.
+  #[inline(always)]
+  pub(crate) fn owner_for_addr(&self, addr: usize) -> Option<PageOwner> {
+    let data_base = self
+      .root
+      .addr()
+      .get()
+      .wrapping_add(self.layout.metadata_reserved_bytes);
+    let g = addr.checked_sub(data_base)? >> PAGE_SHIFT;
+    if g >= self.layout.num_data_granules as usize {
+      return None;
+    }
+    // SAFETY: `g < num_data_granules` lies within the initialized operational PageMap table.
+    let entry = unsafe { self.pages.as_ptr().add(g).read() };
+    match entry.0 >> 28 {
+      4..=7 => Some(PageOwner::SmallSlab(entry.0 & 0x3fff_ffff)),
+      8..=9 => Some(PageOwner::TlsfSpan(entry.0 & 0x1fff_ffff)),
+      10 => {
+        let count = entry.0 & MAX_GRANULES;
+        (count != 0).then_some(PageOwner::HugeSpan {
+          start: g as u32,
+          count,
+        })
+      }
+      12..=15 => Some(PageOwner::BumpEpoch(entry.0 & 0x3fff_ffff)),
+      _ => None,
+    }
   }
 
   /// Look up an active or cached TLSF span by its usable-root-relative byte offset.
@@ -621,6 +692,11 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
     if end < found_end {
       self.insert_run(end, found_end - end);
     }
+    #[cfg(rarena_asan_poison)]
+    if self.poison {
+      // SAFETY: The carved span `[aligned, end)` is now exclusively owned by the caller.
+      unsafe { restore(self.ptr_at(span.offset), span.bytes) };
+    }
     Some(span)
   }
 
@@ -639,6 +715,13 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
     };
     if count == 0 || end > self.num_data_granules() {
       return;
+    }
+    #[cfg(rarena_asan_poison)]
+    if self.poison
+      && let Some(span) = self.span(start, count)
+    {
+      // SAFETY: The relinquished granules return to the pool's free index.
+      unsafe { invalidate(self.ptr_at(span.offset), span.bytes) };
     }
     let mut merged = start;
     let mut len = count;
@@ -730,20 +813,140 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
   }
 }
 
-// Direct huge-span routing is installed with the composite arenas. Keep this
-// transaction next to the index whose boundary and split rules it relies on.
-#[allow(
-  dead_code,
-  reason = "HugeSpan is exercised independently before composite routing"
-)]
 impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
-  /// Resize a live huge span, using the calling view to allocate a replacement.
+  /// Allocates a direct `HugeSpan` of `ceil(layout.size() / G)` contiguous granules aligned to
+  /// `max(G, layout.align())`.
+  pub(crate) fn alloc_huge(
+    &mut self,
+    layout: Layout,
+    zeroed: bool,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    let req_g = bytes_to_granules_ceil(layout.size(), PAGE_SHIFT).ok_or(AllocError)?;
+    let span = self
+      .alloc_granules_aligned(req_g, layout.align(), TagMode::HugeSpan)
+      .ok_or(AllocError)?;
+    // SAFETY: `alloc_granules_aligned` validated and unpoisoned `[span.offset .. +span.bytes)`.
+    let ptr = unsafe { self.ptr_at(span.offset) };
+    if zeroed {
+      // SAFETY: The newly allocated span belongs exclusively to the caller.
+      unsafe { ptr.as_ptr().write_bytes(0, span.bytes) };
+    }
+    Ok(NonNull::slice_from_raw_parts(ptr, span.bytes))
+  }
+
+  /// Releases a live `HugeSpan`, scrubbing its payload first when `zero_on_free` is enabled.
   ///
   /// # Safety
-  /// start identifies an exclusively owned live HugeSpan fitting old. The new
-  /// layout and zeroing flag satisfy Allocator's resize contract. The relocation
-  /// route must leave the source live and return a disjoint, writable block
-  /// fitting new, derived from this pool's root or returned verbatim by Global.
+  /// `[start, start + count)` identifies an exclusively owned live `HugeSpan`.
+  pub(crate) unsafe fn deallocate_huge(&mut self, start: u32, count: u32, zero_on_free: bool) {
+    if zero_on_free && let Some(span) = self.span(start, count) {
+      // SAFETY: The caller relinquished all `span.bytes` bytes before returning the run.
+      unsafe { self.ptr_at(span.offset).as_ptr().write_bytes(0, span.bytes) };
+    }
+    self.free_granules(start, count);
+  }
+
+  /// Attempts in-place resize (same granule count, tail shrink, or validated successor grow).
+  ///
+  /// Returns `None` when relocation is required, leaving the entire live `HugeSpan` unchanged.
+  ///
+  /// # Safety
+  /// `start` identifies an exclusively owned live `HugeSpan` fitting `old`. The new layout and
+  /// zeroing flag satisfy `Allocator`'s resize contract.
+  pub(crate) unsafe fn resize_huge_in_place(
+    &mut self,
+    start: u32,
+    old: Layout,
+    new: Layout,
+    grow_zeroed: bool,
+    zero_on_free: bool,
+  ) -> Option<NonNull<[u8]>> {
+    let old_g = self.page(start).huge_len()?;
+    let span = self.span(start, old_g)?;
+    // SAFETY: `span` checked both ends of the original live range.
+    let source = unsafe { self.ptr_at(span.offset) };
+    let aligned = source.addr().get() & (new.align() - 1) == 0;
+    if !aligned {
+      return None;
+    }
+    let new_g = bytes_to_granules_ceil(new.size(), PAGE_SHIFT)?;
+    if new_g == old_g {
+      if grow_zeroed {
+        // SAFETY: `old` fits the live block and the caller owns `old.size()..span.bytes`.
+        unsafe {
+          source
+            .byte_add(old.size())
+            .as_ptr()
+            .write_bytes(0, span.bytes - old.size())
+        };
+      }
+      return Some(NonNull::slice_from_raw_parts(source, span.bytes));
+    }
+    if new_g < old_g {
+      let bytes = granules_to_bytes(new_g, PAGE_SHIFT)?;
+      if zero_on_free {
+        // SAFETY: The discarded tail is still exclusively owned by the source.
+        unsafe {
+          source
+            .byte_add(bytes)
+            .as_ptr()
+            .write_bytes(0, span.bytes - bytes)
+        };
+      }
+      // Publish retained boundaries before releasing the tail so backward coalescing never merges it.
+      self.set_page(start, PageMapEntry(0xa000_0000 | new_g));
+      if new_g > 1 {
+        self.set_page(start + new_g - 1, PageMapEntry::HUGE_TAIL);
+      }
+      self.free_granules(start + new_g, old_g - new_g);
+      return Some(NonNull::slice_from_raw_parts(source, bytes));
+    }
+
+    let need = new_g - old_g;
+    let succ = start.checked_add(old_g)?;
+    if succ >= self.num_data_granules() {
+      return None;
+    }
+    let (avail, _) = self.free_successor(succ)?;
+    if avail < need {
+      return None;
+    }
+    let (rel_start, rel_end) = self.data_range(start, new_g)?;
+    let bytes = rel_end - rel_start;
+    let end = start + new_g;
+    self.unlink_run(succ, avail);
+    self.set_page(start, PageMapEntry(0xa000_0000 | new_g));
+    if succ < end - 1 {
+      self.set_page(succ, PageMapEntry::HUGE_INTERIOR);
+    }
+    self.set_page(end - 1, PageMapEntry::HUGE_TAIL);
+    if avail > need {
+      self.insert_run(end, avail - need);
+    }
+    #[cfg(rarena_asan_poison)]
+    if self.poison {
+      // SAFETY: `[span.bytes .. bytes)` is the newly claimed successor run.
+      unsafe { restore(source.byte_add(span.bytes), bytes - span.bytes) };
+    }
+    if grow_zeroed {
+      // SAFETY: The validated successor is now exclusively part of the block.
+      unsafe {
+        source
+          .byte_add(old.size())
+          .as_ptr()
+          .write_bytes(0, bytes - old.size())
+      };
+    }
+    Some(NonNull::slice_from_raw_parts(source, bytes))
+  }
+
+  /// Resize a live huge span, using the calling view to allocate a replacement when in-place
+  /// resize is unavailable.
+  ///
+  /// # Safety
+  /// `start` identifies an exclusively owned live `HugeSpan` fitting `old`. The relocation route
+  /// must leave the source live and return a disjoint, writable block fitting `new`.
+  #[cfg(test)]
   pub(crate) unsafe fn resize_huge(
     &mut self,
     start: u32,
@@ -753,81 +956,20 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
     zero_on_free: bool,
     relocate: impl FnOnce(&mut Self, Layout) -> Result<NonNull<[u8]>, AllocError>,
   ) -> Result<NonNull<[u8]>, AllocError> {
+    // SAFETY: Caller upholds all live-span and layout preconditions.
+    if let Some(in_place) =
+      unsafe { self.resize_huge_in_place(start, old, new, grow_zeroed, zero_on_free) }
+    {
+      return Ok(in_place);
+    }
     let old_g = self.page(start).huge_len().ok_or(AllocError)?;
     let span = self.span(start, old_g).ok_or(AllocError)?;
-    // SAFETY: span checked both ends of the original live range.
+    // SAFETY: `span` checked both ends of the original live range.
     let source = unsafe { self.ptr_at(span.offset) };
-    let aligned = source.addr().get() & (new.align() - 1) == 0;
-    if aligned && let Some(new_g) = bytes_to_granules_ceil(new.size(), PAGE_SHIFT) {
-      if new_g == old_g {
-        // No map writes, even for a single granule with coincident boundaries.
-        if grow_zeroed {
-          // SAFETY: old fits the live block and the caller relinquished its tail.
-          unsafe {
-            source
-              .byte_add(old.size())
-              .as_ptr()
-              .write_bytes(0, span.bytes - old.size())
-          };
-        }
-        return Ok(NonNull::slice_from_raw_parts(source, span.bytes));
-      }
-      if new_g < old_g {
-        let bytes = granules_to_bytes(new_g, PAGE_SHIFT).ok_or(AllocError)?;
-        if zero_on_free {
-          // SAFETY: The discarded tail is still exclusively owned by the source.
-          unsafe {
-            source
-              .byte_add(bytes)
-              .as_ptr()
-              .write_bytes(0, span.bytes - bytes)
-          };
-        }
-        self.set_page(start, PageMapEntry(0xa000_0000 | new_g));
-        if new_g > 1 {
-          self.set_page(start + new_g - 1, PageMapEntry::HUGE_TAIL);
-        }
-        self.free_granules(start + new_g, old_g - new_g);
-        return Ok(NonNull::slice_from_raw_parts(source, bytes));
-      }
 
-      let need = new_g - old_g;
-      if let Some(succ) = start.checked_add(old_g)
-        && succ < self.num_data_granules()
-        && let Some((avail, _)) = self.free_successor(succ)
-        && avail >= need
-        && let Some((rel_start, rel_end)) = self.data_range(start, new_g)
-      {
-        let bytes = rel_end - rel_start;
-        let end = start + new_g;
-        self.unlink_run(succ, avail);
-        self.set_page(start, PageMapEntry(0xa000_0000 | new_g));
-        if succ < end - 1 {
-          self.set_page(succ, PageMapEntry::HUGE_INTERIOR);
-        }
-        self.set_page(end - 1, PageMapEntry::HUGE_TAIL);
-        if avail > need {
-          self.insert_run(end, avail - need);
-        }
-        if grow_zeroed {
-          // SAFETY: The validated successor is now exclusively part of the block.
-          unsafe {
-            source
-              .byte_add(old.size())
-              .as_ptr()
-              .write_bytes(0, bytes - old.size())
-          };
-        }
-        return Ok(NonNull::slice_from_raw_parts(source, bytes));
-      }
-    }
-
-    // Relocation is the only fallible part of this branch. In particular no
-    // payload byte is cleared before the replacement allocation succeeds.
     let dest = relocate(self, new)?;
     let target = dest.cast::<u8>();
-    // SAFETY: The callback's contract ensures disjoint live ranges. The original
-    // root and the callback's returned pointer retain their respective provenance.
+    // SAFETY: The callback's contract ensures disjoint live ranges with preserved provenance.
     unsafe {
       ptr::copy_nonoverlapping(source.as_ptr(), target.as_ptr(), old.size().min(new.size()));
       if grow_zeroed {
@@ -836,12 +978,25 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
           .as_ptr()
           .write_bytes(0, dest.len() - old.size());
       }
-      if zero_on_free {
-        source.as_ptr().write_bytes(0, span.bytes);
+      self.deallocate_huge(start, old_g, zero_on_free);
+    }
+    Ok(dest)
+  }
+
+  #[cfg(test)]
+  pub(crate) fn huge_span_count(&self) -> usize {
+    let mut count = 0usize;
+    let mut g = 0u32;
+    while g < self.num_data_granules() {
+      let tag = self.page(g);
+      if let Some(len) = tag.huge_len() {
+        count += 1;
+        g += len;
+      } else {
+        g += 1;
       }
     }
-    self.free_granules(start, old_g);
-    Ok(dest)
+    count
   }
 }
 

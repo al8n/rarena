@@ -520,15 +520,20 @@ pub(crate) struct SlabCore<
 impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32>
   SlabCore<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>
 {
-  /// Validates compile-time slab configuration and bootstrap capacity for a standalone slab arena.
-  pub(crate) fn layout(usable_len: usize) -> Result<MetadataLayout, InitError> {
+  /// Minimum data granules needed to hold one slab page plus one descriptor metadata granule.
+  pub(crate) fn min_data_granules() -> Result<usize, InitError> {
     const {
       assert_slab_config::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>();
     }
-    let layout = MetadataLayout::new::<PAGE_SHIFT>(usable_len, 1)?;
-    let minimum = meta_granules_for_descriptors(1, PAGE_SHIFT)
+    meta_granules_for_descriptors(1, PAGE_SHIFT)
       .and_then(|meta| meta.checked_add(1))
-      .ok_or(InitError::CapacityTooSmall)?;
+      .ok_or(InitError::CapacityTooSmall)
+  }
+
+  /// Validates compile-time slab configuration and bootstrap capacity for a standalone slab arena.
+  pub(crate) fn layout(usable_len: usize) -> Result<MetadataLayout, InitError> {
+    let minimum = Self::min_data_granules()?;
+    let layout = MetadataLayout::new::<PAGE_SHIFT>(usable_len, 1)?;
     if (layout.num_data_granules() as usize) < minimum {
       return Err(InitError::CapacityTooSmall);
     }
@@ -923,6 +928,16 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     Ok(NonNull::slice_from_raw_parts(slot_ptr, slot_size))
   }
 
+  /// Returns the physical slot size for a live slab page descriptor `pid`.
+  ///
+  /// # Safety
+  /// `pid` came from `PageMapEntry::SmallSlab(pid)` for a currently live slab allocation.
+  #[inline(always)]
+  pub(crate) unsafe fn live_slot_size_by_id(&self, pid: u32) -> usize {
+    // SAFETY: `pid` came from `PageMapEntry::SmallSlab(pid)` for this live slot.
+    unsafe { self.descriptors.get(pid) }.slot_size as usize
+  }
+
   /// Returns the physical slot size for a live allocation at absolute address `addr`.
   ///
   /// # Safety
@@ -937,7 +952,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
       return 0;
     };
     // SAFETY: `pid` came from `PageMapEntry::SmallSlab(pid)` for this live slot.
-    unsafe { self.descriptors.get(pid) }.slot_size as usize
+    unsafe { self.live_slot_size_by_id(pid) }
   }
 
   #[cold]
@@ -986,19 +1001,18 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     }
   }
 
-  /// Deallocates the live slab slot at absolute address `addr`.
+  /// Deallocates the live slab slot at `addr` given its already-resolved descriptor ID `pid`.
   ///
   /// # Safety
-  /// `addr` identifies a live, exclusively owned slab slot in `pool`.
+  /// `pid` came from `PageMapEntry::SmallSlab(pid)` for the live, exclusively owned slab slot at
+  /// `addr` in `pool`.
   #[inline(always)]
-  pub(crate) unsafe fn deallocate_addr(
+  pub(crate) unsafe fn deallocate_with_id(
     &mut self,
     pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    pid: u32,
     addr: usize,
   ) {
-    let Some(pid) = pool.slab_id_for_addr(addr) else {
-      return;
-    };
     let ptr_off_in_page = addr & (granule_size(PAGE_SHIFT) - 1);
     let access = self.access();
     let zero_on_free = self.zero_on_free;
@@ -1042,23 +1056,37 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     }
   }
 
-  /// Attempts an in-place `grow`, `grow_zeroed`, or `shrink` on the live slab slot at `addr`.
-  ///
-  /// Succeeds iff `new.size() <= meta.slot_size && (addr & (new.align() - 1)) == 0`.
+  /// Deallocates the live slab slot at absolute address `addr`.
   ///
   /// # Safety
-  /// `addr` identifies a live, exclusively owned slab slot fitting `old`, and `new` satisfies
-  /// `Allocator`'s resize direction precondition.
+  /// `addr` identifies a live, exclusively owned slab slot in `pool`.
+  #[inline(always)]
+  pub(crate) unsafe fn deallocate_addr(
+    &mut self,
+    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    addr: usize,
+  ) {
+    let Some(pid) = pool.slab_id_for_addr(addr) else {
+      return;
+    };
+    // SAFETY: `pid` came from `PageMapEntry::SmallSlab(pid)` for this live slot.
+    unsafe { self.deallocate_with_id(pool, pid, addr) };
+  }
+
+  /// Attempts an in-place resize given an already-resolved descriptor ID `pid`.
+  ///
+  /// # Safety
+  /// `pid` came from `PageMapEntry::SmallSlab(pid)` for the live, exclusively owned slot at `addr`
+  /// fitting `old`, and `new` satisfies `Allocator`'s resize direction precondition.
   #[inline]
-  pub(crate) unsafe fn resize_in_place(
+  pub(crate) unsafe fn resize_in_place_by_id(
     &self,
-    pool: &GranuleSpanPool<PAGE_SHIFT>,
+    pid: u32,
     addr: usize,
     old: Layout,
     new: Layout,
     grow_zeroed: bool,
   ) -> Option<NonNull<[u8]>> {
-    let pid = pool.slab_id_for_addr(addr)?;
     // SAFETY: `pid` is a Live descriptor for this live allocation.
     let meta = unsafe { self.descriptors.get(pid) };
     let slot_size = meta.slot_size as usize;
@@ -1078,6 +1106,27 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
       return Some(NonNull::slice_from_raw_parts(ptr, slot_size));
     }
     None
+  }
+
+  /// Attempts an in-place `grow`, `grow_zeroed`, or `shrink` on the live slab slot at `addr`.
+  ///
+  /// Succeeds iff `new.size() <= meta.slot_size && (addr & (new.align() - 1)) == 0`.
+  ///
+  /// # Safety
+  /// `addr` identifies a live, exclusively owned slab slot fitting `old`, and `new` satisfies
+  /// `Allocator`'s resize direction precondition.
+  #[inline]
+  pub(crate) unsafe fn resize_in_place(
+    &self,
+    pool: &GranuleSpanPool<PAGE_SHIFT>,
+    addr: usize,
+    old: Layout,
+    new: Layout,
+    grow_zeroed: bool,
+  ) -> Option<NonNull<[u8]>> {
+    let pid = pool.slab_id_for_addr(addr)?;
+    // SAFETY: `pid` came from `PageMapEntry::SmallSlab(pid)` for this live allocation.
+    unsafe { self.resize_in_place_by_id(pid, addr, old, new, grow_zeroed) }
   }
 
   /// Trims each class's `EmptyCached` list down to `target_limit`, returning flushed bytes.

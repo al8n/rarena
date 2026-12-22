@@ -40,12 +40,18 @@ pub use error::{
 };
 pub use local::{
   LocalArenaBackend, LocalEpochArena, LocalEpochArenaRef, LocalEpochBackend, LocalEpochInner,
-  LocalEpochRef, LocalSlabArena, LocalSlabBackend, LocalSlabInner, LocalTlsfArena, LocalTlsfInner,
+  LocalEpochRef, LocalHybridArena, LocalHybridInner, LocalHybridRef, LocalSlabArena,
+  LocalSlabBackend, LocalSlabEpochArena, LocalSlabEpochArenaRef, LocalSlabEpochInner,
+  LocalSlabInner, LocalSlabTlsfArena, LocalSlabTlsfInner, LocalTlsfArena,
+  LocalTlsfCompositeBackend, LocalTlsfEpochArena, LocalTlsfEpochArenaRef, LocalTlsfEpochInner,
+  LocalTlsfInner,
 };
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub use local::{
   LocalEpochArenaEpochHandle, LocalEpochArenaHandle, LocalEpochHandle, LocalHandle,
-  LocalSlabArenaHandle, LocalTlsfArenaHandle,
+  LocalHybridEpochHandle, LocalHybridHandle, LocalSlabArenaHandle, LocalSlabEpochArenaEpochHandle,
+  LocalSlabEpochArenaHandle, LocalSlabTlsfArenaHandle, LocalTlsfArenaHandle,
+  LocalTlsfEpochArenaEpochHandle, LocalTlsfEpochArenaHandle,
 };
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub use options::FallbackGlobal;

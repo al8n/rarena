@@ -482,6 +482,117 @@ impl Options {
     self.validate_external_backing()
   }
 
+  /// Validates option invariants for a `LocalSlabTlsfArena` with an owned backing, returning the
+  /// rounded composite TLSF span length in granules.
+  pub const fn validate_slab_tlsf<
+    const PAGE_SHIFT: u32,
+    const SMALL_MAX_SHIFT: u32,
+    P: TlsfProfile,
+  >(
+    &self,
+  ) -> Result<u32, InitError> {
+    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
+      return Err(InitError::InvalidOptions);
+    }
+    self.validate_tlsf_composite::<PAGE_SHIFT, P>()
+  }
+
+  /// Validates option invariants for a `LocalSlabTlsfArena` backed by an external slice, returning
+  /// the rounded composite TLSF span length in granules.
+  pub const fn validate_slab_tlsf_external_slice<
+    const PAGE_SHIFT: u32,
+    const SMALL_MAX_SHIFT: u32,
+    P: TlsfProfile,
+  >(
+    &self,
+  ) -> Result<u32, InitError> {
+    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
+      return Err(InitError::InvalidOptions);
+    }
+    self.validate_tlsf_composite_external_slice::<PAGE_SHIFT, P>()
+  }
+
+  /// Validates option invariants for a `LocalTlsfEpochArena` with an owned backing, returning the
+  /// rounded composite TLSF span length in granules.
+  pub const fn validate_tlsf_epoch<const PAGE_SHIFT: u32, P: TlsfProfile>(
+    &self,
+  ) -> Result<u32, InitError> {
+    if let Err(err) = self.validate::<PAGE_SHIFT>() {
+      return Err(err);
+    }
+    self.tlsf.validate_composite_span::<PAGE_SHIFT, P>()
+  }
+
+  /// Validates option invariants for a `LocalTlsfEpochArena` backed by an external slice,
+  /// returning the rounded composite TLSF span length in granules.
+  pub const fn validate_tlsf_epoch_external_slice<const PAGE_SHIFT: u32, P: TlsfProfile>(
+    &self,
+  ) -> Result<u32, InitError> {
+    if let Err(err) = self.validate_external_slice::<PAGE_SHIFT>() {
+      return Err(err);
+    }
+    self.tlsf.validate_composite_span::<PAGE_SHIFT, P>()
+  }
+
+  /// Validates option invariants for a `LocalSlabEpochArena` with an owned backing.
+  pub const fn validate_slab_epoch<const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32>(
+    &self,
+  ) -> Result<(), InitError> {
+    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
+      return Err(InitError::InvalidOptions);
+    }
+    self.validate::<PAGE_SHIFT>()
+  }
+
+  /// Validates option invariants for a `LocalSlabEpochArena` backed by an external slice.
+  pub const fn validate_slab_epoch_external_slice<
+    const PAGE_SHIFT: u32,
+    const SMALL_MAX_SHIFT: u32,
+  >(
+    &self,
+  ) -> Result<(), InitError> {
+    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
+      return Err(InitError::InvalidOptions);
+    }
+    self.validate_external_slice::<PAGE_SHIFT>()
+  }
+
+  /// Validates option invariants for a `LocalHybridArena` with an owned backing, returning the
+  /// rounded composite TLSF span length in granules.
+  pub const fn validate_hybrid<
+    const PAGE_SHIFT: u32,
+    const SMALL_MAX_SHIFT: u32,
+    P: TlsfProfile,
+  >(
+    &self,
+  ) -> Result<u32, InitError> {
+    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
+      return Err(InitError::InvalidOptions);
+    }
+    if let Err(err) = self.validate::<PAGE_SHIFT>() {
+      return Err(err);
+    }
+    self.tlsf.validate_composite_span::<PAGE_SHIFT, P>()
+  }
+
+  /// Validates option invariants for a `LocalHybridArena` backed by an external slice, returning
+  /// the rounded composite TLSF span length in granules.
+  pub const fn validate_hybrid_external_slice<
+    const PAGE_SHIFT: u32,
+    const SMALL_MAX_SHIFT: u32,
+    P: TlsfProfile,
+  >(
+    &self,
+  ) -> Result<u32, InitError> {
+    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
+      return Err(InitError::InvalidOptions);
+    }
+    if let Err(err) = self.validate_external_slice::<PAGE_SHIFT>() {
+      return Err(err);
+    }
+    self.tlsf.validate_composite_span::<PAGE_SHIFT, P>()
+  }
+
   const fn validate_owned_backing(&self) -> Result<(), InitError> {
     if self.memory.virtual_capacity == 0 {
       return Err(InitError::CapacityTooSmall);

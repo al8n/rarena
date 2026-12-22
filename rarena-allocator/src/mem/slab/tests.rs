@@ -69,7 +69,14 @@ fn make_slab<
     )
     .expect("init");
   // SAFETY: region's prefix is zeroed and aligned to granule_size(PAGE_SHIFT).
-  let pool = unsafe { GranuleSpanPool::<PAGE_SHIFT>::new(region.usable_base, layout) };
+  let pool = unsafe {
+    GranuleSpanPool::<PAGE_SHIFT>::new(
+      region.usable_base,
+      layout,
+      #[cfg(rarena_asan_poison)]
+      false,
+    )
+  };
   // SAFETY: pool is fresh and exclusively paired with this SlabCore for its lifetime.
   let slab = unsafe {
     SlabCore::new(
