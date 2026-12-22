@@ -836,7 +836,12 @@ pub trait Allocator: sealed::Sealed {
   )]
   fn path(&self) -> Option<&Self::Path>;
 
-  /// Locks `[offset..offset + len)` into RAM (`mlock` on Unix; no-op on Windows).
+  /// Locks the pages of `[offset..offset + len)` in RAM, so that the system does not swap them out.
+  ///
+  /// # Errors
+  /// - `ErrorKind::Unsupported` on Windows, and for an arena on the heap.
+  /// - `ErrorKind::InvalidInput` for a range that is out of bounds.
+  /// - The error of the system, for example if the process may not lock that much memory.
   ///
   /// # Safety
   /// Caller owns the mapped memory region.
@@ -850,7 +855,10 @@ pub trait Allocator: sealed::Sealed {
     unsafe { self.as_ref().mlock(offset, len) }
   }
 
-  /// Unlocks `[offset..offset + len)` from RAM (`munlock` on Unix; no-op on Windows).
+  /// Unlocks the pages of `[offset..offset + len)` that [`mlock`](Self::mlock) locked.
+  ///
+  /// # Errors
+  /// As for [`mlock`](Self::mlock).
   ///
   /// # Safety
   /// Caller owns the mapped memory region.

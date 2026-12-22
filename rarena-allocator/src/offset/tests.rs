@@ -7008,57 +7008,41 @@ pub(crate) fn bytes_owned_write_io<A: Allocator>(a: A) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn mlock_operations<A: Allocator>(prefix: &str) {
-  let dir = tempfile::tempdir().unwrap();
-
-  // Test with lock_meta option on mmap_mut
-  let p = dir.path().join(std::format!("test_{prefix}_mlock"));
-  unsafe {
-    let arena = Options::new()
-      .with_capacity(4096)
-      .with_create_new(true)
-      .with_read(true)
-      .with_write(true)
-      .with_lock_meta(true)
-      .map_mut::<A, _>(&p)
-      .unwrap();
-
-    let _ = arena.alloc_bytes(32).unwrap();
-    // Arena will unlock on drop
-  }
-
-  // Test with lock_meta on map_anon
-  {
-    let arena = Options::new()
-      .with_capacity(4096)
-      .with_lock_meta(true)
-      .map_anon::<A>()
-      .unwrap();
-
-    let _ = arena.alloc_bytes(32).unwrap();
-  }
-
-  // Test with lock_meta on read-only map
-  {
-    let p2 = dir.path().join(std::format!("test_{prefix}_mlock_ro"));
-    unsafe {
-      let _arena = Options::new()
-        .with_capacity(4096)
-        .with_create_new(true)
-        .with_read(true)
-        .with_write(true)
-        .map_mut::<A, _>(&p2)
-        .unwrap();
+pub(crate) fn mlock_operations<A: Allocator + Debug>(prefix: &str) {
+  // The metadata lies in the map, and is locked or the constructor fails.
+  fn check<A: Allocator + Debug>(opened: std::io::Result<A>) {
+    if cfg!(windows) {
+      assert_eq!(opened.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+    } else {
+      // Dropping the arena unlocks it.
+      let _ = opened.unwrap();
     }
-    let arena = unsafe {
-      Options::new()
-        .with_read(true)
-        .with_lock_meta(true)
-        .map::<A, _>(&p2)
-        .unwrap()
-    };
-    assert!(arena.read_only());
   }
+
+  let dir = tempfile::tempdir().unwrap();
+  let p = dir.path().join(std::format!("test_{prefix}_mlock"));
+  let opts = Options::new()
+    .with_capacity(4096)
+    .with_read(true)
+    .with_write(true);
+  let lock = opts.with_lock_meta(true);
+
+  // SAFETY: Fresh exclusive temporary file.
+  check(unsafe { lock.with_create_new(true).map_mut::<A, _>(&p) });
+  // A file that cannot be locked is not created.
+  assert_eq!(p.exists(), !cfg!(windows));
+
+  // SAFETY: No other arena is open.
+  drop(unsafe { opts.with_create(true).map_mut::<A, _>(&p) }.unwrap());
+  // SAFETY: No other arena is open.
+  check(unsafe { lock.map_mut::<A, _>(&p) });
+  // SAFETY: No other arena is open.
+  check(unsafe { lock.map::<A, _>(&p) });
+  check(lock.with_unify(true).map_anon::<A>());
+
+  // No metadata lies in the map, and the option is ignored.
+  drop(lock.map_anon::<A>().unwrap());
+  drop(lock.alloc::<A>().unwrap());
 }
 
 #[cfg(not(all(loom, test)))]
@@ -8378,19 +8362,34 @@ pub(crate) fn mmap_mlock_munlock<A: Allocator>(prefix: &str) {
       .unwrap()
   };
 
-  // Test mlock/munlock on file-backed mmap
-  let data_offset = a.data_offset();
-  unsafe {
-    let _ = a.mlock(data_offset, 128);
-    let _ = a.munlock(data_offset, 128);
-  }
+  check_mlock(&a, a.data_offset(), 128);
 
   // Also test on read-only mmap
   drop(a);
   let a = unsafe { Options::new().with_read(true).map::<A, _>(&p).unwrap() };
+  check_mlock(&a, a.data_offset(), 64);
+}
+
+/// Locks and unlocks a range of an arena in a memory map.
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
+fn check_mlock<A: Allocator>(a: &A, offset: usize, len: usize) {
+  use std::io::ErrorKind;
+
+  let kind = |res: std::io::Result<()>| res.err().map(|err| err.kind());
+  let on_windows = cfg!(windows).then_some(ErrorKind::Unsupported);
+  // SAFETY: The arena belongs to this test.
   unsafe {
-    let _ = a.mlock(a.data_offset(), 64);
-    let _ = a.munlock(a.data_offset(), 64);
+    assert_eq!(kind(a.mlock(offset, len)), on_windows);
+    assert_eq!(kind(a.munlock(offset, len)), on_windows);
+    assert_eq!(kind(a.mlock(offset, 0)), on_windows);
+    let out_of_bounds = on_windows.or(Some(ErrorKind::InvalidInput));
+    assert_eq!(kind(a.mlock(a.capacity(), 1)), out_of_bounds);
+    assert_eq!(kind(a.munlock(usize::MAX, 2)), out_of_bounds);
   }
 }
 
@@ -8871,7 +8870,7 @@ pub(crate) fn mmap_lock_meta<A: Allocator + Debug>(prefix: &str) {
       .with_create_new(true)
       .with_read(true)
       .with_write(true)
-      .with_lock_meta(true)
+      .with_lock_meta(cfg!(not(windows)))
       .map_mut::<A, _>(&p)
       .unwrap()
   };
@@ -8892,12 +8891,14 @@ pub(crate) fn mmap_mlock_munlock_anon<A: Allocator + Debug>() {
   let arena = Options::new().with_capacity(4096).map_anon::<A>().unwrap();
 
   let b = arena.alloc_bytes(100).unwrap();
-  let offset = b.offset();
-  let len = b.capacity();
+  check_mlock(&arena, b.offset(), b.capacity());
 
-  unsafe {
-    arena.mlock(offset, len).unwrap();
-    arena.munlock(offset, len).unwrap();
+  // An arena on the heap is locked nowhere.
+  let arena = Options::new().with_capacity(4096).alloc::<A>().unwrap();
+  // SAFETY: The arena belongs to this test.
+  let refused = unsafe { [arena.mlock(1, 100), arena.munlock(1, 100)] };
+  for res in refused {
+    assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
   }
 }
 

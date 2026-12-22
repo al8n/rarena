@@ -107,6 +107,23 @@ fn mmap_copy_read_only(
 }
 
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+const LOCK_ON_WINDOWS: &str = "locking memory in RAM is not supported on Windows";
+
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+fn lock_unsupported(reason: &'static str) -> std::io::Error {
+  std::io::Error::new(std::io::ErrorKind::Unsupported, reason)
+}
+
+/// Refuses `lock_meta` for a file where nothing can be locked, before the file is touched.
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+fn check_lock_meta(opts: &Options) -> std::io::Result<()> {
+  if cfg!(windows) && opts.lock_meta() {
+    return Err(lock_unsupported(LOCK_ON_WINDOWS));
+  }
+  Ok(())
+}
+
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 #[inline]
 unsafe fn mlock_slice(bytes: &[u8]) -> std::io::Result<()> {
   #[cfg(not(windows))]
@@ -123,7 +140,7 @@ unsafe fn mlock_slice(bytes: &[u8]) -> std::io::Result<()> {
   #[cfg(windows)]
   {
     let _ = bytes;
-    Ok(())
+    Err(lock_unsupported(LOCK_ON_WINDOWS))
   }
 }
 
@@ -1244,6 +1261,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     let reserved = opts.reserved() as usize;
 
     // 1. Version-independent pre-open validation.
+    check_lock_meta(&opts)?;
     if (opts.reserved() as u64)
       .checked_add(PREAMBLE_SIZE as u64)
       .is_none_or(|e| e > u32::MAX as u64)
@@ -1547,6 +1565,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     opts: Options,
     f: impl FnOnce(MmapOptions, &std::fs::File) -> std::io::Result<memmap2::Mmap>,
   ) -> std::io::Result<Self> {
+    check_lock_meta(&opts)?;
     if !opts.offset.is_multiple_of(8) {
       return Err(invalid_input("unaligned arena header"));
     }
@@ -1826,73 +1845,44 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  fn check_lockable(&self, offset: usize, len: usize) -> std::io::Result<()> {
+    if cfg!(windows) {
+      return Err(lock_unsupported(LOCK_ON_WINDOWS));
+    }
+    if matches!(self.backend, MemoryBackend::Vec(..)) {
+      return Err(lock_unsupported(
+        "an arena on the heap cannot be locked in RAM",
+      ));
+    }
+    let cap = self.cap as usize;
+    if offset.checked_add(len).is_none_or(|end| end > cap) {
+      return Err(range_out_of_bounds(offset, len, cap));
+    }
+    Ok(())
+  }
+
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) unsafe fn mlock(&self, offset: usize, len: usize) -> std::io::Result<()> {
+    self.check_lockable(offset, len)?;
     #[cfg(not(windows))]
-    {
-      let is_mapped = match &self.backend {
-        MemoryBackend::MmapMut { buf, .. } => !buf.is_null(),
-        MemoryBackend::Mmap { buf, .. } => !buf.is_null(),
-        MemoryBackend::AnonymousMmap { .. } => true,
-        MemoryBackend::Vec(_, _) => false,
-      };
-      if !is_mapped {
-        return Ok(());
-      }
-      let buf_len = self.cap as usize;
-
-      if offset.checked_add(len).is_none_or(|end| end > buf_len) {
-        return Err(range_out_of_bounds(offset, len, buf_len));
-      }
-      if len == 0 {
-        return Ok(());
-      }
-      // SAFETY: Checked `offset + len <= buf_len`; `self.ptr` points into the live mapping.
-      unsafe {
-        rustix::mm::mlock(self.ptr.add(offset) as _, len)
-          .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
-      }
+    if len > 0 {
+      // SAFETY: Checked `offset + len <= cap`; `self.ptr` points into the live mapping.
+      unsafe { rustix::mm::mlock(self.ptr.add(offset) as _, len) }
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
     }
-
-    #[cfg(windows)]
-    {
-      let _ = (offset, len);
-      Ok(())
-    }
+    Ok(())
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) unsafe fn munlock(&self, offset: usize, len: usize) -> std::io::Result<()> {
+    self.check_lockable(offset, len)?;
     #[cfg(not(windows))]
-    {
-      let is_mapped = match &self.backend {
-        MemoryBackend::MmapMut { buf, .. } => !buf.is_null(),
-        MemoryBackend::Mmap { buf, .. } => !buf.is_null(),
-        MemoryBackend::AnonymousMmap { .. } => true,
-        MemoryBackend::Vec(_, _) => false,
-      };
-      if !is_mapped {
-        return Ok(());
-      }
-      let buf_len = self.cap as usize;
-
-      if offset.checked_add(len).is_none_or(|end| end > buf_len) {
-        return Err(range_out_of_bounds(offset, len, buf_len));
-      }
-      if len == 0 {
-        return Ok(());
-      }
-      // SAFETY: Checked `offset + len <= buf_len`; `self.ptr` points into the live mapping.
-      unsafe {
-        rustix::mm::munlock(self.ptr.add(offset) as _, len)
-          .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
-      }
+    if len > 0 {
+      // SAFETY: Checked `offset + len <= cap`; `self.ptr` points into the live mapping.
+      unsafe { rustix::mm::munlock(self.ptr.add(offset) as _, len) }
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
     }
-
-    #[cfg(windows)]
-    {
-      let _ = (offset, len);
-      Ok(())
-    }
+    Ok(())
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]

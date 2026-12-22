@@ -10,6 +10,9 @@
 - No type of `varing` is left in the interface. `InsufficientData` and `InsufficientSpace` are types
   of this crate, `put_*_varint` returns the latter, and `get_*_varint` of a buffer returns the new
   `DecodeVarintError`. `Error::DecodeVarintError` is now `Error::DecodeVarint(DecodeVarintError)`.
+- `mlock` and `munlock` fail with `ErrorKind::Unsupported` on Windows and for an arena on the heap,
+  where they returned `Ok` and did nothing. On Windows, `with_lock_meta(true)` makes a constructor
+  fail that maps a file.
 
 `offset`, FEATURES
 

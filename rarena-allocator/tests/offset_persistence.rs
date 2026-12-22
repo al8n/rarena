@@ -542,7 +542,7 @@ fn pre_open_truncate_create_orphan_lock_meta_and_alignment_traps() {
       Options::new()
         .with_reserved(4088)
         .with_capacity(8192)
-        .with_lock_meta(true)
+        .with_lock_meta(cfg!(not(windows)))
         .with_create_new(true)
         .with_read(true)
         .with_write(true)

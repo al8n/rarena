@@ -9,10 +9,11 @@ use super::{Allocator, Options};
 use crate::offset::memory::header_meta_for_version;
 
 impl Options {
-  /// Sets whether to `mlock` the unified arena metadata prefix (`[reserved .. data_offset)`)
-  /// into RAM on Unix targets.
+  /// Sets whether to lock the metadata of the arena, `[reserved..data_offset)`, in RAM (`mlock`).
   ///
-  /// Defaults to `false`. Ignored on Windows, heap-backed arenas, and non-unified anonymous maps.
+  /// Defaults to `false`. Ignored for an arena on the heap and for an anonymous memory map without
+  /// the unified layout, because no metadata lies in the map there. On Windows, every other
+  /// constructor fails with `ErrorKind::Unsupported`.
   #[inline]
   pub const fn with_lock_meta(mut self, lock_meta: bool) -> Self {
     self.lock_meta = lock_meta;
