@@ -190,9 +190,11 @@ pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
   let preamble_flags = preamble[PREAMBLE_FLAGS_OFFSET];
   let stored_freelist = Freelist::try_from(preamble[FREELIST_OFFSET]).map_err(invalid_data)?;
 
-  if let Some(expected) = expected_freelist
-    && stored_freelist != expected
-  {
+  // A file has a free list or has none, for good. Under which policy it is used is up to the
+  // arena that opens it.
+  if expected_freelist.is_some_and(|expected| {
+    expected != stored_freelist && !(expected.has_list() && stored_freelist.has_list())
+  }) {
     return Err(bad_freelist());
   }
 
@@ -519,7 +521,8 @@ fn validate_freelist_v1(
     return Ok(());
   }
 
-  let read_node = |offset: u32| -> std::io::Result<(u32, u32, u32, usize)> {
+  // The span of the node, its predecessor and its successor.
+  let read_node = |offset: u32| -> std::io::Result<(core::ops::Range<usize>, u32, u32)> {
     let invalid = || IoError::new(ErrorKind::InvalidData, "invalid v1 freelist node");
     let off = offset as usize;
     if off < data_offset || !off.is_multiple_of(8) {
@@ -530,17 +533,21 @@ fn validate_freelist_v1(
       .filter(|&e| e <= allocated.len())
       .ok_or_else(invalid)?;
     let total_size = read_u32_ne(allocated, off);
-    let prev_all = read_u32_ne(allocated, off + 4);
+    let (prev_all, lead) = freelist::split_prev_and_lead(read_u32_ne(allocated, off + 4));
     let next_all = read_u32_ne(allocated, off + 8);
     let _ = hdr_end;
     if total_size < 16 {
       return Err(invalid());
     }
+    let span_start = off
+      .checked_sub(lead as usize)
+      .filter(|&start| start >= data_offset)
+      .ok_or_else(invalid)?;
     let span_end = off
       .checked_add(total_size as usize)
       .filter(|&e| e <= allocated.len())
       .ok_or_else(invalid)?;
-    Ok((total_size, prev_all, next_all, span_end))
+    Ok((span_start..span_end, prev_all, next_all))
   };
 
   // Floyd cycle detection before allocating any Vec storage.
@@ -580,7 +587,7 @@ fn validate_freelist_v1(
   let mut walked_count = 0u32;
   let mut walked_bytes = 0u64;
   while cur != SENTINEL_SEGMENT_NODE_OFFSET {
-    let (total_size, prev_all, next_all, _) = read_node(cur)?;
+    let (span, prev_all, next_all) = read_node(cur)?;
     if prev_all != expected_prev {
       return Err(IoError::new(
         ErrorKind::InvalidData,
@@ -590,7 +597,7 @@ fn validate_freelist_v1(
     walked_count = walked_count
       .checked_add(1)
       .ok_or_else(|| IoError::new(ErrorKind::InvalidData, "v1 freelist count overflow"))?;
-    walked_bytes += u64::from(total_size);
+    walked_bytes += span.len() as u64;
     expected_prev = cur;
     cur = next_all;
   }
@@ -616,8 +623,8 @@ fn validate_freelist_v1(
     .map_err(|_| ErrorKind::OutOfMemory)?;
   let mut cur = all_free_head;
   while cur != SENTINEL_SEGMENT_NODE_OFFSET {
-    let (_, _, next_all, span_end) = read_node(cur)?;
-    extents.push((cur as usize, span_end));
+    let (span, _, next_all) = read_node(cur)?;
+    extents.push((span.start, span.end));
     cur = next_all;
   }
   extents.sort_unstable_by_key(|&(start, _)| start);
@@ -1301,7 +1308,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     let original_available = file_size.saturating_sub(opts.offset);
 
     let min_segment_size = opts.minimum_segment_size();
-    let freelist = opts.freelist();
+    let mut freelist = opts.freelist();
     let magic_version = opts.magic_version();
     let should_lock_meta = opts.lock_meta();
 
@@ -1419,6 +1426,10 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
           std::io::ErrorKind::InvalidData,
           "invalid arena allocation boundary",
         ));
+      }
+      if v.version == FormatVersion::V0 {
+        // The list of a v0 file is sorted by the policy that it was created with.
+        freelist = v.freelist;
       }
       (
         v.version,

@@ -117,6 +117,20 @@ macro_rules! define_leb128_utils {
 
 /// Unified interface implemented by [`sync::Arena`](crate::offset::sync::Arena) and
 /// [`unsync::Arena`](crate::offset::unsync::Arena).
+///
+/// # Order of writes in a file
+///
+/// The system writes the pages of a mapped file in any order. After a loss of power, each page
+/// that was not flushed is found in its old or in its new state. The arena survives that, but an
+/// object is only as safe as the order in which it was made reachable:
+///
+/// - **To add an object:** write it, then call `flush_header_and_range` for its range. Only when
+///   that has returned, write the reference that makes it reachable, and flush that with
+///   `flush_range`. If the reference can reach the disk before the header, the arena can come back
+///   without the object: it then lies behind the end of the arena, and the next allocation
+///   overwrites it.
+/// - **To free an object:** remove the last reference to it and flush that. Only then free it. A
+///   freed range is written to at once, by the free list or by its next owner.
 pub trait Allocator: sealed::Sealed {
   /// The path handle type of the allocator.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -345,9 +359,14 @@ pub trait Allocator: sealed::Sealed {
     unsafe { core::slice::from_raw_parts(self.raw_ptr().add(offset), len) }
   }
 
-  /// Deallocates `[offset..offset + size)`, returning `true` if reclaimed or accounted.
+  /// Gives `[offset..offset + size)` back to the arena.
   ///
-  /// Immediately returns `false` when `self.read_only()` or `size == 0`.
+  /// Returns `true` if the bytes were reclaimed, or counted as [`discarded`](Self::discarded)
+  /// because they are too few for the free list. Do not count them again. Returns `false`, and
+  /// does nothing, when `self.read_only()` or `size == 0`.
+  ///
+  /// The bytes are overwritten at once. In a file, the last reference to them must have been
+  /// removed and flushed before: see [the order of writes](Allocator#order-of-writes-in-a-file).
   ///
   /// # Safety
   /// - `[offset..offset + size)` must be an exclusively owned live allocation not deallocated twice.
@@ -405,6 +424,8 @@ pub trait Allocator: sealed::Sealed {
   }
 
   /// Flushes the arena metadata prefix `[reserved..data_offset)` to disk.
+  ///
+  /// See [the order of writes](Allocator#order-of-writes-in-a-file).
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -427,6 +448,10 @@ pub trait Allocator: sealed::Sealed {
   }
 
   /// Flushes both the arena metadata prefix `[reserved..data_offset)` and `[offset..offset + len)`.
+  ///
+  /// The two can reach the disk in any order. This is the step between writing an object and
+  /// writing the reference to it, not a way to flush that reference: see
+  /// [the order of writes](Allocator#order-of-writes-in-a-file).
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,

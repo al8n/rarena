@@ -264,6 +264,14 @@ mod sealed {
         .state_flags
         .fetch_and(!DIRTY_FREELIST_FLAG, Ordering::AcqRel);
     }
+
+    #[inline]
+    fn try_release_tail(&self, start: u32, end: u32) -> bool {
+      self
+        .allocated
+        .compare_exchange(end, start, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    }
   }
 }
 
@@ -583,7 +591,7 @@ impl Sealed for Arena {
       return true;
     }
 
-    if !matches!(self.freelist, Freelist::Optimistic | Freelist::Pessimistic) {
+    if !self.freelist.has_list() {
       return false;
     }
 
@@ -891,12 +899,12 @@ impl Allocator for Arena {
               drop(guard);
               return true;
             }
-            let Some((aligned_off, pad, usable)) = candidate else {
+            let Some((node_off, lead, total_size)) = candidate else {
               self.add_discarded(size);
               drop(guard);
               #[cfg(feature = "tracing")]
               tracing::debug!("discard {size} bytes");
-              return false;
+              return true;
             };
             self.with_segregated_index(|idx| {
               freelist::commit_v1_segment(
@@ -906,9 +914,9 @@ impl Allocator for Arena {
                 self.flag.contains(MemoryFlags::ON_DISK),
                 self.header_v1(),
                 idx,
-                aligned_off,
-                pad,
-                usable,
+                node_off,
+                lead,
+                total_size,
               );
             });
             drop(guard);
@@ -931,7 +939,7 @@ impl Allocator for Arena {
               drop(guard);
               #[cfg(feature = "tracing")]
               tracing::debug!("discard {size} bytes");
-              return false;
+              return true;
             };
             guard.insert_segment_v0(segment);
             drop(guard);
@@ -1318,7 +1326,7 @@ impl Arena {
           let remaining = self.remaining() as u32;
           self
             .with_segregated_index(|idx| {
-              freelist::pop_v1(
+              freelist::pop_or_merge_v1(
                 self.ptr,
                 self.data_offset,
                 self.cap,

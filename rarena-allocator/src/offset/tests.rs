@@ -4584,10 +4584,69 @@ mod persisted_freelist {
         reject(&path, opts, &bytes);
       }
     }
+    // A file has a free list or has none, for good.
+    for (stored, opened) in [
+      (Freelist::Optimistic, Freelist::None),
+      (Freelist::Pessimistic, Freelist::Discard),
+      (Freelist::None, Freelist::Pessimistic),
+      (Freelist::Discard, Freelist::Optimistic),
+      (Freelist::None, Freelist::Discard),
+    ] {
+      let bytes = image(OPTIONS.with_freelist(stored));
+      reject(&path, OPTIONS.with_freelist(opened), &bytes);
+    }
     let mut bytes = image(OPTIONS);
-    reject(&path, OPTIONS.with_freelist(Freelist::Pessimistic), &bytes);
     bytes[MAGIC_TEXT_OFFSET] ^= 1;
     reject(&path, OPTIONS, &bytes);
+  }
+
+  #[test]
+  fn a_v0_file_keeps_the_list_policy_that_it_was_made_with() {
+    fn check<A: Allocator>(path: &Path, stored: Freelist, opened: Freelist) {
+      let opts = OPTIONS.with_minimum_segment_size(1);
+      let mut bytes = image(opts.with_freelist(stored));
+      // Sorted as the stored policy demands: 40 and 16 bytes, or 16 and 40.
+      let (first, second) = if stored == Freelist::Optimistic {
+        ((32, 40), (80, 16))
+      } else {
+        ((80, 16), (32, 40))
+      };
+      link(&mut bytes, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, first.0);
+      link(&mut bytes, first.0 as usize, first.1, second.0);
+      link(&mut bytes, second.0 as usize, second.1, END);
+      fs::write(path, &bytes).unwrap();
+
+      {
+        // SAFETY: This private file is not accessed concurrently.
+        let arena = unsafe { opts.with_freelist(opened).map_mut::<A, _>(path) }.unwrap();
+        assert_eq!(arena.as_ref().freelist(), stored);
+        let mut fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+        // SAFETY: Keep the bump region full in the file.
+        unsafe { fill.detach() };
+
+        // The first node is the largest or the smallest. Its payload starts eight bytes behind it.
+        let block = arena.alloc_bytes(16).unwrap();
+        assert_eq!(block.offset(), first.0 as usize + 8);
+        drop(block);
+        arena.flush().unwrap();
+      }
+
+      // The order of the list still is the one that the stored policy demands.
+      // SAFETY: The arena above was dropped.
+      let arena = unsafe { Options::new().with_read(true).map::<A, _>(path) }.unwrap();
+      assert_eq!(arena.as_ref().freelist(), stored);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v0_policy");
+    for (stored, opened) in [
+      (Freelist::Optimistic, Freelist::Pessimistic),
+      (Freelist::Pessimistic, Freelist::Optimistic),
+    ] {
+      check::<unsync::Arena>(&path, stored, opened);
+      #[cfg(target_has_atomic = "64")]
+      check::<sync::Arena>(&path, stored, opened);
+    }
   }
 
   #[test]
@@ -6215,7 +6274,7 @@ pub(crate) fn sanity_check_errors<A: Allocator>(prefix: &str) {
   };
   assert!(result.is_err());
 
-  // Create arena with optimistic freelist, try to reopen with pessimistic via map_mut
+  // Create arena with a freelist, try to reopen without one via map_mut
   let p2 = dir
     .path()
     .join(std::format!("test_{prefix}_sanity_check_freelist"));
@@ -6230,15 +6289,16 @@ pub(crate) fn sanity_check_errors<A: Allocator>(prefix: &str) {
       .unwrap();
   }
 
-  // map_mut with wrong freelist should fail
-  let result = unsafe {
-    DEFAULT_ARENA_OPTIONS
-      .with_freelist(Freelist::Pessimistic)
-      .with_read(true)
-      .with_write(true)
-      .map_mut::<A, _>(&p2)
-  };
-  assert!(result.is_err());
+  for freelist in [Freelist::None, Freelist::Discard] {
+    let result = unsafe {
+      DEFAULT_ARENA_OPTIONS
+        .with_freelist(freelist)
+        .with_read(true)
+        .with_write(true)
+        .map_mut::<A, _>(&p2)
+    };
+    assert!(result.is_err());
+  }
 }
 
 #[cfg(all(
@@ -8657,7 +8717,7 @@ pub(crate) fn mmap_corrupt_magic_text<A: Allocator + Debug>(prefix: &str) {
   assert!(result.is_err());
 }
 
-/// Opens a previously-written arena file with a mismatched freelist setting.
+/// Opens an arena file that has a free list with a setting that has none.
 #[cfg(all(
   feature = "memmap",
   feature = "std",
@@ -8684,15 +8744,24 @@ pub(crate) fn mmap_corrupt_freelist<A: Allocator + Debug>(prefix: &str) {
     drop(arena);
   }
 
-  // Try to reopen with Pessimistic freelist - should get bad_freelist error
-  let result = unsafe {
-    Options::new()
-      .with_freelist(crate::offset::Freelist::Pessimistic)
-      .with_read(true)
-      .with_write(true)
-      .map_mut::<A, _>(&p)
-  };
-  assert!(result.is_err());
+  // A file that has a free list cannot be opened without one.
+  for freelist in [
+    crate::offset::Freelist::None,
+    crate::offset::Freelist::Discard,
+  ] {
+    let result = unsafe {
+      Options::new()
+        .with_freelist(freelist)
+        .with_read(true)
+        .with_write(true)
+        .map_mut::<A, _>(&p)
+    };
+    assert_eq!(
+      result.unwrap_err().kind(),
+      std::io::ErrorKind::InvalidData,
+      "{freelist:?}"
+    );
+  }
 }
 
 /// Exercises the range_out_of_bounds error path in memory.rs flush_range.
@@ -9186,7 +9255,8 @@ fn in_memory_validate_existing_bytes_v1_and_v0_faults() {
 
   fn write_node_v1(buf: &mut [u8], off: usize, total_size: u32, prev_all: u32, next_all: u32) {
     write_u32(buf, off, total_size);
-    write_u32(buf, off + 4, prev_all);
+    // The low three bits count the bytes of the span in front of the node: none here.
+    write_u32(buf, off + 4, prev_all & !7);
     write_u32(buf, off + 8, next_all);
     write_u32(buf, off + 12, SENTINEL_SEGMENT_NODE_OFFSET);
   }
