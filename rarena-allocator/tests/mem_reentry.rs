@@ -8,8 +8,9 @@ use core::{
 use std::alloc::System;
 
 use rarena_allocator::mem::{
-  BackingKind, ControlError, DetailedMetrics, EpochOptions, FallbackGlobal, LocalEpochArena,
-  LocalEpochArenaHandle, MemoryOptions, Options, PurgeMode, ResetError,
+  BackingKind, ControlError, DefaultTlsfProfile, DetailedMetrics, EpochOptions, FallbackGlobal,
+  LocalEpochArena, LocalEpochArenaHandle, LocalTlsfArena, LocalTlsfArenaHandle, MemoryOptions,
+  Options, PurgeMode, ResetError,
 };
 
 struct HookAllocator;
@@ -408,4 +409,211 @@ fn c10_w3_zero_harness_allocations_during_timed_window() {
     "W3 hot loop on rarena must perform 0 Global allocations"
   );
   assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
+}
+
+#[test]
+fn c3_r64_tlsf_reentry_during_pinned_external_and_global_realloc_failure() {
+  type TlsfHandle =
+    LocalTlsfArenaHandle<'static, DefaultTlsfProfile, FallbackGlobal, DetailedMetrics>;
+
+  struct TlsfReentryState {
+    handle: Option<TlsfHandle>,
+    reg_ptr: NonNull<u8>,
+    ran: bool,
+  }
+
+  thread_local! {
+    static TLSF_REENTRY: RefCell<Option<TlsfReentryState>> = const { RefCell::new(None) };
+  }
+
+  let opts = Options::new().with_memory(
+    MemoryOptions::new()
+      .with_backing(BackingKind::AlignedHeap)
+      .with_virtual_capacity(4096),
+  );
+  let handle = LocalTlsfArena::<DefaultTlsfProfile, FallbackGlobal, DetailedMetrics>::try_new(opts)
+    .unwrap()
+    .into_handle();
+  let l64 = Layout::from_size_align(64, 8).unwrap();
+  let reg = handle.allocate(l64).unwrap();
+
+  TLSF_REENTRY.with(|c| {
+    *c.borrow_mut() = Some(TlsfReentryState {
+      handle: Some(handle.clone()),
+      reg_ptr: reg.cast(),
+      ran: false,
+    });
+  });
+
+  fn tlsf_hook() {
+    TLSF_REENTRY.with(|cell| {
+      let mut guard = cell.borrow_mut();
+      let st = guard.as_mut().expect("state");
+      let h = st.handle.take().expect("extra clone");
+
+      let zst = Layout::from_size_align(0, 8).unwrap();
+      let l64 = Layout::from_size_align(64, 8).unwrap();
+      let l128 = Layout::from_size_align(128, 8).unwrap();
+      let l32 = Layout::from_size_align(32, 8).unwrap();
+
+      assert_eq!(h.allocate(zst).unwrap().len(), 0);
+      // SAFETY: zst has size 0.
+      unsafe {
+        h.deallocate(zst.dangling_ptr(), zst);
+        assert_eq!(h.grow(zst.dangling_ptr(), zst, zst).unwrap().len(), 0);
+        assert_eq!(h.shrink(zst.dangling_ptr(), zst, zst).unwrap().len(), 0);
+      }
+
+      assert!(h.allocate(l64).is_err());
+      // SAFETY: reg_ptr is live with l64.
+      unsafe {
+        assert!(h.grow(st.reg_ptr, l64, l128).is_err());
+        assert!(h.shrink(st.reg_ptr, l64, l32).is_err());
+      }
+      assert_eq!(h.stats(), Err(ControlError::InFlight));
+      assert_eq!(h.take_diagnostics(), Err(ControlError::InFlight));
+      assert_eq!(h.purge(PurgeMode::ToPool), Err(ControlError::InFlight));
+
+      drop(h);
+      st.ran = true;
+    });
+  }
+
+  ON_ALLOC_HOOK.with(|h| h.set(Some(tlsf_hook)));
+  let l8k = Layout::from_size_align(8192, 8).unwrap();
+  let fb = handle.allocate(l8k).expect("fallback alloc");
+  assert!(TLSF_REENTRY.with(|c| c.borrow_mut().take().unwrap().ran));
+
+  let st = handle.stats().unwrap();
+  let m = st.metrics().unwrap();
+  assert_eq!(st.region_live_allocs(), 1);
+  assert_eq!(st.fallback_live_allocs(), 1);
+  assert_eq!(m.failed_alloc_count(), 0);
+  let diag = handle.take_diagnostics().unwrap();
+  assert_eq!(diag.fallback_events(), 1);
+  assert_eq!(diag.reentry_rejected_events(), 6);
+
+  // Inject Global -> Global realloc failures and confirm failed_alloc_count & oom_events increment.
+  let l16k = Layout::from_size_align(16384, 8).unwrap();
+  let l4k = Layout::from_size_align(4096, 8).unwrap();
+  FAIL_NEXT_GLOBAL.with(|f| f.set(true));
+  // SAFETY: fb is live on Global with l8k.
+  assert!(unsafe { handle.grow(fb.cast(), l8k, l16k) }.is_err());
+  FAIL_NEXT_GLOBAL.with(|f| f.set(true));
+  // SAFETY: fb is live on Global with l8k.
+  assert!(unsafe { handle.grow_zeroed(fb.cast(), l8k, l16k) }.is_err());
+  FAIL_NEXT_GLOBAL.with(|f| f.set(true));
+  // SAFETY: fb is live on Global with l8k.
+  assert!(unsafe { handle.shrink(fb.cast(), l8k, l4k) }.is_err());
+
+  assert_eq!(
+    handle
+      .stats()
+      .unwrap()
+      .metrics()
+      .unwrap()
+      .failed_alloc_count(),
+    3
+  );
+  assert_eq!(handle.take_diagnostics().unwrap().oom_events(), 3);
+
+  // SAFETY: fb and reg are live with l8k and l64.
+  unsafe {
+    handle.deallocate(fb.cast(), l8k);
+    handle.deallocate(reg.cast(), l64);
+  }
+  assert_eq!(handle.stats().unwrap().total_live_allocs(), 0);
+}
+
+#[test]
+fn c10_w4_w5_zero_harness_allocations_rarena_and_rlsf() {
+  use rarena_allocator::mem::{NoMetrics, ReturnError};
+
+  let opts = Options::new().with_memory(
+    MemoryOptions::new()
+      .with_backing(BackingKind::AlignedHeap)
+      .with_virtual_capacity(512 * 1024),
+  );
+  let arena = LocalTlsfArena::<DefaultTlsfProfile, ReturnError, NoMetrics>::try_new(opts).unwrap();
+  let mut live: Vec<(NonNull<u8>, Layout)> = Vec::with_capacity(64);
+  let l_small = Layout::from_size_align(128, 8).unwrap();
+  let l_snap = Layout::from_size_align(64 * 1024, 64).unwrap();
+  let l_a0 = Layout::from_size_align(64, 16).unwrap();
+  let l_a1 = Layout::from_size_align(256, 64).unwrap();
+  let l_a2 = Layout::from_size_align(32, 16).unwrap();
+
+  let before_rarena = THREAD_ALLOC_CALLS.with(Cell::get);
+  for _ in 0..4 {
+    live.clear();
+    for _ in 0..32 {
+      live.push((arena.allocate(l_small).unwrap().cast(), l_small));
+    }
+    let snap = arena.allocate(l_snap).unwrap().cast();
+    // SAFETY: snap is live with l_snap.
+    unsafe { arena.deallocate(snap, l_snap) };
+    for (p, l) in live.drain(..) {
+      // SAFETY: p is live with l.
+      unsafe { arena.deallocate(p, l) };
+    }
+    let p = arena.allocate(l_a0).unwrap().cast();
+    // SAFETY: p is live with l_a0 -> l_a1 -> l_a2.
+    unsafe {
+      let p = arena.grow(p, l_a0, l_a1).unwrap().cast();
+      let p = arena.shrink(p, l_a1, l_a2).unwrap().cast();
+      arena.deallocate(p, l_a2);
+    }
+  }
+  let after_rarena = THREAD_ALLOC_CALLS.with(Cell::get);
+  assert_eq!(
+    after_rarena - before_rarena,
+    0,
+    "W4/W5 hot loops on LocalTlsfArena must perform 0 Global allocations"
+  );
+  assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
+
+  // Third-party rlsf 0.2 uses integer-to-pointer casts and header alignment assumptions
+  // incompatible with Miri's strict-provenance and symbolic-alignment checks.
+  #[cfg(not(miri))]
+  {
+    use core::mem::MaybeUninit;
+
+    let mut rlsf_buf = vec![MaybeUninit::<u8>::uninit(); 512 * 1024];
+    #[cfg(target_pointer_width = "64")]
+    let mut rlsf_pool = rlsf::Tlsf::<u32, u32, 28, 32>::new();
+    #[cfg(target_pointer_width = "32")]
+    let mut rlsf_pool = rlsf::Tlsf::<u32, u32, 25, 32>::new();
+    rlsf_pool.insert_free_block(&mut rlsf_buf);
+
+    let before_rlsf = THREAD_ALLOC_CALLS.with(Cell::get);
+    for _ in 0..4 {
+      live.clear();
+      for _ in 0..32 {
+        live.push((rlsf_pool.allocate(l_small).unwrap(), l_small));
+      }
+      let snap = rlsf_pool.allocate(l_snap).unwrap();
+      // SAFETY: snap is live with l_snap.align().
+      unsafe { rlsf_pool.deallocate(snap, l_snap.align()) };
+      for (p, l) in live.drain(..) {
+        // SAFETY: p is live with l.align().
+        unsafe { rlsf_pool.deallocate(p, l.align()) };
+      }
+      let p = rlsf_pool.allocate(l_a0).unwrap();
+      let q = rlsf_pool.allocate(l_a1).unwrap();
+      // SAFETY: p and q are disjoint live rlsf blocks.
+      unsafe {
+        ptr::copy_nonoverlapping(p.as_ptr(), q.as_ptr(), l_a0.size());
+        rlsf_pool.deallocate(p, l_a0.align());
+        let r = rlsf_pool.allocate(l_a2).unwrap();
+        ptr::copy_nonoverlapping(q.as_ptr(), r.as_ptr(), l_a2.size());
+        rlsf_pool.deallocate(q, l_a1.align());
+        rlsf_pool.deallocate(r, l_a2.align());
+      }
+    }
+    let after_rlsf = THREAD_ALLOC_CALLS.with(Cell::get);
+    assert_eq!(
+      after_rlsf - before_rlsf,
+      0,
+      "W4/W5 hot loops on rlsf must perform 0 Global allocations"
+    );
+  }
 }

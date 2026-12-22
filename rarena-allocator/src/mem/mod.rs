@@ -1,5 +1,6 @@
 //! Virtual-memory and local/TLS arena allocators implementing Rust 1.100 `core::alloc::Allocator`.
 
+pub(crate) mod config;
 pub(crate) mod epoch;
 pub(crate) mod error;
 pub(crate) mod granule;
@@ -10,6 +11,7 @@ pub(crate) mod region;
 pub(crate) mod stats;
 /// Native thread-local arena definitions for supported targets.
 pub mod tls;
+pub(crate) mod tlsf;
 
 #[cfg(all(
   feature = "tracing",
@@ -22,24 +24,36 @@ pub(crate) mod sealed {
   pub trait Sealed {}
 }
 
+pub use config::{DefaultTlsfProfile, TlsfProfile};
+#[cfg(target_pointer_width = "32")]
+pub use config::{TlsfSl4Align8Fl28, TlsfSl5Align8Fl28};
+#[cfg(target_pointer_width = "64")]
+pub use config::{TlsfSl4Align16Fl28, TlsfSl5Align16Fl32};
 pub use error::{
   ControlError, DestroyError, InitError, ResetError, TlsControlError, TlsResetError,
 };
 pub use local::{
   LocalArenaBackend, LocalEpochArena, LocalEpochArenaRef, LocalEpochBackend, LocalEpochInner,
-  LocalEpochRef,
+  LocalEpochRef, LocalTlsfArena, LocalTlsfInner,
 };
 #[cfg(any(feature = "std", feature = "alloc"))]
-pub use local::{LocalEpochArenaEpochHandle, LocalEpochArenaHandle, LocalEpochHandle, LocalHandle};
+pub use local::{
+  LocalEpochArenaEpochHandle, LocalEpochArenaHandle, LocalEpochHandle, LocalHandle,
+  LocalTlsfArenaHandle,
+};
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub use options::FallbackGlobal;
 pub use options::{
   BackingKind, DetailedMetrics, EpochOptions, HugePageFallback, HugePagePolicy, MemoryOptions,
-  MetricsPolicy, NoMetrics, OomPolicy, Options, PreFault, PurgeMode, ReturnError,
+  MetricsPolicy, NoMetrics, OomPolicy, Options, PreFault, PurgeMode, ReturnError, TlsfOptions,
 };
 pub use stats::{
-  ArenaStats, DiagnosticsSnapshot, EpochStats, MetricsSnapshot, PoolStats, PurgeReport,
+  ArenaStats, DiagnosticsSnapshot, EpochStats, MetricsSnapshot, PoolStats, PurgeReport, TlsfStats,
 };
+/// Measure TLSF operations and page map writes for the operation-count benchmark.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub use tlsf::measure_tlsf_vs_pagemap_ops;
 
 #[cfg(test)]
 mod tests;

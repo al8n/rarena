@@ -220,10 +220,12 @@ def invoke_bench(bench_bin: str, contender: str, max_blocks: int, samples: int) 
 
 
 def main(argv: Sequence[str]) -> int:
-    ap = argparse.ArgumentParser(description="Run and evaluate rarena W3 ABBA benchmark gate")
+    ap = argparse.ArgumentParser(description="Run and evaluate rarena ABBA benchmark gate")
     ap.add_argument("--selftest", action="store_true", help="Run offline statistical selftests")
-    ap.add_argument("--bench-bin", help="Path to compiled w3_epoch benchmark binary")
-    ap.add_argument("--contender", help="Contender name (system, bumpalo, mimalloc)")
+    ap.add_argument("--bench-bin", help="Path to compiled benchmark binary")
+    ap.add_argument("--workload", default="W3_json_packvec_frame", help="Workload ID for report")
+    ap.add_argument("--label", default="W3", help="Short workload label for summary table")
+    ap.add_argument("--contender", help="Contender name (system, bumpalo, rlsf, mimalloc)")
     ap.add_argument("--threshold", type=float, default=None, help="Gate CI_hi threshold (omit for Informational)")
     ap.add_argument("--blocks", type=int, default=10, help="Required accepted ABBA blocks (default: 10)")
     ap.add_argument("--samples", type=int, default=100, help="Samples per half-block (default: 100)")
@@ -257,7 +259,7 @@ def main(argv: Sequence[str]) -> int:
 
     final_verdict = resolve_rerun_verdicts(str(eval0["verdict"]), rerun_verdicts)
     report = {
-        "workload": "W3_json_packvec_frame",
+        "workload": args.workload,
         "contender": args.contender,
         "threshold": args.threshold,
         "final_verdict": final_verdict,
@@ -275,7 +277,7 @@ def main(argv: Sequence[str]) -> int:
         else "n/a"
     )
     thr = f"<= {args.threshold:.2f}" if args.threshold is not None else "Informational"
-    print(f"| W3 vs {args.contender} | {gm} | {ci} | {thr} | {final_verdict} |")
+    print(f"| {args.label} vs {args.contender} | {gm} | {ci} | {thr} | {final_verdict} |")
 
     if args.enforce and final_verdict == "FAIL":
         return 1

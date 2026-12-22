@@ -313,7 +313,19 @@ impl<'a> Region<'a> {
   }
 
   pub(crate) fn leak_backing(&mut self) {
-    self.leak_on_drop = true;
+    // A forgotten allocation keeps an owned backing alive. The caller can
+    // reuse borrowed storage as soon as the exclusive borrow ends.
+    self.leak_on_drop = !matches!(self.backing, RegionBacking::ExternalSlice);
+  }
+
+  #[cfg(rarena_asan_poison)]
+  pub(crate) fn is_owned(&self) -> bool {
+    !matches!(self.backing, RegionBacking::ExternalSlice)
+  }
+
+  #[cfg(rarena_asan_poison)]
+  pub(crate) fn is_leaked(&self) -> bool {
+    self.leak_on_drop
   }
 
   #[cfg(feature = "std")]
@@ -369,6 +381,19 @@ impl Drop for Region<'_> {
       RegionBacking::ExternalSlice => {}
       #[cfg(any(feature = "std", feature = "alloc"))]
       RegionBacking::AlignedHeap(layout) => {
+        #[cfg(all(test, rarena_asan_poison))]
+        {
+          unsafe extern "C" {
+            fn __asan_region_is_poisoned(addr: *mut u8, size: usize) -> *mut u8;
+          }
+          // SAFETY: the original allocation is still live. Check accessibility
+          // before Global can mark the freed allocation inaccessible itself.
+          let poisoned = unsafe { __asan_region_is_poisoned(self.raw_base.as_ptr(), self.raw_len) };
+          assert!(
+            poisoned.is_null(),
+            "heap backing still poisoned at {poisoned:p}"
+          );
+        }
         // SAFETY: the original Global allocation and layout are retained together until drop.
         unsafe { Global.deallocate(self.raw_base, layout) };
       }

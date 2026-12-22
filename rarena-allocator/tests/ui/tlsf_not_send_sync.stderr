@@ -1,0 +1,165 @@
+error[E0277]: `NonNull<u8>` cannot be sent between threads safely
+ --> tests/ui/tlsf_not_send_sync.rs:7:17
+  |
+7 |   assert_send::<LocalTlsfArena<'static>>();
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^ `NonNull<u8>` cannot be sent between threads safely
+  |
+  = help: within `LocalTlsfArena<'static>`, the trait `Send` is not implemented for `NonNull<u8>`
+note: required because it appears within the type `rarena_allocator::mem::region::Region<'static>`
+ --> src/mem/region.rs
+  |
+  | pub(crate) struct Region<'a> {
+  |                   ^^^^^^
+note: required because it appears within the type `LocalTlsfInner<'static>`
+ --> src/mem/local.rs
+  |
+  | pub struct LocalTlsfInner<
+  |            ^^^^^^^^^^^^^^
+note: required because it appears within the type `UnsafeCell<LocalTlsfInner<'static>>`
+ --> $RUST/core/src/cell.rs
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalTlsfInner<'static>>`
+ --> src/mem/local.rs
+  |
+  | pub(crate) struct LocalCell<A: LocalArenaBackend> {
+  |                   ^^^^^^^^^
+note: required because it appears within the type `LocalTlsfArena<'static>`
+ --> src/mem/local.rs
+  |
+  | pub struct LocalTlsfArena<
+  |            ^^^^^^^^^^^^^^
+note: required by a bound in `assert_send`
+ --> tests/ui/tlsf_not_send_sync.rs:3:19
+  |
+3 | fn assert_send<T: Send>() {}
+  |                   ^^^^ required by this bound in `assert_send`
+
+error[E0277]: `Cell<rarena_allocator::mem::local::LocalBorrowState>` cannot be shared between threads safely
+ --> tests/ui/tlsf_not_send_sync.rs:8:17
+  |
+8 |   assert_sync::<LocalTlsfArena<'static>>();
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^ `Cell<rarena_allocator::mem::local::LocalBorrowState>` cannot be shared between threads safely
+  |
+  = help: within `LocalTlsfArena<'static>`, the trait `Sync` is not implemented for `Cell<rarena_allocator::mem::local::LocalBorrowState>`
+  = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalTlsfInner<'static>>`
+ --> src/mem/local.rs
+  |
+  | pub(crate) struct LocalCell<A: LocalArenaBackend> {
+  |                   ^^^^^^^^^
+note: required because it appears within the type `LocalTlsfArena<'static>`
+ --> src/mem/local.rs
+  |
+  | pub struct LocalTlsfArena<
+  |            ^^^^^^^^^^^^^^
+note: required by a bound in `assert_sync`
+ --> tests/ui/tlsf_not_send_sync.rs:4:19
+  |
+4 | fn assert_sync<T: Sync>() {}
+  |                   ^^^^ required by this bound in `assert_sync`
+
+error[E0277]: `UnsafeCell<LocalTlsfInner<'static>>` cannot be shared between threads safely
+ --> tests/ui/tlsf_not_send_sync.rs:8:17
+  |
+8 |   assert_sync::<LocalTlsfArena<'static>>();
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^ `UnsafeCell<LocalTlsfInner<'static>>` cannot be shared between threads safely
+  |
+  = help: within `LocalTlsfArena<'static>`, the trait `Sync` is not implemented for `UnsafeCell<LocalTlsfInner<'static>>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalTlsfInner<'static>>`
+ --> src/mem/local.rs
+  |
+  | pub(crate) struct LocalCell<A: LocalArenaBackend> {
+  |                   ^^^^^^^^^
+note: required because it appears within the type `LocalTlsfArena<'static>`
+ --> src/mem/local.rs
+  |
+  | pub struct LocalTlsfArena<
+  |            ^^^^^^^^^^^^^^
+note: required by a bound in `assert_sync`
+ --> tests/ui/tlsf_not_send_sync.rs:4:19
+  |
+4 | fn assert_sync<T: Sync>() {}
+  |                   ^^^^ required by this bound in `assert_sync`
+
+error[E0277]: `Cell<usize>` cannot be shared between threads safely
+ --> tests/ui/tlsf_not_send_sync.rs:8:17
+  |
+8 |   assert_sync::<LocalTlsfArena<'static>>();
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^ `Cell<usize>` cannot be shared between threads safely
+  |
+  = help: within `LocalTlsfArena<'static>`, the trait `Sync` is not implemented for `Cell<usize>`
+  = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicUsize` instead
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalTlsfInner<'static>>`
+ --> src/mem/local.rs
+  |
+  | pub(crate) struct LocalCell<A: LocalArenaBackend> {
+  |                   ^^^^^^^^^
+note: required because it appears within the type `LocalTlsfArena<'static>`
+ --> src/mem/local.rs
+  |
+  | pub struct LocalTlsfArena<
+  |            ^^^^^^^^^^^^^^
+note: required by a bound in `assert_sync`
+ --> tests/ui/tlsf_not_send_sync.rs:4:19
+  |
+4 | fn assert_sync<T: Sync>() {}
+  |                   ^^^^ required by this bound in `assert_sync`
+
+error[E0277]: `Cell<u64>` cannot be shared between threads safely
+ --> tests/ui/tlsf_not_send_sync.rs:8:17
+  |
+8 |   assert_sync::<LocalTlsfArena<'static>>();
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^ `Cell<u64>` cannot be shared between threads safely
+  |
+  = help: within `LocalTlsfArena<'static>`, the trait `Sync` is not implemented for `Cell<u64>`
+  = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicU64` instead
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalTlsfInner<'static>>`
+ --> src/mem/local.rs
+  |
+  | pub(crate) struct LocalCell<A: LocalArenaBackend> {
+  |                   ^^^^^^^^^
+note: required because it appears within the type `LocalTlsfArena<'static>`
+ --> src/mem/local.rs
+  |
+  | pub struct LocalTlsfArena<
+  |            ^^^^^^^^^^^^^^
+note: required by a bound in `assert_sync`
+ --> tests/ui/tlsf_not_send_sync.rs:4:19
+  |
+4 | fn assert_sync<T: Sync>() {}
+  |                   ^^^^ required by this bound in `assert_sync`
+
+error[E0277]: `Rc<rarena_allocator::mem::local::LocalCell<LocalTlsfInner<'static>>>` cannot be sent between threads safely
+ --> tests/ui/tlsf_not_send_sync.rs:9:17
+  |
+9 |   assert_send::<LocalTlsfArenaHandle<'static>>();
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Rc<rarena_allocator::mem::local::LocalCell<LocalTlsfInner<'static>>>` cannot be sent between threads safely
+  |
+  = help: within `LocalHandle<LocalTlsfInner<'static>>`, the trait `Send` is not implemented for `Rc<rarena_allocator::mem::local::LocalCell<LocalTlsfInner<'static>>>`
+note: required because it appears within the type `LocalHandle<LocalTlsfInner<'static>>`
+ --> src/mem/local.rs
+  |
+  |   pub struct LocalHandle<A: LocalArenaBackend> {
+  |              ^^^^^^^^^^^
+note: required by a bound in `assert_send`
+ --> tests/ui/tlsf_not_send_sync.rs:3:19
+  |
+3 | fn assert_send<T: Send>() {}
+  |                   ^^^^ required by this bound in `assert_send`
+
+error[E0277]: `Rc<rarena_allocator::mem::local::LocalCell<LocalTlsfInner<'static>>>` cannot be shared between threads safely
+  --> tests/ui/tlsf_not_send_sync.rs:10:17
+   |
+10 |   assert_sync::<LocalTlsfArenaHandle<'static>>();
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Rc<rarena_allocator::mem::local::LocalCell<LocalTlsfInner<'static>>>` cannot be shared between threads safely
+   |
+   = help: within `LocalHandle<LocalTlsfInner<'static>>`, the trait `Sync` is not implemented for `Rc<rarena_allocator::mem::local::LocalCell<LocalTlsfInner<'static>>>`
+note: required because it appears within the type `LocalHandle<LocalTlsfInner<'static>>`
+  --> src/mem/local.rs
+   |
+   |   pub struct LocalHandle<A: LocalArenaBackend> {
+   |              ^^^^^^^^^^^
+note: required by a bound in `assert_sync`
+  --> tests/ui/tlsf_not_send_sync.rs:4:19
+   |
+ 4 | fn assert_sync<T: Sync>() {}
+   |                   ^^^^ required by this bound in `assert_sync`

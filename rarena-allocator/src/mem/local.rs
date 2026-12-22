@@ -14,6 +14,7 @@ use std::{alloc::Global, rc::Rc};
 #[cfg(feature = "std")]
 use super::region::run_physical_purge_with_advisor;
 use super::{
+  config::{DefaultTlsfProfile, TlsfProfile},
   epoch::EpochCore,
   error::{ControlError, InitError, ResetError},
   granule::GranuleSpanPool,
@@ -24,6 +25,7 @@ use super::{
   stats::{
     ArenaStats, DiagnosticsCounters, DiagnosticsSnapshot, MetricsTracker, PoolStats, PurgeReport,
   },
+  tlsf::{SpanBounds, TlsfCore},
 };
 
 /// A sealed arena implementation shared by local views and thread-local slots.
@@ -44,6 +46,8 @@ pub struct OwnerToken(pub(super) ());
 pub trait Backend: Sized {
   type Tracker: MetricsTracker;
   const FALLBACK_GLOBAL: bool;
+  /// Whether a successful in-place resize necessarily resized the active tail.
+  const RESIZE_IN_PLACE_IS_TAIL_LIFO: bool;
   #[cfg(any(feature = "std", feature = "alloc"))]
   fn try_owned(opts: Options, token: OwnerToken) -> Result<Self, InitError>
   where
@@ -62,6 +66,14 @@ pub trait Backend: Sized {
   fn stats(&self) -> ArenaStats;
   fn purge(&mut self, mode: PurgeMode) -> PurgeReport;
   fn allocate_region(&mut self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError>;
+  /// Return the entire payload length, including any slack beyond old.
+  ///
+  /// # Safety
+  /// The address must identify a live, exclusively owned region block fitting old.
+  /// Read the length before resizing or releasing that block.
+  unsafe fn live_block_phys_len(&self, addr: usize, old: Layout) -> usize;
+  /// Return whether releasing the block rewound the active tail.
+  ///
   /// # Safety
   /// The address must identify a live, exclusively owned region block fitting old.
   unsafe fn deallocate_region(&mut self, addr: usize, old: Layout) -> bool;
@@ -98,13 +110,6 @@ pub struct Accounting<M> {
   fallback_live_allocs: usize,
   diagnostics: DiagnosticsCounters,
   metrics: M,
-}
-
-impl<M: MetricsTracker> Accounting<M> {
-  #[inline]
-  fn tracks_metrics(&self) -> bool {
-    M::ENABLED
-  }
 }
 
 /// Engine state used as the backend parameter of local views and TLS handles.
@@ -173,6 +178,7 @@ impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy>
   type Tracker = M::Storage;
 
   const FALLBACK_GLOBAL: bool = O::FALLBACK_GLOBAL;
+  const RESIZE_IN_PLACE_IS_TAIL_LIFO: bool = true;
 
   #[cfg(any(feature = "std", feature = "alloc"))]
   fn try_owned(opts: Options, _token: OwnerToken) -> Result<Self, InitError>
@@ -232,6 +238,7 @@ impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy>
         locked_bytes: region.locked_len,
       },
       epoch: Some(self.epoch.stats(&self.pool)),
+      tlsf: None,
       region_live_allocs: self.epoch.epoch_region_live_allocs(),
       fallback_live_allocs: self.counts.fallback_live_allocs,
       retained_region_frees: 0,
@@ -278,6 +285,12 @@ impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy>
   }
 
   #[inline]
+  unsafe fn live_block_phys_len(&self, _addr: usize, old: Layout) -> usize {
+    // Epoch returns exactly the requested size, so there is only one fitting size.
+    old.size()
+  }
+
+  #[inline]
   unsafe fn deallocate_region(&mut self, addr: usize, old: Layout) -> bool {
     // SAFETY: addr and old identify the caller's live epoch block in this pool.
     unsafe { self.epoch.deallocate_addr(&mut self.pool, addr, old) }
@@ -313,6 +326,214 @@ impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy>
 
   fn try_reset_all(&mut self) -> Result<(), ResetError> {
     self.epoch.try_reset_all(&mut self.pool)
+  }
+}
+
+/// Standalone TLSF backend for local handles and native thread-local slots.
+///
+/// The entire usable window is one span. Its free lists store offsets from
+/// the backing's aligned root, so moving the backend preserves every block.
+#[repr(C)]
+pub struct LocalTlsfInner<
+  'a,
+  P: TlsfProfile = DefaultTlsfProfile,
+  O: OomPolicy = ReturnError,
+  M: MetricsPolicy = NoMetrics,
+> {
+  region_live_allocs: usize,
+  split_threshold: usize,
+  in_place_grow: bool,
+  zero_on_free: bool,
+  _policy: PhantomData<O>,
+  region: Region<'a>,
+  core: TlsfCore<P>,
+  counts: Accounting<M::Storage>,
+}
+
+impl<'a, P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> LocalTlsfInner<'a, P, O, M> {
+  fn build(mut region: Region<'a>, opts: Options) -> Result<Self, InitError> {
+    let root = region.usable_base;
+    let bounds = SpanBounds::new::<P>(root, region.usable_len, 0, region.usable_len)?;
+    region.initialize(0, opts.memory())?;
+    let mut counts = Accounting::default();
+    if region.hugepage_fallback {
+      counts.diagnostics.record_hugepage_fallback();
+    }
+    // SAFETY: bounds describes this exact initialized window. The core owns
+    // the whole span exclusively and stays paired with region until drop.
+    let core = unsafe {
+      TlsfCore::standalone(
+        root,
+        bounds,
+        #[cfg(rarena_asan_poison)]
+        region.is_owned(),
+      )
+    };
+    Ok(Self {
+      region_live_allocs: 0,
+      split_threshold: opts.tlsf().split_threshold(),
+      in_place_grow: opts.tlsf().in_place_grow(),
+      zero_on_free: opts.memory().zero_on_free(),
+      _policy: PhantomData,
+      region,
+      core,
+      counts,
+    })
+  }
+}
+
+#[cfg(rarena_asan_poison)]
+impl<P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> Drop for LocalTlsfInner<'_, P, O, M> {
+  fn drop(&mut self) {
+    if self.region.is_owned() && !self.region.is_leaked() {
+      // SAFETY: the last owner has exclusive access to this still-backed
+      // window. Restore it before the region releases the allocation.
+      unsafe { super::tlsf::restore(self.region.usable_base, self.region.usable_len) };
+    }
+  }
+}
+
+impl<P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> sealed::Sealed
+  for LocalTlsfInner<'_, P, O, M>
+{
+}
+impl<P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> LocalArenaBackend
+  for LocalTlsfInner<'_, P, O, M>
+{
+}
+
+impl<P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> Backend for LocalTlsfInner<'_, P, O, M> {
+  type Tracker = M::Storage;
+
+  const FALLBACK_GLOBAL: bool = O::FALLBACK_GLOBAL;
+  const RESIZE_IN_PLACE_IS_TAIL_LIFO: bool = false;
+
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  fn try_owned(opts: Options, _token: OwnerToken) -> Result<Self, InitError>
+  where
+    Self: 'static,
+  {
+    opts.validate_tlsf_standalone::<P>()?;
+    let region = Region::try_new(opts.memory(), P::MIN_ALIGN)?;
+    Self::build(region, opts)
+  }
+
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  #[inline]
+  fn zero_on_free(&self) -> bool {
+    self.zero_on_free
+  }
+
+  #[inline]
+  fn bounds(&self) -> (NonNull<u8>, usize) {
+    (self.region.usable_base, self.region.usable_len)
+  }
+
+  fn leak_backing(&mut self) {
+    self.region.leak_backing();
+  }
+
+  #[inline]
+  fn total_live_allocs(&self) -> usize {
+    self
+      .region_live_allocs
+      .saturating_add(self.counts.fallback_live_allocs)
+  }
+
+  #[inline]
+  fn counts_mut(&mut self) -> &mut Accounting<Self::Tracker> {
+    &mut self.counts
+  }
+
+  fn stats(&self) -> ArenaStats {
+    let region = &self.region;
+    // SAFETY: the shared guard keeps the single span and its free lists stable.
+    let tlsf = unsafe { self.core.stats(region.usable_base, 1, 0, 0) };
+    ArenaStats {
+      pool: PoolStats {
+        requested_capacity: region.requested_capacity,
+        raw_reserved_bytes: region.raw_len,
+        committed_bytes: region.committed_len,
+        usable_window_bytes: region.usable_len,
+        user_data_bytes: region.usable_len,
+        locked_bytes: region.locked_len,
+        ..PoolStats::default()
+      },
+      epoch: None,
+      tlsf: Some(tlsf),
+      region_live_allocs: self.region_live_allocs,
+      fallback_live_allocs: self.counts.fallback_live_allocs,
+      retained_region_frees: 0,
+      retained_fallback_frees: 0,
+      metrics: self.counts.metrics.snapshot(),
+    }
+  }
+
+  fn purge(&mut self, _mode: PurgeMode) -> PurgeReport {
+    // This span is permanent. There is no cache or granule pool to drain.
+    self.counts.diagnostics.record_purge();
+    PurgeReport::default()
+  }
+
+  #[inline(always)]
+  fn allocate_region(&mut self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
+    let root = self.region.usable_base;
+    // SAFETY: admission establishes a nonempty request and exclusive access
+    // to the index paired with this live backing.
+    let block = unsafe {
+      if zeroed {
+        self
+          .core
+          .allocate_zeroed(root, layout, self.split_threshold)
+      } else {
+        self.core.allocate(root, layout, self.split_threshold)
+      }
+    }?;
+    // Each live block consumes at least one disjoint byte of the isize-bounded span.
+    self.region_live_allocs += 1;
+    Ok(block)
+  }
+
+  #[inline(always)]
+  unsafe fn live_block_phys_len(&self, addr: usize, _old: Layout) -> usize {
+    // SAFETY: The live block belongs to the span backed by this region.
+    unsafe { self.core.usable_len(self.region.usable_base, addr) }
+  }
+
+  #[inline(always)]
+  unsafe fn deallocate_region(&mut self, addr: usize, _old: Layout) -> bool {
+    // SAFETY: The caller relinquishes the entire live block in this span.
+    unsafe {
+      self
+        .core
+        .deallocate(self.region.usable_base, addr, self.zero_on_free)
+    };
+    self.region_live_allocs -= 1;
+    false
+  }
+
+  #[inline(always)]
+  unsafe fn resize_in_place(
+    &mut self,
+    addr: usize,
+    old: Layout,
+    new: Layout,
+    kind: Resize,
+  ) -> Option<NonNull<[u8]>> {
+    // SAFETY: addr names an exclusively owned block in this region, old
+    // fits, and the caller supplies nonzero layouts valid for kind.
+    unsafe {
+      self.core.resize_in_place(
+        self.region.usable_base,
+        addr,
+        old,
+        new,
+        kind,
+        self.split_threshold,
+        self.in_place_grow,
+        self.zero_on_free,
+      )
+    }
   }
 }
 
@@ -444,7 +665,7 @@ pub(super) struct Access<'a, E: Entry + 'a> {
 }
 
 impl<E: Entry> Drop for Access<'_, E> {
-  #[inline]
+  #[inline(always)]
   fn drop(&mut self) {
     if E::NEED_STATE_GUARD {
       self.state.set(LocalBorrowState::Ready.into());
@@ -461,7 +682,7 @@ impl<'a, E: Entry> Access<'a, E> {
   /// The owner must be Ready and the pointer must remain valid throughout
   /// the operation. When the state guard is elided, the entire operation
   /// must exclude reentry by construction.
-  #[inline]
+  #[inline(always)]
   pub(super) unsafe fn borrow(
     inner: NonNull<E::Arena>,
     state: &'a Cell<E::State>,
@@ -479,7 +700,7 @@ impl<'a, E: Entry> Access<'a, E> {
     }
   }
 
-  #[inline]
+  #[inline(always)]
   pub(super) fn backend(&mut self) -> &mut E::Arena {
     // SAFETY: Admission excludes overlapping access through the state guard
     // or a callback-free local operation. The borrow prevents external()
@@ -516,19 +737,20 @@ impl<'a, E: Entry> Access<'a, E> {
   fn failed(
     counts: &mut Accounting<<E::Arena as Backend>::Tracker>,
   ) -> Result<NonNull<[u8]>, AllocError> {
-    if counts.tracks_metrics() {
+    if Self::METRICS_ENABLED {
       counts.metrics.record_failed_alloc();
     }
     counts.diagnostics.record_oom();
     Err(AllocError)
   }
 
-  #[inline]
+  #[inline(always)]
   fn allocate(&mut self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
     if let Ok(block) = self.backend().allocate_region(layout, zeroed) {
-      let counts = self.backend().counts_mut();
-      if counts.tracks_metrics() {
-        counts
+      if Self::METRICS_ENABLED {
+        self
+          .backend()
+          .counts_mut()
           .metrics
           .record_region_alloc(layout.size(), block.len());
       }
@@ -550,7 +772,7 @@ impl<'a, E: Entry> Access<'a, E> {
         }
         let counts = self.backend().counts_mut();
         counts.fallback_live_allocs += 1;
-        if counts.tracks_metrics() {
+        if Self::METRICS_ENABLED {
           counts.metrics.record_fallback_alloc(layout.size());
         }
         counts.diagnostics.record_fallback();
@@ -560,7 +782,7 @@ impl<'a, E: Entry> Access<'a, E> {
     Self::failed(self.backend().counts_mut())
   }
 
-  #[inline]
+  #[inline(always)]
   unsafe fn deallocate(&mut self, ptr: NonNull<u8>, old: Layout) {
     // Pass the absolute address. Only FallbackGlobal needs the region bounds.
     let off = ptr.addr().get();
@@ -574,24 +796,30 @@ impl<'a, E: Entry> Access<'a, E> {
       self.external(|| unsafe { Global.deallocate(ptr, old) });
       let counts = self.backend().counts_mut();
       counts.fallback_live_allocs -= 1;
-      if counts.tracks_metrics() {
+      if Self::METRICS_ENABLED {
         counts.metrics.record_fallback_dealloc();
       }
       return;
     }
+    let prev_phys = if Self::METRICS_ENABLED {
+      // SAFETY: Global blocks were excluded above and the region block is still live.
+      unsafe { self.backend().live_block_phys_len(off, old) }
+    } else {
+      0
+    };
     // SAFETY: every live nonzero block under ReturnError is a region block.
     // Under FallbackGlobal we excluded Global blocks above.
-    let tail = unsafe { self.backend().deallocate_region(off, old) };
-    let counts = self.backend().counts_mut();
-    if counts.tracks_metrics() {
-      counts.metrics.record_region_dealloc(old.size());
-      if tail {
+    let tail_lifo_hit = unsafe { self.backend().deallocate_region(off, old) };
+    if Self::METRICS_ENABLED {
+      let counts = self.backend().counts_mut();
+      counts.metrics.record_region_dealloc(prev_phys);
+      if tail_lifo_hit {
         counts.metrics.record_tail_lifo_hit();
       }
     }
   }
 
-  #[inline]
+  #[inline(always)]
   unsafe fn resize(
     &mut self,
     ptr: NonNull<u8>,
@@ -625,12 +853,20 @@ impl<'a, E: Entry> Access<'a, E> {
       }
       return Self::failed(self.backend().counts_mut());
     }
+    let prev_phys = if Self::METRICS_ENABLED {
+      // SAFETY: The region block still has its original extent and old fits.
+      unsafe { self.backend().live_block_phys_len(addr, old) }
+    } else {
+      0
+    };
     // SAFETY: the source lies in the region. Only its numerical address reaches the backend.
     if let Some(block) = unsafe { self.backend().resize_in_place(addr, old, new, kind) } {
       if Self::METRICS_ENABLED {
         let metrics = &mut self.backend().counts_mut().metrics;
-        metrics.record_region_to_region_realloc(old.size(), new.size(), block.len());
-        metrics.record_tail_lifo_hit();
+        metrics.record_region_to_region_realloc(prev_phys, new.size(), block.len());
+        if <E::Arena as Backend>::RESIZE_IN_PLACE_IS_TAIL_LIFO {
+          metrics.record_tail_lifo_hit();
+        }
         if new.size() > old.size() {
           metrics.record_in_place_grow_hit();
         }
@@ -645,7 +881,6 @@ impl<'a, E: Entry> Access<'a, E> {
   /// # Safety
   /// The exclusively owned region block at absolute address off fits old. Both layouts
   /// are nonzero and satisfy the size relation for kind.
-  #[cold]
   #[inline(never)]
   unsafe fn relocate(
     &mut self,
@@ -683,25 +918,32 @@ impl<'a, E: Entry> Access<'a, E> {
           .write_bytes(0, block.len() - old.size());
       }
     }
+    let prev_phys = if Self::METRICS_ENABLED {
+      // SAFETY: The destination is disjoint and the original region block remains live.
+      unsafe { self.backend().live_block_phys_len(off, old) }
+    } else {
+      0
+    };
     // SAFETY: copying succeeded and ownership of the source now returns to its engine.
-    let tail = unsafe { self.backend().deallocate_region(off, old) };
-    let counts = self.backend().counts_mut();
+    let tail_lifo_hit = unsafe { self.backend().deallocate_region(off, old) };
     if fallback {
+      let counts = self.backend().counts_mut();
       counts.fallback_live_allocs += 1;
       counts.diagnostics.record_fallback();
     }
-    if counts.tracks_metrics() {
-      if tail {
+    if Self::METRICS_ENABLED {
+      let counts = self.backend().counts_mut();
+      if tail_lifo_hit {
         counts.metrics.record_tail_lifo_hit();
       }
       if fallback {
         counts
           .metrics
-          .record_region_to_global_realloc(old.size(), new.size());
+          .record_region_to_global_realloc(prev_phys, new.size());
       } else {
         counts
           .metrics
-          .record_region_to_region_realloc(old.size(), new.size(), block.len());
+          .record_region_to_region_realloc(prev_phys, new.size(), block.len());
       }
     }
     Ok(block)
@@ -726,7 +968,7 @@ pub(super) trait Entry: Sized {
     f: impl FnOnce(&mut Access<'_, Self>) -> U,
   ) -> Result<U, Self::Error>;
 
-  #[inline]
+  #[inline(always)]
   fn allocate_impl(&self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
     if layout.size() == 0 {
       return Ok(NonNull::slice_from_raw_parts(layout.dangling_ptr(), 0));
@@ -736,7 +978,7 @@ pub(super) trait Entry: Sized {
       .map_err(|_| AllocError)?
   }
 
-  #[inline]
+  #[inline(always)]
   unsafe fn deallocate_impl(&self, ptr: NonNull<u8>, old: Layout) {
     if old.size() != 0 {
       // SAFETY: the caller supplied a live allocation with a fitting layout.
@@ -744,7 +986,7 @@ pub(super) trait Entry: Sized {
     }
   }
 
-  #[inline]
+  #[inline(always)]
   unsafe fn resize_impl(
     &self,
     ptr: NonNull<u8>,
@@ -770,20 +1012,20 @@ pub(super) trait Entry: Sized {
 // Keep every Allocator implementation on the same six entry points.
 macro_rules! allocator_methods {
   () => {
-    #[inline]
+    #[inline(always)]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
       self.allocate_impl(layout, false)
     }
-    #[inline]
+    #[inline(always)]
     fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
       self.allocate_impl(layout, true)
     }
-    #[inline]
+    #[inline(always)]
     unsafe fn deallocate(&self, ptr: NonNull<u8>, old: Layout) {
       // SAFETY: forwarded unchanged under the Allocator contract.
       unsafe { self.deallocate_impl(ptr, old) }
     }
-    #[inline]
+    #[inline(always)]
     unsafe fn grow(
       &self,
       ptr: NonNull<u8>,
@@ -793,7 +1035,7 @@ macro_rules! allocator_methods {
       // SAFETY: the caller satisfies the grow contract.
       unsafe { self.resize_impl(ptr, old, new, $crate::mem::local::Resize::Grow) }
     }
-    #[inline]
+    #[inline(always)]
     unsafe fn grow_zeroed(
       &self,
       ptr: NonNull<u8>,
@@ -803,7 +1045,7 @@ macro_rules! allocator_methods {
       // SAFETY: the caller satisfies the grow_zeroed contract.
       unsafe { self.resize_impl(ptr, old, new, $crate::mem::local::Resize::GrowZeroed) }
     }
-    #[inline]
+    #[inline(always)]
     unsafe fn shrink(
       &self,
       ptr: NonNull<u8>,
@@ -879,7 +1121,7 @@ macro_rules! control_methods {
       self.with_access(None, |access| access.take_diagnostics())
     }
 
-    /// Return cached chunks to the pool and optionally release free physical pages.
+    /// Drain caches and optionally release free pages. Standalone TLSF returns an empty report.
     pub fn purge(&self, mode: PurgeMode) -> Result<PurgeReport, ControlError> {
       self.with_access(None, |access| access.backend().purge(mode))
     }
@@ -975,9 +1217,9 @@ impl<'a, const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPol
     = ()
   where
     Self: 'b;
-  #[inline]
+  #[inline(always)]
   fn access_owner(&self) {}
-  #[inline]
+  #[inline(always)]
   fn cell(&self) -> &LocalCell<Self::Target> {
     &self.cell
   }
@@ -988,6 +1230,85 @@ impl<'a, const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPol
 // Allocator through core's blanket implementation.
 unsafe impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy> Allocator
   for LocalEpochArena<'_, P, T, R, O, M>
+{
+  self::allocator_methods!();
+}
+
+/// Single-threaded two-level segregated fit allocator over one contiguous span.
+///
+/// The arena coalesces neighboring free blocks and returns the full usable
+/// payload of each allocation. The profile controls block alignment, size
+/// limits and the inline free-list tables. It does not require a granule pool.
+///
+/// For over-aligned requests the bounded search can report exhaustion even
+/// if a block in an intermediate size class happens to have suitable alignment.
+/// With [`ReturnError`] such a miss returns [`AllocError`].
+pub struct LocalTlsfArena<
+  'a,
+  P: TlsfProfile = DefaultTlsfProfile,
+  O: OomPolicy = ReturnError,
+  M: MetricsPolicy = NoMetrics,
+> {
+  cell: LocalCell<LocalTlsfInner<'a, P, O, M>>,
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+impl<P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> LocalTlsfArena<'static, P, O, M> {
+  /// Reserve owned backing storage and initialize one free TLSF block.
+  pub fn try_new(opts: Options) -> Result<Self, InitError> {
+    Ok(Self {
+      cell: LocalCell::new(LocalTlsfInner::try_owned(opts, OwnerToken(()))?),
+    })
+  }
+}
+
+impl<'a, P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> LocalTlsfArena<'a, P, O, M> {
+  /// Exclusively borrow storage for the arena's full lifetime.
+  ///
+  /// Both edges are aligned inward to [`TlsfProfile::MIN_ALIGN`]. The resulting
+  /// span must fit the profile and hold a free block plus its sentinel.
+  /// Borrowed storage does not support locking or huge-page requests.
+  pub fn try_from_slice(buf: &'a mut [MaybeUninit<u8>], opts: Options) -> Result<Self, InitError> {
+    opts.validate_tlsf_standalone_external_slice()?;
+    let region = Region::try_from_slice(buf, P::MIN_ALIGN)?;
+    Ok(Self {
+      cell: LocalCell::new(LocalTlsfInner::build(region, opts)?),
+    })
+  }
+
+  /// Move the arena into a cloneable local handle. All existing blocks keep their addresses.
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+  pub fn into_handle(self) -> LocalTlsfArenaHandle<'a, P, O, M> {
+    LocalHandle {
+      cell: Rc::new(self.cell),
+    }
+  }
+
+  control_methods!();
+}
+
+impl<'a, P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> LocalOwner
+  for LocalTlsfArena<'a, P, O, M>
+{
+  type Target = LocalTlsfInner<'a, P, O, M>;
+  type Owner<'b>
+    = ()
+  where
+    Self: 'b;
+  #[inline(always)]
+  fn access_owner(&self) {}
+  #[inline(always)]
+  fn cell(&self) -> &LocalCell<Self::Target> {
+    &self.cell
+  }
+}
+
+// SAFETY: every view enters through the same single-threaded guard. The
+// backing and all root-relative block offsets survive moves of the owner.
+unsafe impl<P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> Allocator
+  for LocalTlsfArena<'_, P, O, M>
 {
   self::allocator_methods!();
 }
@@ -1016,9 +1337,9 @@ impl<A: LocalEpochBackend> LocalOwner for LocalEpochRef<'_, A> {
     = ()
   where
     Self: 'a;
-  #[inline]
+  #[inline(always)]
   fn access_owner(&self) {}
-  #[inline]
+  #[inline(always)]
   fn cell(&self) -> &LocalCell<A> {
     self.cell
   }
@@ -1070,11 +1391,11 @@ mod handles {
           = SharedOwner<'a, A>
         where
           Self: 'a;
-        #[inline]
+        #[inline(always)]
         fn cell(&self) -> &LocalCell<A> {
           &self.cell
         }
-        #[inline]
+        #[inline(always)]
         fn access_owner(&self) -> SharedOwner<'_, A> {
           SharedOwner {
             shared: &self.cell,
@@ -1123,6 +1444,11 @@ mod handles {
     M = NoMetrics,
   > = LocalHandle<LocalEpochInner<'a, PAGE_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
 
+  /// Cloneable local handle for a standalone TLSF arena.
+  #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+  pub type LocalTlsfArenaHandle<'a, P = DefaultTlsfProfile, O = ReturnError, M = NoMetrics> =
+    LocalHandle<LocalTlsfInner<'a, P, O, M>>;
+
   /// Owned epoch view for a standalone epoch arena.
   pub type LocalEpochArenaEpochHandle<
     'a,
@@ -1137,4 +1463,133 @@ mod handles {
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub use handles::{
   LocalEpochArenaEpochHandle, LocalEpochArenaHandle, LocalEpochHandle, LocalHandle,
+  LocalTlsfArenaHandle,
 };
+
+#[cfg(test)]
+impl<P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> LocalTlsfArena<'_, P, O, M> {
+  pub(crate) fn verify_invariants(&mut self) {
+    let inner = self.cell.inner.get_mut();
+    let (root, len) = inner.bounds();
+    // SAFETY: exclusive owner access keeps the index and its span stable.
+    // The walker inspects only metadata, including while users own payloads.
+    let live = unsafe { super::tlsf::verify_standalone_invariants(&inner.core, root, len) };
+    assert_eq!(inner.region_live_allocs, live);
+  }
+}
+
+#[cfg(test)]
+#[test]
+fn tlsf_fitting_layouts_account_for_the_entire_physical_payload() {
+  use super::{DetailedMetrics, TlsfOptions};
+
+  #[repr(align(64))]
+  struct Storage([MaybeUninit<u8>; 4096]);
+  type Arena<'a> = LocalTlsfArena<'a, DefaultTlsfProfile, ReturnError, DetailedMetrics>;
+  let snapshot = |arena: &Arena<'_>| {
+    let ArenaStats { metrics, .. } = arena.stats().unwrap();
+    metrics.unwrap()
+  };
+  let mut storage = Storage([MaybeUninit::uninit(); 4096]);
+  let opts = Options::new().with_tlsf(TlsfOptions::new().with_in_place_grow(false));
+  let mut arena = Arena::try_from_slice(&mut storage.0, opts).unwrap();
+  let small = Layout::new::<u8>();
+  let two = Layout::new::<[u8; 2]>();
+  let large = Layout::new::<[u8; 128]>();
+  let first = arena.allocate(small).unwrap();
+  arena.verify_invariants();
+  // SAFETY: the fresh allocation grants exclusive access to all returned bytes.
+  unsafe { first.cast::<u8>().as_ptr().write_bytes(0xa5, first.len()) };
+  // SAFETY: small fits the live block, and two fits inside its returned length.
+  let second = unsafe { arena.grow_zeroed(first.cast(), small, two) }.unwrap();
+  assert_eq!(first.cast::<u8>(), second.cast::<u8>());
+  arena.verify_invariants();
+  let metrics = snapshot(&arena);
+  assert_eq!(metrics.live_returned_bytes, second.len());
+  assert_eq!(metrics.in_place_grow_hits, 1);
+  // SAFETY: two is the latest layout. Growth past capacity forces relocation.
+  let moved = unsafe { arena.grow(second.cast(), two, large) }.unwrap();
+  assert_ne!(second.cast::<u8>(), moved.cast::<u8>());
+  arena.verify_invariants();
+  let metrics = snapshot(&arena);
+  assert_eq!(metrics.live_returned_bytes, moved.len());
+  assert_eq!(metrics.peak_live_returned_bytes, moved.len());
+  // SAFETY: the initialized two-byte prefix survived relocation and large fits.
+  unsafe {
+    assert_eq!(moved.cast::<[u8; 2]>().as_ptr().read(), [0xa5, 0]);
+    arena.deallocate(moved.cast(), large);
+  }
+  arena.verify_invariants();
+  let metrics = snapshot(&arena);
+  assert_eq!(metrics.live_returned_bytes, 0);
+  assert_eq!(metrics.alloc_count, 1);
+  assert_eq!(metrics.dealloc_count, 1);
+  assert_eq!(metrics.realloc_count, 2);
+  assert_eq!(metrics.tail_lifo_hits, 0);
+  assert_eq!(metrics.in_place_grow_hits, 1);
+}
+
+#[cfg(all(test, rarena_asan_poison))]
+#[test]
+fn tlsf_forgotten_arena_leaves_every_borrowed_byte_accessible() {
+  unsafe extern "C" {
+    fn __asan_address_is_poisoned(addr: *const u8) -> core::ffi::c_int;
+  }
+
+  #[repr(align(64))]
+  struct Storage([MaybeUninit<u8>; 4096]);
+  let mut storage = Storage([MaybeUninit::uninit(); 4096]);
+  {
+    let arena =
+      LocalTlsfArena::<DefaultTlsfProfile>::try_from_slice(&mut storage.0, Options::new()).unwrap();
+    let _block = arena.allocate(Layout::new::<u8>()).unwrap();
+    // The caller can end the borrow without ever running the arena's Drop.
+    core::mem::forget(Box::new(arena));
+  }
+  for (i, byte) in storage.0.iter_mut().enumerate() {
+    // SAFETY: the exclusive borrow has ended. Querying shadow state does
+    // not read the possibly uninitialized contents of the original storage.
+    let state = unsafe { __asan_address_is_poisoned(ptr::from_ref(byte).cast()) };
+    assert_eq!(state, 0, "borrowed byte {i} remained poisoned");
+    byte.write(i as u8);
+  }
+  for (i, byte) in storage.0.iter().enumerate() {
+    // SAFETY: every byte was initialized in the preceding loop.
+    assert_eq!(unsafe { byte.assume_init() }, i as u8);
+  }
+}
+
+#[cfg(all(test, rarena_asan_poison, any(feature = "std", feature = "alloc")))]
+#[test]
+fn tlsf_owned_storage_is_poisoned_until_clean_drop() {
+  use super::{BackingKind, MemoryOptions};
+
+  unsafe extern "C" {
+    fn __asan_address_is_poisoned(addr: *const u8) -> core::ffi::c_int;
+  }
+
+  let opts = Options::new().with_memory(
+    MemoryOptions::new()
+      .with_backing(BackingKind::AlignedHeap)
+      .with_virtual_capacity(4096),
+  );
+  let mut arena = LocalTlsfArena::<DefaultTlsfProfile>::try_new(opts).unwrap();
+  let layout = Layout::new::<u8>();
+  let block = arena.allocate(layout).unwrap();
+  let (root, len) = arena.cell.inner.get_mut().bounds();
+  // SAFETY: the live backing contains the header, payload and final sentinel.
+  // Shadow queries do not read the bytes being inspected.
+  unsafe {
+    let payload = block.cast::<u8>();
+    assert_ne!(__asan_address_is_poisoned(payload.byte_sub(1).as_ptr()), 0);
+    assert_eq!(__asan_address_is_poisoned(payload.as_ptr()), 0);
+    assert_ne!(
+      __asan_address_is_poisoned(root.byte_add(len - 1).as_ptr()),
+      0
+    );
+    arena.deallocate(payload, layout);
+    assert_ne!(__asan_address_is_poisoned(payload.as_ptr()), 0);
+  }
+  // Region::drop checks the full allocation before returning it to Global.
+  drop(arena);
+}

@@ -586,27 +586,40 @@ macro_rules! define_tls_arena {
         Self::__rarena_key().take_diagnostics()
       }
 
-      /// Return cached chunks to the pool and optionally release free physical pages.
+      /// Drain caches and optionally release pages. Standalone TLSF returns an empty report.
       pub fn purge(mode: $crate::mem::PurgeMode) -> ::core::result::Result<$crate::mem::PurgeReport, $crate::mem::TlsControlError> {
         Self::__rarena_key().purge(mode)
       }
 
-      /// Seal the current epoch without invalidating live blocks.
-      pub fn advance_epoch() -> ::core::result::Result<(), $crate::mem::TlsControlError>
-      where $backend: $crate::mem::LocalEpochBackend {
-        Self::__rarena_key().advance_epoch()
+      // A concrete `$backend: LocalEpochBackend` would reject a TLSF handle
+      // at declaration time. The identity Borrow<T> for T infers the backend
+      // at each call and defers the capability check until then. Downstream
+      // crates cannot implement Borrow between two of our TlsKey types.
+      /// Seal the current epoch without invalidating live blocks (epoch backends only).
+      pub fn advance_epoch<__RarenaEpoch>() -> ::core::result::Result<(), $crate::mem::TlsControlError>
+      where
+        __RarenaEpoch: $crate::mem::LocalEpochBackend + 'static,
+        $crate::mem::tls::TlsKey<$backend>: ::core::borrow::Borrow<$crate::mem::tls::TlsKey<__RarenaEpoch>>,
+      {
+        ::core::borrow::Borrow::<$crate::mem::tls::TlsKey<__RarenaEpoch>>::borrow(&Self::__rarena_key()).advance_epoch()
       }
 
-      /// Recycle idle chunks in this thread's epoch engine.
-      pub fn reset_idle() -> ::core::result::Result<(), $crate::mem::TlsControlError>
-      where $backend: $crate::mem::LocalEpochBackend {
-        Self::__rarena_key().reset_idle()
+      /// Recycle idle chunks in this thread's epoch engine (epoch backends only).
+      pub fn reset_idle<__RarenaEpoch>() -> ::core::result::Result<(), $crate::mem::TlsControlError>
+      where
+        __RarenaEpoch: $crate::mem::LocalEpochBackend + 'static,
+        $crate::mem::tls::TlsKey<$backend>: ::core::borrow::Borrow<$crate::mem::tls::TlsKey<__RarenaEpoch>>,
+      {
+        ::core::borrow::Borrow::<$crate::mem::tls::TlsKey<__RarenaEpoch>>::borrow(&Self::__rarena_key()).reset_idle()
       }
 
-      /// Reset all epoch chunks only if no region allocation remains live.
-      pub fn try_reset_all() -> ::core::result::Result<(), $crate::mem::TlsResetError>
-      where $backend: $crate::mem::LocalEpochBackend {
-        Self::__rarena_key().try_reset_all()
+      /// Reset all epoch chunks if none are live (epoch backends only).
+      pub fn try_reset_all<__RarenaEpoch>() -> ::core::result::Result<(), $crate::mem::TlsResetError>
+      where
+        __RarenaEpoch: $crate::mem::LocalEpochBackend + 'static,
+        $crate::mem::tls::TlsKey<$backend>: ::core::borrow::Borrow<$crate::mem::tls::TlsKey<__RarenaEpoch>>,
+      {
+        ::core::borrow::Borrow::<$crate::mem::tls::TlsKey<__RarenaEpoch>>::borrow(&Self::__rarena_key()).try_reset_all()
       }
     }
 
@@ -654,3 +667,55 @@ macro_rules! define_tls_arena {
 }
 
 pub use crate::define_tls_arena;
+
+#[cfg(test)]
+#[test]
+fn tlsf_slot_keeps_live_blocks_and_epoch_methods_infer_their_backend() {
+  use super::{BackingKind, EpochOptions, LocalEpochInner, LocalTlsfInner, MemoryOptions};
+
+  define_tls_arena!(
+    #[allow(dead_code)]
+    struct TlsfSlot: LocalTlsfInner<'static>;
+  );
+  define_tls_arena!(
+    #[allow(dead_code)]
+    struct EpochSlot: LocalEpochInner<'static, 12>;
+  );
+  let opts = Options::new()
+    .with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AlignedHeap)
+        .with_virtual_capacity(16 * 1024),
+    )
+    .with_epoch(EpochOptions::new().with_chunk_size(4096));
+  TlsfSlot::init(opts).unwrap();
+  let handle = TlsfSlot::new();
+  let layout = Layout::new::<u8>();
+  let block = handle.allocate_zeroed(layout).unwrap();
+  assert_eq!(
+    TlsfSlot::try_destroy(),
+    Err(DestroyError::Busy { live_allocs: 1 })
+  );
+  let stats = TlsfSlot::stats().unwrap();
+  assert_eq!(stats.region_live_allocs, 1);
+  assert!(stats.tlsf.is_some() && stats.epoch.is_none());
+  assert_eq!(
+    TlsfSlot::purge(PurgeMode::ToPool),
+    Ok(PurgeReport::default())
+  );
+  assert_eq!(TlsfSlot::take_diagnostics().unwrap().purge_calls, 1);
+  // SAFETY: the refused destruction and no-op purge preserve this whole
+  // zeroed block, which is still live with its original layout.
+  unsafe {
+    let last = block.cast::<u8>().byte_add(block.len() - 1);
+    assert_eq!(last.as_ptr().read(), 0);
+    handle.deallocate(block.cast(), layout);
+  }
+  TlsfSlot::try_destroy().unwrap();
+
+  EpochSlot::init(opts).unwrap();
+  EpochSlot::advance_epoch().unwrap();
+  EpochSlot::reset_idle().unwrap();
+  EpochSlot::try_reset_all().unwrap();
+  EpochSlot::try_destroy().unwrap();
+}

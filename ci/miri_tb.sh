@@ -27,6 +27,7 @@ echo "=== Miri Tree Borrows: Job A (strict provenance + symbolic alignment) ==="
 export MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows"
 cargo miri test -p rarena-allocator --target "$TARGET" --lib -- mem::
 cargo miri test -p rarena-allocator --target "$TARGET" --test mem_local -- --skip external_slice
+cargo miri test -p rarena-allocator --target "$TARGET" --test mem_tlsf -- --skip external_slice
 cargo miri test -p rarena-allocator --target "$TARGET" --test mem_reentry --test mem_tls
 cargo miri test -p rarena-allocator --target "$TARGET" --features std,mem,tracing --test mem_tracing
 cargo miri test -p rarena-allocator --target "$TARGET" --doc
@@ -39,6 +40,8 @@ echo "=== Miri Tree Borrows: Job B (strict provenance multi-seed ExternalSlice) 
 for seed in 0 1 42; do
   MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-tree-borrows -Zmiri-seed=${seed}" \
     cargo miri test -p rarena-allocator --target "$TARGET" --test mem_local -- external_slice
+  MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-tree-borrows -Zmiri-seed=${seed}" \
+    cargo miri test -p rarena-allocator --target "$TARGET" --test mem_tlsf -- external_slice
 done
 
 echo "=== Miri Tree Borrows: Job C (isolated leak tests) ==="
