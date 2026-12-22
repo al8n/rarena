@@ -1102,7 +1102,7 @@ fn minimum_backing_sizes_all_seven_arenas() {
       Some(InitError::CapacityTooSmall)
     );
     let mut exact = AlignedBacking::new(5, 0);
-    let arena = LocalSlabTlsfArena::<
+    let mut arena = LocalSlabTlsfArena::<
       Small4K,
       IntrusiveFreelist,
       DefaultTlsfProfile,
@@ -1113,8 +1113,10 @@ fn minimum_backing_sizes_all_seven_arenas() {
     >::try_from_slice(exact.as_mut_slice(), opts)
     .expect("slab+tlsf exact min");
     let p = arena.allocate(l64).expect("slab+tlsf alloc");
+    arena.verify_invariants();
     // SAFETY: p is live with l64.
     unsafe { arena.deallocate(p.cast(), l64) };
+    arena.verify_invariants();
   }
 
   // 5. Composite LocalTlsfEpochArena (1 prefix + 2 tlsf + 2 epoch = 5 granules).
@@ -1129,15 +1131,17 @@ fn minimum_backing_sizes_all_seven_arenas() {
       Some(InitError::CapacityTooSmall)
     );
     let mut exact = AlignedBacking::new(5, 0);
-    let arena =
+    let mut arena =
       LocalTlsfEpochArena::<DefaultTlsfProfile, 12, true, true, ReturnError, NoMetrics>::try_from_slice(
         exact.as_mut_slice(),
         opts,
       )
       .expect("tlsf+epoch exact min");
     let p = arena.allocate(l64).expect("tlsf+epoch alloc");
+    arena.verify_invariants();
     // SAFETY: p is live with l64.
     unsafe { arena.deallocate(p.cast(), l64) };
+    arena.verify_invariants();
   }
 
   // 6. Composite LocalSlabEpochArena (1 prefix + 2 slab + 2 epoch = 5 granules).
@@ -1158,7 +1162,7 @@ fn minimum_backing_sizes_all_seven_arenas() {
       Some(InitError::CapacityTooSmall)
     );
     let mut exact = AlignedBacking::new(5, 0);
-    let arena = LocalSlabEpochArena::<
+    let mut arena = LocalSlabEpochArena::<
       Small4K,
       IntrusiveFreelist,
       12,
@@ -1170,8 +1174,10 @@ fn minimum_backing_sizes_all_seven_arenas() {
     >::try_from_slice(exact.as_mut_slice(), opts)
     .expect("slab+epoch exact min");
     let p = arena.allocate(l64).expect("slab+epoch alloc");
+    arena.verify_invariants();
     // SAFETY: p is live with l64.
     unsafe { arena.deallocate(p.cast(), l64) };
+    arena.verify_invariants();
   }
 
   // 7. Composite LocalHybridArena (1 prefix + 2 slab + 2 tlsf + 2 epoch = 7 granules).
@@ -1193,7 +1199,7 @@ fn minimum_backing_sizes_all_seven_arenas() {
       Some(InitError::CapacityTooSmall)
     );
     let mut exact = AlignedBacking::new(7, 0);
-    let arena = LocalHybridArena::<
+    let mut arena = LocalHybridArena::<
       Small4K,
       IntrusiveFreelist,
       DefaultTlsfProfile,
@@ -1207,11 +1213,13 @@ fn minimum_backing_sizes_all_seven_arenas() {
     .expect("hybrid exact min");
     let p = arena.allocate(l64).expect("hybrid primary alloc");
     let q = arena.epoch().allocate(l64).expect("hybrid epoch alloc");
+    arena.verify_invariants();
     // SAFETY: p and q are live with l64.
     unsafe {
       arena.deallocate(p.cast(), l64);
       arena.epoch().deallocate(q.cast(), l64);
     }
+    arena.verify_invariants();
   }
 }
 
@@ -1252,16 +1260,62 @@ fn hybrid_cross_engine_shadow_fuzzer() {
   fn check_bytes(ptr: core::ptr::NonNull<u8>, len: usize, seed: u8) {
     // SAFETY: ptr is live over 0..len and initialized by write_pattern.
     let s = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), len) };
-    for (i, &b) in s.iter().enumerate() {
-      assert_eq!(b, seed.wrapping_add(i as u8));
+    if cfg!(miri) && len > 256 {
+      for (i, &b) in s.iter().enumerate().take(64) {
+        assert_eq!(b, seed.wrapping_add(i as u8));
+      }
+      let mut i = 64usize;
+      while i < len - 64 {
+        assert_eq!(s[i], seed.wrapping_add(i as u8));
+        i += 64;
+      }
+      for (off, &b) in s[len - 64..].iter().enumerate() {
+        let idx = len - 64 + off;
+        assert_eq!(b, seed.wrapping_add(idx as u8));
+      }
+    } else {
+      for (i, &b) in s.iter().enumerate() {
+        assert_eq!(b, seed.wrapping_add(i as u8));
+      }
     }
   }
 
   fn write_pattern(ptr: core::ptr::NonNull<u8>, len: usize, seed: u8) {
     // SAFETY: ptr is exclusively owned and writable over 0..len.
     let s = unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), len) };
-    for (i, b) in s.iter_mut().enumerate() {
-      *b = seed.wrapping_add(i as u8);
+    if cfg!(miri) && len > 256 {
+      for (i, b) in s.iter_mut().enumerate().take(64) {
+        *b = seed.wrapping_add(i as u8);
+      }
+      let mut i = 64usize;
+      while i < len - 64 {
+        s[i] = seed.wrapping_add(i as u8);
+        i += 64;
+      }
+      for (off, b) in s[len - 64..].iter_mut().enumerate() {
+        let idx = len - 64 + off;
+        *b = seed.wrapping_add(idx as u8);
+      }
+    } else {
+      for (i, b) in s.iter_mut().enumerate() {
+        *b = seed.wrapping_add(i as u8);
+      }
+    }
+  }
+
+  fn check_zeroed(ptr: core::ptr::NonNull<u8>, len: usize) {
+    // SAFETY: ptr is exclusively owned and initialized to zero over 0..len.
+    let s = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), len) };
+    if cfg!(miri) && len > 256 {
+      assert!(s[..64].iter().all(|&b| b == 0));
+      let mut i = 64usize;
+      while i < len - 64 {
+        assert_eq!(s[i], 0);
+        i += 64;
+      }
+      assert!(s[len - 64..].iter().all(|&b| b == 0));
+    } else {
+      assert!(s.iter().all(|&b| b == 0));
     }
   }
 
@@ -1272,13 +1326,16 @@ fn hybrid_cross_engine_shadow_fuzzer() {
       0 => 0,
       1..=3 => 1 + (rng.next() as usize % 2048),
       4..=6 => 2049 + (rng.next() as usize % 6144),
-      _ => 8192 + (rng.next() as usize % 12_288),
+      _ => {
+        let span = if cfg!(miri) { 4096 } else { 12_288 };
+        8192 + (rng.next() as usize % span)
+      }
     };
     Layout::from_size_align(size, align).unwrap()
   }
 
   fn run_fuzz<T: FreeTracker, M: MetricsPolicy>(seed: u64) {
-    let mut backing = AlignedBacking::new(64, 0xCC);
+    let mut backing = AlignedBacking::new(if cfg!(miri) { 32 } else { 64 }, 0xCC);
     let opts = Options::new()
       .with_memory(MemoryOptions::new().with_zero_on_free(true))
       .with_epoch(
@@ -1315,7 +1372,7 @@ fn hybrid_cross_engine_shadow_fuzzer() {
     let mut failed_count = 0u64;
     let mut bytes_requested = 0u64;
 
-    let steps = if cfg!(miri) { 120 } else { 1_000 };
+    let steps = if cfg!(miri) { 48 } else { 1_000 };
     for step in 0..steps {
       let use_epoch = (rng.next() & 1) != 0;
       let op = rng.next() % 10;
@@ -1340,10 +1397,7 @@ fn hybrid_cross_engine_shadow_fuzzer() {
               assert!(blk.len() >= layout.size());
               if layout.size() > 0 {
                 if zeroed {
-                  // SAFETY: allocate_zeroed initializes 0..blk.len().
-                  let z =
-                    unsafe { core::slice::from_raw_parts(blk.cast::<u8>().as_ptr(), blk.len()) };
-                  assert!(z.iter().all(|&b| b == 0));
+                  check_zeroed(blk.cast(), blk.len());
                 }
                 let pat = (step as u8).wrapping_mul(31).wrapping_add(7);
                 write_pattern(blk.cast(), layout.size(), pat);
@@ -1414,13 +1468,8 @@ fn hybrid_cross_engine_shadow_fuzzer() {
                 check_bytes(blk.cast(), rec.layout.size(), rec.seed);
                 if zeroed && blk.len() > old_fit.size() {
                   // SAFETY: grow_zeroed zeroes old_fit.size()..blk.len().
-                  let tail = unsafe {
-                    core::slice::from_raw_parts(
-                      blk.cast::<u8>().byte_add(old_fit.size()).as_ptr(),
-                      blk.len() - old_fit.size(),
-                    )
-                  };
-                  assert!(tail.iter().all(|&b| b == 0));
+                  let tail_ptr = unsafe { blk.cast::<u8>().byte_add(old_fit.size()) };
+                  check_zeroed(tail_ptr, blk.len() - old_fit.size());
                 }
                 let pat = (step as u8).wrapping_mul(17).wrapping_add(3);
                 write_pattern(blk.cast(), target.size(), pat);
@@ -1496,7 +1545,9 @@ fn hybrid_cross_engine_shadow_fuzzer() {
         _ => {}
       }
 
-      arena.verify_invariants();
+      if !cfg!(miri) || op == 8 || step.is_multiple_of(8) {
+        arena.verify_invariants();
+      }
       let st = arena.stats().unwrap();
       assert_eq!(st.region_live_allocs(), live.len());
       if let Some(m) = st.metrics() {
@@ -1517,6 +1568,7 @@ fn hybrid_cross_engine_shadow_fuzzer() {
       live_bytes -= rec.phys_len;
       dealloc_count += 1;
     }
+    assert_eq!(live_bytes, 0);
     let _ = arena.purge(PurgeMode::ToPool).unwrap();
     arena.try_reset_all().unwrap();
     arena.verify_invariants();

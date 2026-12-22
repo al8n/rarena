@@ -1601,14 +1601,33 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
     }?;
     // SAFETY: A linked free block belongs to a Live descriptor. The full
     // fit was checked while that block was still linked.
-    if unsafe { self.descriptors.get(id) }.cache_state == SpanState::EmptyCached {
-      self.unlink_cached(id);
+    let cached_links = {
+      let meta = unsafe { self.descriptors.get_mut_const::<PAGE_SHIFT>(id) };
+      meta.live_allocs += 1;
+      if meta.cache_state == SpanState::EmptyCached {
+        let links = (meta.prev, meta.next);
+        meta.prev = DESC_NONE;
+        meta.next = DESC_NONE;
+        meta.cache_state = SpanState::Active;
+        Some(links)
+      } else {
+        None
+      }
+    };
+    if let Some((prev, next)) = cached_links {
+      if prev == DESC_NONE {
+        self.empty_span_list = next;
+      } else {
+        // SAFETY: Each present link names another Live cache member.
+        unsafe { self.descriptors.get_mut_const::<PAGE_SHIFT>(prev) }.next = next;
+      }
+      if next != DESC_NONE {
+        // SAFETY: The successor is still linked and Live.
+        unsafe { self.descriptors.get_mut_const::<PAGE_SHIFT>(next) }.prev = prev;
+      }
+      self.empty_spans_cached -= 1;
       self.active_spans += 1;
     }
-    // SAFETY: The ID still names the same retained span, now off the cache list.
-    let meta = unsafe { self.descriptors.get_mut(id) };
-    meta.live_allocs += 1;
-    meta.cache_state = SpanState::Active;
     self.live_allocs += 1;
     Ok(block)
   }
@@ -1703,7 +1722,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
     let previous = merged.prev_phys;
     self.live_allocs -= 1;
     // SAFETY: The page map names the Active owner of the relinquished block.
-    let meta = unsafe { self.descriptors.get_mut(id) };
+    let meta = unsafe { self.descriptors.get_mut_const::<PAGE_SHIFT>(id) };
     meta.live_allocs -= 1;
     if meta.live_allocs != 0 {
       // SAFETY: Other allocations still keep this span in the index.
@@ -1724,7 +1743,12 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
       meta.next = self.empty_span_list;
       if self.empty_span_list != DESC_NONE {
         // SAFETY: The previous head is a distinct Live cached descriptor.
-        unsafe { self.descriptors.get_mut(self.empty_span_list) }.prev = id;
+        unsafe {
+          self
+            .descriptors
+            .get_mut_const::<PAGE_SHIFT>(self.empty_span_list)
+        }
+        .prev = id;
       }
       self.empty_span_list = id;
       self.empty_spans_cached += 1;

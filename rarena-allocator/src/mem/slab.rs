@@ -15,8 +15,8 @@ use core::{
 
 use super::{
   config::{
-    BitmapTier, ClassGeom, FreeTracker, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN, SizeClassTable,
-    SlabTable, assert_slab_config, bitmap_words,
+    BitmapTier, ClassGeom, FreeTracker, LUT_NONE, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN,
+    SizeClassTable, SlabTable, assert_slab_config, bitmap_words,
   },
   error::InitError,
   granule::{DESC_NONE, DescriptorPool, GranuleSpanPool, MetadataLayout, Span, TagMode},
@@ -605,11 +605,6 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     }
   }
 
-  #[inline(always)]
-  pub(crate) fn class_for(size: usize, align: usize) -> Option<usize> {
-    SlabTable::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>::class_for(size, align)
-  }
-
   /// Counts total live slab allocations across all active `Partial` and `Full` pages.
   pub(crate) fn slab_region_live_allocs(&self) -> usize {
     let mut live = 0usize;
@@ -644,26 +639,51 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     granules_to_bytes(self.descriptors.active_meta_granules(), PAGE_SHIFT).unwrap_or(0)
   }
 
-  /// Synchronizes `partial_meta[cls]` and its contiguous `direct_meta` slice with `partial_head[cls]`.
-  #[inline]
-  fn sync_partial_cache(&mut self, cls: usize) {
-    let head = self.partial_head.get(cls).copied().unwrap_or(DESC_NONE);
-    let ptr = if head != DESC_NONE {
-      // SAFETY: `head` is a Live descriptor owned by `self.descriptors`.
-      Some(unsafe { self.descriptors.slot_ptr_const::<PAGE_SHIFT>(head) })
+  /// Resolves the root-derived `SlabMeta` pointer for Live descriptor `pid`.
+  ///
+  /// # Safety
+  /// `pid` is a Live descriptor owned by `self.descriptors`.
+  #[inline(always)]
+  unsafe fn meta_ptr_fast(&self, pid: u32) -> NonNull<u8> {
+    if (pid as usize) < (1usize << (PAGE_SHIFT - 6))
+      && let Some(base) = self.first_meta_granule
+    {
+      // SAFETY: `pid` lies in directory chunk 0, whose base is `base`, with 64-byte descriptors.
+      unsafe { base.byte_add((pid as usize) * size_of::<SlabMeta>()) }
     } else {
-      None
-    };
+      // SAFETY: `pid` is a Live descriptor owned by `self.descriptors`.
+      unsafe { self.descriptors.slot_ptr_const::<PAGE_SHIFT>(pid) }
+    }
+  }
+
+  /// Writes `ptr` into `partial_meta[cls]` and its contiguous `direct_meta` slice.
+  #[inline(always)]
+  fn set_partial_cache_ptr(&mut self, cls: usize, ptr: Option<NonNull<u8>>) {
     if let Some(slot) = self.partial_meta.get_mut(cls) {
       *slot = ptr;
     }
     if let Some(geom) = SlabTable::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>::CLASS_GEOM.get(cls) {
       let start = geom.lut_start as usize;
       let end = geom.lut_end as usize;
-      if let Some(slice) = self.direct_meta.get_mut(start..end) {
+      if start < end
+        && let Some(slice) = self.direct_meta.get_mut(start..end)
+      {
         slice.fill(ptr);
       }
     }
+  }
+
+  /// Synchronizes `partial_meta[cls]` and its contiguous `direct_meta` slice with `partial_head[cls]`.
+  #[inline]
+  fn sync_partial_cache(&mut self, cls: usize) {
+    let head = self.partial_head.get(cls).copied().unwrap_or(DESC_NONE);
+    let ptr = if head != DESC_NONE {
+      // SAFETY: `head` is a Live descriptor owned by `self.descriptors`.
+      Some(unsafe { self.meta_ptr_fast(head) })
+    } else {
+      None
+    };
+    self.set_partial_cache_ptr(cls, ptr);
   }
 
   /// Initializes page-resident `l1`/`l2` bitmap words on a fresh unpoisoned granule.
@@ -780,6 +800,8 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     }
   }
 
+  #[cold]
+  #[inline(never)]
   fn retire_page(&mut self, pool: &mut GranuleSpanPool<PAGE_SHIFT>, pid: u32) {
     let (granule_start, page_base) = {
       // SAFETY: `pid` is a detached Live descriptor with `used == 0`.
@@ -799,11 +821,47 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     unsafe { self.descriptors.retire_id(pid) };
   }
 
-  /// Acquires or reactivates a page for `cls` when `partial_head[cls]` is empty, links it at
-  /// `partial_head[cls]`, and returns its root-derived `SlabMeta` pointer.
+  /// Reactivates the cached empty head `pid` for `cls` into `partial_head[cls]`.
+  #[inline(never)]
+  fn reactivate_empty_page(&mut self, cls: usize, pid: u32) -> NonNull<u8> {
+    // SAFETY: `pid` is the Live head of `empty_head[cls]`.
+    let meta_ptr = unsafe { self.meta_ptr_fast(pid) };
+    let old_partial = self.partial_head.get(cls).copied().unwrap_or(DESC_NONE);
+    // SAFETY: `meta_ptr` uniquely refers to the Live descriptor `pid`.
+    let next_empty = unsafe {
+      let meta = meta_ptr.cast::<SlabMeta>().as_mut();
+      let next_empty = meta.next;
+      meta.prev = DESC_NONE;
+      meta.next = old_partial;
+      meta.list_state = PageListState::Partial;
+      next_empty
+    };
+    if let Some(slot) = self.empty_head.get_mut(cls) {
+      *slot = next_empty;
+    }
+    if next_empty != DESC_NONE {
+      // SAFETY: `next_empty` is a distinct Live descriptor previously following `pid`.
+      unsafe { self.meta_ptr_fast(next_empty).cast::<SlabMeta>().as_mut() }.prev = DESC_NONE;
+    }
+    if let Some(cnt) = self.empty_count.get_mut(cls) {
+      *cnt -= 1;
+    }
+    if let Some(slot) = self.partial_head.get_mut(cls) {
+      *slot = pid;
+    }
+    if old_partial != DESC_NONE {
+      // SAFETY: `old_partial` is a distinct Live descriptor previously at `partial_head[cls]`.
+      unsafe { self.meta_ptr_fast(old_partial).cast::<SlabMeta>().as_mut() }.prev = pid;
+    }
+    self.set_partial_cache_ptr(cls, Some(meta_ptr));
+    meta_ptr
+  }
+
+  /// Acquires a fresh slab page from `pool` when both `partial_head[cls]` and `empty_head[cls]`
+  /// are empty, links it at `partial_head[cls]`, and returns its root-derived `SlabMeta` pointer.
   #[cold]
   #[inline(never)]
-  fn acquire_partial_page(
+  fn acquire_fresh_page(
     &mut self,
     pool: &mut GranuleSpanPool<PAGE_SHIFT>,
     cls: usize,
@@ -812,48 +870,37 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
       .get(cls)
       .copied()
       .ok_or(AllocError)?;
-    let empty_id = self.empty_head.get(cls).copied().unwrap_or(DESC_NONE);
-    let pid = if empty_id != DESC_NONE {
-      Self::unlink(&mut self.empty_head, &mut self.descriptors, cls, empty_id);
-      if let Some(cnt) = self.empty_count.get_mut(cls) {
-        *cnt -= 1;
-      }
-      empty_id
-    } else {
-      // SAFETY: Offset 0 is `Region::usable_base`.
-      let root = unsafe { pool.ptr_at(0) };
-      let (pid, _) = self.descriptors.acquire(
-        pool,
-        1,
-        granule_size(PAGE_SHIFT),
-        TagMode::SmallSlab,
-        |span| Ok(span.offset),
-        |span, _| {
-          // SAFETY: `span.offset` lies within `pool`'s operational window from `root`.
-          let page_base = unsafe { root.byte_add(span.offset) };
-          SlabMeta::new::<T>(span, page_base, cls as u8, geom)
-        },
-      )?;
-      if self.first_meta_granule.is_none() && (pid as usize) < (1usize << (PAGE_SHIFT - 6)) {
-        // SAFETY: `pid` lies in directory chunk 0, so slot 0 of chunk 0 is provisioned.
-        self.first_meta_granule = Some(unsafe { self.descriptors.slot_ptr_const::<PAGE_SHIFT>(0) });
-      }
-      if T::IS_BITMAP {
-        // SAFETY: `pid` was just committed and its granule is currently unpoisoned.
-        let meta = unsafe { self.descriptors.get(pid) };
-        // SAFETY: `meta` names the freshly acquired bitmap page.
-        unsafe { Self::init_fresh_bitmap_words(meta) };
-      }
-      #[cfg(rarena_asan_poison)]
-      if self.poison {
-        // SAFETY: `pid` owns the entire fresh granule exclusively.
-        let page_base = unsafe { self.descriptors.get(pid) }.page_base;
-        // SAFETY: The freshly acquired granule is exclusively owned and unpoisoned.
-        unsafe { poison_fresh_page(page_base, geom, granule_size(PAGE_SHIFT)) };
-      }
-      pid
-    };
-
+    // SAFETY: Offset 0 is `Region::usable_base`.
+    let root = unsafe { pool.ptr_at(0) };
+    let (pid, _) = self.descriptors.acquire(
+      pool,
+      1,
+      granule_size(PAGE_SHIFT),
+      TagMode::SmallSlab,
+      |span| Ok(span.offset),
+      |span, _| {
+        // SAFETY: `span.offset` lies within `pool`'s operational window from `root`.
+        let page_base = unsafe { root.byte_add(span.offset) };
+        SlabMeta::new::<T>(span, page_base, cls as u8, geom)
+      },
+    )?;
+    if self.first_meta_granule.is_none() && (pid as usize) < (1usize << (PAGE_SHIFT - 6)) {
+      // SAFETY: `pid` lies in directory chunk 0, so slot 0 of chunk 0 is provisioned.
+      self.first_meta_granule = Some(unsafe { self.descriptors.slot_ptr_const::<PAGE_SHIFT>(0) });
+    }
+    if T::IS_BITMAP {
+      // SAFETY: `pid` was just committed and its granule is currently unpoisoned.
+      let meta = unsafe { self.descriptors.get(pid) };
+      // SAFETY: `meta` names the freshly acquired bitmap page.
+      unsafe { Self::init_fresh_bitmap_words(meta) };
+    }
+    #[cfg(rarena_asan_poison)]
+    if self.poison {
+      // SAFETY: `pid` owns the entire fresh granule exclusively.
+      let page_base = unsafe { self.descriptors.get(pid) }.page_base;
+      // SAFETY: The freshly acquired granule is exclusively owned and unpoisoned.
+      unsafe { poison_fresh_page(page_base, geom, granule_size(PAGE_SHIFT)) };
+    }
     Self::push_front(
       &mut self.partial_head,
       &mut self.descriptors,
@@ -861,9 +908,25 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
       pid,
       PageListState::Partial,
     );
-    self.sync_partial_cache(cls);
     // SAFETY: `pid` is a Live descriptor just linked at `partial_head[cls]`.
-    Ok(unsafe { self.descriptors.slot_ptr_const::<PAGE_SHIFT>(pid) })
+    let meta_ptr = unsafe { self.meta_ptr_fast(pid) };
+    self.set_partial_cache_ptr(cls, Some(meta_ptr));
+    Ok(meta_ptr)
+  }
+
+  /// Acquires or reactivates a page for `cls` when `partial_head[cls]` is empty, links it at
+  /// `partial_head[cls]`, and returns its root-derived `SlabMeta` pointer.
+  #[inline]
+  fn acquire_partial_page(
+    &mut self,
+    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    cls: usize,
+  ) -> Result<NonNull<u8>, AllocError> {
+    let empty_id = self.empty_head.get(cls).copied().unwrap_or(DESC_NONE);
+    if empty_id != DESC_NONE {
+      return Ok(self.reactivate_empty_page(cls, empty_id));
+    }
+    self.acquire_fresh_page(pool, cls)
   }
 
   /// Allocates a slot fitting `layout` using direct-mapped peek-not-pop `Partial` lookup.
@@ -881,12 +944,17 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
       match self.direct_meta.get(idx).copied().flatten() {
         Some(ptr) => ptr,
         None => {
-          let cls = Self::class_for(size, align).ok_or(AllocError)?;
+          let cls = SlabTable::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>::LUT_SMALL
+            .get(idx)
+            .copied()
+            .filter(|&c| c != LUT_NONE)
+            .ok_or(AllocError)? as usize;
           self.acquire_partial_page(pool, cls)?
         }
       }
     } else {
-      let cls = Self::class_for(size, align).ok_or(AllocError)?;
+      let cls = SlabTable::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>::class_for_general(size, align)
+        .ok_or(AllocError)?;
       match self.partial_meta.get(cls).copied().flatten() {
         Some(ptr) => ptr,
         None => self.acquire_partial_page(pool, cls)?,
@@ -935,7 +1003,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
   #[inline(always)]
   pub(crate) unsafe fn live_slot_size_by_id(&self, pid: u32) -> usize {
     // SAFETY: `pid` came from `PageMapEntry::SmallSlab(pid)` for this live slot.
-    unsafe { self.descriptors.get(pid) }.slot_size as usize
+    unsafe { self.meta_ptr_fast(pid).cast::<SlabMeta>().as_ref() }.slot_size as usize
   }
 
   /// Returns the physical slot size for a live allocation at absolute address `addr`.
@@ -955,33 +1023,61 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     unsafe { self.live_slot_size_by_id(pid) }
   }
 
-  #[cold]
   #[inline(never)]
   fn transition_on_dealloc(
     &mut self,
     pool: &mut GranuleSpanPool<PAGE_SHIFT>,
     cls: usize,
     pid: u32,
+    meta_ptr: NonNull<u8>,
     used: u32,
   ) {
     if used == 0 {
-      Self::unlink(&mut self.partial_head, &mut self.descriptors, cls, pid);
-      self.sync_partial_cache(cls);
+      // SAFETY: `meta_ptr` uniquely refers to the Live `Partial` descriptor `pid`.
+      let (prev, next) = unsafe {
+        let meta = meta_ptr.cast::<SlabMeta>().as_mut();
+        let p = meta.prev;
+        let n = meta.next;
+        meta.prev = DESC_NONE;
+        meta.next = DESC_NONE;
+        (p, n)
+      };
+      if prev != DESC_NONE {
+        // SAFETY: `prev` is a distinct Live descriptor preceding `pid` in `partial_head[cls]`.
+        unsafe { self.meta_ptr_fast(prev).cast::<SlabMeta>().as_mut() }.next = next;
+      } else {
+        if let Some(slot) = self.partial_head.get_mut(cls) {
+          *slot = next;
+        }
+        // SAFETY: When present, `next` is a Live descriptor in `partial_head[cls]`.
+        let next_ptr = (next != DESC_NONE).then(|| unsafe { self.meta_ptr_fast(next) });
+        self.set_partial_cache_ptr(cls, next_ptr);
+      }
+      if next != DESC_NONE {
+        // SAFETY: `next` is a distinct Live descriptor following `pid` in `partial_head[cls]`.
+        unsafe { self.meta_ptr_fast(next).cast::<SlabMeta>().as_mut() }.prev = prev;
+      }
       let cached = self.empty_count.get(cls).copied().unwrap_or(0) as usize;
       if cached < self.empty_page_cache_limit {
-        if !T::IS_BITMAP {
-          // SAFETY: `pid` is a Live empty page; reset freelist for contiguous bump reuse.
-          let meta = unsafe { self.descriptors.get_mut(pid) };
-          meta.free_head_off = FREE_NONE;
-          meta.bump_cursor = 0;
+        let old_empty = self.empty_head.get(cls).copied().unwrap_or(DESC_NONE);
+        // SAFETY: `meta_ptr` uniquely refers to the detached Live empty descriptor `pid`.
+        unsafe {
+          let meta = meta_ptr.cast::<SlabMeta>().as_mut();
+          if !T::IS_BITMAP {
+            meta.free_head_off = FREE_NONE;
+            meta.bump_cursor = 0;
+          }
+          meta.prev = DESC_NONE;
+          meta.next = old_empty;
+          meta.list_state = PageListState::EmptyCached;
         }
-        Self::push_front(
-          &mut self.empty_head,
-          &mut self.descriptors,
-          cls,
-          pid,
-          PageListState::EmptyCached,
-        );
+        if let Some(slot) = self.empty_head.get_mut(cls) {
+          *slot = pid;
+        }
+        if old_empty != DESC_NONE {
+          // SAFETY: `old_empty` is a distinct Live descriptor previously at `empty_head[cls]`.
+          unsafe { self.meta_ptr_fast(old_empty).cast::<SlabMeta>().as_mut() }.prev = pid;
+        }
         if let Some(cnt) = self.empty_count.get_mut(cls) {
           *cnt += 1;
         }
@@ -989,15 +1085,39 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
         self.retire_page(pool, pid);
       }
     } else {
-      Self::unlink(&mut self.full_head, &mut self.descriptors, cls, pid);
-      Self::push_front(
-        &mut self.partial_head,
-        &mut self.descriptors,
-        cls,
-        pid,
-        PageListState::Partial,
-      );
-      self.sync_partial_cache(cls);
+      // SAFETY: `meta_ptr` uniquely refers to the Live `Full` descriptor `pid`.
+      let (prev, next) = unsafe {
+        let meta = meta_ptr.cast::<SlabMeta>().as_mut();
+        let p = meta.prev;
+        let n = meta.next;
+        (p, n)
+      };
+      if prev != DESC_NONE {
+        // SAFETY: `prev` is a distinct Live descriptor preceding `pid` in `full_head[cls]`.
+        unsafe { self.meta_ptr_fast(prev).cast::<SlabMeta>().as_mut() }.next = next;
+      } else if let Some(slot) = self.full_head.get_mut(cls) {
+        *slot = next;
+      }
+      if next != DESC_NONE {
+        // SAFETY: `next` is a distinct Live descriptor following `pid` in `full_head[cls]`.
+        unsafe { self.meta_ptr_fast(next).cast::<SlabMeta>().as_mut() }.prev = prev;
+      }
+      let old_partial = self.partial_head.get(cls).copied().unwrap_or(DESC_NONE);
+      // SAFETY: `meta_ptr` uniquely refers to the detached Live descriptor `pid`.
+      unsafe {
+        let meta = meta_ptr.cast::<SlabMeta>().as_mut();
+        meta.prev = DESC_NONE;
+        meta.next = old_partial;
+        meta.list_state = PageListState::Partial;
+      }
+      if let Some(slot) = self.partial_head.get_mut(cls) {
+        *slot = pid;
+      }
+      if old_partial != DESC_NONE {
+        // SAFETY: `old_partial` is a distinct Live descriptor previously at `partial_head[cls]`.
+        unsafe { self.meta_ptr_fast(old_partial).cast::<SlabMeta>().as_mut() }.prev = pid;
+      }
+      self.set_partial_cache_ptr(cls, Some(meta_ptr));
     }
   }
 
@@ -1016,22 +1136,11 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     let ptr_off_in_page = addr & (granule_size(PAGE_SHIFT) - 1);
     let access = self.access();
     let zero_on_free = self.zero_on_free;
+    // SAFETY: `pid` came from `PageMapEntry::SmallSlab(pid)` for this live slot.
+    let meta_ptr = unsafe { self.meta_ptr_fast(pid) };
     let (used, cap, cls) = {
-      let meta = if (pid as usize) < (1usize << (PAGE_SHIFT - 6))
-        && let Some(base) = self.first_meta_granule
-      {
-        // SAFETY: `pid` is a Live descriptor in directory chunk 0; `base` is the
-        // root-derived base of chunk 0 and each slot is 64 bytes.
-        unsafe {
-          base
-            .byte_add((pid as usize) * size_of::<SlabMeta>())
-            .cast::<SlabMeta>()
-            .as_mut()
-        }
-      } else {
-        // SAFETY: `pid` came from `PageMapEntry::SmallSlab(pid)` for this live slot.
-        unsafe { self.descriptors.get_mut_const::<PAGE_SHIFT>(pid) }
-      };
+      // SAFETY: `meta_ptr` uniquely refers to the Live descriptor `pid`.
+      let meta = unsafe { meta_ptr.cast::<SlabMeta>().as_mut() };
       let slot_size = meta.slot_size as usize;
       // SAFETY: `ptr_off_in_page` lies inside `meta`'s live page.
       let slot_ptr = unsafe { meta.page_base.byte_add(ptr_off_in_page) };
@@ -1052,7 +1161,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     };
     // Since `cap >= 2`, `used == 0 || used == cap - 1` iff `used.wrapping_sub(1) >= cap - 2`.
     if used.wrapping_sub(1) >= cap.wrapping_sub(2) {
-      self.transition_on_dealloc(pool, cls, pid, used);
+      self.transition_on_dealloc(pool, cls, pid, meta_ptr, used);
     }
   }
 
@@ -1078,7 +1187,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
   /// # Safety
   /// `pid` came from `PageMapEntry::SmallSlab(pid)` for the live, exclusively owned slot at `addr`
   /// fitting `old`, and `new` satisfies `Allocator`'s resize direction precondition.
-  #[inline]
+  #[inline(always)]
   pub(crate) unsafe fn resize_in_place_by_id(
     &self,
     pid: u32,
@@ -1088,7 +1197,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     grow_zeroed: bool,
   ) -> Option<NonNull<[u8]>> {
     // SAFETY: `pid` is a Live descriptor for this live allocation.
-    let meta = unsafe { self.descriptors.get(pid) };
+    let meta = unsafe { self.meta_ptr_fast(pid).cast::<SlabMeta>().as_ref() };
     let slot_size = meta.slot_size as usize;
     if new.size() <= slot_size && (addr & (new.align() - 1)) == 0 {
       let ptr_off_in_page = addr & (granule_size(PAGE_SHIFT) - 1);

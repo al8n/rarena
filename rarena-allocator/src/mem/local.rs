@@ -1031,6 +1031,37 @@ impl<
       _ => {}
     }
   }
+
+  #[inline(never)]
+  unsafe fn resize_in_place_non_slab(
+    &mut self,
+    owner: PageOwner,
+    addr: usize,
+    old: Layout,
+    new: Layout,
+    kind: Resize,
+  ) -> Option<(NonNull<[u8]>, bool)> {
+    let block = match owner {
+      PageOwner::TlsfSpan(_) => {
+        // SAFETY: `addr` names a live TLSF block fitting `old`.
+        unsafe { self.tlsf.resize_in_place(addr, old, new, kind) }
+      }
+      PageOwner::HugeSpan { start, .. } => {
+        // SAFETY: `start` names the live `HugeSpan` at `addr` fitting `old`.
+        unsafe {
+          self.pool.resize_huge_in_place(
+            start,
+            old,
+            new,
+            kind == Resize::GrowZeroed,
+            self.zero_on_free,
+          )
+        }
+      }
+      PageOwner::SmallSlab(_) | PageOwner::BumpEpoch(_) => None,
+    }?;
+    Some((block, false))
+  }
 }
 
 #[cfg(rarena_asan_poison)]
@@ -1227,7 +1258,7 @@ impl<
     false
   }
 
-  #[inline]
+  #[inline(always)]
   unsafe fn resize_in_place(
     &mut self,
     addr: usize,
@@ -1235,7 +1266,7 @@ impl<
     new: Layout,
     kind: Resize,
   ) -> Option<(NonNull<[u8]>, bool)> {
-    let block = match self.pool.owner_for_addr(addr)? {
+    match self.pool.owner_for_addr(addr)? {
       PageOwner::SmallSlab(pid) => {
         // SAFETY: `pid` names the live slab page owning `addr`.
         unsafe {
@@ -1243,26 +1274,13 @@ impl<
             .slab
             .resize_in_place_by_id(pid, addr, old, new, kind == Resize::GrowZeroed)
         }
+        .map(|b| (b, false))
       }
-      PageOwner::TlsfSpan(_) => {
-        // SAFETY: `addr` names a live TLSF block fitting `old`.
-        unsafe { self.tlsf.resize_in_place(addr, old, new, kind) }
+      other => {
+        // SAFETY: `other` names the live non-slab owner of `addr`.
+        unsafe { self.resize_in_place_non_slab(other, addr, old, new, kind) }
       }
-      PageOwner::HugeSpan { start, .. } => {
-        // SAFETY: `start` names the live `HugeSpan` at `addr` fitting `old`.
-        unsafe {
-          self.pool.resize_huge_in_place(
-            start,
-            old,
-            new,
-            kind == Resize::GrowZeroed,
-            self.zero_on_free,
-          )
-        }
-      }
-      PageOwner::BumpEpoch(_) => None,
-    }?;
-    Some((block, false))
+    }
   }
 }
 
@@ -1397,6 +1415,44 @@ impl<
       pool,
       tlsf,
     })
+  }
+
+  #[cold]
+  #[inline(never)]
+  unsafe fn deallocate_epoch_cold(&mut self, addr: usize, old: Layout) -> bool {
+    // SAFETY: Caller guarantees `addr` and `old` identify a live region block outside active epoch.
+    unsafe { self.deallocate_region(addr, old) }
+  }
+
+  #[cold]
+  #[inline(never)]
+  unsafe fn resize_in_place_epoch_cold(
+    &mut self,
+    addr: usize,
+    old: Layout,
+    new: Layout,
+    kind: Resize,
+  ) -> Option<(NonNull<[u8]>, bool)> {
+    match self.pool.owner_for_addr(addr)? {
+      PageOwner::TlsfSpan(_) => {
+        // SAFETY: `addr` names a live TLSF block fitting `old`.
+        unsafe { self.tlsf.resize_in_place(addr, old, new, kind) }.map(|b| (b, false))
+      }
+      PageOwner::HugeSpan { start, .. } => {
+        // SAFETY: `start` names the live `HugeSpan` at `addr` fitting `old`.
+        unsafe {
+          self.pool.resize_huge_in_place(
+            start,
+            old,
+            new,
+            kind == Resize::GrowZeroed,
+            self.zero_on_free,
+          )
+        }
+        .map(|b| (b, false))
+      }
+      PageOwner::SmallSlab(_) | PageOwner::BumpEpoch(_) => None,
+    }
   }
 }
 
@@ -1581,8 +1637,8 @@ impl<TP: TlsfProfile, const P: u32, const TL: bool, const AR: bool, O: OomPolicy
     if let Some(rewound) = unsafe { self.epoch.try_deallocate_active(addr, old) } {
       return rewound;
     }
-    // SAFETY: Not in active epoch chunk; dispatch via unified PageMap.
-    unsafe { self.deallocate_region(addr, old) }
+    // SAFETY: Not in active epoch chunk; dispatch out-of-line via unified PageMap.
+    unsafe { self.deallocate_epoch_cold(addr, old) }
   }
 
   #[inline]
@@ -1640,26 +1696,8 @@ impl<TP: TlsfProfile, const P: u32, const TL: bool, const AR: bool, O: OomPolicy
     } {
       return Some((block, true));
     }
-    match self.pool.owner_for_addr(addr)? {
-      PageOwner::TlsfSpan(_) => {
-        // SAFETY: `addr` names a live TLSF block fitting `old`.
-        unsafe { self.tlsf.resize_in_place(addr, old, new, kind) }.map(|b| (b, false))
-      }
-      PageOwner::HugeSpan { start, .. } => {
-        // SAFETY: `start` names the live `HugeSpan` at `addr` fitting `old`.
-        unsafe {
-          self.pool.resize_huge_in_place(
-            start,
-            old,
-            new,
-            kind == Resize::GrowZeroed,
-            self.zero_on_free,
-          )
-        }
-        .map(|b| (b, false))
-      }
-      PageOwner::SmallSlab(_) | PageOwner::BumpEpoch(_) => None,
-    }
+    // SAFETY: Not at active epoch tail; dispatch cross-engine resize out-of-line.
+    unsafe { self.resize_in_place_epoch_cold(addr, old, new, kind) }
   }
 }
 
@@ -1785,6 +1823,34 @@ impl<
       pool,
       slab,
     })
+  }
+
+  #[cold]
+  #[inline(never)]
+  unsafe fn deallocate_epoch_cold(&mut self, addr: usize, old: Layout) -> bool {
+    // SAFETY: Caller guarantees `addr` and `old` identify a live region block outside active epoch.
+    unsafe { self.deallocate_region(addr, old) }
+  }
+
+  #[cold]
+  #[inline(never)]
+  unsafe fn resize_in_place_epoch_cold(
+    &mut self,
+    addr: usize,
+    old: Layout,
+    new: Layout,
+    kind: Resize,
+  ) -> Option<(NonNull<[u8]>, bool)> {
+    if let Some(PageOwner::SmallSlab(pid)) = self.pool.owner_for_addr(addr) {
+      // SAFETY: `pid` names the live slab page owning `addr`.
+      return unsafe {
+        self
+          .slab
+          .resize_in_place_by_id(pid, addr, old, new, kind == Resize::GrowZeroed)
+      }
+      .map(|b| (b, false));
+    }
+    None
   }
 }
 
@@ -2002,8 +2068,8 @@ impl<
     if let Some(rewound) = unsafe { self.epoch.try_deallocate_active(addr, old) } {
       return rewound;
     }
-    // SAFETY: Not in active epoch chunk; dispatch via unified PageMap.
-    unsafe { self.deallocate_region(addr, old) }
+    // SAFETY: Not in active epoch chunk; dispatch out-of-line via unified PageMap.
+    unsafe { self.deallocate_epoch_cold(addr, old) }
   }
 
   #[inline]
@@ -2053,16 +2119,8 @@ impl<
     } {
       return Some((block, true));
     }
-    if let Some(PageOwner::SmallSlab(pid)) = self.pool.owner_for_addr(addr) {
-      // SAFETY: `pid` names the live slab page owning `addr`.
-      return unsafe {
-        self
-          .slab
-          .resize_in_place_by_id(pid, addr, old, new, kind == Resize::GrowZeroed)
-      }
-      .map(|b| (b, false));
-    }
-    None
+    // SAFETY: Not at active epoch tail; dispatch cross-engine resize out-of-line.
+    unsafe { self.resize_in_place_epoch_cold(addr, old, new, kind) }
   }
 }
 
@@ -2278,6 +2336,93 @@ impl<
         unsafe { self.epoch.deallocate_addr(&mut self.pool, addr, old) }
       }
       _ => false,
+    }
+  }
+
+  #[inline(never)]
+  unsafe fn resize_in_place_non_slab(
+    &mut self,
+    owner: PageOwner,
+    addr: usize,
+    old: Layout,
+    new: Layout,
+    kind: Resize,
+  ) -> Option<(NonNull<[u8]>, bool)> {
+    match owner {
+      PageOwner::TlsfSpan(_) => {
+        // SAFETY: `addr` names a live TLSF block fitting `old`.
+        unsafe { self.tlsf.resize_in_place(addr, old, new, kind) }.map(|b| (b, false))
+      }
+      PageOwner::HugeSpan { start, .. } => {
+        // SAFETY: `start` names the live `HugeSpan` at `addr` fitting `old`.
+        unsafe {
+          self.pool.resize_huge_in_place(
+            start,
+            old,
+            new,
+            kind == Resize::GrowZeroed,
+            self.zero_on_free,
+          )
+        }
+        .map(|b| (b, false))
+      }
+      PageOwner::BumpEpoch(_) => {
+        // SAFETY: `addr` names a live epoch block fitting `old`.
+        unsafe {
+          self
+            .epoch
+            .resize_in_place(addr, old, new, kind == Resize::GrowZeroed)
+        }
+        .map(|b| (b, true))
+      }
+      PageOwner::SmallSlab(_) => None,
+    }
+  }
+
+  #[cold]
+  #[inline(never)]
+  unsafe fn deallocate_epoch_cold(&mut self, addr: usize, old: Layout) -> bool {
+    // SAFETY: Caller guarantees `addr` and `old` identify a live region block outside active epoch.
+    unsafe { self.deallocate_region(addr, old) }
+  }
+
+  #[cold]
+  #[inline(never)]
+  unsafe fn resize_in_place_epoch_cold(
+    &mut self,
+    addr: usize,
+    old: Layout,
+    new: Layout,
+    kind: Resize,
+  ) -> Option<(NonNull<[u8]>, bool)> {
+    match self.pool.owner_for_addr(addr)? {
+      PageOwner::SmallSlab(pid) => {
+        // SAFETY: `pid` names the live slab page owning `addr`.
+        unsafe {
+          self
+            .slab
+            .resize_in_place_by_id(pid, addr, old, new, kind == Resize::GrowZeroed)
+        }
+        .map(|b| (b, false))
+      }
+      PageOwner::TlsfSpan(_) => {
+        // SAFETY: `addr` names a live TLSF block fitting `old`.
+        unsafe { self.tlsf.resize_in_place(addr, old, new, kind) }.map(|b| (b, false))
+      }
+      PageOwner::HugeSpan { start, .. } => {
+        // SAFETY: `start` names the live `HugeSpan` at `addr` fitting `old`.
+        unsafe {
+          self.pool.resize_huge_in_place(
+            start,
+            old,
+            new,
+            kind == Resize::GrowZeroed,
+            self.zero_on_free,
+          )
+        }
+        .map(|b| (b, false))
+      }
+      PageOwner::BumpEpoch(_) => None,
     }
   }
 }
@@ -2527,11 +2672,11 @@ impl<
     if let Some(rewound) = unsafe { self.epoch.try_deallocate_active(addr, old) } {
       return rewound;
     }
-    // SAFETY: Not in active epoch chunk; dispatch via unified PageMap.
-    unsafe { self.deallocate_region(addr, old) }
+    // SAFETY: Not in active epoch chunk; dispatch out-of-line via unified PageMap.
+    unsafe { self.deallocate_epoch_cold(addr, old) }
   }
 
-  #[inline]
+  #[inline(always)]
   unsafe fn resize_in_place(
     &mut self,
     addr: usize,
@@ -2549,31 +2694,9 @@ impl<
         }
         .map(|b| (b, false))
       }
-      PageOwner::TlsfSpan(_) => {
-        // SAFETY: `addr` names a live TLSF block fitting `old`.
-        unsafe { self.tlsf.resize_in_place(addr, old, new, kind) }.map(|b| (b, false))
-      }
-      PageOwner::HugeSpan { start, .. } => {
-        // SAFETY: `start` names the live `HugeSpan` at `addr` fitting `old`.
-        unsafe {
-          self.pool.resize_huge_in_place(
-            start,
-            old,
-            new,
-            kind == Resize::GrowZeroed,
-            self.zero_on_free,
-          )
-        }
-        .map(|b| (b, false))
-      }
-      PageOwner::BumpEpoch(_) => {
-        // SAFETY: `addr` names a live epoch block fitting `old`.
-        unsafe {
-          self
-            .epoch
-            .resize_in_place(addr, old, new, kind == Resize::GrowZeroed)
-        }
-        .map(|b| (b, true))
+      other => {
+        // SAFETY: `other` names the live non-slab owner of `addr`.
+        unsafe { self.resize_in_place_non_slab(other, addr, old, new, kind) }
       }
     }
   }
@@ -2594,35 +2717,8 @@ impl<
     } {
       return Some((block, true));
     }
-    match self.pool.owner_for_addr(addr)? {
-      PageOwner::SmallSlab(pid) => {
-        // SAFETY: `pid` names the live slab page owning `addr`.
-        unsafe {
-          self
-            .slab
-            .resize_in_place_by_id(pid, addr, old, new, kind == Resize::GrowZeroed)
-        }
-        .map(|b| (b, false))
-      }
-      PageOwner::TlsfSpan(_) => {
-        // SAFETY: `addr` names a live TLSF block fitting `old`.
-        unsafe { self.tlsf.resize_in_place(addr, old, new, kind) }.map(|b| (b, false))
-      }
-      PageOwner::HugeSpan { start, .. } => {
-        // SAFETY: `start` names the live `HugeSpan` at `addr` fitting `old`.
-        unsafe {
-          self.pool.resize_huge_in_place(
-            start,
-            old,
-            new,
-            kind == Resize::GrowZeroed,
-            self.zero_on_free,
-          )
-        }
-        .map(|b| (b, false))
-      }
-      PageOwner::BumpEpoch(_) => None,
-    }
+    // SAFETY: Not at active epoch tail; dispatch cross-engine resize out-of-line.
+    unsafe { self.resize_in_place_epoch_cold(addr, old, new, kind) }
   }
 }
 
