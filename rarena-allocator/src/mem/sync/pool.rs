@@ -538,9 +538,16 @@ impl<const PAGE_SHIFT: u32> SyncGranuleSpanPool<PAGE_SHIFT> {
   }
 
   #[inline]
-  pub(crate) fn store_page(&self, g: u32, value: AtomicPageMapEntry, order: Ordering) {
+  pub(crate) fn store_page_relaxed(&self, g: u32, value: AtomicPageMapEntry) {
     if let Some(slot) = self.page_atomic(g) {
-      slot.store(value.0, order);
+      slot.store(value.0, Ordering::Relaxed);
+    }
+  }
+
+  #[inline]
+  pub(crate) fn store_page_release(&self, g: u32, value: AtomicPageMapEntry) {
+    if let Some(slot) = self.page_atomic(g) {
+      slot.store(value.0, Ordering::Release);
     }
   }
 
@@ -563,9 +570,9 @@ impl<const PAGE_SHIFT: u32> SyncGranuleSpanPool<PAGE_SHIFT> {
 
   fn insert_run(&mut self, start: u32, len: u32) {
     let entry = AtomicPageMapEntry::free(len);
-    self.store_page(start, entry, Ordering::Relaxed);
+    self.store_page_relaxed(start, entry);
     if len > 1 {
-      self.store_page(start + len - 1, entry, Ordering::Relaxed);
+      self.store_page_relaxed(start + len - 1, entry);
     }
     let bin = map_granule_insert(len);
     let head = self.bins.head(bin);
@@ -613,13 +620,9 @@ impl<const PAGE_SHIFT: u32> SyncGranuleSpanPool<PAGE_SHIFT> {
       );
     }
     self.set_link(start, SpanLink::EMPTY);
-    self.store_page(start, AtomicPageMapEntry::UNASSIGNED, Ordering::Relaxed);
+    self.store_page_relaxed(start, AtomicPageMapEntry::UNASSIGNED);
     if len > 1 {
-      self.store_page(
-        start + len - 1,
-        AtomicPageMapEntry::UNASSIGNED,
-        Ordering::Relaxed,
-      );
+      self.store_page_relaxed(start + len - 1, AtomicPageMapEntry::UNASSIGNED);
     }
     self.free_count -= len;
   }
@@ -705,12 +708,12 @@ impl<const PAGE_SHIFT: u32> SyncGranuleSpanPool<PAGE_SHIFT> {
     let entry = mode.entry();
     match mode {
       SyncTagMode::SmallSlab { .. } => {
-        self.store_page(span.start, entry, Ordering::Release);
+        self.store_page_release(span.start, entry);
       }
       SyncTagMode::TlsfSpan { .. } | SyncTagMode::BumpEpoch { .. } => {
         let end = span.start + span.count;
         for g in span.start..end {
-          self.store_page(g, entry, Ordering::Release);
+          self.store_page_release(g, entry);
         }
       }
     }
@@ -754,10 +757,10 @@ impl<const PAGE_SHIFT: u32> SyncGranuleSpanPool<PAGE_SHIFT> {
       len += next;
     }
     if merged != start {
-      self.store_page(start, AtomicPageMapEntry::UNASSIGNED, Ordering::Relaxed);
+      self.store_page_relaxed(start, AtomicPageMapEntry::UNASSIGNED);
     }
     if merged + len != end {
-      self.store_page(end - 1, AtomicPageMapEntry::UNASSIGNED, Ordering::Relaxed);
+      self.store_page_relaxed(end - 1, AtomicPageMapEntry::UNASSIGNED);
     }
     self.insert_run(merged, len);
   }
@@ -768,7 +771,7 @@ impl<const PAGE_SHIFT: u32> SyncGranuleSpanPool<PAGE_SHIFT> {
       && end <= self.num_data_granules()
     {
       for g in start..end {
-        self.store_page(g, AtomicPageMapEntry::UNASSIGNED, Ordering::Relaxed);
+        self.store_page_relaxed(g, AtomicPageMapEntry::UNASSIGNED);
       }
       self.free_granules(start, count);
     }
@@ -784,17 +787,9 @@ impl<const PAGE_SHIFT: u32> SyncGranuleSpanPool<PAGE_SHIFT> {
     let span = self
       .alloc_untagged_aligned(req_g, layout.align())
       .ok_or(AllocError)?;
-    self.store_page(
-      span.start,
-      AtomicPageMapEntry::huge(req_g),
-      Ordering::Release,
-    );
+    self.store_page_release(span.start, AtomicPageMapEntry::huge(req_g));
     if req_g > 1 {
-      self.store_page(
-        span.start + req_g - 1,
-        AtomicPageMapEntry::HUGE_TAIL,
-        Ordering::Release,
-      );
+      self.store_page_release(span.start + req_g - 1, AtomicPageMapEntry::HUGE_TAIL);
     }
     // SAFETY: Detached span lies inside the region window and is unpoisoned.
     let ptr = unsafe { self.ptr_at(span.offset) };
@@ -808,13 +803,9 @@ impl<const PAGE_SHIFT: u32> SyncGranuleSpanPool<PAGE_SHIFT> {
   /// Releases a `HugeSpan` after the caller has performed any optional `zero_on_free` scrub
   /// outside `pool.lock`.
   pub(crate) fn deallocate_huge_after_scrub(&mut self, start: u32, count: u32) {
-    self.store_page(start, AtomicPageMapEntry::UNASSIGNED, Ordering::Relaxed);
+    self.store_page_relaxed(start, AtomicPageMapEntry::UNASSIGNED);
     if count > 1 {
-      self.store_page(
-        start + count - 1,
-        AtomicPageMapEntry::UNASSIGNED,
-        Ordering::Relaxed,
-      );
+      self.store_page_relaxed(start + count - 1, AtomicPageMapEntry::UNASSIGNED);
     }
     self.free_granules(start, count);
   }
@@ -832,13 +823,9 @@ impl<const PAGE_SHIFT: u32> SyncGranuleSpanPool<PAGE_SHIFT> {
     }
     let span = self.span(start, new_g)?;
     // Publish retained boundaries before freeing the tail so backward coalescing never merges it.
-    self.store_page(start, AtomicPageMapEntry::huge(new_g), Ordering::Release);
+    self.store_page_release(start, AtomicPageMapEntry::huge(new_g));
     if new_g > 1 {
-      self.store_page(
-        start + new_g - 1,
-        AtomicPageMapEntry::HUGE_TAIL,
-        Ordering::Release,
-      );
+      self.store_page_release(start + new_g - 1, AtomicPageMapEntry::HUGE_TAIL);
     }
     self.free_granules(start + new_g, old_g - new_g);
     // SAFETY: Retained `[start .. start + new_g)` remains exclusively live.
@@ -899,11 +886,11 @@ impl<const PAGE_SHIFT: u32> SyncGranuleSpanPool<PAGE_SHIFT> {
     let bytes = rel_end - rel_start;
     let end = start + new_g;
     self.unlink_run(succ, avail);
-    self.store_page(start, AtomicPageMapEntry::huge(new_g), Ordering::Release);
+    self.store_page_release(start, AtomicPageMapEntry::huge(new_g));
     if succ < end - 1 {
-      self.store_page(succ, AtomicPageMapEntry::HUGE_INTERIOR, Ordering::Relaxed);
+      self.store_page_relaxed(succ, AtomicPageMapEntry::HUGE_INTERIOR);
     }
-    self.store_page(end - 1, AtomicPageMapEntry::HUGE_TAIL, Ordering::Release);
+    self.store_page_release(end - 1, AtomicPageMapEntry::HUGE_TAIL);
     if avail > need {
       self.insert_run(end, avail - need);
     }
@@ -1075,11 +1062,7 @@ impl<T> SyncDescriptorPool<T> {
       let meta = pool
         .alloc_untagged_aligned(1, granule_size(PAGE_SHIFT))
         .ok_or(AllocError)?;
-      pool.store_page(
-        meta.start,
-        AtomicPageMapEntry::INTERNAL_META,
-        Ordering::Release,
-      );
+      pool.store_page_release(meta.start, AtomicPageMapEntry::INTERNAL_META);
       // SAFETY: `dir < self.dir_len` and `meta.offset` lies in the live region window.
       unsafe {
         (&*self.directory.as_ptr().add(dir))
@@ -1121,7 +1104,7 @@ impl<T> SyncDescriptorPool<T> {
       self.bump_next -= 1;
       self.bump_cap -= (1usize << self.slots_shift) as u32;
       self.active_meta_granules -= 1;
-      pool.store_page(g, AtomicPageMapEntry::UNASSIGNED, Ordering::Relaxed);
+      pool.store_page_relaxed(g, AtomicPageMapEntry::UNASSIGNED);
       pool.free_granules(g, 1);
     } else {
       self.restore_link(reservation.id, reservation.slot);

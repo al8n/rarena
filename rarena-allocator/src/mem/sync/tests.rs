@@ -22,13 +22,16 @@ mod unit {
 
   #[test]
   fn sync_metadata_layout_width_boundaries_and_padding() {
-    // 4 GiB 3-directory hybrid on 64-bit (`PAGE_SHIFT = 16`).
-    let hyb64 = SyncMetadataLayout::with_atomics(16, 65_536usize << 16, 3, 8, 8, 8).unwrap();
-    let (dir_len, _, _, pagemap_off, reserved) = hyb64.table_offsets();
-    assert_eq!(dir_len, 64);
-    assert_eq!(pagemap_off, 525_824);
-    assert_eq!(reserved, 17 * granule_size(16));
-    assert_eq!(hyb64.num_data_granules(), 65_519);
+    #[cfg(target_pointer_width = "64")]
+    {
+      // 4 GiB 3-directory hybrid on 64-bit (`PAGE_SHIFT = 16`).
+      let hyb64 = SyncMetadataLayout::with_atomics(16, 65_536usize << 16, 3, 8, 8, 8).unwrap();
+      let (dir_len, _, _, pagemap_off, reserved) = hyb64.table_offsets();
+      assert_eq!(dir_len, 64);
+      assert_eq!(pagemap_off, 525_824);
+      assert_eq!(reserved, 17 * granule_size(16));
+      assert_eq!(hyb64.num_data_granules(), 65_519);
+    }
 
     // 32-bit odd-directory padding (`T = 64`, `PS = 12`, `E = 1`, `P = 4`, `PM_ALIGN = 8`).
     let pad64 = SyncMetadataLayout::with_atomics(12, 64 << 12, 1, 4, 8, 8).unwrap();
@@ -298,11 +301,10 @@ mod loom_models {
   };
 
   use super::super::{
-    Ordering, PopResult, PresenceRef, REMOTE_NONE, REMOTE_STUB, SHARD_STATE_ABANDONED,
-    SHARD_STATE_ACTIVE, SHARD_STATE_FREE, ShardSlot, SyncEpochArena, SyncSlabArena, SyncTlsfArena,
-    mpsc_pop, mpsc_push_user, pack_presence_word,
+    Ordering, PopResult, REMOTE_NONE, REMOTE_STUB, SHARD_STATE_ABANDONED, SHARD_STATE_ACTIVE,
+    ShardSlot, SyncEpochArena, SyncSlabArena, SyncTlsfArena, mpsc_pop, mpsc_push_user,
+    pack_presence_word,
     pool::{AtomicBool, AtomicPtr, AtomicUsize},
-    unpack_presence_state,
   };
   use crate::mem::{
     config::SizeClassTable,
@@ -326,6 +328,13 @@ mod loom_models {
   // SAFETY: Used in Loom tests to transfer region-derived pointers across simulated threads.
   unsafe impl Send for SendPtr {}
 
+  impl SendPtr {
+    #[inline]
+    fn ptr(self) -> NonNull<u8> {
+      self.0
+    }
+  }
+
   fn builder() -> loom::model::Builder {
     let mut b = loom::model::Builder::new();
     b.preemption_bound = Some(2);
@@ -345,12 +354,12 @@ mod loom_models {
 
       let s1 = Arc::clone(&slot);
       let t1 = thread::spawn(move || {
-        mpsc_push_user(&s1, send_root.0, 64);
+        mpsc_push_user(&s1, send_root.ptr(), 64);
       });
 
       let s2 = Arc::clone(&slot);
       let t2 = thread::spawn(move || {
-        mpsc_push_user(&s2, send_root.0, 128);
+        mpsc_push_user(&s2, send_root.ptr(), 128);
       });
 
       let mut popped = Vec::new();
@@ -741,9 +750,9 @@ mod loom_models {
       let h2 = handle.clone();
       let t2 = thread::spawn(move || {
         // SAFETY: `small` is a live TLSF allocation handed off before spawn.
-        unsafe { h2.deallocate(small.0, l64) };
+        unsafe { h2.deallocate(small.ptr(), l64) };
         // SAFETY: `resizable` is a live HugeSpan handed off before spawn.
-        let grown = unsafe { h2.grow_zeroed(resizable.0, l4k, l8k) };
+        let grown = unsafe { h2.grow_zeroed(resizable.ptr(), l4k, l8k) };
         match grown {
           Ok(g) => {
             // SAFETY: `g` is live with `l8k`.
@@ -753,7 +762,7 @@ mod loom_models {
           }
           Err(_) => {
             // SAFETY: Whole-block preservation guarantees `resizable` remains live with `l4k`.
-            unsafe { h2.deallocate(resizable.0, l4k) };
+            unsafe { h2.deallocate(resizable.ptr(), l4k) };
           }
         }
       });

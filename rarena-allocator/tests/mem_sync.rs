@@ -41,6 +41,20 @@ struct SendBlock {
 
 // SAFETY: Regions and global fallback allocations may be sent across threads for concurrent ops.
 unsafe impl Send for SendBlock {}
+// SAFETY: `SendBlock` carries copied pointer/layout metadata used across synchronized handoffs.
+unsafe impl Sync for SendBlock {}
+
+impl SendBlock {
+  #[inline]
+  fn ptr(self) -> NonNull<u8> {
+    self.ptr
+  }
+
+  #[inline]
+  fn layout(self) -> Layout {
+    self.layout
+  }
+}
 
 #[derive(Clone, Copy)]
 #[repr(C, align(4096))]
@@ -195,12 +209,13 @@ fn exercise_14_rows_local_and_foreign<A: Allocator + Sync>(
     s.spawn(move || {
       // SAFETY: `send_free` and `send_res` were transferred exclusively to this thread.
       unsafe {
-        let f_bytes = core::slice::from_raw_parts(send_free.ptr.as_ptr(), send_free.layout.size());
+        let f_bytes =
+          core::slice::from_raw_parts(send_free.ptr().as_ptr(), send_free.layout().size());
         assert!(f_bytes.iter().all(|&x| x == 0x3C));
-        alloc.deallocate(send_free.ptr, send_free.layout);
+        alloc.deallocate(send_free.ptr(), send_free.layout());
 
         let grown = alloc
-          .grow_zeroed(send_res.ptr, send_res.layout, l_grow)
+          .grow_zeroed(send_res.ptr(), send_res.layout(), l_grow)
           .expect("foreign grow_zeroed");
         assert!(grown.len() >= l_grow.size());
         let g_slice = core::slice::from_raw_parts(grown.cast::<u8>().as_ptr(), grown.len());
@@ -403,7 +418,7 @@ fn cross_view_primary_and_epoch_foreign_relocation_and_accounting() {
   let moved_to_primary = thread::scope(|s| {
     s.spawn(|| {
       // SAFETY: `send_ep` is live with `l64`.
-      let grown = unsafe { arena.grow_zeroed(send_ep.ptr, l64, l256) }.unwrap();
+      let grown = unsafe { arena.grow_zeroed(send_ep.ptr(), l64, l256) }.unwrap();
       // SAFETY: Verify prefix copied and tail zeroed.
       unsafe {
         let bytes = core::slice::from_raw_parts(grown.cast::<u8>().as_ptr(), grown.len());
@@ -430,7 +445,12 @@ fn cross_view_primary_and_epoch_foreign_relocation_and_accounting() {
   let moved_to_epoch = thread::scope(|s| {
     s.spawn(|| {
       // SAFETY: `moved_to_primary` is live with `l256`.
-      let grown = unsafe { arena.epoch().grow_zeroed(moved_to_primary.ptr, l256, l512) }.unwrap();
+      let grown = unsafe {
+        arena
+          .epoch()
+          .grow_zeroed(moved_to_primary.ptr(), l256, l512)
+      }
+      .unwrap();
       // SAFETY: Verify prefix preserved and tail zeroed.
       unsafe {
         let bytes = core::slice::from_raw_parts(grown.cast::<u8>().as_ptr(), grown.len());
@@ -526,7 +546,7 @@ fn hugespan_four_path_concurrent_resize_and_zero_on_free() {
   let relocated = thread::scope(|s| {
     s.spawn(|| {
       // SAFETY: `send_p3` is live with `l8k`.
-      let p4 = unsafe { arena.grow_zeroed(send_p3.ptr, l8k, l12k) }.unwrap();
+      let p4 = unsafe { arena.grow_zeroed(send_p3.ptr(), l8k, l12k) }.unwrap();
       assert_eq!(p4.len(), 12 * 1024);
       // SAFETY: Prefix preserved and tail zeroed.
       unsafe {
@@ -615,7 +635,7 @@ fn detailed_metrics_net_peak_remote_realloc_and_fallback_reentry() {
   let moved = thread::scope(|s| {
     s.spawn(|| {
       // SAFETY: `send_for` is live with `l64`.
-      let g = unsafe { handle.grow(send_for.ptr, l64, l128) }.unwrap();
+      let g = unsafe { handle.grow(send_for.ptr(), l64, l128) }.unwrap();
       SendBlock {
         ptr: g.cast(),
         layout: l128,
@@ -1033,10 +1053,11 @@ fn soak_idle_producer_reclamation_pool_and_max_chunks_scavenge() {
     // Consumer frees ALL allocations remotely while Producer remains idle and alive.
     let items = core::mem::take(&mut *handoff.lock().unwrap());
     thread::scope(|cs| {
+      let a = &arena;
       cs.spawn(move || {
         for item in items {
           // SAFETY: `item` is live with `item.layout`.
-          unsafe { arena.deallocate(item.ptr, item.layout) };
+          unsafe { a.deallocate(item.ptr(), item.layout()) };
         }
       });
     });
@@ -1173,9 +1194,10 @@ fn soak_short_lived_worker_churn_and_oversubscription() {
   // Short-lived worker waves (512 worker lifetimes natively).
   for _ in 0..waves {
     thread::scope(|s| {
+      let mut handles = Vec::with_capacity(per_wave);
       for _ in 0..per_wave {
         let a = &arena;
-        s.spawn(move || {
+        handles.push(s.spawn(move || {
           let p = a.allocate(l64).unwrap();
           let ep = a.epoch().allocate(l64).unwrap();
           // SAFETY: Both allocations are live with `l64`.
@@ -1183,7 +1205,10 @@ fn soak_short_lived_worker_churn_and_oversubscription() {
             a.deallocate(p.cast(), l64);
             a.deallocate(ep.cast(), l64);
           }
-        });
+        }));
+      }
+      for h in handles {
+        h.join().unwrap();
       }
     });
   }
@@ -1191,15 +1216,19 @@ fn soak_short_lived_worker_churn_and_oversubscription() {
   // Oversubscribed simultaneous wave exceeding `max_shards`.
   let bar = Barrier::new(oversub);
   thread::scope(|s| {
+    let mut handles = Vec::with_capacity(oversub);
     for _ in 0..oversub {
       let a = &arena;
       let b = &bar;
-      s.spawn(move || {
+      handles.push(s.spawn(move || {
         let p = a.allocate(l64).unwrap();
         b.wait();
         // SAFETY: `p` is live with `l64`.
         unsafe { a.deallocate(p.cast(), l64) };
-      });
+      }));
+    }
+    for h in handles {
+      h.join().unwrap();
     }
   });
 
@@ -1278,12 +1307,15 @@ fn soak_cross_size_class_phase_shift_and_span_retirement_unpoisoning() {
       }
       // Cross-thread free + purge between every phase shift.
       thread::scope(|s| {
+        let a = &arena;
         s.spawn(move || {
           for b in blocks {
             // SAFETY: `b` is live with `b.layout`.
-            unsafe { arena.deallocate(b.ptr, b.layout) };
+            unsafe { a.deallocate(b.ptr(), b.layout()) };
           }
-        });
+        })
+        .join()
+        .unwrap();
       });
       let _ = arena.purge(PurgeMode::ToPool);
       assert_eq!(arena.stats().region_live_allocs(), 0);
@@ -1337,10 +1369,10 @@ fn peek_only_deallocate_no_adopt_non_auto_reset_cursor_and_tls_lru_eviction() {
     let sl = &slab;
     let bar = &consumer_done;
     let rel = &release_consumer;
-    s.spawn(move || {
+    let h = s.spawn(move || {
       // Consumer ONLY calls deallocate (never allocate!) and stays alive while main checks stats.
       // SAFETY: `produced` is live with `l64`.
-      unsafe { sl.deallocate(produced.ptr, l64) };
+      unsafe { sl.deallocate(produced.ptr(), l64) };
       bar.wait();
       while !rel.load(Ordering::Acquire) {
         thread::yield_now();
@@ -1350,6 +1382,7 @@ fn peek_only_deallocate_no_adopt_non_auto_reset_cursor_and_tls_lru_eviction() {
     // Consumer must NOT have adopted shard 0 (`active_shards == 0`).
     assert_eq!(slab.stats().sync().unwrap().active_shards(), 0);
     release_consumer.store(true, Ordering::Release);
+    h.join().unwrap();
   });
   let _ = slab.purge(PurgeMode::ToPool);
   assert!(slab.try_destroy().is_ok());
@@ -1382,12 +1415,15 @@ fn peek_only_deallocate_no_adopt_non_auto_reset_cursor_and_tls_lru_eviction() {
   }
   // Free all sealed chunks remotely from another thread.
   thread::scope(|s| {
+    let ep_ref = &ep;
     s.spawn(move || {
       for b in ep_blocks {
         // SAFETY: `b` is live with `b.layout`.
-        unsafe { ep.deallocate(b.ptr, b.layout) };
+        unsafe { ep_ref.deallocate(b.ptr(), b.layout()) };
       }
-    });
+    })
+    .join()
+    .unwrap();
   });
   // Trigger partial budget sweeps + full reset + reuse to verify counters zeroed cleanly.
   let fresh = ep.allocate(l2k).unwrap();
@@ -1412,7 +1448,9 @@ fn peek_only_deallocate_no_adopt_non_auto_reset_cursor_and_tls_lru_eviction() {
         // SAFETY: `p` is live with `l64`.
         unsafe { a.deallocate(p.cast(), l64) };
       }
-    });
+    })
+    .join()
+    .unwrap();
   });
   for a in arenas {
     let _ = a.purge(PurgeMode::ToPool);
@@ -1623,10 +1661,13 @@ fn asan_sync_uaf_remote_and_redzone_negative_controls() {
           layout: l32,
         };
         thread::scope(|s| {
+          let a = &arena;
           s.spawn(move || {
             // SAFETY: Foreign free pushes to MPSC remote queue.
-            unsafe { arena.deallocate(send_blk.ptr, l32) };
-          });
+            unsafe { a.deallocate(send_blk.ptr(), l32) };
+          })
+          .join()
+          .unwrap();
         });
         // Drain remote queue so owner shard reclaims & poisons the freed slot.
         let _ = arena.stats();

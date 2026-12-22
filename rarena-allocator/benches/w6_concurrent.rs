@@ -9,7 +9,7 @@ use core::{
 use std::{
   alloc::Global,
   collections::VecDeque,
-  sync::{Arc, Barrier, Mutex},
+  sync::{Arc, Barrier, Condvar, Mutex},
   thread,
   time::Instant,
 };
@@ -154,6 +154,7 @@ struct SpinBarrier {
   n: usize,
   count: Pad<AtomicUsize>,
   epoch: Pad<AtomicU64>,
+  aborted: AtomicBool,
 }
 
 impl SpinBarrier {
@@ -162,7 +163,19 @@ impl SpinBarrier {
       n,
       count: Pad(AtomicUsize::new(0)),
       epoch: Pad(AtomicU64::new(0)),
+      aborted: AtomicBool::new(false),
     }
+  }
+
+  #[inline]
+  fn reset(&self) {
+    self.count.0.store(0, Ordering::Relaxed);
+    self.aborted.store(false, Ordering::Release);
+  }
+
+  #[inline]
+  fn abort(&self) {
+    self.aborted.store(true, Ordering::Release);
   }
 
   #[inline]
@@ -174,7 +187,7 @@ impl SpinBarrier {
       return;
     }
     let mut spins = 0u32;
-    while self.epoch.0.load(Ordering::Acquire) == g {
+    while self.epoch.0.load(Ordering::Acquire) == g && !self.aborted.load(Ordering::Acquire) {
       if spins < 256 {
         core::hint::spin_loop();
         spins += 1;
@@ -577,14 +590,24 @@ fn process_realloc_item<T: W6Target, const FULL_ZERO_VERIFY: bool>(
   Ok(())
 }
 
+struct ParkState {
+  active: bool,
+  shutdown: bool,
+  parked_workers: usize,
+}
+
 struct WorkerShared<T: W6Target> {
   target: Arc<T>,
   num_threads: usize,
   rings_free: Vec<SpscRing<RING_FREE_CAP>>,
   rings_realloc: Vec<SpscRing<RING_REALLOC_CAP>>,
   phase_barrier: SpinBarrier,
+  park_mu: Mutex<ParkState>,
+  park_cv: Condvar,
+  ready_workers: Pad<AtomicUsize>,
   start_gen: Pad<AtomicU64>,
-  done_count: Pad<AtomicUsize>,
+  done_workers: Pad<AtomicUsize>,
+  want_park: AtomicBool,
   shutdown: AtomicBool,
   corrupt_first_realloc: AtomicBool,
   full_zero_verify: AtomicBool,
@@ -595,10 +618,15 @@ struct WorkerShared<T: W6Target> {
 struct W6Runner<T: W6Target + 'static> {
   shared: Arc<WorkerShared<T>>,
   workers: Vec<thread::JoinHandle<()>>,
+  main_anchors: Vec<W6Item>,
+  main_local_buf: VecDeque<W6Item>,
+  active: bool,
 }
 
 impl<T: W6Target + 'static> W6Runner<T> {
   fn new(target: Arc<T>, num_threads: usize) -> Self {
+    assert!(num_threads >= 1);
+    let bg = num_threads - 1;
     let mut rings_free = Vec::with_capacity(num_threads);
     let mut rings_realloc = Vec::with_capacity(num_threads);
     let mut accs = Vec::with_capacity(num_threads);
@@ -617,8 +645,16 @@ impl<T: W6Target + 'static> W6Runner<T> {
       rings_free,
       rings_realloc,
       phase_barrier: SpinBarrier::new(num_threads),
+      park_mu: Mutex::new(ParkState {
+        active: false,
+        shutdown: false,
+        parked_workers: 0,
+      }),
+      park_cv: Condvar::new(),
+      ready_workers: Pad(AtomicUsize::new(0)),
       start_gen: Pad(AtomicU64::new(0)),
-      done_count: Pad(AtomicUsize::new(0)),
+      done_workers: Pad(AtomicUsize::new(0)),
+      want_park: AtomicBool::new(true),
       shutdown: AtomicBool::new(false),
       corrupt_first_realloc: AtomicBool::new(false),
       full_zero_verify: AtomicBool::new(false),
@@ -626,8 +662,10 @@ impl<T: W6Target + 'static> W6Runner<T> {
       first_err: Mutex::new(None),
     });
 
-    let mut workers = Vec::with_capacity(num_threads);
-    for tid in 0..num_threads {
+    // Main thread executes `tid = 0`; spawn only `num_threads - 1` background workers so
+    // `W6a` (4T) uses exactly 4 runnable threads on a 4-vCPU runner with zero oversubscription.
+    let mut workers = Vec::with_capacity(bg);
+    for tid in 1..num_threads {
       let sh = Arc::clone(&shared);
       workers.push(thread::spawn(move || {
         let mut anchors: Vec<W6Item> = Vec::with_capacity(W6A_ANCHORS);
@@ -635,53 +673,145 @@ impl<T: W6Target + 'static> W6Runner<T> {
         let mut seen_gen = 0u64;
 
         loop {
-          let mut spins = 0u32;
-          loop {
-            if sh.shutdown.load(Ordering::Acquire) {
+          // Park in kernel condvar between half-blocks (0% CPU while the other runner executes).
+          {
+            let mut st = sh.park_mu.lock().unwrap();
+            st.parked_workers += 1;
+            if st.parked_workers == bg {
+              sh.park_cv.notify_all();
+            }
+            while !st.active && !st.shutdown {
+              st = sh.park_cv.wait(st).unwrap();
+            }
+            st.parked_workers -= 1;
+            if st.shutdown {
               return;
             }
-            let g = sh.start_gen.0.load(Ordering::Acquire);
-            if g != seen_gen {
-              seen_gen = g;
-              break;
-            }
-            if spins < 256 {
-              core::hint::spin_loop();
-              spins += 1;
-            } else {
-              thread::yield_now();
-            }
           }
+          sh.ready_workers.0.fetch_add(1, Ordering::Release);
 
-          let corrupt = sh.corrupt_first_realloc.load(Ordering::Relaxed);
-          let full_zero = sh.full_zero_verify.load(Ordering::Relaxed);
-          let res = if full_zero {
-            run_worker_iter::<T, true>(&sh, tid, corrupt, &mut anchors, &mut local_buf)
-          } else {
-            run_worker_iter::<T, false>(&sh, tid, corrupt, &mut anchors, &mut local_buf)
-          };
-          match res {
-            Ok((acc_l, acc_f, acc_r)) => {
-              sh.accs[tid][0].0.store(acc_l, Ordering::Relaxed);
-              sh.accs[tid][1].0.store(acc_f, Ordering::Relaxed);
-              sh.accs[tid][2].0.store(acc_r, Ordering::Relaxed);
-            }
-            Err(msg) => {
-              let mut slot = sh.first_err.lock().unwrap();
-              if slot.is_none() {
-                *slot = Some(msg);
+          // Hot spin-dispatch loop for all iterations inside one half-block.
+          loop {
+            let mut spins = 0u32;
+            let mut go_park = false;
+            loop {
+              if sh.shutdown.load(Ordering::Acquire) {
+                return;
+              }
+              let g = sh.start_gen.0.load(Ordering::Acquire);
+              if g != seen_gen {
+                seen_gen = g;
+                break;
+              }
+              if sh.want_park.load(Ordering::Acquire) {
+                go_park = true;
+                break;
+              }
+              if spins < 256 {
+                core::hint::spin_loop();
+                spins += 1;
+              } else {
+                thread::yield_now();
               }
             }
+            if go_park {
+              break;
+            }
+
+            let corrupt = sh.corrupt_first_realloc.load(Ordering::Relaxed);
+            let full_zero = sh.full_zero_verify.load(Ordering::Relaxed);
+            let res = if full_zero {
+              run_worker_iter::<T, true>(&sh, tid, corrupt, &mut anchors, &mut local_buf)
+            } else {
+              run_worker_iter::<T, false>(&sh, tid, corrupt, &mut anchors, &mut local_buf)
+            };
+            match res {
+              Ok((acc_l, acc_f, acc_r)) => {
+                sh.accs[tid][0].0.store(acc_l, Ordering::Relaxed);
+                sh.accs[tid][1].0.store(acc_f, Ordering::Relaxed);
+                sh.accs[tid][2].0.store(acc_r, Ordering::Relaxed);
+              }
+              Err(msg) => {
+                let mut slot = sh.first_err.lock().unwrap();
+                if slot.is_none() {
+                  *slot = Some(msg);
+                }
+              }
+            }
+            sh.done_workers.0.fetch_add(1, Ordering::Release);
           }
-          sh.done_count.0.fetch_add(1, Ordering::Release);
         }
       }));
     }
 
-    Self { shared, workers }
+    if bg > 0 {
+      let mut st = shared.park_mu.lock().unwrap();
+      while st.parked_workers < bg {
+        st = shared.park_cv.wait(st).unwrap();
+      }
+    }
+
+    Self {
+      shared,
+      workers,
+      main_anchors: Vec::with_capacity(W6A_ANCHORS),
+      main_local_buf: VecDeque::with_capacity(W6A_LOCAL_CAP),
+      active: false,
+    }
   }
 
-  fn run_iter(&self, corrupt_first_realloc: bool, full_zero_verify: bool) -> Result<u64, String> {
+  fn activate(&mut self) {
+    if self.active {
+      return;
+    }
+    let bg = self.shared.num_threads - 1;
+    if bg > 0 {
+      self.shared.ready_workers.0.store(0, Ordering::Relaxed);
+      self.shared.want_park.store(false, Ordering::Release);
+      {
+        let mut st = self.shared.park_mu.lock().unwrap();
+        st.active = true;
+        self.shared.park_cv.notify_all();
+      }
+      let mut spins = 0u32;
+      while self.shared.ready_workers.0.load(Ordering::Acquire) < bg {
+        if spins < 256 {
+          core::hint::spin_loop();
+          spins += 1;
+        } else {
+          thread::yield_now();
+        }
+      }
+    }
+    self.active = true;
+  }
+
+  fn park(&mut self) {
+    if !self.active {
+      return;
+    }
+    let bg = self.shared.num_threads - 1;
+    if bg > 0 {
+      {
+        let mut st = self.shared.park_mu.lock().unwrap();
+        st.active = false;
+      }
+      self.shared.want_park.store(true, Ordering::Release);
+      let mut st = self.shared.park_mu.lock().unwrap();
+      while st.parked_workers < bg {
+        st = self.shared.park_cv.wait(st).unwrap();
+      }
+    }
+    self.active = false;
+  }
+
+  fn run_iter_active(
+    &mut self,
+    corrupt_first_realloc: bool,
+    full_zero_verify: bool,
+  ) -> Result<u64, String> {
+    debug_assert!(self.active);
+    let bg = self.shared.num_threads - 1;
     if let Ok(mut e) = self.shared.first_err.lock() {
       *e = None;
     }
@@ -693,16 +823,52 @@ impl<T: W6Target + 'static> W6Runner<T> {
       .shared
       .full_zero_verify
       .store(full_zero_verify, Ordering::Relaxed);
-    self.shared.done_count.0.store(0, Ordering::Relaxed);
-    self.shared.start_gen.0.fetch_add(1, Ordering::Release);
+    self.shared.phase_barrier.reset();
+    self.shared.done_workers.0.store(0, Ordering::Relaxed);
+    if bg > 0 {
+      self.shared.start_gen.0.fetch_add(1, Ordering::Release);
+    }
 
-    let mut spins = 0u32;
-    while self.shared.done_count.0.load(Ordering::Acquire) < self.shared.num_threads {
-      if spins < 256 {
-        core::hint::spin_loop();
-        spins += 1;
-      } else {
-        thread::yield_now();
+    let main_res = if full_zero_verify {
+      run_worker_iter::<T, true>(
+        &self.shared,
+        0,
+        corrupt_first_realloc,
+        &mut self.main_anchors,
+        &mut self.main_local_buf,
+      )
+    } else {
+      run_worker_iter::<T, false>(
+        &self.shared,
+        0,
+        corrupt_first_realloc,
+        &mut self.main_anchors,
+        &mut self.main_local_buf,
+      )
+    };
+    match main_res {
+      Ok((acc_l, acc_f, acc_r)) => {
+        self.shared.accs[0][0].0.store(acc_l, Ordering::Relaxed);
+        self.shared.accs[0][1].0.store(acc_f, Ordering::Relaxed);
+        self.shared.accs[0][2].0.store(acc_r, Ordering::Relaxed);
+      }
+      Err(msg) => {
+        let mut slot = self.shared.first_err.lock().unwrap();
+        if slot.is_none() {
+          *slot = Some(msg);
+        }
+      }
+    }
+
+    if bg > 0 {
+      let mut spins = 0u32;
+      while self.shared.done_workers.0.load(Ordering::Acquire) < bg {
+        if spins < 256 {
+          core::hint::spin_loop();
+          spins += 1;
+        } else {
+          thread::yield_now();
+        }
       }
     }
 
@@ -718,12 +884,33 @@ impl<T: W6Target + 'static> W6Runner<T> {
     }
     Ok(acc)
   }
+
+  fn run_iter(
+    &mut self,
+    corrupt_first_realloc: bool,
+    full_zero_verify: bool,
+  ) -> Result<u64, String> {
+    let was_active = self.active;
+    if !was_active {
+      self.activate();
+    }
+    let res = self.run_iter_active(corrupt_first_realloc, full_zero_verify);
+    if !was_active {
+      self.park();
+    }
+    res
+  }
 }
 
 impl<T: W6Target + 'static> Drop for W6Runner<T> {
   fn drop(&mut self) {
-    self.shared.shutdown.store(true, Ordering::Release);
-    self.shared.start_gen.0.fetch_add(1, Ordering::Release);
+    {
+      let mut st = self.shared.park_mu.lock().unwrap();
+      st.shutdown = true;
+      st.active = true;
+      self.shared.shutdown.store(true, Ordering::Release);
+      self.shared.park_cv.notify_all();
+    }
     for h in self.workers.drain(..) {
       let _ = h.join();
     }
@@ -765,9 +952,13 @@ fn run_worker_iter<T: W6Target, const FULL_ZERO: bool>(
     let sz = log_uniform(rng.next(), 4);
     let tag = rng.next();
     let layout = Layout::from_size_align(sz, 8).unwrap();
-    let blk = target
-      .alloc(layout)
-      .map_err(|_| format!("W6a anchor alloc failed on tid={tid} sz={sz}"))?;
+    let blk = match target.alloc(layout) {
+      Ok(b) => b,
+      Err(_) => {
+        sh.phase_barrier.abort();
+        return Err(format!("W6a anchor alloc failed on tid={tid} sz={sz}"));
+      }
+    };
     let ptr = blk.cast::<u8>();
     // SAFETY: `ptr` is live with `sz >= 16` aligned to 8.
     unsafe {
@@ -782,9 +973,15 @@ fn run_worker_iter<T: W6Target, const FULL_ZERO: bool>(
     let sz = log_uniform(rng.next(), 4);
     let tag = rng.next();
     let layout = Layout::from_size_align(sz, 8).unwrap();
-    let blk = target
-      .alloc(layout)
-      .map_err(|_| format!("W6a step alloc failed on tid={tid} step={step} sz={sz}"))?;
+    let blk = match target.alloc(layout) {
+      Ok(b) => b,
+      Err(_) => {
+        sh.phase_barrier.abort();
+        return Err(format!(
+          "W6a step alloc failed on tid={tid} step={step} sz={sz}"
+        ));
+      }
+    };
     let ptr = blk.cast::<u8>();
     let mut tail_tag = tag ^ 0x5A;
     if corrupt_first_realloc && tid == 0 && step == 3 {
@@ -930,15 +1127,27 @@ fn w6_options() -> Options {
     .with_sync(SyncOptions::new().with_max_shards(32))
 }
 
-fn time_half_block<T: W6Target + 'static>(runner: &W6Runner<T>, samples: usize) -> Vec<f64> {
+fn time_half_block<T: W6Target + 'static>(runner: &mut W6Runner<T>, samples: usize) -> Vec<f64> {
+  runner.activate();
+  let warm = black_box(
+    runner
+      .run_iter_active(false, false)
+      .expect("W6a warmup iter"),
+  );
+  debug_assert_eq!(warm, W6A_REF_CHECKSUM);
   let mut ns_per_op = Vec::with_capacity(samples);
   for _ in 0..samples {
     let t0 = Instant::now();
-    let cks = black_box(runner.run_iter(false, false).expect("W6a timed iter"));
+    let cks = black_box(
+      runner
+        .run_iter_active(false, false)
+        .expect("W6a timed iter"),
+    );
     let dt = t0.elapsed().as_nanos() as f64;
     debug_assert_eq!(cks, W6A_REF_CHECKSUM);
     ns_per_op.push(dt / W6A_OPS_PER_ITER);
   }
+  runner.park();
   ns_per_op
 }
 
@@ -960,11 +1169,11 @@ fn run_abba_for<R: W6Target + 'static>(
   samples: usize,
   check_clean: impl FnOnce(&R),
 ) {
-  let rarena_runner = W6Runner::new(Arc::clone(&rarena), W6A_THREADS);
-  let sys_runner =
+  let mut rarena_runner = W6Runner::new(Arc::clone(&rarena), W6A_THREADS);
+  let mut sys_runner =
     (contender == "system").then(|| W6Runner::new(Arc::new(SystemTarget), W6A_THREADS));
   #[cfg(all(not(miri), not(target_family = "wasm"), any(unix, windows)))]
-  let mi_runner =
+  let mut mi_runner =
     (contender == "mimalloc3").then(|| W6Runner::new(Arc::new(MimallocTarget), W6A_THREADS));
   #[cfg(all(
     not(miri),
@@ -972,36 +1181,51 @@ fn run_abba_for<R: W6Target + 'static>(
     not(target_family = "wasm"),
     not(target_os = "android")
   ))]
-  let je_runner =
+  let mut je_runner =
     (contender == "jemalloc").then(|| W6Runner::new(Arc::new(JemallocTarget), W6A_THREADS));
 
+  rarena_runner.activate();
   for _ in 0..5 {
     assert_eq!(
-      rarena_runner.run_iter(false, false).unwrap(),
+      rarena_runner.run_iter_active(false, false).unwrap(),
       W6A_REF_CHECKSUM
     );
-    match contender {
-      "system" => assert_eq!(
-        sys_runner.as_ref().unwrap().run_iter(false, false).unwrap(),
-        W6A_REF_CHECKSUM
-      ),
-      #[cfg(all(not(miri), not(target_family = "wasm"), any(unix, windows)))]
-      "mimalloc3" => assert_eq!(
-        mi_runner.as_ref().unwrap().run_iter(false, false).unwrap(),
-        W6A_REF_CHECKSUM
-      ),
-      #[cfg(all(
-        not(miri),
-        unix,
-        not(target_family = "wasm"),
-        not(target_os = "android")
-      ))]
-      "jemalloc" => assert_eq!(
-        je_runner.as_ref().unwrap().run_iter(false, false).unwrap(),
-        W6A_REF_CHECKSUM
-      ),
-      other => panic!("unsupported W6 contender: {other}"),
+  }
+  rarena_runner.park();
+
+  match contender {
+    "system" => {
+      let r = sys_runner.as_mut().unwrap();
+      r.activate();
+      for _ in 0..5 {
+        assert_eq!(r.run_iter_active(false, false).unwrap(), W6A_REF_CHECKSUM);
+      }
+      r.park();
     }
+    #[cfg(all(not(miri), not(target_family = "wasm"), any(unix, windows)))]
+    "mimalloc3" => {
+      let r = mi_runner.as_mut().unwrap();
+      r.activate();
+      for _ in 0..5 {
+        assert_eq!(r.run_iter_active(false, false).unwrap(), W6A_REF_CHECKSUM);
+      }
+      r.park();
+    }
+    #[cfg(all(
+      not(miri),
+      unix,
+      not(target_family = "wasm"),
+      not(target_os = "android")
+    ))]
+    "jemalloc" => {
+      let r = je_runner.as_mut().unwrap();
+      r.activate();
+      for _ in 0..5 {
+        assert_eq!(r.run_iter_active(false, false).unwrap(), W6A_REF_CHECKSUM);
+      }
+      r.park();
+    }
+    other => panic!("unsupported W6 contender: {other}"),
   }
 
   let mut json = String::new();
@@ -1013,15 +1237,15 @@ fn run_abba_for<R: W6Target + 'static>(
     if blk > 0 {
       json.push(',');
     }
-    let a1 = time_half_block(&rarena_runner, samples);
+    let a1 = time_half_block(&mut rarena_runner, samples);
     let (b1, b2) = match contender {
       "system" => {
-        let r = sys_runner.as_ref().unwrap();
+        let r = sys_runner.as_mut().unwrap();
         (time_half_block(r, samples), time_half_block(r, samples))
       }
       #[cfg(all(not(miri), not(target_family = "wasm"), any(unix, windows)))]
       "mimalloc3" => {
-        let r = mi_runner.as_ref().unwrap();
+        let r = mi_runner.as_mut().unwrap();
         (time_half_block(r, samples), time_half_block(r, samples))
       }
       #[cfg(all(
@@ -1031,12 +1255,12 @@ fn run_abba_for<R: W6Target + 'static>(
         not(target_os = "android")
       ))]
       "jemalloc" => {
-        let r = je_runner.as_ref().unwrap();
+        let r = je_runner.as_mut().unwrap();
         (time_half_block(r, samples), time_half_block(r, samples))
       }
       other => panic!("unsupported W6 contender: {other}"),
     };
-    let a2 = time_half_block(&rarena_runner, samples);
+    let a2 = time_half_block(&mut rarena_runner, samples);
 
     json.push_str("{\"a1\":");
     push_f64_array(&mut json, &a1);
@@ -1067,7 +1291,7 @@ fn run_abba_for<R: W6Target + 'static>(
 }
 
 // Single-thread SyncHybrid hot workload for deterministic Callgrind 0-Ir NoMetrics parity.
-struct StEntry {
+pub struct StEntry {
   ptr: NonNull<u8>,
   layout: Layout,
   tag: u64,
@@ -1187,14 +1411,16 @@ fn run_scaling_report() {
   for &t in &[1usize, 2, 4, 8] {
     let ops = (t * (W6A_ANCHORS + W6A_STEPS + W6A_STEPS / 4)) as f64;
     let arena = Arc::new(SyncHybridBench::<NoMetrics>::try_new(w6_options()).unwrap());
-    let runner = W6Runner::new(Arc::clone(&arena), t);
-    let _ = runner.run_iter(false, false).unwrap();
+    let mut runner = W6Runner::new(Arc::clone(&arena), t);
+    runner.activate();
+    let _ = runner.run_iter_active(false, false).unwrap();
     let mut times_us = Vec::with_capacity(iters);
     for _ in 0..iters {
       let t0 = Instant::now();
-      let _ = black_box(runner.run_iter(false, false).unwrap());
+      let _ = black_box(runner.run_iter_active(false, false).unwrap());
       times_us.push(t0.elapsed().as_secs_f64() * 1e6);
     }
+    runner.park();
     times_us.sort_by(|a, b| a.total_cmp(b));
     let med = times_us[iters / 2];
     let p99 = times_us[(iters * 99) / 100];
@@ -1242,9 +1468,10 @@ fn run_w6b_churn() {
   // 1. 64 waves x 8 short-lived threads = 512 worker lifetimes.
   for _ in 0..64 {
     thread::scope(|s| {
+      let mut handles = Vec::with_capacity(8);
       for _ in 0..8 {
         let a = &arena;
-        s.spawn(move || {
+        handles.push(s.spawn(move || {
           let p1 = a.allocate(l64).unwrap();
           let p2 = a.allocate(l4k).unwrap();
           let ep = a.epoch().allocate(l64).unwrap();
@@ -1254,7 +1481,10 @@ fn run_w6b_churn() {
             a.deallocate(p2.cast(), l4k);
             a.deallocate(ep.cast(), l64);
           }
-        });
+        }));
+      }
+      for h in handles {
+        h.join().unwrap();
       }
     });
   }
@@ -1262,15 +1492,19 @@ fn run_w6b_churn() {
   // 2. Oversubscribed wave: 32 simultaneous threads > max_shards = 8.
   let bar = Barrier::new(32);
   thread::scope(|s| {
+    let mut handles = Vec::with_capacity(32);
     for _ in 0..32 {
       let a = &arena;
       let b = &bar;
-      s.spawn(move || {
+      handles.push(s.spawn(move || {
         let p = a.allocate(l64).unwrap();
         b.wait();
         // SAFETY: `p` is live with `l64`.
         unsafe { a.deallocate(p.cast(), l64) };
-      });
+      }));
+    }
+    for h in handles {
+      h.join().unwrap();
     }
   });
 
@@ -1291,7 +1525,7 @@ fn run_w6b_churn() {
     let ho = &handoff;
     let bar = &parked;
     let rel = &release;
-    s.spawn(move || {
+    let h = s.spawn(move || {
       let mut items = Vec::with_capacity(2048);
       for i in 0..2048usize {
         let sz = if i % 2 == 0 { 64 } else { 16 * 1024 };
@@ -1325,6 +1559,7 @@ fn run_w6b_churn() {
     // SAFETY: `big` is live with `big_l`.
     unsafe { arena.deallocate(big.cast(), big_l) };
     release.store(true, Ordering::Release);
+    h.join().unwrap();
   });
 
   let _ = arena.purge(PurgeMode::ToPool);
@@ -1343,7 +1578,7 @@ fn run_w6b_churn() {
 fn run_verify() {
   // 1. Verify W6a exact checksum across SyncHybrid, SyncSlabTlsf, System, mimalloc3, jemalloc.
   let hyb = Arc::new(SyncHybridBench::<NoMetrics>::try_new(w6_options()).unwrap());
-  let hyb_runner = W6Runner::new(Arc::clone(&hyb), W6A_THREADS);
+  let mut hyb_runner = W6Runner::new(Arc::clone(&hyb), W6A_THREADS);
   let cks_hyb = hyb_runner.run_iter(false, true).unwrap();
   assert_eq!(
     cks_hyb, W6A_REF_CHECKSUM,
@@ -1361,7 +1596,7 @@ fn run_verify() {
   assert_eq!(hyb.take_diagnostics().fallback_events(), 0);
 
   let stlsf = Arc::new(SyncSlabTlsfBench::<NoMetrics>::try_new(w6_options()).unwrap());
-  let stlsf_runner = W6Runner::new(Arc::clone(&stlsf), W6A_THREADS);
+  let mut stlsf_runner = W6Runner::new(Arc::clone(&stlsf), W6A_THREADS);
   assert_eq!(
     stlsf_runner.run_iter(false, true).unwrap(),
     W6A_REF_CHECKSUM
@@ -1369,13 +1604,13 @@ fn run_verify() {
   drop(stlsf_runner);
   assert_eq!(stlsf.stats().region_live_allocs(), 0);
 
-  let sys_runner = W6Runner::new(Arc::new(SystemTarget), W6A_THREADS);
+  let mut sys_runner = W6Runner::new(Arc::new(SystemTarget), W6A_THREADS);
   assert_eq!(sys_runner.run_iter(false, true).unwrap(), W6A_REF_CHECKSUM);
   drop(sys_runner);
 
   #[cfg(all(not(miri), not(target_family = "wasm"), any(unix, windows)))]
   {
-    let mi_runner = W6Runner::new(Arc::new(MimallocTarget), W6A_THREADS);
+    let mut mi_runner = W6Runner::new(Arc::new(MimallocTarget), W6A_THREADS);
     assert_eq!(mi_runner.run_iter(false, true).unwrap(), W6A_REF_CHECKSUM);
     drop(mi_runner);
   }
@@ -1387,7 +1622,7 @@ fn run_verify() {
     not(target_os = "android")
   ))]
   {
-    let je_runner = W6Runner::new(Arc::new(JemallocTarget), W6A_THREADS);
+    let mut je_runner = W6Runner::new(Arc::new(JemallocTarget), W6A_THREADS);
     assert_eq!(je_runner.run_iter(false, true).unwrap(), W6A_REF_CHECKSUM);
     drop(je_runner);
   }

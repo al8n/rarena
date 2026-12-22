@@ -5,16 +5,19 @@
 //! are accessed strictly via raw field pointers while live so foreign atomic `remote_frees`
 //! updates never alias owner-only field mutations under Stacked or Tree Borrows.
 
+#[cfg(not(all(loom, test)))]
+use core::mem::size_of;
 use core::{
   alloc::{AllocError, Layout},
   marker::PhantomData,
-  mem::size_of,
   num::NonZeroUsize,
   ptr::NonNull,
 };
 
 #[cfg(feature = "std")]
 use super::super::region::run_physical_purge_with_advisor;
+#[cfg(feature = "std")]
+use super::super::stats::PurgeReport;
 use super::super::{
   config::{
     FreeTracker, LUT_NONE, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN, SizeClassTable, SlabTable,
@@ -26,7 +29,7 @@ use super::super::{
   math::{abs_align_pad, bytes_to_granules_ceil, granule_size, granules_to_bytes},
   options::{EpochOptions, TlsfOptions},
   slab::{FREE_NONE, PageListState, SlabAccess, SlabCore, SlabMeta, scrub as slab_scrub},
-  stats::{EpochStats, PurgeReport, SlabStats, TlsfStats},
+  stats::{EpochStats, SlabStats, TlsfStats},
   tlsf::{Carve, SpanBounds, SpanState, TlsfCore, TlsfSpanMeta},
 };
 use super::{
@@ -1466,7 +1469,9 @@ impl SyncChunkMeta {
 #[inline(always)]
 pub(crate) unsafe fn chunk_remote_frees<'a>(ptr: *mut SyncChunkMeta) -> &'a AtomicUsize {
   // SAFETY: Raw field projection avoids retagging owner-only sibling fields.
-  unsafe { &*(&raw const (*ptr).remote_frees) }
+  let field: *const AtomicUsize = unsafe { &raw const (*ptr).remote_frees };
+  // SAFETY: `ptr` points to a committed `Live` `SyncChunkMeta` valid for `'a`.
+  unsafe { &*field }
 }
 
 /// # Safety
@@ -2223,7 +2228,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
       let mask = layout.align() - 1;
       let aligned = p.wrapping_add(mask) & !mask;
       let size = layout.size();
-      if size <= self.active_end - aligned {
+      if aligned >= p && aligned <= self.active_end && size <= self.active_end - aligned {
         // SAFETY: Padding and payload fit within the unused active chunk suffix.
         let start = unsafe { self.active_ptr.byte_add(aligned - p) };
         // SAFETY: New cursor is at most one byte past the active chunk end.

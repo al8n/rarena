@@ -921,7 +921,7 @@ impl<S, M> Drop for ShardPrefixLockGuard<'_, S, M> {
   }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PopResult {
   Node(usize),
   Empty,
@@ -935,11 +935,7 @@ enum DrainOutcome {
 }
 
 #[inline(always)]
-fn mpsc_node_next<'a, S, M>(
-  slot: &'a ShardSlot<S, M>,
-  root: NonNull<u8>,
-  raw_id: usize,
-) -> &'a AtomicUsize {
+fn mpsc_node_next<S, M>(slot: &ShardSlot<S, M>, root: NonNull<u8>, raw_id: usize) -> &AtomicUsize {
   if raw_id == REMOTE_STUB {
     &slot.stub_next.0
   } else {
@@ -1640,27 +1636,26 @@ impl<A: SyncArenaBackend> Drop for SyncCell<A> {
       .arena_alive
       .store(false, Ordering::Release);
 
-    if !can_destroy {
+    if can_destroy {
+      #[cfg(rarena_asan_poison)]
+      if self.backend.region().is_owned() {
+        // SAFETY: Exclusive last-owner teardown with zero live allocations restores accessibility
+        // before `Region::drop` checks shadow state and releases the backing.
+        unsafe { super::granule::restore(self.usable_base, self.region_usable_len) };
+      }
+
+      #[cfg(all(loom, test))]
+      // SAFETY: Exclusive last-owner teardown with zero live allocations drops Loom atomics before
+      // `Region::drop` frees the backing storage.
+      unsafe {
+        self.pool.0.get_mut().drop_loom_atomics();
+      }
+    } else {
       self.backend.leak_backing();
       if any_stalled {
         // Conservatively retain shard slots if an external producer left a queue mid-push.
         self.shards.leak();
       }
-      return;
-    }
-
-    #[cfg(rarena_asan_poison)]
-    if self.backend.region().is_owned() {
-      // SAFETY: Exclusive last-owner teardown with zero live allocations restores accessibility
-      // before `Region::drop` checks shadow state and releases the backing.
-      unsafe { super::granule::restore(self.usable_base, self.region_usable_len) };
-    }
-
-    #[cfg(all(loom, test))]
-    // SAFETY: Exclusive last-owner teardown with zero live allocations drops Loom atomics before
-    // `Region::drop` frees the backing storage.
-    unsafe {
-      self.pool.0.get_mut().drop_loom_atomics();
     }
   }
 }
@@ -5275,6 +5270,10 @@ macro_rules! sync_owned_try_destroy {
   () => {
     /// Explicitly destroys this arena if zero live allocations and zero stalled remote-free
     /// queues remain, returning `Err((self, DestroyError::Busy { live_allocs }))` otherwise.
+    #[allow(
+      clippy::result_large_err,
+      reason = "try_destroy returns ownership of Self on DestroyError::Busy by public API contract"
+    )]
     pub fn try_destroy(mut self) -> Result<(), (Self, DestroyError)> {
       let (live_allocs, any_stalled) = self.cell.drain_and_count_live();
       if live_allocs == 0 && !any_stalled {
@@ -6442,19 +6441,17 @@ pub type SyncHybridArenaEpochHandle<
 >;
 
 const _: () = {
-  fn assert_traits<T: Send + Sync + UnwindSafe + RefUnwindSafe>() {}
-  fn _check() {
-    assert_traits::<SyncSlabArena<'static>>();
-    assert_traits::<SyncTlsfArena<'static>>();
-    assert_traits::<SyncEpochArena<'static>>();
-    assert_traits::<SyncSlabTlsfArena<'static>>();
-    assert_traits::<SyncTlsfEpochArena<'static>>();
-    assert_traits::<SyncSlabEpochArena<'static>>();
-    assert_traits::<SyncHybridArena<'static>>();
-    assert_traits::<SyncHybridArenaRef<'static, 'static>>();
-    assert_traits::<SyncHybridArenaHandle<'static>>();
-    assert_traits::<SyncHybridArenaEpochHandle<'static>>();
-  }
+  const fn assert_traits<T: Send + Sync + UnwindSafe + RefUnwindSafe>() {}
+  assert_traits::<SyncSlabArena<'static>>();
+  assert_traits::<SyncTlsfArena<'static>>();
+  assert_traits::<SyncEpochArena<'static>>();
+  assert_traits::<SyncSlabTlsfArena<'static>>();
+  assert_traits::<SyncTlsfEpochArena<'static>>();
+  assert_traits::<SyncSlabEpochArena<'static>>();
+  assert_traits::<SyncHybridArena<'static>>();
+  assert_traits::<SyncHybridArenaRef<'static, 'static>>();
+  assert_traits::<SyncHybridArenaHandle<'static>>();
+  assert_traits::<SyncHybridArenaEpochHandle<'static>>();
 };
 
 #[cfg(test)]
