@@ -794,6 +794,110 @@ fn slab_owned_storage_slot_uaf_and_redzone_poisoned_until_clean_drop() {
   check_owned::<BitmapTracker>(true);
 }
 
+#[cfg(all(rarena_asan_poison, any(feature = "std", feature = "alloc")))]
+#[test]
+fn slab_poison_fresh_page_respects_sub_8_byte_slot_granules() {
+  use super::super::config::ClassGeom;
+  use super::{poison_fresh_page, restore};
+  use core::ptr::NonNull;
+
+  unsafe extern "C" {
+    fn __asan_address_is_poisoned(addr: *const u8) -> core::ffi::c_int;
+  }
+
+  let mut backing = AlignedBacking::new(4096, 0);
+  let page_base = NonNull::new(backing.as_mut_slice().as_mut_ptr().cast::<u8>()).unwrap();
+
+  let cases = [
+    // (slot_size, slot_align, slot_cap, data_origin, tier, expected_unpoisoned_range)
+    (
+      32u32,
+      32u32,
+      127u32,
+      32u32,
+      BitmapTier::TierB,
+      0usize..0usize,
+    ),
+    (12, 4, 337, 48, BitmapTier::TierB, 48..4096),
+    (12, 4, 335, 48, BitmapTier::TierB, 48..4072),
+    (12, 4, 341, 0, BitmapTier::TierA, 0..4096),
+    (28, 4, 146, 0, BitmapTier::TierA, 0..4088),
+  ];
+
+  for (slot_size, slot_align, slot_cap, data_origin, tier, unpoisoned) in cases {
+    let geom = ClassGeom {
+      slot_size,
+      slot_align,
+      slot_cap,
+      data_origin,
+      magic_mul: 0,
+      lut_start: 0,
+      lut_end: 0,
+      l1_words: 0,
+      tier,
+    };
+    // SAFETY: `backing` is exclusively owned, 4096-byte aligned, and restored after each case.
+    unsafe {
+      poison_fresh_page(page_base, geom, 4096);
+      for off in 0..4096 {
+        let is_poisoned = __asan_address_is_poisoned(page_base.byte_add(off).as_ptr()) != 0;
+        let expect_poisoned = !unpoisoned.contains(&off);
+        assert_eq!(
+          is_poisoned, expect_poisoned,
+          "slot_size={slot_size} cap={slot_cap} origin={data_origin} off={off}"
+        );
+      }
+      restore(page_base, 4096);
+    }
+  }
+}
+
+#[cfg(all(
+  target_pointer_width = "32",
+  rarena_asan_poison,
+  any(feature = "std", feature = "alloc")
+))]
+#[test]
+fn slab_owned_32bit_odd_4b_classes_remain_accessible_under_asan() {
+  use super::super::{
+    BackingKind, DefaultSlabClasses, LocalSlabArena, MemoryOptions, Options, PurgeMode,
+  };
+  use core::alloc::Allocator;
+
+  fn check<T: FreeTracker>() {
+    let opts = Options::new()
+      .with_memory(
+        MemoryOptions::new()
+          .with_backing(BackingKind::AlignedHeap)
+          .with_virtual_capacity(512 * 1024)
+          .with_zero_on_free(true),
+      )
+      .with_slab(SlabOptions::new().with_empty_page_cache_limit(1));
+    let arena = LocalSlabArena::<DefaultSlabClasses, T, 15, 13>::try_new(opts).unwrap();
+    for size in [4usize, 12, 20, 28] {
+      let layout = Layout::from_size_align(size, 4).unwrap();
+      let blk = arena.allocate_zeroed(layout).unwrap();
+      // SAFETY: `blk` is exclusively owned and accessible for `size` bytes.
+      unsafe {
+        let slice = core::slice::from_raw_parts_mut(blk.cast::<u8>().as_ptr(), size);
+        assert!(slice.iter().all(|&b| b == 0));
+        slice.fill(0xA5);
+        arena.deallocate(blk.cast(), layout);
+      }
+      // Reactivate from EmptyCached and allocate again.
+      let blk2 = arena.allocate_zeroed(layout).unwrap();
+      // SAFETY: `blk2` is exclusively owned and accessible for `size` bytes.
+      unsafe {
+        arena.deallocate(blk2.cast(), layout);
+      }
+    }
+    let _ = arena.purge(PurgeMode::ToPool).unwrap();
+  }
+
+  check::<IntrusiveFreelist>();
+  check::<BitmapTracker>();
+}
+
 #[test]
 fn c7_local_slab_arena_verify_invariants() {
   use super::super::{LocalSlabArena, Options, PurgeMode};

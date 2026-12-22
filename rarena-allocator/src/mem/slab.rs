@@ -81,6 +81,34 @@ unsafe fn unpoison_slot(ptr: NonNull<u8>, len: usize) {
   }
 }
 
+/// Poisons a freshly acquired slab page without poisoning shared-granule slot ranges on 32-bit
+/// targets whose slot size is not an 8-byte multiple.
+///
+/// # Safety
+/// The caller owns the entire unpoisoned `[page_base, page_base + page_size)` granule exclusively.
+#[cfg(rarena_asan_poison)]
+#[inline]
+unsafe fn poison_fresh_page(page_base: NonNull<u8>, geom: ClassGeom, page_size: usize) {
+  let slot_size = geom.slot_size as usize;
+  if (slot_size & 7) == 0 {
+    // SAFETY: `page_base` and `geom.data_origin` are 8-byte aligned and `slot_size` is an 8-byte
+    // multiple, so every slot spans complete 8-byte shadow granules.
+    unsafe { invalidate(page_base, page_size) };
+    return;
+  }
+  let data_origin = geom.data_origin as usize;
+  if data_origin > 0 {
+    // SAFETY: `data_origin` is an 8-byte multiple covering only the page-start bitmap header.
+    unsafe { invalidate(page_base, data_origin) };
+  }
+  let slots_end = data_origin + (geom.slot_cap as usize) * slot_size;
+  let tail = slots_end.next_multiple_of(8);
+  if tail < page_size {
+    // SAFETY: `[tail, page_size)` lies strictly past all slots on complete 8-byte shadow granules.
+    unsafe { invalidate(page_base.byte_add(tail), page_size - tail) };
+  }
+}
+
 /// # Safety
 /// The caller exclusively owns `[block, block + len)`.
 #[cold]
@@ -815,8 +843,8 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
       if self.poison {
         // SAFETY: `pid` owns the entire fresh granule exclusively.
         let page_base = unsafe { self.descriptors.get(pid) }.page_base;
-        // SAFETY: Poison the whole page so unallocated slots, bitmap header, and padding trap.
-        unsafe { invalidate(page_base, granule_size(PAGE_SHIFT)) };
+        // SAFETY: The freshly acquired granule is exclusively owned and unpoisoned.
+        unsafe { poison_fresh_page(page_base, geom, granule_size(PAGE_SHIFT)) };
       }
       pid
     };
