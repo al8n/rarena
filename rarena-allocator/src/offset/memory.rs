@@ -1213,35 +1213,11 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  pub(crate) fn map_mut_with_path_builder<PB, E>(
-    path_builder: PB,
-    opts: Options,
-  ) -> Result<Self, either::Either<E, std::io::Error>>
-  where
-    PB: FnOnce() -> Result<std::path::PathBuf, E>,
-  {
-    let path = path_builder().map_err(either::Either::Left)?;
-    Self::map_mut_in(path, opts, false, mmap_mut).map_err(either::Either::Right)
-  }
-
-  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_copy<P: AsRef<std::path::Path>>(
     path: P,
     opts: Options,
   ) -> std::io::Result<Self> {
     Self::map_mut_in(path.as_ref().to_path_buf(), opts, true, mmap_copy)
-  }
-
-  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  pub(crate) fn map_copy_with_path_builder<PB, E>(
-    path_builder: PB,
-    opts: Options,
-  ) -> Result<Self, either::Either<E, std::io::Error>>
-  where
-    PB: FnOnce() -> Result<std::path::PathBuf, E>,
-  {
-    let path = path_builder().map_err(either::Either::Left)?;
-    Self::map_mut_in(path, opts, true, mmap_copy).map_err(either::Either::Right)
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -1553,32 +1529,8 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  pub(crate) fn map_with_path_builder<PB, E>(
-    path_builder: PB,
-    opts: Options,
-  ) -> Result<Self, either::Either<E, std::io::Error>>
-  where
-    PB: FnOnce() -> Result<std::path::PathBuf, E>,
-  {
-    let path = path_builder().map_err(either::Either::Left)?;
-    Self::map_in(path, opts, mmap).map_err(either::Either::Right)
-  }
-
-  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map<P: AsRef<std::path::Path>>(path: P, opts: Options) -> std::io::Result<Self> {
     Self::map_in(path.as_ref().to_path_buf(), opts, mmap)
-  }
-
-  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  pub(crate) fn map_copy_read_only_with_path_builder<PB, E>(
-    path_builder: PB,
-    opts: Options,
-  ) -> Result<Self, either::Either<E, std::io::Error>>
-  where
-    PB: FnOnce() -> Result<std::path::PathBuf, E>,
-  {
-    let path = path_builder().map_err(either::Either::Left)?;
-    Self::map_in(path, opts, mmap_copy_read_only).map_err(either::Either::Right)
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]

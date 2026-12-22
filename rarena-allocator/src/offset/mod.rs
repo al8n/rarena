@@ -28,16 +28,19 @@ pub use bytes::*;
 pub use contiguous::{
   ContiguousLayout, ContiguousPublished, ContiguousReservation, LayoutPart, MAX_CONTIGUOUS_PARTS,
 };
-pub use either;
 pub use error::*;
-#[doc(hidden)]
-pub use freelist::measure_v1_freelist_steps;
 pub use object::*;
 pub use options::*;
 pub use read_only::ReadOnlyView;
 pub use stats::OffsetStats;
 pub use sub_bump::{SubBump, SubBumpOwned, SubBumpStats};
 pub use vacant::{PublishedSpan, VacantBuffer, VacantBufferOwned, VacantSlice};
+
+/// For the benchmarks and tests of this crate. Not part of its interface.
+#[doc(hidden)]
+pub mod __private {
+  pub use super::freelist::measure_v1_freelist_steps;
+}
 
 #[cold]
 #[inline(never)]
@@ -132,7 +135,9 @@ bitflags::bitflags! {
 }
 
 /// A memory chunk allocated from an `offset` [`Allocator`].
-pub trait Buffer {
+///
+/// This trait is sealed: the buffers of this module implement it, and no other type can.
+pub trait Buffer: sealed::SealedBuffer {
   /// Returns how many accessible bytes the buffer occupies.
   fn capacity(&self) -> usize;
 

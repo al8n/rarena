@@ -3,7 +3,7 @@ use core::cell::Cell;
 #[cfg(target_has_atomic = "64")]
 use super::common::AtomicU64;
 use super::{
-  Error, Freelist, Meta,
+  Allocator, BytesMut, BytesRefMut, Error, Freelist, Meta, Owned, RefMut,
   common::{AtomicUsize, Ordering, UnsafeCell, UnsafeCellExt},
   memory::Memory,
 };
@@ -156,6 +156,14 @@ pub trait HeaderV1Ops: Sized {
   #[cfg(all(loom, test))]
   fn loom_snapshot(&self) -> (u32, u32, u32, u32, u32, u32, u32, u32, [u8; 8]);
 }
+
+/// Sealed trait preventing external implementations of [`Buffer`](super::Buffer).
+pub trait SealedBuffer {}
+
+impl<A: Allocator> SealedBuffer for BytesMut<A> {}
+impl<A: Allocator> SealedBuffer for BytesRefMut<'_, A> {}
+impl<T, A: Allocator> SealedBuffer for Owned<T, A> {}
+impl<T, A: Allocator> SealedBuffer for RefMut<'_, T, A> {}
 
 /// Sealed trait preventing external implementations of [`Allocator`](super::Allocator).
 #[allow(private_bounds)]

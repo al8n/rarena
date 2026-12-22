@@ -1717,19 +1717,6 @@ macro_rules! common_unit_tests {
     }
 
     #[test]
-    #[cfg(all(
-      feature = "memmap",
-      feature = "std",
-      not(target_family = "wasm"),
-      not(all(loom, test))
-    ))]
-    fn test_path_builder_operations() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::path_builder_operations::<$ty>($prefix);
-      });
-    }
-
-    #[test]
     #[cfg(not(all(loom, test)))]
     fn test_arena_clear_unify() {
       $crate::offset::tests::run(|| {
@@ -6760,119 +6747,6 @@ pub(crate) fn allocate_slow_path<A: Allocator>(l: A, max_segment_node_size: u32)
   // allocate from segments
   for i in (1..=5).rev() {
     l.alloc_bytes(i * 50 - max_segment_node_size).unwrap();
-  }
-}
-
-#[cfg(all(
-  feature = "memmap",
-  feature = "std",
-  not(target_family = "wasm"),
-  not(all(loom, test))
-))]
-pub(crate) fn path_builder_operations<A: Allocator>(prefix: &str) {
-  let dir = tempfile::tempdir().unwrap();
-
-  // Test map_mut_with_path_builder
-  {
-    let p = dir
-      .path()
-      .join(std::format!("test_{prefix}_path_builder_mut"));
-    let arena = unsafe {
-      Options::new()
-        .with_capacity(1024)
-        .with_create_new(true)
-        .with_read(true)
-        .with_write(true)
-        .map_mut_with_path_builder::<A, _, std::io::Error>(|| Ok(p.clone()))
-        .unwrap()
-    };
-    let _ = arena.alloc_bytes(32).unwrap();
-    assert!(arena.path().is_some());
-  }
-
-  // Test map_with_path_builder
-  {
-    let p = dir
-      .path()
-      .join(std::format!("test_{prefix}_path_builder_read"));
-    // First create the file
-    unsafe {
-      let _arena = Options::new()
-        .with_capacity(1024)
-        .with_create_new(true)
-        .with_read(true)
-        .with_write(true)
-        .map_mut::<A, _>(&p)
-        .unwrap();
-    }
-    // Then open read-only with path builder
-    let arena = unsafe {
-      Options::new()
-        .with_read(true)
-        .map_with_path_builder::<A, _, std::io::Error>(|| Ok(p.clone()))
-        .unwrap()
-    };
-    assert!(arena.read_only());
-  }
-
-  // Test map_copy_with_path_builder
-  {
-    let p = dir
-      .path()
-      .join(std::format!("test_{prefix}_path_builder_copy"));
-    unsafe {
-      let _arena = Options::new()
-        .with_capacity(1024)
-        .with_create_new(true)
-        .with_read(true)
-        .with_write(true)
-        .map_mut::<A, _>(&p)
-        .unwrap();
-    }
-    let arena = unsafe {
-      Options::new()
-        .with_read(true)
-        .with_write(true)
-        .map_copy_with_path_builder::<A, _, std::io::Error>(|| Ok(p.clone()))
-        .unwrap()
-    };
-    let _ = arena.alloc_bytes(32).unwrap();
-  }
-
-  // Test map_copy_read_only_with_path_builder
-  {
-    let p = dir
-      .path()
-      .join(std::format!("test_{prefix}_path_builder_copy_ro"));
-    unsafe {
-      let _arena = Options::new()
-        .with_capacity(1024)
-        .with_create_new(true)
-        .with_read(true)
-        .with_write(true)
-        .map_mut::<A, _>(&p)
-        .unwrap();
-    }
-    let arena = unsafe {
-      Options::new()
-        .with_read(true)
-        .map_copy_read_only_with_path_builder::<A, _, std::io::Error>(|| Ok(p.clone()))
-        .unwrap()
-    };
-    assert!(arena.read_only());
-  }
-
-  // Test path_builder error propagation
-  {
-    let res = unsafe {
-      Options::new()
-        .with_capacity(1024)
-        .with_create_new(true)
-        .with_read(true)
-        .with_write(true)
-        .map_mut_with_path_builder::<A, _, &str>(|| Err("path builder error"))
-    };
-    assert!(res.is_err());
   }
 }
 

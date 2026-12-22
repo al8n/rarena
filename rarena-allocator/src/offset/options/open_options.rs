@@ -301,25 +301,6 @@ impl Options {
     constructor!(self.map(p))
   }
 
-  /// Opens a read-only allocator backed by a file memory map using a path builder.
-  ///
-  /// ## Safety
-  /// See [`Options::map`].
-  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  #[cfg_attr(
-    docsrs,
-    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
-  )]
-  pub unsafe fn map_with_path_builder<A: Allocator, PB, E>(
-    self,
-    path_builder: PB,
-  ) -> Result<A, either::Either<E, std::io::Error>>
-  where
-    PB: FnOnce() -> Result<std::path::PathBuf, E>,
-  {
-    constructor!(self.map_with_path_builder(path_builder))
-  }
-
   /// Opens a writable copy-on-write allocator backed by a file memory map.
   ///
   /// ## Safety
@@ -335,26 +316,6 @@ impl Options {
     path: P,
   ) -> std::io::Result<A> {
     constructor!(self.map_copy(path))
-  }
-
-  /// Opens a writable copy-on-write allocator backed by a file memory map using a path builder.
-  ///
-  /// ## Safety
-  /// See [`Options::map`].
-  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  #[cfg_attr(
-    docsrs,
-    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
-  )]
-  #[inline]
-  pub unsafe fn map_copy_with_path_builder<A: Allocator, PB, E>(
-    self,
-    path_builder: PB,
-  ) -> Result<A, either::Either<E, std::io::Error>>
-  where
-    PB: FnOnce() -> Result<std::path::PathBuf, E>,
-  {
-    constructor!(self.map_copy_with_path_builder(path_builder))
   }
 
   /// Opens a read-only copy-on-write allocator backed by a file memory map.
@@ -374,25 +335,6 @@ impl Options {
     constructor!(self.map_copy_read_only(path))
   }
 
-  /// Opens a read-only copy-on-write allocator backed by a file memory map using a path builder.
-  ///
-  /// ## Safety
-  /// See [`Options::map`].
-  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  #[cfg_attr(
-    docsrs,
-    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
-  )]
-  pub unsafe fn map_copy_read_only_with_path_builder<A: Allocator, PB, E>(
-    self,
-    path_builder: PB,
-  ) -> Result<A, either::Either<E, std::io::Error>>
-  where
-    PB: FnOnce() -> Result<std::path::PathBuf, E>,
-  {
-    constructor!(self.map_copy_read_only_with_path_builder(path_builder))
-  }
-
   /// Creates or opens a writable allocator backed by a file memory map.
   ///
   /// ## Safety
@@ -408,26 +350,6 @@ impl Options {
     path: P,
   ) -> std::io::Result<A> {
     constructor!(self.map_mut(path))
-  }
-
-  /// Creates or opens a writable allocator backed by a file memory map using a path builder.
-  ///
-  /// ## Safety
-  /// See [`Options::map`].
-  #[inline]
-  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  #[cfg_attr(
-    docsrs,
-    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
-  )]
-  pub unsafe fn map_mut_with_path_builder<A: Allocator, PB, E>(
-    self,
-    path_builder: PB,
-  ) -> Result<A, either::Either<E, std::io::Error>>
-  where
-    PB: FnOnce() -> Result<std::path::PathBuf, E>,
-  {
-    constructor!(self.map_mut_with_path_builder(path_builder))
   }
 }
 

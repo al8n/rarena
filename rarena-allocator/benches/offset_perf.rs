@@ -9,8 +9,8 @@ use std::{
 };
 
 use rarena_allocator::offset::{
-  Allocator, Buffer, ContiguousLayout, FormatVersion, Freelist, Options, measure_v1_freelist_steps,
-  sync, unsync,
+  __private::measure_v1_freelist_steps, Allocator, Buffer, ContiguousLayout, FormatVersion,
+  Freelist, Options, sync, unsync,
 };
 
 const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
