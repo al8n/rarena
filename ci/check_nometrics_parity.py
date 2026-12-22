@@ -4,7 +4,7 @@
 Compiles the real workspace benchmarks alongside a genuinely uninstrumented copy
 (with the `Accounting::metrics` field and complete metrics guards removed from
 `local.rs`) in a temporary directory, then compares arena sizes and Callgrind
-`Ir` for W3, W4 and W5 against the uninstrumented and detailed variants.
+`Ir` for W1, W2, W3, W4 and W5 against the uninstrumented and detailed variants.
 """
 
 from __future__ import annotations
@@ -69,8 +69,8 @@ def strip_metrics_from_local_rs(source: str) -> str:
         raise ValueError("Expected exactly one Accounting metrics field")
     out = out.replace("  metrics: M,\n", "  _metrics: PhantomData<M>,\n", 1)
     snapshot = "      metrics: self.counts.metrics.snapshot(),\n"
-    if out.count(snapshot) != 2:
-        raise ValueError("Expected exactly two metrics snapshots")
+    if out.count(snapshot) != 3:
+        raise ValueError("Expected exactly three metrics snapshots")
     out = out.replace(snapshot, "      metrics: None,\n")
 
     # Remove the three metrics-only reads only in their expected methods,
@@ -150,7 +150,7 @@ def strip_metrics_from_local_rs(source: str) -> str:
         ("live_block_phys_len", r"(?m)^  unsafe fn live_block_phys_len\("),
         ("RESIZE_IN_PLACE_IS_TAIL_LIFO", r"(?m)^  const RESIZE_IN_PLACE_IS_TAIL_LIFO\b"),
     ):
-        if len(re.findall(rf"\b{symbol}\b", out)) != 3 or len(re.findall(declaration, out)) != 3:
+        if len(re.findall(rf"\b{symbol}\b", out)) != 4 or len(re.findall(declaration, out)) != 4:
             raise ValueError(f"Residual or unexpected metrics-only reference: {symbol}")
     records = set(re.findall(r"\b(record_[a-zA-Z0-9_]+)\b", out))
     diagnostics = {"record_fallback", "record_hugepage_fallback", "record_oom", "record_purge"}
@@ -286,8 +286,8 @@ def build_bench(manifest_dir: pathlib.Path, bench_name: str) -> pathlib.Path:
     return exes[-1]
 
 
-def measure_size(bench_bin: pathlib.Path) -> int:
-    out = subprocess.check_output([str(bench_bin), "--print-nometrics-size"], text=True).strip()
+def measure_size(bench_bin: pathlib.Path, flag: str = "--print-nometrics-size") -> int:
+    out = subprocess.check_output([str(bench_bin), flag], text=True).strip()
     return int(out)
 
 
@@ -478,7 +478,7 @@ def main(argv: Sequence[str]) -> int:
     ap = argparse.ArgumentParser(description="Check 0-byte and 0-Ir NoMetrics parity")
     ap.add_argument("--selftest", action="store_true", help="Run offline selftests")
     ap.add_argument("--repo-root", default=".", help="Workspace root directory")
-    ap.add_argument("--base-dir", help="Optional merge-base checkout directory for W3 Ir regression check (<= 1.02)")
+    ap.add_argument("--base-dir", help="Optional merge-base checkout directory for W3/W4/W5 Ir regression checks (<= 1.02)")
     ap.add_argument("--work-dir", help="Temporary directory for uninstrumented build and outputs")
     ap.add_argument("--summary-out", help="Optional Markdown file to append summary table to")
     args = ap.parse_args(argv)
@@ -507,12 +507,24 @@ def main(argv: Sequence[str]) -> int:
         encoding="utf-8",
     )
 
+    real_w1 = build_bench(repo_root, "w1_slab")
+    uninstr_w1 = build_bench(uninstr_dir, "w1_slab")
+    real_w2 = build_bench(repo_root, "w2_churn")
+    uninstr_w2 = build_bench(uninstr_dir, "w2_churn")
     real_w3 = build_bench(repo_root, "w3_epoch")
     uninstr_w3 = build_bench(uninstr_dir, "w3_epoch")
     real_w4 = build_bench(repo_root, "w4_tlsf")
     uninstr_w4 = build_bench(uninstr_dir, "w4_tlsf")
     real_w5 = build_bench(repo_root, "w5_overaligned")
     uninstr_w5 = build_bench(uninstr_dir, "w5_overaligned")
+
+    w1_fl_size_real = measure_size(real_w1, "--print-nometrics-size")
+    w1_fl_size_uninstr = measure_size(uninstr_w1, "--print-nometrics-size")
+    w1_fl_size_delta = w1_fl_size_real - w1_fl_size_uninstr
+
+    w1_bm_size_real = measure_size(real_w1, "--print-bitmap-nometrics-size")
+    w1_bm_size_uninstr = measure_size(uninstr_w1, "--print-bitmap-nometrics-size")
+    w1_bm_size_delta = w1_bm_size_real - w1_bm_size_uninstr
 
     w3_size_real = measure_size(real_w3)
     w3_size_uninstr = measure_size(uninstr_w3)
@@ -521,6 +533,50 @@ def main(argv: Sequence[str]) -> int:
     w4_size_real = measure_size(real_w4)
     w4_size_uninstr = measure_size(uninstr_w4)
     w4_size_delta = w4_size_real - w4_size_uninstr
+
+    w1_fl_ir_nm = run_callgrind(
+        real_w1, "rarena_w1_freelist_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w1fl.nm.out"
+    )
+    w1_fl_ir_un = run_callgrind(
+        uninstr_w1, "rarena_w1_freelist_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w1fl.un.out"
+    )
+    w1_fl_ir_det = run_callgrind(
+        real_w1, "rarena_w1_freelist_hot_detailed", "--callgrind-detailed", work_dir / "cg.w1fl.det.out"
+    )
+    w1_fl_ir_delta = w1_fl_ir_nm - w1_fl_ir_un
+
+    w1_bm_ir_nm = run_callgrind(
+        real_w1, "rarena_w1_bitmap_hot_nometrics", "--callgrind-bitmap-nometrics", work_dir / "cg.w1bm.nm.out"
+    )
+    w1_bm_ir_un = run_callgrind(
+        uninstr_w1, "rarena_w1_bitmap_hot_nometrics", "--callgrind-bitmap-nometrics", work_dir / "cg.w1bm.un.out"
+    )
+    w1_bm_ir_det = run_callgrind(
+        real_w1, "rarena_w1_bitmap_hot_detailed", "--callgrind-bitmap-detailed", work_dir / "cg.w1bm.det.out"
+    )
+    w1_bm_ir_delta = w1_bm_ir_nm - w1_bm_ir_un
+
+    w2_fl_ir_nm = run_callgrind(
+        real_w2, "rarena_w2_freelist_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w2fl.nm.out"
+    )
+    w2_fl_ir_un = run_callgrind(
+        uninstr_w2, "rarena_w2_freelist_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w2fl.un.out"
+    )
+    w2_fl_ir_det = run_callgrind(
+        real_w2, "rarena_w2_freelist_hot_detailed", "--callgrind-detailed", work_dir / "cg.w2fl.det.out"
+    )
+    w2_fl_ir_delta = w2_fl_ir_nm - w2_fl_ir_un
+
+    w2_bm_ir_nm = run_callgrind(
+        real_w2, "rarena_w2_bitmap_hot_nometrics", "--callgrind-bitmap-nometrics", work_dir / "cg.w2bm.nm.out"
+    )
+    w2_bm_ir_un = run_callgrind(
+        uninstr_w2, "rarena_w2_bitmap_hot_nometrics", "--callgrind-bitmap-nometrics", work_dir / "cg.w2bm.un.out"
+    )
+    w2_bm_ir_det = run_callgrind(
+        real_w2, "rarena_w2_bitmap_hot_detailed", "--callgrind-bitmap-detailed", work_dir / "cg.w2bm.det.out"
+    )
+    w2_bm_ir_delta = w2_bm_ir_nm - w2_bm_ir_un
 
     w3_ir_nm = run_callgrind(
         real_w3, "rarena_w3_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w3.nm.out"
@@ -560,46 +616,65 @@ def main(argv: Sequence[str]) -> int:
         "",
         "| Metric | `NoMetrics` | Uninstrumented | `DetailedMetrics` | Delta (`NoMetrics - Uninstr`) |",
         "| :--- | ---: | ---: | ---: | ---: |",
+        f"| `size_of::<LocalSlabArena[Freelist]>()` (bytes) | {w1_fl_size_real} | {w1_fl_size_uninstr} | — | {w1_fl_size_delta} |",
+        f"| `size_of::<LocalSlabArena[Bitmap]>()` (bytes) | {w1_bm_size_real} | {w1_bm_size_uninstr} | — | {w1_bm_size_delta} |",
         f"| `size_of::<LocalEpochArena>()` (bytes) | {w3_size_real} | {w3_size_uninstr} | — | {w3_size_delta} |",
         f"| `size_of::<LocalTlsfArena>()` (bytes) | {w4_size_real} | {w4_size_uninstr} | — | {w4_size_delta} |",
+        f"| Callgrind `Ir` (W1 Slab Freelist 1k LIFO) | {w1_fl_ir_nm} | {w1_fl_ir_un} | {w1_fl_ir_det} | {w1_fl_ir_delta} |",
+        f"| Callgrind `Ir` (W1 Slab Bitmap 1k LIFO) | {w1_bm_ir_nm} | {w1_bm_ir_un} | {w1_bm_ir_det} | {w1_bm_ir_delta} |",
+        f"| Callgrind `Ir` (W2 Slab Freelist 2k churn) | {w2_fl_ir_nm} | {w2_fl_ir_un} | {w2_fl_ir_det} | {w2_fl_ir_delta} |",
+        f"| Callgrind `Ir` (W2 Slab Bitmap 2k churn) | {w2_bm_ir_nm} | {w2_bm_ir_un} | {w2_bm_ir_det} | {w2_bm_ir_delta} |",
         f"| Callgrind `Ir` (W3 Epoch 64 frames) | {w3_ir_nm} | {w3_ir_un} | {w3_ir_det} | {w3_ir_delta} |",
         f"| Callgrind `Ir` (W4 TLSF 2 cycles) | {w4_ir_nm} | {w4_ir_un} | {w4_ir_det} | {w4_ir_delta} |",
         f"| Callgrind `Ir` (W5 TLSF 1024 ops) | {w5_ir_nm} | {w5_ir_un} | {w5_ir_det} | {w5_ir_delta} |",
     ]
 
     errors = []
-    if w3_size_delta != 0:
-        errors.append(f"LocalEpochArena NoMetrics size_of delta is non-zero: {w3_size_delta} bytes")
-    if w4_size_delta != 0:
-        errors.append(f"LocalTlsfArena NoMetrics size_of delta is non-zero: {w4_size_delta} bytes")
-    for name, nm, un, det, delta in [
-        ("W3", w3_ir_nm, w3_ir_un, w3_ir_det, w3_ir_delta),
-        ("W4", w4_ir_nm, w4_ir_un, w4_ir_det, w4_ir_delta),
-        ("W5", w5_ir_nm, w5_ir_un, w5_ir_det, w5_ir_delta),
+    for label, delta in [
+        ("LocalSlabArena[Freelist]", w1_fl_size_delta),
+        ("LocalSlabArena[Bitmap]", w1_bm_size_delta),
+        ("LocalEpochArena", w3_size_delta),
+        ("LocalTlsfArena", w4_size_delta),
+    ]:
+        if delta != 0:
+            errors.append(f"{label} NoMetrics size_of delta is non-zero: {delta} bytes")
+    for name, tag, nm, un, det, delta in [
+        ("W1[Freelist]", "w1fl", w1_fl_ir_nm, w1_fl_ir_un, w1_fl_ir_det, w1_fl_ir_delta),
+        ("W1[Bitmap]", "w1bm", w1_bm_ir_nm, w1_bm_ir_un, w1_bm_ir_det, w1_bm_ir_delta),
+        ("W2[Freelist]", "w2fl", w2_fl_ir_nm, w2_fl_ir_un, w2_fl_ir_det, w2_fl_ir_delta),
+        ("W2[Bitmap]", "w2bm", w2_bm_ir_nm, w2_bm_ir_un, w2_bm_ir_det, w2_bm_ir_delta),
+        ("W3", "w3", w3_ir_nm, w3_ir_un, w3_ir_det, w3_ir_delta),
+        ("W4", "w4", w4_ir_nm, w4_ir_un, w4_ir_det, w4_ir_delta),
+        ("W5", "w5", w5_ir_nm, w5_ir_un, w5_ir_det, w5_ir_delta),
     ]:
         if delta != 0:
             errors.append(f"{name} NoMetrics Callgrind Ir delta is non-zero: {delta} ({nm} vs {un})")
             print_callgrind_fn_diff(
-                name, work_dir / f"cg.{name.lower()}.nm.out", work_dir / f"cg.{name.lower()}.un.out"
+                name, work_dir / f"cg.{tag}.nm.out", work_dir / f"cg.{tag}.un.out"
             )
         if nm <= 0 or det <= nm:
             errors.append(f"{name} expected 0 < Ir(NoMetrics) < Ir(DetailedMetrics), got {nm} vs {det}")
 
     if args.base_dir:
         base_root = pathlib.Path(args.base_dir).resolve()
-        if (base_root / "rarena-allocator" / "benches" / "w3_epoch.rs").exists():
-            base_w3 = build_bench(base_root, "w3_epoch")
-            w3_ir_base = run_callgrind(
-                base_w3, "rarena_w3_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w3.base.out"
-            )
-            ratio = w3_ir_nm / w3_ir_base
-            rows.append(
-                f"| W3 Regression `Ir` (`head / merge-base`, gate `<= 1.02`) | {w3_ir_nm} | {w3_ir_base} (base) | — | {ratio:.6f}x |"
-            )
-            if ratio > 1.02:
-                errors.append(
-                    f"W3 Callgrind Ir regression ratio {ratio:.6f} exceeds 1.02 ({w3_ir_nm} vs base {w3_ir_base})"
+        for label, bench_name, toggle_fn, head_ir, out_tag in [
+            ("W3", "w3_epoch", "rarena_w3_hot_nometrics", w3_ir_nm, "w3"),
+            ("W4", "w4_tlsf", "rarena_w4_hot_nometrics", w4_ir_nm, "w4"),
+            ("W5", "w5_overaligned", "rarena_w5_hot_nometrics", w5_ir_nm, "w5"),
+        ]:
+            if (base_root / "rarena-allocator" / "benches" / f"{bench_name}.rs").exists():
+                base_bin = build_bench(base_root, bench_name)
+                base_ir = run_callgrind(
+                    base_bin, toggle_fn, "--callgrind-nometrics", work_dir / f"cg.{out_tag}.base.out"
                 )
+                ratio = head_ir / base_ir
+                rows.append(
+                    f"| {label} Regression `Ir` (`head / merge-base`, gate `<= 1.02`) | {head_ir} | {base_ir} (base) | — | {ratio:.6f}x |"
+                )
+                if ratio > 1.02:
+                    errors.append(
+                        f"{label} Callgrind Ir regression ratio {ratio:.6f} exceeds 1.02 ({head_ir} vs base {base_ir})"
+                    )
 
     rows.append("")
     table = "\n".join(rows)

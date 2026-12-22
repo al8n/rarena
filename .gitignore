@@ -16,3 +16,7 @@
 
 /target
 Cargo.lock
+
+# Python bytecode
+__pycache__/
+*.pyc

@@ -13,8 +13,9 @@ use core::{
 use std::sync::{Arc, Mutex};
 
 use rarena_allocator::mem::{
-  BackingKind, DefaultTlsfProfile, DetailedMetrics, EpochOptions, FallbackGlobal, LocalEpochArena,
-  LocalTlsfArena, MemoryOptions, NoMetrics, Options, PurgeMode, ReturnError,
+  BackingKind, BitmapTracker, DefaultSlabClasses, DefaultTlsfProfile, DetailedMetrics,
+  EpochOptions, FallbackGlobal, IntrusiveFreelist, LocalEpochArena, LocalSlabArena, LocalTlsfArena,
+  MemoryOptions, NoMetrics, Options, PurgeMode, ReturnError,
 };
 use tracing::{Event, Id, Metadata, Subscriber, span};
 
@@ -143,6 +144,39 @@ fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
     let _ = tlsf_arena.take_diagnostics().unwrap();
     drop(tlsf_arena);
 
+    let slab_fl = LocalSlabArena::<
+      DefaultSlabClasses,
+      IntrusiveFreelist,
+      16,
+      13,
+      ReturnError,
+      DetailedMetrics,
+    >::try_new(opts1)
+    .unwrap();
+    let ps = slab_fl.allocate(l64).unwrap();
+    // SAFETY: ps is live with l64.
+    let ps = unsafe { slab_fl.grow_zeroed(ps.cast(), l64, l128) }.unwrap();
+    // SAFETY: ps is live with l128.
+    let ps = unsafe { slab_fl.shrink(ps.cast(), l128, l32) }.unwrap();
+    // SAFETY: ps is live with l32.
+    unsafe { slab_fl.deallocate(ps.cast(), l32) };
+    slab_fl.set_slab_empty_page_cache_limit(1).unwrap();
+    let slab_stats = slab_fl.stats().unwrap();
+    let _ = slab_fl.purge(PurgeMode::ToPool).unwrap();
+    let _ = slab_fl.take_diagnostics().unwrap();
+    drop(slab_fl);
+
+    let slab_bm =
+      LocalSlabArena::<DefaultSlabClasses, BitmapTracker, 16, 13, ReturnError, NoMetrics>::try_new(
+        opts1,
+      )
+      .unwrap();
+    let pb = slab_bm.allocate_zeroed(l64).unwrap();
+    // SAFETY: pb is live with l64.
+    unsafe { slab_bm.deallocate(pb.cast(), l64) };
+    let _ = slab_bm.purge(PurgeMode::ToPool).unwrap();
+    drop(slab_bm);
+
     // Zero events emitted during all library-controlled mem calls!
     assert!(targets.lock().unwrap().is_empty());
 
@@ -150,6 +184,7 @@ fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
     forbid.store(false, Ordering::SeqCst);
     rarena_allocator::tracing::emit_stats(&stats);
     rarena_allocator::tracing::emit_stats(&tlsf_stats);
+    rarena_allocator::tracing::emit_stats(&slab_stats);
     rarena_allocator::tracing::emit_purge(&report);
     rarena_allocator::tracing::emit_diagnostics(&diag);
 
@@ -157,6 +192,7 @@ fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
     assert_eq!(
       recorded,
       vec![
+        "rarena::stats".to_string(),
         "rarena::stats".to_string(),
         "rarena::stats".to_string(),
         "rarena::purge".to_string(),

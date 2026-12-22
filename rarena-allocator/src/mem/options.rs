@@ -1,7 +1,10 @@
 //! Configuration types and sealed policy traits for `mem` arenas.
 
 use super::{
-  config::{TlsfProfile, tlsf_max_block_size, tlsf_max_span_bytes, tlsf_min_block_size},
+  config::{
+    TlsfProfile, is_valid_small_max_shift, tlsf_max_block_size, tlsf_max_span_bytes,
+    tlsf_min_block_size,
+  },
   error::InitError,
   math::{bytes_to_granules_ceil, granule_size, granules_to_bytes, is_valid_page_shift},
   sealed,
@@ -332,6 +335,39 @@ impl Default for TlsfOptions {
   }
 }
 
+/// Configuration for the small-object slab engine (`SlabCore` / `LocalSlabArena` and composite
+/// slab views).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, vitrina::View)]
+#[view(
+  get(by = copy, const, attrs(inline)),
+  with(const, attrs(inline)),
+  set(const, attrs(inline)),
+  view = none
+)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SlabOptions {
+  /// Maximum number of empty slab pages cached per size class before returning excess empty pages
+  /// immediately to `GranuleSpanPool`.
+  empty_page_cache_limit: usize,
+}
+
+impl SlabOptions {
+  /// Creates default slab options (`2` cached empty pages per size class).
+  #[inline]
+  pub const fn new() -> Self {
+    Self {
+      empty_page_cache_limit: 2,
+    }
+  }
+}
+
+impl Default for SlabOptions {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
 /// Top-level configuration for `mem` arenas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(
@@ -349,6 +385,9 @@ pub struct Options {
   /// TLSF engine configuration.
   #[cfg_attr(feature = "serde", serde(default))]
   tlsf: TlsfOptions,
+  /// Slab engine configuration.
+  #[cfg_attr(feature = "serde", serde(default))]
+  slab: SlabOptions,
 }
 
 impl Options {
@@ -359,6 +398,7 @@ impl Options {
       memory: MemoryOptions::new(),
       epoch: EpochOptions::new(),
       tlsf: TlsfOptions::new(),
+      slab: SlabOptions::new(),
     }
   }
 
@@ -420,6 +460,26 @@ impl Options {
       return Err(err);
     }
     self.tlsf.validate_composite_span::<PAGE_SHIFT, P>()
+  }
+
+  /// Validates option invariants for a standalone `LocalSlabArena` with an owned backing.
+  pub const fn validate_slab<const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32>(
+    &self,
+  ) -> Result<(), InitError> {
+    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
+      return Err(InitError::InvalidOptions);
+    }
+    self.validate_owned_backing()
+  }
+
+  /// Validates option invariants for a standalone `LocalSlabArena` backed by an external slice.
+  pub const fn validate_slab_external_slice<const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32>(
+    &self,
+  ) -> Result<(), InitError> {
+    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
+      return Err(InitError::InvalidOptions);
+    }
+    self.validate_external_backing()
   }
 
   const fn validate_owned_backing(&self) -> Result<(), InitError> {

@@ -1,23 +1,24 @@
 error[E0277]: the trait bound `BadOom: rarena_allocator::mem::sealed::Sealed` is not satisfied
- --> tests/ui/sealed_traits.rs:4:20
+ --> tests/ui/sealed_traits.rs:6:20
   |
-4 | impl OomPolicy for BadOom {
+6 | impl OomPolicy for BadOom {
   |                    ^^^^^^ unsatisfied trait bound
   |
 help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `BadOom`
- --> tests/ui/sealed_traits.rs:3:1
+ --> tests/ui/sealed_traits.rs:5:1
   |
-3 | struct BadOom;
+5 | struct BadOom;
   | ^^^^^^^^^^^^^
   = help: the following other types implement trait `rarena_allocator::mem::sealed::Sealed`:
+            BitmapTracker
             DetailedMetrics
             FallbackGlobal
+            IntrusiveFreelist
             LocalEpochInner<'_, P, T, R, O, M>
+            LocalSlabInner<'_, C, T, P, S, O, M>
             LocalTlsfInner<'_, P, O, M>
             NoMetrics
-            ReturnError
-            TlsfSl4Align16Fl28
-            TlsfSl5Align16Fl32
+          and $N others
 note: required by a bound in `OomPolicy`
  --> src/mem/options.rs
   |
@@ -25,69 +26,72 @@ note: required by a bound in `OomPolicy`
   |                      ^^^^^^^^^^^^^^ required by this bound in `OomPolicy`
   = note: `OomPolicy` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::mem::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
   = help: the following types implement the trait:
+            rarena_allocator::mem::IntrusiveFreelist
+            rarena_allocator::mem::BitmapTracker
             rarena_allocator::mem::TlsfSl4Align16Fl28
             rarena_allocator::mem::TlsfSl5Align16Fl32
             rarena_allocator::mem::LocalEpochInner<'_, P, T, R, O, M>
             rarena_allocator::mem::LocalTlsfInner<'_, P, O, M>
+            rarena_allocator::mem::LocalSlabInner<'_, C, T, P, S, O, M>
             rarena_allocator::mem::ReturnError
-            rarena_allocator::mem::FallbackGlobal
-            rarena_allocator::mem::NoMetrics
-            rarena_allocator::mem::DetailedMetrics
+          and $N others
 
 error[E0046]: not all trait items implemented, missing: `Storage`
- --> tests/ui/sealed_traits.rs:9:1
-  |
-9 | impl MetricsPolicy for BadMetrics {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `Storage` in implementation
-  |
-  = help: implement the missing item: `type Storage = /* Type */;`
+  --> tests/ui/sealed_traits.rs:11:1
+   |
+11 | impl MetricsPolicy for BadMetrics {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `Storage` in implementation
+   |
+   = help: implement the missing item: `type Storage = /* Type */;`
 
 error[E0277]: the trait bound `BadMetrics: rarena_allocator::mem::sealed::Sealed` is not satisfied
- --> tests/ui/sealed_traits.rs:9:24
-  |
-9 | impl MetricsPolicy for BadMetrics {
-  |                        ^^^^^^^^^^ unsatisfied trait bound
-  |
+  --> tests/ui/sealed_traits.rs:11:24
+   |
+11 | impl MetricsPolicy for BadMetrics {
+   |                        ^^^^^^^^^^ unsatisfied trait bound
+   |
 help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `BadMetrics`
- --> tests/ui/sealed_traits.rs:8:1
-  |
-8 | struct BadMetrics;
-  | ^^^^^^^^^^^^^^^^^
-  = help: the following other types implement trait `rarena_allocator::mem::sealed::Sealed`:
-            DetailedMetrics
-            FallbackGlobal
-            LocalEpochInner<'_, P, T, R, O, M>
-            LocalTlsfInner<'_, P, O, M>
-            NoMetrics
-            ReturnError
-            TlsfSl4Align16Fl28
-            TlsfSl5Align16Fl32
+  --> tests/ui/sealed_traits.rs:10:1
+   |
+10 | struct BadMetrics;
+   | ^^^^^^^^^^^^^^^^^
+   = help: the following other types implement trait `rarena_allocator::mem::sealed::Sealed`:
+             BitmapTracker
+             DetailedMetrics
+             FallbackGlobal
+             IntrusiveFreelist
+             LocalEpochInner<'_, P, T, R, O, M>
+             LocalSlabInner<'_, C, T, P, S, O, M>
+             LocalTlsfInner<'_, P, O, M>
+             NoMetrics
+           and $N others
 note: required by a bound in `MetricsPolicy`
- --> src/mem/options.rs
-  |
-  | pub trait MetricsPolicy: sealed::Sealed + 'static {
-  |                          ^^^^^^^^^^^^^^ required by this bound in `MetricsPolicy`
-  = note: `MetricsPolicy` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::mem::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
-  = help: the following types implement the trait:
-            rarena_allocator::mem::TlsfSl4Align16Fl28
-            rarena_allocator::mem::TlsfSl5Align16Fl32
-            rarena_allocator::mem::LocalEpochInner<'_, P, T, R, O, M>
-            rarena_allocator::mem::LocalTlsfInner<'_, P, O, M>
-            rarena_allocator::mem::ReturnError
-            rarena_allocator::mem::FallbackGlobal
-            rarena_allocator::mem::NoMetrics
-            rarena_allocator::mem::DetailedMetrics
+  --> src/mem/options.rs
+   |
+   | pub trait MetricsPolicy: sealed::Sealed + 'static {
+   |                          ^^^^^^^^^^^^^^ required by this bound in `MetricsPolicy`
+   = note: `MetricsPolicy` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::mem::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+   = help: the following types implement the trait:
+             rarena_allocator::mem::IntrusiveFreelist
+             rarena_allocator::mem::BitmapTracker
+             rarena_allocator::mem::TlsfSl4Align16Fl28
+             rarena_allocator::mem::TlsfSl5Align16Fl32
+             rarena_allocator::mem::LocalEpochInner<'_, P, T, R, O, M>
+             rarena_allocator::mem::LocalTlsfInner<'_, P, O, M>
+             rarena_allocator::mem::LocalSlabInner<'_, C, T, P, S, O, M>
+             rarena_allocator::mem::ReturnError
+           and $N others
 
 error[E0277]: the trait bound `BadBackend: rarena_allocator::mem::local::Backend` is not satisfied
-  --> tests/ui/sealed_traits.rs:14:28
+  --> tests/ui/sealed_traits.rs:16:28
    |
-14 | impl LocalArenaBackend for BadBackend {}
+16 | impl LocalArenaBackend for BadBackend {}
    |                            ^^^^^^^^^^ unsatisfied trait bound
    |
 help: the trait `rarena_allocator::mem::local::Backend` is not implemented for `BadBackend`
-  --> tests/ui/sealed_traits.rs:13:1
+  --> tests/ui/sealed_traits.rs:15:1
    |
-13 | struct BadBackend;
+15 | struct BadBackend;
    | ^^^^^^^^^^^^^^^^^
 help: the following other types implement trait `rarena_allocator::mem::local::Backend`
   --> src/mem/local.rs
@@ -98,6 +102,10 @@ help: the following other types implement trait `rarena_allocator::mem::local::B
 ...
    |   impl<P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> Backend for LocalTlsfInner<'_, P, O, M> {
    |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `LocalTlsfInner<'_, P, O, M>`
+...
+   | / impl<C: SizeClassTable, T: FreeTracker, const P: u32, const S: u32, O: OomPolicy, M: MetricsPolicy>
+   | |   Backend for LocalSlabInner<'_, C, T, P, S, O, M>
+   | |__________________________________________________^ `LocalSlabInner<'_, C, T, P, S, O, M>`
 note: required by a bound in `LocalArenaBackend`
   --> src/mem/local.rs
    |
@@ -107,27 +115,29 @@ note: required by a bound in `LocalArenaBackend`
    = help: the following types implement the trait:
              rarena_allocator::mem::LocalEpochInner<'_, P, T, R, O, M>
              rarena_allocator::mem::LocalTlsfInner<'_, P, O, M>
+             rarena_allocator::mem::LocalSlabInner<'_, C, T, P, S, O, M>
 
 error[E0277]: the trait bound `BadBackend: rarena_allocator::mem::sealed::Sealed` is not satisfied
-  --> tests/ui/sealed_traits.rs:14:28
+  --> tests/ui/sealed_traits.rs:16:28
    |
-14 | impl LocalArenaBackend for BadBackend {}
+16 | impl LocalArenaBackend for BadBackend {}
    |                            ^^^^^^^^^^ unsatisfied trait bound
    |
 help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `BadBackend`
-  --> tests/ui/sealed_traits.rs:13:1
+  --> tests/ui/sealed_traits.rs:15:1
    |
-13 | struct BadBackend;
+15 | struct BadBackend;
    | ^^^^^^^^^^^^^^^^^
    = help: the following other types implement trait `rarena_allocator::mem::sealed::Sealed`:
+             BitmapTracker
              DetailedMetrics
              FallbackGlobal
+             IntrusiveFreelist
              LocalEpochInner<'_, P, T, R, O, M>
+             LocalSlabInner<'_, C, T, P, S, O, M>
              LocalTlsfInner<'_, P, O, M>
              NoMetrics
-             ReturnError
-             TlsfSl4Align16Fl28
-             TlsfSl5Align16Fl32
+           and $N others
 note: required by a bound in `LocalArenaBackend`
   --> src/mem/local.rs
    |
@@ -135,35 +145,137 @@ note: required by a bound in `LocalArenaBackend`
    |                              ^^^^^^^^^^^^^^ required by this bound in `LocalArenaBackend`
    = note: `LocalArenaBackend` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::mem::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
    = help: the following types implement the trait:
+             rarena_allocator::mem::IntrusiveFreelist
+             rarena_allocator::mem::BitmapTracker
              rarena_allocator::mem::TlsfSl4Align16Fl28
              rarena_allocator::mem::TlsfSl5Align16Fl32
              rarena_allocator::mem::LocalEpochInner<'_, P, T, R, O, M>
              rarena_allocator::mem::LocalTlsfInner<'_, P, O, M>
+             rarena_allocator::mem::LocalSlabInner<'_, C, T, P, S, O, M>
              rarena_allocator::mem::ReturnError
-             rarena_allocator::mem::FallbackGlobal
-             rarena_allocator::mem::NoMetrics
-             rarena_allocator::mem::DetailedMetrics
+           and $N others
+
+error[E0277]: the trait bound `BadSlabBackend: rarena_allocator::mem::local::SlabBackend` is not satisfied
+  --> tests/ui/sealed_traits.rs:19:27
+   |
+19 | impl LocalSlabBackend for BadSlabBackend {}
+   |                           ^^^^^^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `rarena_allocator::mem::local::SlabBackend` is not implemented for `BadSlabBackend`
+  --> tests/ui/sealed_traits.rs:18:1
+   |
+18 | struct BadSlabBackend;
+   | ^^^^^^^^^^^^^^^^^^^^^
+help: the trait `rarena_allocator::mem::local::SlabBackend` is implemented for `LocalSlabInner<'_, C, T, P, S, O, M>`
+  --> src/mem/local.rs
+   |
+   | / impl<C: SizeClassTable, T: FreeTracker, const P: u32, const S: u32, O: OomPolicy, M: MetricsPolicy>
+   | |   SlabBackend for LocalSlabInner<'_, C, T, P, S, O, M>
+   | |______________________________________________________^
+note: required by a bound in `LocalSlabBackend`
+  --> src/mem/local.rs
+   |
+   | pub trait LocalSlabBackend: LocalArenaBackend + SlabBackend {}
+   |                                                 ^^^^^^^^^^^ required by this bound in `LocalSlabBackend`
+   = note: `LocalSlabBackend` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::mem::local::SlabBackend`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+   = help: the following type implements the trait:
+             rarena_allocator::mem::LocalSlabInner<'_, C, T, P, S, O, M>
+
+error[E0277]: the trait bound `BadSlabBackend: LocalArenaBackend` is not satisfied
+  --> tests/ui/sealed_traits.rs:19:27
+   |
+19 | impl LocalSlabBackend for BadSlabBackend {}
+   |                           ^^^^^^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `LocalArenaBackend` is not implemented for `BadSlabBackend`
+  --> tests/ui/sealed_traits.rs:18:1
+   |
+18 | struct BadSlabBackend;
+   | ^^^^^^^^^^^^^^^^^^^^^
+help: the following other types implement trait `LocalArenaBackend`
+  --> tests/ui/sealed_traits.rs:16:1
+   |
+16 |   impl LocalArenaBackend for BadBackend {}
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BadBackend`
+   |
+  ::: src/mem/local.rs
+   |
+   | / impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy> LocalArenaBackend
+   | |   for LocalEpochInner<'_, P, T, R, O, M>
+   | |________________________________________^ `LocalEpochInner<'_, P, T, R, O, M>`
+...
+   | / impl<P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> LocalArenaBackend
+   | |   for LocalTlsfInner<'_, P, O, M>
+   | |_________________________________^ `LocalTlsfInner<'_, P, O, M>`
+...
+   | / impl<C: SizeClassTable, T: FreeTracker, const P: u32, const S: u32, O: OomPolicy, M: MetricsPolicy>
+   | |   LocalArenaBackend for LocalSlabInner<'_, C, T, P, S, O, M>
+   | |____________________________________________________________^ `LocalSlabInner<'_, C, T, P, S, O, M>`
+note: required by a bound in `LocalSlabBackend`
+  --> src/mem/local.rs
+   |
+   | pub trait LocalSlabBackend: LocalArenaBackend + SlabBackend {}
+   |                             ^^^^^^^^^^^^^^^^^ required by this bound in `LocalSlabBackend`
+
+error[E0277]: the trait bound `BadFreeTracker: rarena_allocator::mem::sealed::Sealed` is not satisfied
+  --> tests/ui/sealed_traits.rs:22:22
+   |
+22 | impl FreeTracker for BadFreeTracker {
+   |                      ^^^^^^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `BadFreeTracker`
+  --> tests/ui/sealed_traits.rs:21:1
+   |
+21 | struct BadFreeTracker;
+   | ^^^^^^^^^^^^^^^^^^^^^
+   = help: the following other types implement trait `rarena_allocator::mem::sealed::Sealed`:
+             BitmapTracker
+             DetailedMetrics
+             FallbackGlobal
+             IntrusiveFreelist
+             LocalEpochInner<'_, P, T, R, O, M>
+             LocalSlabInner<'_, C, T, P, S, O, M>
+             LocalTlsfInner<'_, P, O, M>
+             NoMetrics
+           and $N others
+note: required by a bound in `FreeTracker`
+  --> src/mem/config.rs
+   |
+   | pub trait FreeTracker: sealed::Sealed + 'static {
+   |                        ^^^^^^^^^^^^^^ required by this bound in `FreeTracker`
+   = note: `FreeTracker` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::mem::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+   = help: the following types implement the trait:
+             rarena_allocator::mem::IntrusiveFreelist
+             rarena_allocator::mem::BitmapTracker
+             rarena_allocator::mem::TlsfSl4Align16Fl28
+             rarena_allocator::mem::TlsfSl5Align16Fl32
+             rarena_allocator::mem::LocalEpochInner<'_, P, T, R, O, M>
+             rarena_allocator::mem::LocalTlsfInner<'_, P, O, M>
+             rarena_allocator::mem::LocalSlabInner<'_, C, T, P, S, O, M>
+             rarena_allocator::mem::ReturnError
+           and $N others
 
 error[E0277]: the trait bound `BadProfile: rarena_allocator::mem::sealed::Sealed` is not satisfied
-  --> tests/ui/sealed_traits.rs:26:3
+  --> tests/ui/sealed_traits.rs:36:3
    |
-26 |   fn zero_sl_bitmap() -> Self::SlBitmap {
+36 |   fn zero_sl_bitmap() -> Self::SlBitmap {
    |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
    |
 help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `BadProfile`
-  --> tests/ui/sealed_traits.rs:16:1
+  --> tests/ui/sealed_traits.rs:26:1
    |
-16 | struct BadProfile;
+26 | struct BadProfile;
    | ^^^^^^^^^^^^^^^^^
    = help: the following other types implement trait `rarena_allocator::mem::sealed::Sealed`:
+             BitmapTracker
              DetailedMetrics
              FallbackGlobal
+             IntrusiveFreelist
              LocalEpochInner<'_, P, T, R, O, M>
+             LocalSlabInner<'_, C, T, P, S, O, M>
              LocalTlsfInner<'_, P, O, M>
              NoMetrics
-             ReturnError
-             TlsfSl4Align16Fl28
-             TlsfSl5Align16Fl32
+           and $N others
 note: required by a bound in `TlsfProfile`
   --> src/mem/config.rs
    |
@@ -171,35 +283,37 @@ note: required by a bound in `TlsfProfile`
    |                        ^^^^^^^^^^^^^^ required by this bound in `TlsfProfile`
    = note: `TlsfProfile` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::mem::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
    = help: the following types implement the trait:
+             rarena_allocator::mem::IntrusiveFreelist
+             rarena_allocator::mem::BitmapTracker
              rarena_allocator::mem::TlsfSl4Align16Fl28
              rarena_allocator::mem::TlsfSl5Align16Fl32
              rarena_allocator::mem::LocalEpochInner<'_, P, T, R, O, M>
              rarena_allocator::mem::LocalTlsfInner<'_, P, O, M>
+             rarena_allocator::mem::LocalSlabInner<'_, C, T, P, S, O, M>
              rarena_allocator::mem::ReturnError
-             rarena_allocator::mem::FallbackGlobal
-             rarena_allocator::mem::NoMetrics
-             rarena_allocator::mem::DetailedMetrics
+           and $N others
 
 error[E0277]: the trait bound `BadProfile: rarena_allocator::mem::sealed::Sealed` is not satisfied
-  --> tests/ui/sealed_traits.rs:29:3
+  --> tests/ui/sealed_traits.rs:39:3
    |
-29 |   fn empty_blocks() -> Self::BlockRows {
+39 |   fn empty_blocks() -> Self::BlockRows {
    |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
    |
 help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `BadProfile`
-  --> tests/ui/sealed_traits.rs:16:1
+  --> tests/ui/sealed_traits.rs:26:1
    |
-16 | struct BadProfile;
+26 | struct BadProfile;
    | ^^^^^^^^^^^^^^^^^
    = help: the following other types implement trait `rarena_allocator::mem::sealed::Sealed`:
+             BitmapTracker
              DetailedMetrics
              FallbackGlobal
+             IntrusiveFreelist
              LocalEpochInner<'_, P, T, R, O, M>
+             LocalSlabInner<'_, C, T, P, S, O, M>
              LocalTlsfInner<'_, P, O, M>
              NoMetrics
-             ReturnError
-             TlsfSl4Align16Fl28
-             TlsfSl5Align16Fl32
+           and $N others
 note: required by a bound in `TlsfProfile`
   --> src/mem/config.rs
    |
@@ -207,35 +321,37 @@ note: required by a bound in `TlsfProfile`
    |                        ^^^^^^^^^^^^^^ required by this bound in `TlsfProfile`
    = note: `TlsfProfile` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::mem::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
    = help: the following types implement the trait:
+             rarena_allocator::mem::IntrusiveFreelist
+             rarena_allocator::mem::BitmapTracker
              rarena_allocator::mem::TlsfSl4Align16Fl28
              rarena_allocator::mem::TlsfSl5Align16Fl32
              rarena_allocator::mem::LocalEpochInner<'_, P, T, R, O, M>
              rarena_allocator::mem::LocalTlsfInner<'_, P, O, M>
+             rarena_allocator::mem::LocalSlabInner<'_, C, T, P, S, O, M>
              rarena_allocator::mem::ReturnError
-             rarena_allocator::mem::FallbackGlobal
-             rarena_allocator::mem::NoMetrics
-             rarena_allocator::mem::DetailedMetrics
+           and $N others
 
 error[E0277]: the trait bound `BadProfile: rarena_allocator::mem::sealed::Sealed` is not satisfied
-  --> tests/ui/sealed_traits.rs:17:22
+  --> tests/ui/sealed_traits.rs:27:22
    |
-17 | impl TlsfProfile for BadProfile {
+27 | impl TlsfProfile for BadProfile {
    |                      ^^^^^^^^^^ unsatisfied trait bound
    |
 help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `BadProfile`
-  --> tests/ui/sealed_traits.rs:16:1
+  --> tests/ui/sealed_traits.rs:26:1
    |
-16 | struct BadProfile;
+26 | struct BadProfile;
    | ^^^^^^^^^^^^^^^^^
    = help: the following other types implement trait `rarena_allocator::mem::sealed::Sealed`:
+             BitmapTracker
              DetailedMetrics
              FallbackGlobal
+             IntrusiveFreelist
              LocalEpochInner<'_, P, T, R, O, M>
+             LocalSlabInner<'_, C, T, P, S, O, M>
              LocalTlsfInner<'_, P, O, M>
              NoMetrics
-             ReturnError
-             TlsfSl4Align16Fl28
-             TlsfSl5Align16Fl32
+           and $N others
 note: required by a bound in `TlsfProfile`
   --> src/mem/config.rs
    |
@@ -243,11 +359,12 @@ note: required by a bound in `TlsfProfile`
    |                        ^^^^^^^^^^^^^^ required by this bound in `TlsfProfile`
    = note: `TlsfProfile` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::mem::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
    = help: the following types implement the trait:
+             rarena_allocator::mem::IntrusiveFreelist
+             rarena_allocator::mem::BitmapTracker
              rarena_allocator::mem::TlsfSl4Align16Fl28
              rarena_allocator::mem::TlsfSl5Align16Fl32
              rarena_allocator::mem::LocalEpochInner<'_, P, T, R, O, M>
              rarena_allocator::mem::LocalTlsfInner<'_, P, O, M>
+             rarena_allocator::mem::LocalSlabInner<'_, C, T, P, S, O, M>
              rarena_allocator::mem::ReturnError
-             rarena_allocator::mem::FallbackGlobal
-             rarena_allocator::mem::NoMetrics
-             rarena_allocator::mem::DetailedMetrics
+           and $N others

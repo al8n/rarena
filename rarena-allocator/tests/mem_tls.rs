@@ -43,8 +43,9 @@ use std::sync::{
 };
 
 use rarena_allocator::mem::{
-  BackingKind, DefaultTlsfProfile, DestroyError, DetailedMetrics, EpochOptions, InitError,
-  LocalEpochInner, LocalTlsfInner, MemoryOptions, NoMetrics, Options, PurgeMode, ReturnError,
+  BackingKind, BitmapTracker, DefaultSlabClasses, DefaultTlsfProfile, DestroyError,
+  DetailedMetrics, EpochOptions, InitError, IntrusiveFreelist, LocalEpochInner, LocalSlabInner,
+  LocalTlsfInner, MemoryOptions, NoMetrics, Options, PurgeMode, ReturnError, SlabOptions,
   TlsControlError, TlsResetError, tls::define_tls_arena,
 };
 
@@ -294,7 +295,6 @@ fn c8_c9_tls_tlsf_lifecycle_reinit_and_detailed_metrics() {
     let l64 = Layout::from_size_align(64, 16).unwrap();
     let l128 = Layout::from_size_align(128, 64).unwrap();
 
-    // Uninitialized state: pure ZST succeeds; nonzero fails / no-ops.
     assert_eq!(h.allocate(zst).unwrap().len(), 0);
     // SAFETY: zst has size 0.
     unsafe { h.deallocate(zst.dangling_ptr(), zst) };
@@ -363,4 +363,105 @@ fn c8_c9_tls_tlsf_lifecycle_reinit_and_detailed_metrics() {
   })
   .join()
   .expect("TLS TLSF lifecycle thread panicked");
+}
+
+#[test]
+fn tls_slab_lifecycle_reinit_cache_limit_and_detailed_metrics() {
+  define_tls_arena!(struct TlsSlabFl: LocalSlabInner<'static, DefaultSlabClasses, IntrusiveFreelist, 16, 13, ReturnError, DetailedMetrics>;);
+  define_tls_arena!(struct TlsSlabBm: LocalSlabInner<'static, DefaultSlabClasses, BitmapTracker, 16, 13, ReturnError, NoMetrics>;);
+
+  assert_eq!(core::mem::size_of::<TlsSlabFl>(), 0);
+  assert_eq!(core::mem::size_of::<TlsSlabBm>(), 0);
+
+  std::thread::spawn(|| {
+    let h = TlsSlabFl::new();
+    let zst = Layout::from_size_align(0, 8).unwrap();
+    let l40 = Layout::from_size_align(40, 8).unwrap();
+    let l60 = Layout::from_size_align(60, 8).unwrap();
+
+    assert_eq!(h.allocate(zst).unwrap().len(), 0);
+    // SAFETY: zst has size 0.
+    unsafe { h.deallocate(zst.dangling_ptr(), zst) };
+    assert!(h.allocate(l40).is_err());
+    assert_eq!(TlsSlabFl::try_destroy(), Err(DestroyError::NotInitialized));
+    assert_eq!(
+      TlsSlabFl::set_slab_empty_page_cache_limit(1),
+      Err(TlsControlError::NotInitialized)
+    );
+
+    let opts = Options::new()
+      .with_memory(
+        MemoryOptions::new()
+          .with_backing(BackingKind::AlignedHeap)
+          .with_virtual_capacity(512 * 1024),
+      )
+      .with_slab(SlabOptions::new().with_empty_page_cache_limit(2));
+
+    TlsSlabFl::init(opts).expect("init slab");
+    assert_eq!(TlsSlabFl::init(opts), Err(InitError::AlreadyInitialized));
+
+    let p = h.allocate(l40).expect("alloc");
+    assert_eq!(p.len(), 40);
+    // SAFETY: p is live over 0..40.
+    unsafe { p.cast::<u8>().as_ptr().write_bytes(0x6D, 40) };
+    assert_eq!(
+      TlsSlabFl::try_destroy(),
+      Err(DestroyError::Busy { live_allocs: 1 })
+    );
+
+    // SAFETY: p is live with l40.
+    let p = unsafe { h.grow_zeroed(p.cast(), l40, l60) }.expect("grow_zeroed relocate");
+    assert_eq!(p.len(), 64);
+    let l64 = Layout::from_size_align(64, 8).unwrap();
+    // SAFETY: p is live with l60 inside a 64 B slot.
+    let p2 = unsafe { h.grow_zeroed(p.cast(), l60, l64) }.expect("grow_zeroed in-place");
+    assert_eq!(p2.cast::<u8>(), p.cast::<u8>());
+    // SAFETY: preserves 0..40 and zeroes 40..64.
+    unsafe {
+      let s = core::slice::from_raw_parts(p2.cast::<u8>().as_ptr(), 64);
+      assert!(s[..40].iter().all(|&b| b == 0x6D));
+      assert!(s[40..].iter().all(|&b| b == 0));
+      h.deallocate(p2.cast(), l64);
+    }
+
+    let st = TlsSlabFl::stats().unwrap();
+    assert!(st.slab().is_some() && st.epoch().is_none() && st.tlsf().is_none());
+    let m = st.metrics().unwrap();
+    assert_eq!(m.alloc_count(), 1);
+    assert_eq!(m.dealloc_count(), 1);
+    assert_eq!(m.realloc_count(), 2);
+    assert_eq!(m.in_place_grow_hits(), 1);
+    assert_eq!(st.slab().unwrap().empty_cached_pages(), 2);
+
+    TlsSlabFl::set_slab_empty_page_cache_limit(0).unwrap();
+    assert_eq!(
+      TlsSlabFl::stats()
+        .unwrap()
+        .slab()
+        .unwrap()
+        .empty_cached_pages(),
+      0
+    );
+    let _ = TlsSlabFl::purge(PurgeMode::ToPool).unwrap();
+    assert_eq!(TlsSlabFl::take_diagnostics().unwrap().purge_calls(), 1);
+
+    TlsSlabFl::try_destroy().expect("destroy cleanly");
+    assert_eq!(TlsSlabFl::stats(), Err(TlsControlError::NotInitialized));
+
+    TlsSlabFl::init(opts).expect("re-init slab");
+    let q = h.allocate_zeroed(l64).expect("alloc after re-init");
+    // SAFETY: q is live with l64.
+    unsafe { h.deallocate(q.cast(), l64) };
+    TlsSlabFl::try_destroy().expect("destroy final");
+
+    TlsSlabBm::init(opts).expect("init bitmap slab");
+    let bh = TlsSlabBm::new();
+    let b = bh.allocate_zeroed(l64).expect("bitmap alloc");
+    assert!(TlsSlabBm::stats().unwrap().metrics().is_none());
+    // SAFETY: b is live with l64.
+    unsafe { bh.deallocate(b.cast(), l64) };
+    TlsSlabBm::try_destroy().expect("destroy bitmap");
+  })
+  .join()
+  .expect("TLS slab lifecycle thread panicked");
 }

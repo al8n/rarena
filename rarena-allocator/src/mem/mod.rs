@@ -8,6 +8,7 @@ pub(crate) mod local;
 pub(crate) mod math;
 pub(crate) mod options;
 pub(crate) mod region;
+pub(crate) mod slab;
 pub(crate) mod stats;
 /// Native thread-local arena definitions for supported targets.
 pub mod tls;
@@ -24,7 +25,12 @@ pub(crate) mod sealed {
   pub trait Sealed {}
 }
 
-pub use config::{DefaultTlsfProfile, TlsfProfile};
+#[cfg(target_pointer_width = "32")]
+pub use config::GeometricClasses32;
+pub use config::{
+  BitmapTracker, DefaultSlabClasses, DefaultTlsfProfile, FreeTracker, GeometricClasses,
+  IntrusiveFreelist, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN, SizeClassTable, TlsfProfile,
+};
 #[cfg(target_pointer_width = "32")]
 pub use config::{TlsfSl4Align8Fl28, TlsfSl5Align8Fl28};
 #[cfg(target_pointer_width = "64")]
@@ -34,21 +40,23 @@ pub use error::{
 };
 pub use local::{
   LocalArenaBackend, LocalEpochArena, LocalEpochArenaRef, LocalEpochBackend, LocalEpochInner,
-  LocalEpochRef, LocalTlsfArena, LocalTlsfInner,
+  LocalEpochRef, LocalSlabArena, LocalSlabBackend, LocalSlabInner, LocalTlsfArena, LocalTlsfInner,
 };
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub use local::{
   LocalEpochArenaEpochHandle, LocalEpochArenaHandle, LocalEpochHandle, LocalHandle,
-  LocalTlsfArenaHandle,
+  LocalSlabArenaHandle, LocalTlsfArenaHandle,
 };
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub use options::FallbackGlobal;
 pub use options::{
   BackingKind, DetailedMetrics, EpochOptions, HugePageFallback, HugePagePolicy, MemoryOptions,
-  MetricsPolicy, NoMetrics, OomPolicy, Options, PreFault, PurgeMode, ReturnError, TlsfOptions,
+  MetricsPolicy, NoMetrics, OomPolicy, Options, PreFault, PurgeMode, ReturnError, SlabOptions,
+  TlsfOptions,
 };
 pub use stats::{
-  ArenaStats, DiagnosticsSnapshot, EpochStats, MetricsSnapshot, PoolStats, PurgeReport, TlsfStats,
+  ArenaStats, DiagnosticsSnapshot, EpochStats, MetricsSnapshot, PoolStats, PurgeReport, SlabStats,
+  TlsfStats,
 };
 /// Measure TLSF operations and page map writes for the operation-count benchmark.
 #[cfg(feature = "std")]

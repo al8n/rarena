@@ -14,7 +14,10 @@ use std::{alloc::Global, rc::Rc};
 #[cfg(feature = "std")]
 use super::region::run_physical_purge_with_advisor;
 use super::{
-  config::{DefaultTlsfProfile, TlsfProfile},
+  config::{
+    DefaultSlabClasses, DefaultTlsfProfile, FreeTracker, IntrusiveFreelist, SizeClassTable,
+    TlsfProfile,
+  },
   epoch::EpochCore,
   error::{ControlError, InitError, ResetError},
   granule::GranuleSpanPool,
@@ -22,6 +25,7 @@ use super::{
   options::{MetricsPolicy, NoMetrics, OomPolicy, Options, PurgeMode, ReturnError},
   region::Region,
   sealed,
+  slab::SlabCore,
   stats::{
     ArenaStats, DiagnosticsCounters, DiagnosticsSnapshot, MetricsTracker, PoolStats, PurgeReport,
   },
@@ -33,6 +37,9 @@ pub trait LocalArenaBackend: sealed::Sealed + Backend {}
 
 /// A sealed arena implementation providing epoch operations.
 pub trait LocalEpochBackend: LocalArenaBackend + EpochBackend {}
+
+/// A sealed arena implementation providing slab cache controls.
+pub trait LocalSlabBackend: LocalArenaBackend + SlabBackend {}
 
 // A generic caller bounded by a public marker can resolve supertrait methods.
 // Require an internal token so no such caller can construct a detached backend.
@@ -94,6 +101,11 @@ pub trait EpochBackend {
   fn advance_epoch(&mut self);
   fn reset_idle(&mut self);
   fn try_reset_all(&mut self) -> Result<(), ResetError>;
+}
+
+#[doc(hidden)]
+pub trait SlabBackend {
+  fn set_slab_empty_page_cache_limit(&mut self, limit: usize);
 }
 
 #[doc(hidden)]
@@ -239,6 +251,7 @@ impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy>
       },
       epoch: Some(self.epoch.stats(&self.pool)),
       tlsf: None,
+      slab: None,
       region_live_allocs: self.epoch.epoch_region_live_allocs(),
       fallback_live_allocs: self.counts.fallback_live_allocs,
       retained_region_frees: 0,
@@ -461,6 +474,7 @@ impl<P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> Backend for LocalTlsfInner<
       },
       epoch: None,
       tlsf: Some(tlsf),
+      slab: None,
       region_live_allocs: self.region_live_allocs,
       fallback_live_allocs: self.counts.fallback_live_allocs,
       retained_region_frees: 0,
@@ -534,6 +548,244 @@ impl<P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> Backend for LocalTlsfInner<
         self.zero_on_free,
       )
     }
+  }
+}
+
+/// Standalone small-object slab backend for local handles and native thread-local slots.
+///
+/// Pages are acquired lazily from `GranuleSpanPool` and tracked via `PageMapEntry::SmallSlab`.
+/// All descriptor and slot pointers derive from `Region::usable_base`, so moving the backend
+/// preserves every live allocation.
+#[repr(C)]
+pub struct LocalSlabInner<
+  'a,
+  C: SizeClassTable = DefaultSlabClasses,
+  T: FreeTracker = IntrusiveFreelist,
+  const PAGE_SHIFT: u32 = 16,
+  const SMALL_MAX_SHIFT: u32 = 13,
+  O: OomPolicy = ReturnError,
+  M: MetricsPolicy = NoMetrics,
+> {
+  region: Region<'a>,
+  pool: GranuleSpanPool<PAGE_SHIFT>,
+  slab: SlabCore<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>,
+  _policy: PhantomData<O>,
+  counts: Accounting<M::Storage>,
+}
+
+impl<
+  'a,
+  C: SizeClassTable,
+  T: FreeTracker,
+  const P: u32,
+  const S: u32,
+  O: OomPolicy,
+  M: MetricsPolicy,
+> LocalSlabInner<'a, C, T, P, S, O, M>
+{
+  fn build(mut region: Region<'a>, opts: Options) -> Result<Self, InitError> {
+    let layout = SlabCore::<C, T, P, S>::layout(region.usable_len)?;
+    region.initialize(layout.metadata_reserved_bytes, opts.memory())?;
+    // SAFETY: Capacity was validated against this exact window and its prefix was
+    // just zeroed. The pool is used only together with its owning region.
+    let pool = unsafe { GranuleSpanPool::<P>::new(region.usable_base, layout) };
+    // SAFETY: This fresh pool supplies one exclusive descriptor directory, and
+    // both the pool and its backing outlive the resulting slab engine.
+    let slab = unsafe {
+      SlabCore::new(
+        &pool,
+        opts.slab(),
+        opts.memory().zero_on_free(),
+        #[cfg(rarena_asan_poison)]
+        region.is_owned(),
+      )?
+    };
+    let mut counts = Accounting::default();
+    if region.hugepage_fallback {
+      counts.diagnostics.record_hugepage_fallback();
+    }
+    Ok(Self {
+      region,
+      pool,
+      slab,
+      _policy: PhantomData,
+      counts,
+    })
+  }
+}
+
+#[cfg(rarena_asan_poison)]
+impl<C: SizeClassTable, T: FreeTracker, const P: u32, const S: u32, O: OomPolicy, M: MetricsPolicy>
+  Drop for LocalSlabInner<'_, C, T, P, S, O, M>
+{
+  fn drop(&mut self) {
+    if self.region.is_owned() && !self.region.is_leaked() {
+      // SAFETY: The last owner has exclusive access to this still-backed window.
+      // Restore accessibility before Region::drop releases the allocation.
+      unsafe { super::slab::restore(self.region.usable_base, self.region.usable_len) };
+    }
+  }
+}
+
+impl<C: SizeClassTable, T: FreeTracker, const P: u32, const S: u32, O: OomPolicy, M: MetricsPolicy>
+  sealed::Sealed for LocalSlabInner<'_, C, T, P, S, O, M>
+{
+}
+
+impl<C: SizeClassTable, T: FreeTracker, const P: u32, const S: u32, O: OomPolicy, M: MetricsPolicy>
+  LocalArenaBackend for LocalSlabInner<'_, C, T, P, S, O, M>
+{
+}
+
+impl<C: SizeClassTable, T: FreeTracker, const P: u32, const S: u32, O: OomPolicy, M: MetricsPolicy>
+  LocalSlabBackend for LocalSlabInner<'_, C, T, P, S, O, M>
+{
+}
+
+impl<C: SizeClassTable, T: FreeTracker, const P: u32, const S: u32, O: OomPolicy, M: MetricsPolicy>
+  Backend for LocalSlabInner<'_, C, T, P, S, O, M>
+{
+  type Tracker = M::Storage;
+
+  const FALLBACK_GLOBAL: bool = O::FALLBACK_GLOBAL;
+  const RESIZE_IN_PLACE_IS_TAIL_LIFO: bool = false;
+
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  fn try_owned(opts: Options, _token: OwnerToken) -> Result<Self, InitError>
+  where
+    Self: 'static,
+  {
+    opts.validate_slab::<P, S>()?;
+    let region = Region::try_new(opts.memory(), granule_size(P))?;
+    Self::build(region, opts)
+  }
+
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  #[inline]
+  fn zero_on_free(&self) -> bool {
+    self.slab.zero_on_free()
+  }
+
+  #[inline]
+  fn bounds(&self) -> (NonNull<u8>, usize) {
+    (self.region.usable_base, self.region.usable_len)
+  }
+
+  fn leak_backing(&mut self) {
+    self.region.leak_backing();
+  }
+
+  #[inline]
+  fn total_live_allocs(&self) -> usize {
+    self
+      .slab
+      .slab_region_live_allocs()
+      .saturating_add(self.counts.fallback_live_allocs)
+  }
+
+  #[inline]
+  fn counts_mut(&mut self) -> &mut Accounting<Self::Tracker> {
+    &mut self.counts
+  }
+
+  fn stats(&self) -> ArenaStats {
+    let region = &self.region;
+    let metadata_reserved_bytes = self.pool.metadata_reserved_bytes();
+    let slab_stats = self.slab.stats();
+    let region_live_allocs = slab_stats.live_slots();
+    ArenaStats {
+      pool: PoolStats {
+        requested_capacity: region.requested_capacity,
+        raw_reserved_bytes: region.raw_len,
+        committed_bytes: region.committed_len,
+        usable_window_bytes: region.usable_len,
+        metadata_reserved_bytes,
+        user_data_bytes: region.usable_len.saturating_sub(metadata_reserved_bytes),
+        internal_meta_active_bytes: self.slab.internal_meta_active_bytes(),
+        total_data_granules: self.pool.num_data_granules(),
+        free_granules: self.pool.free_granule_count(),
+        largest_free_span_granules: self.pool.largest_free_span_granules(),
+        locked_bytes: region.locked_len,
+      },
+      epoch: None,
+      tlsf: None,
+      slab: Some(slab_stats),
+      region_live_allocs,
+      fallback_live_allocs: self.counts.fallback_live_allocs,
+      retained_region_frees: 0,
+      retained_fallback_frees: 0,
+      metrics: self.counts.metrics.snapshot(),
+    }
+  }
+
+  fn purge(&mut self, mode: PurgeMode) -> PurgeReport {
+    let returned = self.slab.purge_to_pool(&mut self.pool);
+    let mut report = PurgeReport::default();
+    #[cfg(not(feature = "std"))]
+    let _ = mode;
+    #[cfg(feature = "std")]
+    if mode == PurgeMode::ReleasePhysical {
+      let region = &self.region;
+      let root = region.usable_base.addr().get();
+      let meta = self.pool.metadata_reserved_bytes();
+      if let Some(data) = root.checked_add(meta) {
+        report = run_physical_purge_with_advisor(
+          self.pool.free_runs(),
+          data,
+          region.usable_len - meta,
+          root,
+          region.locked_len,
+          region.release_granularity(),
+          P,
+          |addr, len| region.advise_release(addr, len),
+        );
+      }
+    }
+    report.returned_to_pool_bytes = returned;
+    self.counts.diagnostics.record_purge();
+    report
+  }
+
+  #[inline(always)]
+  fn allocate_region(&mut self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
+    self.slab.allocate(&mut self.pool, layout, zeroed)
+  }
+
+  #[inline(always)]
+  unsafe fn live_block_phys_len(&self, addr: usize, _old: Layout) -> usize {
+    // SAFETY: `addr` names a live slab allocation owned by this engine in `self.pool`.
+    unsafe { self.slab.live_slot_size(&self.pool, addr) }
+  }
+
+  #[inline(always)]
+  unsafe fn deallocate_region(&mut self, addr: usize, _old: Layout) -> bool {
+    // SAFETY: `addr` names a live, exclusively owned slab slot in `self.pool`.
+    unsafe { self.slab.deallocate_addr(&mut self.pool, addr) };
+    false
+  }
+
+  #[inline(always)]
+  unsafe fn resize_in_place(
+    &mut self,
+    addr: usize,
+    old: Layout,
+    new: Layout,
+    kind: Resize,
+  ) -> Option<NonNull<[u8]>> {
+    // SAFETY: `addr` names a live slab slot fitting `old`, and `new` satisfies `kind`.
+    unsafe {
+      self
+        .slab
+        .resize_in_place(&self.pool, addr, old, new, kind == Resize::GrowZeroed)
+    }
+  }
+}
+
+impl<C: SizeClassTable, T: FreeTracker, const P: u32, const S: u32, O: OomPolicy, M: MetricsPolicy>
+  SlabBackend for LocalSlabInner<'_, C, T, P, S, O, M>
+{
+  fn set_slab_empty_page_cache_limit(&mut self, limit: usize) {
+    self.slab.set_empty_page_cache_limit(&mut self.pool, limit);
   }
 }
 
@@ -1149,6 +1401,18 @@ macro_rules! epoch_methods {
   };
 }
 
+macro_rules! slab_methods {
+  () => {
+    /// Update the per-class cached empty-page limit and immediately return any excess cached empty
+    /// slab pages to `GranuleSpanPool`.
+    pub fn set_slab_empty_page_cache_limit(&self, limit: usize) -> Result<(), ControlError> {
+      self.with_access(None, |access| {
+        access.backend().set_slab_empty_page_cache_limit(limit)
+      })
+    }
+  };
+}
+
 /// Single-threaded bump arena with epoch retirement and optional tail reuse.
 ///
 /// Allocations live in separate backing storage and survive moves of the arena.
@@ -1313,6 +1577,109 @@ unsafe impl<P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> Allocator
   self::allocator_methods!();
 }
 
+/// Single-threaded small-object slab arena backed by `GranuleSpanPool`.
+///
+/// Requests matching the configured [`SizeClassTable`] are served from uniform per-class slab
+/// pages using either [`IntrusiveFreelist`] or [`BitmapTracker`](super::BitmapTracker). Requests
+/// that exceed `1 << SMALL_MAX_SHIFT` or require stricter alignment than any configured class
+/// satisfy route to `O` ([`ReturnError`] or `FallbackGlobal`).
+pub struct LocalSlabArena<
+  'a,
+  C: SizeClassTable = DefaultSlabClasses,
+  T: FreeTracker = IntrusiveFreelist,
+  const PAGE_SHIFT: u32 = 16,
+  const SMALL_MAX_SHIFT: u32 = 13,
+  O: OomPolicy = ReturnError,
+  M: MetricsPolicy = NoMetrics,
+> {
+  cell: LocalCell<LocalSlabInner<'a, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT, O, M>>,
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+impl<C: SizeClassTable, T: FreeTracker, const P: u32, const S: u32, O: OomPolicy, M: MetricsPolicy>
+  LocalSlabArena<'static, C, T, P, S, O, M>
+{
+  /// Reserve owned backing storage and initialize a lazy slab engine.
+  pub fn try_new(opts: Options) -> Result<Self, InitError> {
+    Ok(Self {
+      cell: LocalCell::new(LocalSlabInner::try_owned(opts, OwnerToken(()))?),
+    })
+  }
+}
+
+impl<
+  'a,
+  C: SizeClassTable,
+  T: FreeTracker,
+  const P: u32,
+  const S: u32,
+  O: OomPolicy,
+  M: MetricsPolicy,
+> LocalSlabArena<'a, C, T, P, S, O, M>
+{
+  /// Exclusively borrow an uninitialized byte slice for the arena's full lifetime.
+  ///
+  /// The slice is aligned inward to `1 << PAGE_SHIFT`. Locking and huge-page requests are
+  /// unsupported with borrowed storage.
+  pub fn try_from_slice(buf: &'a mut [MaybeUninit<u8>], opts: Options) -> Result<Self, InitError> {
+    opts.validate_slab_external_slice::<P, S>()?;
+    let region = Region::try_from_slice(buf, granule_size(P))?;
+    Ok(Self {
+      cell: LocalCell::new(LocalSlabInner::build(region, opts)?),
+    })
+  }
+
+  /// Move the arena into a cloneable local handle without moving its backing.
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+  pub fn into_handle(self) -> LocalSlabArenaHandle<'a, C, T, P, S, O, M> {
+    LocalHandle {
+      cell: Rc::new(self.cell),
+    }
+  }
+
+  control_methods!();
+  slab_methods!();
+}
+
+impl<
+  'a,
+  C: SizeClassTable,
+  T: FreeTracker,
+  const P: u32,
+  const S: u32,
+  O: OomPolicy,
+  M: MetricsPolicy,
+> LocalOwner for LocalSlabArena<'a, C, T, P, S, O, M>
+{
+  type Target = LocalSlabInner<'a, C, T, P, S, O, M>;
+  type Owner<'b>
+    = ()
+  where
+    Self: 'b;
+  #[inline(always)]
+  fn access_owner(&self) {}
+  #[inline(always)]
+  fn cell(&self) -> &LocalCell<Self::Target> {
+    &self.cell
+  }
+}
+
+// SAFETY: Single-threaded admission preserves exclusive backend access. Moving this
+// owner preserves the backing region and every root-derived allocation address.
+unsafe impl<
+  C: SizeClassTable,
+  T: FreeTracker,
+  const P: u32,
+  const S: u32,
+  O: OomPolicy,
+  M: MetricsPolicy,
+> Allocator for LocalSlabArena<'_, C, T, P, S, O, M>
+{
+  self::allocator_methods!();
+}
+
 /// A copyable epoch view borrowing its owner's admission guard and backing.
 pub struct LocalEpochRef<'b, A: LocalEpochBackend> {
   cell: &'b LocalCell<A>,
@@ -1434,6 +1801,10 @@ mod handles {
     epoch_methods!();
   }
 
+  impl<A: LocalSlabBackend> LocalHandle<A> {
+    slab_methods!();
+  }
+
   /// Owned primary handle for a standalone epoch arena.
   pub type LocalEpochArenaHandle<
     'a,
@@ -1449,6 +1820,18 @@ mod handles {
   pub type LocalTlsfArenaHandle<'a, P = DefaultTlsfProfile, O = ReturnError, M = NoMetrics> =
     LocalHandle<LocalTlsfInner<'a, P, O, M>>;
 
+  /// Cloneable local handle for a standalone slab arena.
+  #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+  pub type LocalSlabArenaHandle<
+    'a,
+    C = DefaultSlabClasses,
+    T = IntrusiveFreelist,
+    const PAGE_SHIFT: u32 = 16,
+    const SMALL_MAX_SHIFT: u32 = 13,
+    O = ReturnError,
+    M = NoMetrics,
+  > = LocalHandle<LocalSlabInner<'a, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT, O, M>>;
+
   /// Owned epoch view for a standalone epoch arena.
   pub type LocalEpochArenaEpochHandle<
     'a,
@@ -1463,8 +1846,18 @@ mod handles {
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub use handles::{
   LocalEpochArenaEpochHandle, LocalEpochArenaHandle, LocalEpochHandle, LocalHandle,
-  LocalTlsfArenaHandle,
+  LocalSlabArenaHandle, LocalTlsfArenaHandle,
 };
+
+#[cfg(test)]
+impl<C: SizeClassTable, T: FreeTracker, const P: u32, const S: u32, O: OomPolicy, M: MetricsPolicy>
+  LocalSlabArena<'_, C, T, P, S, O, M>
+{
+  pub(crate) fn verify_invariants(&mut self) {
+    let inner = self.cell.inner.get_mut();
+    inner.slab.verify_invariants(&inner.pool);
+  }
+}
 
 #[cfg(test)]
 impl<P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> LocalTlsfArena<'_, P, O, M> {

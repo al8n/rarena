@@ -84,6 +84,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 trybuild = "1"
 wg = "1"
 
+[target.'cfg(all(not(miri), not(target_family = "wasm"), any(unix, windows)))'.dev-dependencies]
+mimalloc = { version = "0.1.52", default-features = false }
+
+[target.'cfg(all(not(miri), unix, not(target_family = "wasm"), not(target_os = "android")))'.dev-dependencies]
+tikv-jemallocator = "0.8"
+
 [target.'cfg(loom)'.dev-dependencies]
 crossbeam-utils = { workspace = true, features = ["loom"] }
 loom = { workspace = true }
@@ -92,6 +98,16 @@ loom = { workspace = true }
 name = "alloc"
 harness = false
 required-features = ["std", "offset"]
+
+[[bench]]
+name = "w1_slab"
+harness = false
+required-features = ["std", "mem"]
+
+[[bench]]
+name = "w2_churn"
+harness = false
+required-features = ["std", "mem"]
 
 [[bench]]
 name = "w3_epoch"

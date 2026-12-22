@@ -9,9 +9,14 @@ use core::{
 };
 
 use rarena_allocator::mem::{
-  DefaultTlsfProfile, EpochOptions, LocalEpochArena, LocalTlsfArena, NoMetrics, Options, PurgeMode,
-  ReturnError,
+  BitmapTracker, DefaultTlsfProfile, EpochOptions, IntrusiveFreelist, LocalEpochArena,
+  LocalSlabArena, LocalTlsfArena, NoMetrics, Options, PurgeMode, ReturnError, SizeClassTable,
 };
+
+struct BareMetalSlabClasses;
+impl SizeClassTable for BareMetalSlabClasses {
+  const SLOTS: &'static [usize] = &[16, 32, 64, 128, 256, 512, 1024, 2048];
+}
 
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
@@ -54,6 +59,39 @@ pub extern "C" fn _start() -> ! {
     }
     let _ = black_box(tlsf.stats());
     let _ = black_box(tlsf.purge(PurgeMode::ToPool));
+  }
+  if let Ok(slab_fl) =
+    LocalSlabArena::<BareMetalSlabClasses, IntrusiveFreelist, 12, 11, ReturnError, NoMetrics>::try_from_slice(
+      black_box(&mut backing),
+      Options::new(),
+    )
+  {
+    if let Ok(layout) = Layout::from_size_align(64, 8)
+      && let Ok(block) = slab_fl.allocate(layout)
+    {
+      let _ = black_box(block.len());
+      // SAFETY: block is live and matches layout.
+      unsafe { slab_fl.deallocate(block.cast(), layout) };
+    }
+    let _ = black_box(slab_fl.set_slab_empty_page_cache_limit(1));
+    let _ = black_box(slab_fl.stats());
+    let _ = black_box(slab_fl.purge(PurgeMode::ToPool));
+  }
+  if let Ok(slab_bm) =
+    LocalSlabArena::<BareMetalSlabClasses, BitmapTracker, 12, 11, ReturnError, NoMetrics>::try_from_slice(
+      black_box(&mut backing),
+      Options::new(),
+    )
+  {
+    if let Ok(layout) = Layout::from_size_align(64, 8)
+      && let Ok(block) = slab_bm.allocate(layout)
+    {
+      let _ = black_box(block.len());
+      // SAFETY: block is live and matches layout.
+      unsafe { slab_bm.deallocate(block.cast(), layout) };
+    }
+    let _ = black_box(slab_bm.stats());
+    let _ = black_box(slab_bm.purge(PurgeMode::ToPool));
   }
   loop {
     core::hint::spin_loop();

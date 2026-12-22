@@ -15,8 +15,10 @@ use std::{
 };
 
 use rarena_allocator::mem::{
-  BackingKind, DefaultTlsfProfile, DetailedMetrics, EpochOptions, FallbackGlobal, LocalEpochArena,
-  LocalEpochArenaHandle, LocalTlsfArena, LocalTlsfArenaHandle, MemoryOptions, Options, ReturnError,
+  BackingKind, BitmapTracker, DefaultSlabClasses, DefaultTlsfProfile, DetailedMetrics,
+  EpochOptions, FallbackGlobal, IntrusiveFreelist, LocalEpochArena, LocalEpochArenaHandle,
+  LocalSlabArena, LocalSlabArenaHandle, LocalTlsfArena, LocalTlsfArenaHandle, MemoryOptions,
+  Options, ReturnError,
 };
 
 const TWO_KEY_BACKING_BYTES: usize = 512 * 1024;
@@ -272,6 +274,151 @@ fn c3_r64_tlsf_retained_region_and_fallback_frees() {
 
   // SAFETY: fb2 is live on Global with l8k.
   unsafe { handle.deallocate(fb2.cast(), l8k) };
+  drop(handle);
+}
+
+#[test]
+fn slab_forgotten_owned_heap_allocation_leaks_backing_safely() {
+  let opts = Options::new().with_memory(
+    MemoryOptions::new()
+      .with_backing(BackingKind::AlignedHeap)
+      .with_virtual_capacity(256 * 1024),
+  );
+  let l64 = Layout::from_size_align(64, 8).unwrap();
+
+  let fl = LocalSlabArena::<
+    DefaultSlabClasses,
+    IntrusiveFreelist,
+    16,
+    13,
+    ReturnError,
+    DetailedMetrics,
+  >::try_new(opts)
+  .expect("freelist try_new");
+  let pf = fl.allocate(l64).expect("alloc");
+  // SAFETY: pf is live over 0..64.
+  unsafe { pf.cast::<u8>().as_ptr().write_bytes(0xE9, 64) };
+  drop(fl);
+  // SAFETY: LocalCell::drop leaked owned heap backing when !can_destroy().
+  unsafe {
+    assert!(
+      core::slice::from_raw_parts(pf.cast::<u8>().as_ptr(), 64)
+        .iter()
+        .all(|&b| b == 0xE9)
+    );
+  }
+
+  let bm = LocalSlabArena::<
+    DefaultSlabClasses,
+    BitmapTracker,
+    16,
+    13,
+    ReturnError,
+    DetailedMetrics,
+  >::try_new(opts)
+  .expect("bitmap try_new");
+  let pb = bm.allocate(l64).expect("alloc");
+  // SAFETY: pb is live over 0..64.
+  unsafe { pb.cast::<u8>().as_ptr().write_bytes(0xEA, 64) };
+  drop(bm);
+  // SAFETY: LocalCell::drop leaked owned heap backing when !can_destroy().
+  unsafe {
+    assert!(
+      core::slice::from_raw_parts(pb.cast::<u8>().as_ptr(), 64)
+        .iter()
+        .all(|&b| b == 0xEA)
+    );
+  }
+}
+
+#[test]
+fn slab_retained_region_and_fallback_frees() {
+  type Handle = LocalSlabArenaHandle<
+    'static,
+    DefaultSlabClasses,
+    IntrusiveFreelist,
+    16,
+    13,
+    FallbackGlobal,
+    DetailedMetrics,
+  >;
+
+  struct Ctx {
+    handle: Handle,
+    reg1: NonNull<u8>,
+    reg2: NonNull<u8>,
+    fb1: NonNull<u8>,
+  }
+
+  thread_local! {
+    static SLAB_CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
+  }
+
+  let opts = Options::new().with_memory(
+    MemoryOptions::new()
+      .with_backing(BackingKind::AlignedHeap)
+      .with_virtual_capacity(256 * 1024),
+  );
+  let handle = LocalSlabArena::<
+    DefaultSlabClasses,
+    IntrusiveFreelist,
+    16,
+    13,
+    FallbackGlobal,
+    DetailedMetrics,
+  >::try_new(opts)
+  .unwrap()
+  .into_handle();
+
+  let l64 = Layout::from_size_align(64, 8).unwrap();
+  let l16k = Layout::from_size_align(16 * 1024, 8).unwrap();
+
+  let reg1 = handle.allocate(l64).unwrap();
+  let reg2 = handle.allocate(l64).unwrap();
+  let fb1 = handle.allocate(l16k).unwrap();
+
+  SLAB_CTX.with(|c| {
+    *c.borrow_mut() = Some(Ctx {
+      handle: handle.clone(),
+      reg1: reg1.cast(),
+      reg2: reg2.cast(),
+      fb1: fb1.cast(),
+    });
+  });
+
+  fn slab_retain_hook() {
+    SLAB_CTX.with(|c| {
+      let ctx = c.borrow_mut().take().unwrap();
+      let l64 = Layout::from_size_align(64, 8).unwrap();
+      let l16k = Layout::from_size_align(16 * 1024, 8).unwrap();
+      let z0 = Layout::from_size_align(0, 8).unwrap();
+
+      // SAFETY: reg1, reg2, fb1 are live; reentrant frees are retained safely without touching metrics.
+      unsafe {
+        ctx.handle.deallocate(ctx.reg1, l64);
+        assert_eq!(ctx.handle.shrink(ctx.reg2, l64, z0).unwrap().len(), 0);
+        ctx.handle.deallocate(ctx.fb1, l16k);
+      }
+    });
+  }
+
+  ON_ALLOC_HOOK.with(|h| h.set(Some(slab_retain_hook)));
+  let fb2 = handle.allocate(l16k).expect("trigger PinnedExternal");
+
+  let st = handle.stats().unwrap();
+  let m = st.metrics().unwrap();
+  assert_eq!(st.region_live_allocs(), 2);
+  assert_eq!(st.fallback_live_allocs(), 2);
+  assert_eq!(st.retained_region_frees(), 2);
+  assert_eq!(st.retained_fallback_frees(), 1);
+  assert_eq!(m.dealloc_count(), 0);
+  assert_eq!(
+    handle.take_diagnostics().unwrap().reentry_rejected_events(),
+    3
+  );
+
+  // SAFETY: fb2 is live on Global with l16k.
+  unsafe { handle.deallocate(fb2.cast(), l16k) };
   drop(handle);
 }
 

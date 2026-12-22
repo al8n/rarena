@@ -11,6 +11,9 @@ fn c3_n1_compile_fail_ui_tests() {
   t.compile_fail("tests/ui/tlsf_static_from_slice.rs");
   t.compile_fail("tests/ui/tlsf_handle_escape.rs");
   t.compile_fail("tests/ui/tlsf_not_send_sync.rs");
+  t.compile_fail("tests/ui/slab_static_from_slice.rs");
+  t.compile_fail("tests/ui/slab_handle_escape.rs");
+  t.compile_fail("tests/ui/slab_not_send_sync.rs");
 
   #[cfg(all(
     not(target_family = "wasm"),
@@ -52,5 +55,6 @@ fn c3_n1_compile_fail_ui_tests() {
     t.compile_fail("tests/ui/tls_not_send_sync_and_tag_invariant.rs");
     t.compile_fail("tests/ui/tls_macro_bad_attr.rs");
     t.compile_fail("tests/ui/tls_tlsf_no_epoch.rs");
+    t.compile_fail("tests/ui/tls_slab_no_epoch.rs");
   }
 }

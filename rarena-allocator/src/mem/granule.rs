@@ -55,6 +55,11 @@ impl PageMapEntry {
   }
 
   #[inline]
+  fn slab_id(self) -> Option<u32> {
+    (self.0 >> 30 == 1).then_some(self.0 & 0x3fff_ffff)
+  }
+
+  #[inline]
   fn epoch_id(self) -> Option<u32> {
     (self.0 >> 30 == 3).then_some(self.0 & 0x3fff_ffff)
   }
@@ -80,7 +85,6 @@ const _: () = {
 #[derive(Clone, Copy)]
 pub(crate) enum TagMode {
   InternalMeta,
-  #[allow(dead_code, reason = "Reserved for the slab engine")]
   SmallSlab(u32),
   TlsfSpan(u32),
   #[allow(
@@ -396,6 +400,29 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
   pub(crate) unsafe fn ptr_at(&self, off: usize) -> NonNull<u8> {
     // SAFETY: The caller supplied an in-bounds byte offset from this live root.
     unsafe { self.root.byte_add(off) }
+  }
+
+  #[cfg(test)]
+  #[inline(always)]
+  pub(crate) fn slab_id(&self, off: usize) -> Option<u32> {
+    let g = off.checked_sub(self.metadata_reserved_bytes())? >> PAGE_SHIFT;
+    self.page(u32::try_from(g).ok()?).slab_id()
+  }
+
+  /// Resolves a `SmallSlab` descriptor ID directly from an absolute byte address.
+  #[inline(always)]
+  pub(crate) fn slab_id_for_addr(&self, addr: usize) -> Option<u32> {
+    let data_base = self
+      .root
+      .addr()
+      .get()
+      .wrapping_add(self.layout.metadata_reserved_bytes);
+    let g = addr.checked_sub(data_base)? >> PAGE_SHIFT;
+    if g >= self.layout.num_data_granules as usize {
+      return None;
+    }
+    // SAFETY: `g < num_data_granules` lies within the initialized operational PageMap table.
+    unsafe { self.pages.as_ptr().add(g).read() }.slab_id()
   }
 
   #[inline]
@@ -917,6 +944,25 @@ impl<T: Copy> DescriptorPool<T> {
   }
 
   /// # Safety
+  /// The ID must belong to a provisioned directory entry for a pool with `PAGE_SHIFT`.
+  #[inline(always)]
+  pub(crate) unsafe fn slot_ptr_const<const PAGE_SHIFT: u32>(&self, id: u32) -> NonNull<u8> {
+    const {
+      assert!(PAGE_SHIFT >= 6);
+    }
+    let shift = PAGE_SHIFT - 6;
+    let mask = (1usize << shift) - 1;
+    let dir = (id >> shift) as usize;
+    let index = (id as usize) & mask;
+    // SAFETY: The directory stores a root-derived, aligned granule pointer for
+    // each provisioned entry. A slot is exactly 64 bytes within its granule.
+    unsafe {
+      let base = self.directory.as_ptr().add(dir).read();
+      NonNull::new_unchecked(base.byte_add(index * SLOT_BYTES))
+    }
+  }
+
+  /// # Safety
   /// id must be Live in this directory, neither Fresh nor a FreeLink.
   #[inline]
   pub(crate) unsafe fn get(&self, id: u32) -> &T {
@@ -930,6 +976,14 @@ impl<T: Copy> DescriptorPool<T> {
   pub(crate) unsafe fn get_mut(&mut self, id: u32) -> &mut T {
     // SAFETY: The mutable pool borrow excludes all other slot accesses.
     unsafe { self.slot(id).as_mut() }
+  }
+
+  /// # Safety
+  /// `id` must be Live in this directory and `PAGE_SHIFT` must match the backing pool.
+  #[inline(always)]
+  pub(crate) unsafe fn get_mut_const<const PAGE_SHIFT: u32>(&mut self, id: u32) -> &mut T {
+    // SAFETY: The mutable pool borrow excludes all other slot accesses.
+    unsafe { self.slot_ptr_const::<PAGE_SHIFT>(id).cast::<T>().as_mut() }
   }
 
   pub(crate) fn reserve_id<const PAGE_SHIFT: u32>(

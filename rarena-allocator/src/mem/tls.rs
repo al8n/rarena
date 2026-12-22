@@ -47,7 +47,10 @@ use std::{alloc::Global, thread::LocalKey};
 
 use super::{
   error::{DestroyError, InitError, ResetError, TlsControlError, TlsResetError},
-  local::{Access, Entry, LocalArenaBackend, LocalBorrowState, LocalEpochBackend, Observers},
+  local::{
+    Access, Entry, LocalArenaBackend, LocalBorrowState, LocalEpochBackend, LocalSlabBackend,
+    Observers,
+  },
   options::{Options, PurgeMode},
   stats::{ArenaStats, DiagnosticsSnapshot, PurgeReport},
 };
@@ -391,6 +394,16 @@ impl<A: LocalEpochBackend + 'static> TlsKey<A> {
   }
 }
 
+impl<A: LocalSlabBackend + 'static> TlsKey<A> {
+  /// Update the per-class cached empty-page limit and immediately retire any excess cached pages.
+  #[inline]
+  pub fn set_slab_empty_page_cache_limit(&self, limit: usize) -> Result<(), TlsControlError> {
+    self.with_access(None, |access| {
+      access.backend().set_slab_empty_page_cache_limit(limit)
+    })
+  }
+}
+
 impl<A: LocalArenaBackend + 'static> Entry for TlsKey<A> {
   const NEED_STATE_GUARD: bool = true;
   type Arena = A;
@@ -621,6 +634,15 @@ macro_rules! define_tls_arena {
       {
         ::core::borrow::Borrow::<$crate::mem::tls::TlsKey<__RarenaEpoch>>::borrow(&Self::__rarena_key()).try_reset_all()
       }
+
+      /// Update the per-class slab empty-page cache limit and trim excess pages (slab backends only).
+      pub fn set_slab_empty_page_cache_limit<__RarenaSlab>(limit: usize) -> ::core::result::Result<(), $crate::mem::TlsControlError>
+      where
+        __RarenaSlab: $crate::mem::LocalSlabBackend + 'static,
+        $crate::mem::tls::TlsKey<$backend>: ::core::borrow::Borrow<$crate::mem::tls::TlsKey<__RarenaSlab>>,
+      {
+        ::core::borrow::Borrow::<$crate::mem::tls::TlsKey<__RarenaSlab>>::borrow(&Self::__rarena_key()).set_slab_empty_page_cache_limit(limit)
+      }
     }
 
     // SAFETY: each handle is bound to the same unique thread-local allocator
@@ -671,7 +693,9 @@ pub use crate::define_tls_arena;
 #[cfg(test)]
 #[test]
 fn tlsf_slot_keeps_live_blocks_and_epoch_methods_infer_their_backend() {
-  use super::{BackingKind, EpochOptions, LocalEpochInner, LocalTlsfInner, MemoryOptions};
+  use super::{
+    BackingKind, EpochOptions, LocalEpochInner, LocalSlabInner, LocalTlsfInner, MemoryOptions,
+  };
 
   define_tls_arena!(
     #[allow(dead_code)]
@@ -680,6 +704,10 @@ fn tlsf_slot_keeps_live_blocks_and_epoch_methods_infer_their_backend() {
   define_tls_arena!(
     #[allow(dead_code)]
     struct EpochSlot: LocalEpochInner<'static, 12>;
+  );
+  define_tls_arena!(
+    #[allow(dead_code)]
+    struct SlabSlot: LocalSlabInner<'static>;
   );
   let opts = Options::new()
     .with_memory(
@@ -718,4 +746,31 @@ fn tlsf_slot_keeps_live_blocks_and_epoch_methods_infer_their_backend() {
   EpochSlot::reset_idle().unwrap();
   EpochSlot::try_reset_all().unwrap();
   EpochSlot::try_destroy().unwrap();
+
+  let slab_opts = Options::new().with_memory(
+    MemoryOptions::new()
+      .with_backing(BackingKind::AlignedHeap)
+      .with_virtual_capacity(256 * 1024),
+  );
+  SlabSlot::init(slab_opts).unwrap();
+  let slab = SlabSlot::new();
+  let l64 = Layout::from_size_align(64, 8).unwrap();
+  let p = slab.allocate(l64).unwrap();
+  assert_eq!(
+    SlabSlot::try_destroy(),
+    Err(DestroyError::Busy { live_allocs: 1 })
+  );
+  assert!(SlabSlot::stats().unwrap().slab().is_some());
+  // SAFETY: `p` is live with `l64`.
+  unsafe { slab.deallocate(p.cast(), l64) };
+  SlabSlot::set_slab_empty_page_cache_limit(0).unwrap();
+  assert_eq!(
+    SlabSlot::stats()
+      .unwrap()
+      .slab()
+      .unwrap()
+      .empty_cached_pages(),
+    0
+  );
+  SlabSlot::try_destroy().unwrap();
 }
