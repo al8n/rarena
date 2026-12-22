@@ -797,6 +797,12 @@ def main(argv: Sequence[str]) -> int:
     )
     w1_hyb_ir_delta = w1_hyb_ir_nm - w1_hyb_ir_un
 
+    # The same trace through a thread-local handle: 1,000 pairs, so 2,000 slot lookups.
+    w1_tls_ir_nm = run_callgrind(
+        real_w1, "rarena_w1_tls_hybrid_hot_nometrics", "--callgrind-tls-nometrics", work_dir / "cg.w1tls.nm.out"
+    )
+    w1_tls_ir_per_op = (w1_tls_ir_nm - w1_hyb_ir_nm) / 2000
+
     w2_fl_ir_nm = run_callgrind(
         real_w2, "rarena_w2_freelist_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w2fl.nm.out"
     )
@@ -921,6 +927,7 @@ def main(argv: Sequence[str]) -> int:
         f"| Callgrind `Ir` (W1 Slab Freelist 1k LIFO) | {w1_fl_ir_nm} | {w1_fl_ir_un} | {w1_fl_ir_det} | {w1_fl_ir_delta} |",
         f"| Callgrind `Ir` (W1 Slab Bitmap 1k LIFO) | {w1_bm_ir_nm} | {w1_bm_ir_un} | {w1_bm_ir_det} | {w1_bm_ir_delta} |",
         f"| Callgrind `Ir` (W1 Hybrid 1k LIFO) | {w1_hyb_ir_nm} | {w1_hyb_ir_un} | {w1_hyb_ir_det} | {w1_hyb_ir_delta} |",
+        f"| Callgrind `Ir` (W1 Hybrid 1k LIFO, TLS handle) | {w1_tls_ir_nm} | — | — | {w1_tls_ir_per_op:+.1f} per operation against a direct owner |",
         f"| Callgrind `Ir` (W2 Slab Freelist 2k churn) | {w2_fl_ir_nm} | {w2_fl_ir_un} | {w2_fl_ir_det} | {w2_fl_ir_delta} |",
         f"| Callgrind `Ir` (W2 Slab Bitmap 2k churn) | {w2_bm_ir_nm} | {w2_bm_ir_un} | {w2_bm_ir_det} | {w2_bm_ir_delta} |",
         f"| Callgrind `Ir` (W2 Hybrid 2k churn) | {w2_hyb_ir_nm} | {w2_hyb_ir_un} | {w2_hyb_ir_det} | {w2_hyb_ir_delta} |",
@@ -966,6 +973,9 @@ def main(argv: Sequence[str]) -> int:
             )
         if nm <= 0 or det <= nm:
             errors.append(f"{name} expected 0 < Ir(NoMetrics) < Ir(DetailedMetrics), got {nm} vs {det}")
+
+    if w1_tls_ir_nm <= 0:
+        errors.append(f"W1[Hybrid, TLS handle] expected Ir above 0, got {w1_tls_ir_nm}")
 
     if args.base_dir:
         base_root = pathlib.Path(args.base_dir).resolve()
