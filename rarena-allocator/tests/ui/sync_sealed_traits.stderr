@@ -1,5 +1,307 @@
+error[E0277]: the trait bound `BadSyncBackend: rarena_allocator::mem::sync::SyncBackend` is not satisfied
+ --> tests/ui/sync_sealed_traits.rs:6:27
+  |
+6 | impl SyncArenaBackend for BadSyncBackend {}
+  |                           ^^^^^^^^^^^^^^ unsatisfied trait bound
+  |
+help: the trait `rarena_allocator::mem::sync::SyncBackend` is not implemented for `BadSyncBackend`
+ --> tests/ui/sync_sealed_traits.rs:5:1
+  |
+5 | struct BadSyncBackend;
+  | ^^^^^^^^^^^^^^^^^^^^^
+  = help: the following other types implement trait `rarena_allocator::mem::sync::SyncBackend`:
+            SyncEpochInner<'_, PS, TL, AR, O, M>
+            SyncHybridInner<'_, PS, S, C, T, P, TL, AR, O, M>
+            SyncSlabEpochInner<'_, PS, S, C, T, TL, AR, O, M>
+            SyncSlabInner<'_, P, S, C, T, O, M>
+            SyncSlabTlsfInner<'_, PS, S, C, T, P, O, M>
+            SyncTlsfEpochInner<'_, PS, P, TL, AR, O, M>
+            SyncTlsfInner<'_, PS, P, O, M>
+note: required by a bound in `SyncArenaBackend`
+ --> src/mem/sync.rs
+  |
+  | pub trait SyncArenaBackend: sealed::Sealed + SyncBackend {}
+  |                                              ^^^^^^^^^^^ required by this bound in `SyncArenaBackend`
+  = note: `SyncArenaBackend` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::mem::sync::SyncBackend`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+  = help: the following types implement the trait:
+            rarena_allocator::mem::SyncSlabInner<'_, P, S, C, T, O, M>
+            rarena_allocator::mem::SyncTlsfInner<'_, PS, P, O, M>
+            rarena_allocator::mem::SyncEpochInner<'_, PS, TL, AR, O, M>
+            rarena_allocator::mem::SyncSlabTlsfInner<'_, PS, S, C, T, P, O, M>
+            rarena_allocator::mem::SyncTlsfEpochInner<'_, PS, P, TL, AR, O, M>
+            rarena_allocator::mem::SyncSlabEpochInner<'_, PS, S, C, T, TL, AR, O, M>
+            rarena_allocator::mem::SyncHybridInner<'_, PS, S, C, T, P, TL, AR, O, M>
+
 error[E0277]: the trait bound `BadSyncBackend: rarena_allocator::mem::sealed::Sealed` is not satisfied
  --> tests/ui/sync_sealed_traits.rs:6:27
   |
 6 | impl SyncArenaBackend for BadSyncBackend {}
   |                           ^^^^^^^^^^^^^^ unsatisfied trait bound
+  |
+help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `BadSyncBackend`
+ --> tests/ui/sync_sealed_traits.rs:5:1
+  |
+5 | struct BadSyncBackend;
+  | ^^^^^^^^^^^^^^^^^^^^^
+  = help: the following other types implement trait `rarena_allocator::mem::sealed::Sealed`:
+            BitmapTracker
+            DetailedMetrics
+            FallbackGlobal
+            IntrusiveFreelist
+            LocalEpochInner<'_, P, T, R, O, M>
+            LocalHybridInner<'_, C, T, TP, P, S, TL, AR, O, M>
+            LocalSlabEpochInner<'_, C, T, P, S, TL, AR, O, M>
+            LocalSlabInner<'_, C, T, P, S, O, M>
+          and $N others
+note: required by a bound in `SyncArenaBackend`
+ --> src/mem/sync.rs
+  |
+  | pub trait SyncArenaBackend: sealed::Sealed + SyncBackend {}
+  |                             ^^^^^^^^^^^^^^ required by this bound in `SyncArenaBackend`
+  = note: `SyncArenaBackend` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::mem::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+  = help: the following types implement the trait:
+            rarena_allocator::mem::IntrusiveFreelist
+            rarena_allocator::mem::BitmapTracker
+            rarena_allocator::mem::TlsfSl4Align16Fl28
+            rarena_allocator::mem::TlsfSl5Align16Fl32
+            rarena_allocator::mem::LocalEpochInner<'_, P, T, R, O, M>
+            rarena_allocator::mem::LocalTlsfInner<'_, P, O, M>
+            rarena_allocator::mem::LocalSlabInner<'_, C, T, P, S, O, M>
+            rarena_allocator::mem::LocalSlabTlsfInner<'_, C, T, TP, P, S, O, M>
+          and $N others
+
+error[E0277]: the trait bound `BadSyncSlabBackend: rarena_allocator::mem::sync::SyncSlabOps` is not satisfied
+ --> tests/ui/sync_sealed_traits.rs:9:26
+  |
+9 | impl SyncSlabBackend for BadSyncSlabBackend {}
+  |                          ^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+  |
+help: the trait `rarena_allocator::mem::sync::SyncSlabOps` is not implemented for `BadSyncSlabBackend`
+ --> tests/ui/sync_sealed_traits.rs:8:1
+  |
+8 | struct BadSyncSlabBackend;
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^
+help: the following other types implement trait `rarena_allocator::mem::sync::SyncSlabOps`
+ --> src/mem/sync.rs
+  |
+  | / impl<const P: u32, const S: u32, C: SizeClassTable, T: FreeTracker, O: OomPolicy, M: MetricsPolicy>
+  | |   SyncSlabOps for SyncSlabInner<'_, P, S, C, T, O, M>
+  | |_____________________________________________________^ `SyncSlabInner<'_, P, S, C, T, O, M>`
+...
+  | / impl<
+  | |   const PS: u32,
+  | |   const S: u32,
+  | |   C: SizeClassTable,
+... |
+  | |   M: MetricsPolicy,
+  | | > SyncSlabOps for SyncSlabTlsfInner<'_, PS, S, C, T, P, O, M>
+  | |_____________________________________________________________^ `SyncSlabTlsfInner<'_, PS, S, C, T, P, O, M>`
+...
+  | / impl<
+  | |   const PS: u32,
+  | |   const S: u32,
+  | |   C: SizeClassTable,
+... |
+  | |   M: MetricsPolicy,
+  | | > SyncSlabOps for SyncSlabEpochInner<'_, PS, S, C, T, TL, AR, O, M>
+  | |___________________________________________________________________^ `SyncSlabEpochInner<'_, PS, S, C, T, TL, AR, O, M>`
+...
+  | / impl<
+  | |   const PS: u32,
+  | |   const S: u32,
+  | |   C: SizeClassTable,
+... |
+  | |   M: MetricsPolicy,
+  | | > SyncSlabOps for SyncHybridInner<'_, PS, S, C, T, P, TL, AR, O, M>
+  | |___________________________________________________________________^ `SyncHybridInner<'_, PS, S, C, T, P, TL, AR, O, M>`
+note: required by a bound in `SyncSlabBackend`
+ --> src/mem/sync.rs
+  |
+  | pub trait SyncSlabBackend: SyncArenaBackend + SyncSlabOps {}
+  |                                               ^^^^^^^^^^^ required by this bound in `SyncSlabBackend`
+  = note: `SyncSlabBackend` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::mem::sync::SyncSlabOps`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+  = help: the following types implement the trait:
+            rarena_allocator::mem::SyncSlabInner<'_, P, S, C, T, O, M>
+            rarena_allocator::mem::SyncSlabTlsfInner<'_, PS, S, C, T, P, O, M>
+            rarena_allocator::mem::SyncSlabEpochInner<'_, PS, S, C, T, TL, AR, O, M>
+            rarena_allocator::mem::SyncHybridInner<'_, PS, S, C, T, P, TL, AR, O, M>
+
+error[E0277]: the trait bound `BadSyncSlabBackend: SyncArenaBackend` is not satisfied
+ --> tests/ui/sync_sealed_traits.rs:9:26
+  |
+9 | impl SyncSlabBackend for BadSyncSlabBackend {}
+  |                          ^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+  |
+help: the trait `SyncArenaBackend` is not implemented for `BadSyncSlabBackend`
+ --> tests/ui/sync_sealed_traits.rs:8:1
+  |
+8 | struct BadSyncSlabBackend;
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^
+  = help: the following other types implement trait `SyncArenaBackend`:
+            BadSyncBackend
+            SyncEpochInner<'_, PS, TL, AR, O, M>
+            SyncHybridInner<'_, PS, S, C, T, P, TL, AR, O, M>
+            SyncSlabEpochInner<'_, PS, S, C, T, TL, AR, O, M>
+            SyncSlabInner<'_, P, S, C, T, O, M>
+            SyncSlabTlsfInner<'_, PS, S, C, T, P, O, M>
+            SyncTlsfEpochInner<'_, PS, P, TL, AR, O, M>
+            SyncTlsfInner<'_, PS, P, O, M>
+note: required by a bound in `SyncSlabBackend`
+ --> src/mem/sync.rs
+  |
+  | pub trait SyncSlabBackend: SyncArenaBackend + SyncSlabOps {}
+  |                            ^^^^^^^^^^^^^^^^ required by this bound in `SyncSlabBackend`
+
+error[E0277]: the trait bound `BadSyncTlsfBackend: rarena_allocator::mem::sync::SyncTlsfOps` is not satisfied
+  --> tests/ui/sync_sealed_traits.rs:12:26
+   |
+12 | impl SyncTlsfBackend for BadSyncTlsfBackend {}
+   |                          ^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `rarena_allocator::mem::sync::SyncTlsfOps` is not implemented for `BadSyncTlsfBackend`
+  --> tests/ui/sync_sealed_traits.rs:11:1
+   |
+11 | struct BadSyncTlsfBackend;
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^
+help: the following other types implement trait `rarena_allocator::mem::sync::SyncTlsfOps`
+  --> src/mem/sync.rs
+   |
+   | / impl<const PS: u32, P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> SyncTlsfOps
+   | |   for SyncTlsfInner<'_, PS, P, O, M>
+   | |____________________________________^ `SyncTlsfInner<'_, PS, P, O, M>`
+...
+   | / impl<
+   | |   const PS: u32,
+   | |   const S: u32,
+   | |   C: SizeClassTable,
+...  |
+   | |   M: MetricsPolicy,
+   | | > SyncTlsfOps for SyncSlabTlsfInner<'_, PS, S, C, T, P, O, M>
+   | |_____________________________________________________________^ `SyncSlabTlsfInner<'_, PS, S, C, T, P, O, M>`
+...
+   | / impl<const PS: u32, P: TlsfProfile, const TL: bool, const AR: bool, O: OomPolicy, M: MetricsPolicy>
+   | |   SyncTlsfOps for SyncTlsfEpochInner<'_, PS, P, TL, AR, O, M>
+   | |_____________________________________________________________^ `SyncTlsfEpochInner<'_, PS, P, TL, AR, O, M>`
+...
+   | / impl<
+   | |   const PS: u32,
+   | |   const S: u32,
+   | |   C: SizeClassTable,
+...  |
+   | |   M: MetricsPolicy,
+   | | > SyncTlsfOps for SyncHybridInner<'_, PS, S, C, T, P, TL, AR, O, M>
+   | |___________________________________________________________________^ `SyncHybridInner<'_, PS, S, C, T, P, TL, AR, O, M>`
+note: required by a bound in `SyncTlsfBackend`
+  --> src/mem/sync.rs
+   |
+   | pub trait SyncTlsfBackend: SyncArenaBackend + SyncTlsfOps {}
+   |                                               ^^^^^^^^^^^ required by this bound in `SyncTlsfBackend`
+   = note: `SyncTlsfBackend` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::mem::sync::SyncTlsfOps`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+   = help: the following types implement the trait:
+             rarena_allocator::mem::SyncTlsfInner<'_, PS, P, O, M>
+             rarena_allocator::mem::SyncSlabTlsfInner<'_, PS, S, C, T, P, O, M>
+             rarena_allocator::mem::SyncTlsfEpochInner<'_, PS, P, TL, AR, O, M>
+             rarena_allocator::mem::SyncHybridInner<'_, PS, S, C, T, P, TL, AR, O, M>
+
+error[E0277]: the trait bound `BadSyncTlsfBackend: SyncArenaBackend` is not satisfied
+  --> tests/ui/sync_sealed_traits.rs:12:26
+   |
+12 | impl SyncTlsfBackend for BadSyncTlsfBackend {}
+   |                          ^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `SyncArenaBackend` is not implemented for `BadSyncTlsfBackend`
+  --> tests/ui/sync_sealed_traits.rs:11:1
+   |
+11 | struct BadSyncTlsfBackend;
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: the following other types implement trait `SyncArenaBackend`:
+             BadSyncBackend
+             SyncEpochInner<'_, PS, TL, AR, O, M>
+             SyncHybridInner<'_, PS, S, C, T, P, TL, AR, O, M>
+             SyncSlabEpochInner<'_, PS, S, C, T, TL, AR, O, M>
+             SyncSlabInner<'_, P, S, C, T, O, M>
+             SyncSlabTlsfInner<'_, PS, S, C, T, P, O, M>
+             SyncTlsfEpochInner<'_, PS, P, TL, AR, O, M>
+             SyncTlsfInner<'_, PS, P, O, M>
+note: required by a bound in `SyncTlsfBackend`
+  --> src/mem/sync.rs
+   |
+   | pub trait SyncTlsfBackend: SyncArenaBackend + SyncTlsfOps {}
+   |                            ^^^^^^^^^^^^^^^^ required by this bound in `SyncTlsfBackend`
+
+error[E0277]: the trait bound `BadSyncEpochBackend: rarena_allocator::mem::sync::SyncEpochOps` is not satisfied
+  --> tests/ui/sync_sealed_traits.rs:15:27
+   |
+15 | impl SyncEpochBackend for BadSyncEpochBackend {}
+   |                           ^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `rarena_allocator::mem::sync::SyncEpochOps` is not implemented for `BadSyncEpochBackend`
+  --> tests/ui/sync_sealed_traits.rs:14:1
+   |
+14 | struct BadSyncEpochBackend;
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: the following other types implement trait `rarena_allocator::mem::sync::SyncEpochOps`
+  --> src/mem/sync.rs
+   |
+   | / impl<const PS: u32, const TL: bool, const AR: bool, O: OomPolicy, M: MetricsPolicy> SyncEpochOps
+   | |   for SyncEpochInner<'_, PS, TL, AR, O, M>
+   | |__________________________________________^ `SyncEpochInner<'_, PS, TL, AR, O, M>`
+...
+   | / impl<const PS: u32, P: TlsfProfile, const TL: bool, const AR: bool, O: OomPolicy, M: MetricsPolicy>
+   | |   SyncEpochOps for SyncTlsfEpochInner<'_, PS, P, TL, AR, O, M>
+   | |______________________________________________________________^ `SyncTlsfEpochInner<'_, PS, P, TL, AR, O, M>`
+...
+   | / impl<
+   | |   const PS: u32,
+   | |   const S: u32,
+   | |   C: SizeClassTable,
+...  |
+   | |   M: MetricsPolicy,
+   | | > SyncEpochOps for SyncSlabEpochInner<'_, PS, S, C, T, TL, AR, O, M>
+   | |____________________________________________________________________^ `SyncSlabEpochInner<'_, PS, S, C, T, TL, AR, O, M>`
+...
+   | / impl<
+   | |   const PS: u32,
+   | |   const S: u32,
+   | |   C: SizeClassTable,
+...  |
+   | |   M: MetricsPolicy,
+   | | > SyncEpochOps for SyncHybridInner<'_, PS, S, C, T, P, TL, AR, O, M>
+   | |____________________________________________________________________^ `SyncHybridInner<'_, PS, S, C, T, P, TL, AR, O, M>`
+note: required by a bound in `SyncEpochBackend`
+  --> src/mem/sync.rs
+   |
+   | pub trait SyncEpochBackend: SyncArenaBackend + SyncEpochOps {}
+   |                                                ^^^^^^^^^^^^ required by this bound in `SyncEpochBackend`
+   = note: `SyncEpochBackend` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::mem::sync::SyncEpochOps`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+   = help: the following types implement the trait:
+             rarena_allocator::mem::SyncEpochInner<'_, PS, TL, AR, O, M>
+             rarena_allocator::mem::SyncTlsfEpochInner<'_, PS, P, TL, AR, O, M>
+             rarena_allocator::mem::SyncSlabEpochInner<'_, PS, S, C, T, TL, AR, O, M>
+             rarena_allocator::mem::SyncHybridInner<'_, PS, S, C, T, P, TL, AR, O, M>
+
+error[E0277]: the trait bound `BadSyncEpochBackend: SyncArenaBackend` is not satisfied
+  --> tests/ui/sync_sealed_traits.rs:15:27
+   |
+15 | impl SyncEpochBackend for BadSyncEpochBackend {}
+   |                           ^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `SyncArenaBackend` is not implemented for `BadSyncEpochBackend`
+  --> tests/ui/sync_sealed_traits.rs:14:1
+   |
+14 | struct BadSyncEpochBackend;
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: the following other types implement trait `SyncArenaBackend`:
+             BadSyncBackend
+             SyncEpochInner<'_, PS, TL, AR, O, M>
+             SyncHybridInner<'_, PS, S, C, T, P, TL, AR, O, M>
+             SyncSlabEpochInner<'_, PS, S, C, T, TL, AR, O, M>
+             SyncSlabInner<'_, P, S, C, T, O, M>
+             SyncSlabTlsfInner<'_, PS, S, C, T, P, O, M>
+             SyncTlsfEpochInner<'_, PS, P, TL, AR, O, M>
+             SyncTlsfInner<'_, PS, P, O, M>
+note: required by a bound in `SyncEpochBackend`
+  --> src/mem/sync.rs
+   |
+   | pub trait SyncEpochBackend: SyncArenaBackend + SyncEpochOps {}
+   |                             ^^^^^^^^^^^^^^^^ required by this bound in `SyncEpochBackend`
