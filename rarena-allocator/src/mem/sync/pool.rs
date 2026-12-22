@@ -988,8 +988,10 @@ pub(crate) struct SyncDescriptorPool<T> {
   marker: PhantomData<T>,
 }
 
-// SAFETY: Mutations are serialized by `pool.lock`, and `directory` lives in the stable `Region`.
-unsafe impl<T: Send> Send for SyncDescriptorPool<T> {}
+// SAFETY: Mutations are serialized by `pool.lock`, `directory` lives in the stable `Region`, and
+// pooled descriptors contain only region-derived raw pointers and integer/atomic metadata whose
+// accesses are synchronized by locks or atomics.
+unsafe impl<T> Send for SyncDescriptorPool<T> {}
 
 impl<T> SyncDescriptorPool<T> {
   /// # Safety

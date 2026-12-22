@@ -30,7 +30,7 @@ use super::{
     bytes_to_granules_ceil, checked_align_up, granule_size, granules_to_bytes,
     meta_granules_for_descriptors,
   },
-  options::{MetricsPolicy, NoMetrics, OomPolicy, Options, PurgeMode, ReturnError},
+  options::{MemoryOptions, MetricsPolicy, NoMetrics, OomPolicy, Options, PurgeMode, ReturnError},
   region::Region,
   sealed,
   slab::SlabCore,
@@ -244,22 +244,6 @@ impl PresenceRef {
         .as_ref()
     };
     Some(&slot.0)
-  }
-
-  /// Non-panicking refcount increment returning `None` if saturated.
-  #[inline]
-  fn try_retain(&self) -> Option<Self> {
-    let rc = &self.header().ref_count;
-    let mut cur = rc.load(Ordering::Relaxed);
-    loop {
-      if cur == 0 || cur >= isize::MAX as usize {
-        return None;
-      }
-      match rc.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
-        Ok(_) => return Some(Self { ptr: self.ptr }),
-        Err(actual) => cur = actual,
-      }
-    }
   }
 
   #[inline]
@@ -487,9 +471,30 @@ mod tls_binding {
     }
   }
 
+  /// Non-panicking refcount increment returning `None` if saturated.
+  #[inline]
+  fn try_retain_presence(pref: &PresenceRef) -> Option<PresenceRef> {
+    let rc = &pref.header().ref_count;
+    let mut cur = rc.load(Ordering::Relaxed);
+    loop {
+      if cur == 0 || cur >= isize::MAX as usize {
+        return None;
+      }
+      match rc.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => return Some(PresenceRef { ptr: pref.ptr }),
+        Err(actual) => cur = actual,
+      }
+    }
+  }
+
   /// Read-only cache lookup used by `deallocate`: never binds or adopts a dynamic shard on miss.
   #[inline]
-  pub(super) fn peek_matches(arena_id: u64, owner_shard: u16, pagemap_gen: u32) -> bool {
+  pub(super) fn peek_matches(
+    arena_id: u64,
+    owner_shard: u16,
+    pagemap_gen: u32,
+    _max_shards: u16,
+  ) -> bool {
     with_cache(|cache| {
       for slot in &cache.slots {
         if slot.arena_id.get() == arena_id {
@@ -542,7 +547,7 @@ mod tls_binding {
     max_shards: u16,
     overflow_counter: &AtomicU64,
   ) -> (u16, u32) {
-    let Some(retained) = presence.try_retain() else {
+    let Some(retained) = try_retain_presence(presence) else {
       return (max_shards, 1);
     };
 
@@ -1552,7 +1557,12 @@ pub trait SyncBackend: Sized + Send + Sync + UnwindSafe + RefUnwindSafe {
   type Shard: SyncShardOps<Self::Pool>;
 
   fn region(&self) -> &Region<'_>;
-  fn region_mut(&mut self) -> &mut Region<'_>;
+  fn initialize_region(
+    &mut self,
+    metadata_reserved_bytes: usize,
+    opts: MemoryOptions,
+  ) -> Result<(), InitError>;
+  fn leak_backing(&mut self);
 }
 
 /// Internal marker for slab-bearing concurrent backends.
@@ -1631,7 +1641,7 @@ impl<A: SyncArenaBackend> Drop for SyncCell<A> {
       .store(false, Ordering::Release);
 
     if !can_destroy {
-      self.backend.region_mut().leak_backing();
+      self.backend.leak_backing();
       if any_stalled {
         // Conservatively retain shard slots if an external producer left a queue mid-push.
         self.shards.leak();
@@ -1695,9 +1705,7 @@ impl<A: SyncArenaBackend> SyncCell<A> {
       return Err(InitError::CapacityTooSmall);
     }
 
-    backend
-      .region_mut()
-      .initialize(layout.metadata_reserved_bytes, opts.memory())?;
+    backend.initialize_region(layout.metadata_reserved_bytes, opts.memory())?;
     let usable_base = backend.region().usable_base;
     let region_root_addr = usable_base.addr().get();
     let hugepage_fallback = backend.region().hugepage_fallback;
@@ -1850,96 +1858,7 @@ impl<A: SyncArenaBackend> SyncCell<A> {
 
   #[inline(always)]
   fn tls_peek_matches(&self, owner_shard: u16, pagemap_gen: u32) -> bool {
-    #[cfg(all(
-      feature = "std",
-      not(target_family = "wasm"),
-      any(
-        all(
-          target_os = "linux",
-          target_pointer_width = "64",
-          any(target_env = "gnu", target_env = "musl"),
-          any(
-            target_arch = "x86_64",
-            target_arch = "aarch64",
-            target_arch = "riscv64"
-          )
-        ),
-        all(
-          target_os = "linux",
-          target_pointer_width = "32",
-          any(target_env = "gnu", target_env = "musl"),
-          target_arch = "x86"
-        ),
-        all(
-          target_os = "macos",
-          any(target_arch = "aarch64", target_arch = "x86_64")
-        ),
-        all(
-          target_os = "windows",
-          target_env = "msvc",
-          target_vendor = "pc",
-          any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        all(
-          target_os = "freebsd",
-          target_pointer_width = "64",
-          any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        all(
-          target_os = "netbsd",
-          target_pointer_width = "64",
-          any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-      )
-    ))]
-    {
-      tls_binding::peek_matches(self.arena_id, owner_shard, pagemap_gen)
-    }
-    #[cfg(not(all(
-      feature = "std",
-      not(target_family = "wasm"),
-      any(
-        all(
-          target_os = "linux",
-          target_pointer_width = "64",
-          any(target_env = "gnu", target_env = "musl"),
-          any(
-            target_arch = "x86_64",
-            target_arch = "aarch64",
-            target_arch = "riscv64"
-          )
-        ),
-        all(
-          target_os = "linux",
-          target_pointer_width = "32",
-          any(target_env = "gnu", target_env = "musl"),
-          target_arch = "x86"
-        ),
-        all(
-          target_os = "macos",
-          any(target_arch = "aarch64", target_arch = "x86_64")
-        ),
-        all(
-          target_os = "windows",
-          target_env = "msvc",
-          target_vendor = "pc",
-          any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        all(
-          target_os = "freebsd",
-          target_pointer_width = "64",
-          any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        all(
-          target_os = "netbsd",
-          target_pointer_width = "64",
-          any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-      )
-    )))]
-    {
-      tls_binding::peek_matches(self.arena_id, owner_shard, pagemap_gen, self.max_shards)
-    }
+    tls_binding::peek_matches(self.arena_id, owner_shard, pagemap_gen, self.max_shards)
   }
 
   /// Drains up to `limit` nodes (`usize::MAX` for full drain) from `slot`'s MPSC remote-free queue.
@@ -4369,8 +4288,16 @@ impl<const P: u32, const S: u32, C: SizeClassTable, T: FreeTracker, O: OomPolicy
     &self.region
   }
   #[inline]
-  fn region_mut(&mut self) -> &mut Region<'_> {
-    &mut self.region
+  fn initialize_region(
+    &mut self,
+    metadata_reserved_bytes: usize,
+    opts: MemoryOptions,
+  ) -> Result<(), InitError> {
+    self.region.initialize(metadata_reserved_bytes, opts)
+  }
+  #[inline]
+  fn leak_backing(&mut self) {
+    self.region.leak_backing();
   }
 }
 impl<const P: u32, const S: u32, C: SizeClassTable, T: FreeTracker, O: OomPolicy, M: MetricsPolicy>
@@ -4441,8 +4368,16 @@ impl<const PS: u32, P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> SyncBackend
     &self.region
   }
   #[inline]
-  fn region_mut(&mut self) -> &mut Region<'_> {
-    &mut self.region
+  fn initialize_region(
+    &mut self,
+    metadata_reserved_bytes: usize,
+    opts: MemoryOptions,
+  ) -> Result<(), InitError> {
+    self.region.initialize(metadata_reserved_bytes, opts)
+  }
+  #[inline]
+  fn leak_backing(&mut self) {
+    self.region.leak_backing();
   }
 }
 impl<const PS: u32, P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> SyncArenaBackend
@@ -4514,8 +4449,16 @@ impl<const PS: u32, const TL: bool, const AR: bool, O: OomPolicy, M: MetricsPoli
     &self.region
   }
   #[inline]
-  fn region_mut(&mut self) -> &mut Region<'_> {
-    &mut self.region
+  fn initialize_region(
+    &mut self,
+    metadata_reserved_bytes: usize,
+    opts: MemoryOptions,
+  ) -> Result<(), InitError> {
+    self.region.initialize(metadata_reserved_bytes, opts)
+  }
+  #[inline]
+  fn leak_backing(&mut self) {
+    self.region.leak_backing();
   }
 }
 impl<const PS: u32, const TL: bool, const AR: bool, O: OomPolicy, M: MetricsPolicy> SyncArenaBackend
@@ -4631,8 +4574,16 @@ impl<
     &self.region
   }
   #[inline]
-  fn region_mut(&mut self) -> &mut Region<'_> {
-    &mut self.region
+  fn initialize_region(
+    &mut self,
+    metadata_reserved_bytes: usize,
+    opts: MemoryOptions,
+  ) -> Result<(), InitError> {
+    self.region.initialize(metadata_reserved_bytes, opts)
+  }
+  #[inline]
+  fn leak_backing(&mut self) {
+    self.region.leak_backing();
   }
 }
 impl<
@@ -4760,8 +4711,16 @@ impl<const PS: u32, P: TlsfProfile, const TL: bool, const AR: bool, O: OomPolicy
     &self.region
   }
   #[inline]
-  fn region_mut(&mut self) -> &mut Region<'_> {
-    &mut self.region
+  fn initialize_region(
+    &mut self,
+    metadata_reserved_bytes: usize,
+    opts: MemoryOptions,
+  ) -> Result<(), InitError> {
+    self.region.initialize(metadata_reserved_bytes, opts)
+  }
+  #[inline]
+  fn leak_backing(&mut self) {
+    self.region.leak_backing();
   }
 }
 impl<const PS: u32, P: TlsfProfile, const TL: bool, const AR: bool, O: OomPolicy, M: MetricsPolicy>
@@ -4892,8 +4851,16 @@ impl<
     &self.region
   }
   #[inline]
-  fn region_mut(&mut self) -> &mut Region<'_> {
-    &mut self.region
+  fn initialize_region(
+    &mut self,
+    metadata_reserved_bytes: usize,
+    opts: MemoryOptions,
+  ) -> Result<(), InitError> {
+    self.region.initialize(metadata_reserved_bytes, opts)
+  }
+  #[inline]
+  fn leak_backing(&mut self) {
+    self.region.leak_backing();
   }
 }
 impl<
@@ -5071,8 +5038,16 @@ impl<
     &self.region
   }
   #[inline]
-  fn region_mut(&mut self) -> &mut Region<'_> {
-    &mut self.region
+  fn initialize_region(
+    &mut self,
+    metadata_reserved_bytes: usize,
+    opts: MemoryOptions,
+  ) -> Result<(), InitError> {
+    self.region.initialize(metadata_reserved_bytes, opts)
+  }
+  #[inline]
+  fn leak_backing(&mut self) {
+    self.region.leak_backing();
   }
 }
 impl<
