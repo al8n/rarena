@@ -1578,9 +1578,9 @@ unsafe impl<P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> Allocator
 /// Single-threaded small-object slab arena backed by `GranuleSpanPool`.
 ///
 /// Requests matching the configured [`SizeClassTable`] are served from uniform per-class slab
-/// pages using either [`IntrusiveFreelist`] or [`BitmapTracker`]. Requests that exceed
-/// `1 << SMALL_MAX_SHIFT` or require stricter alignment than any configured class satisfy route to
-/// `O` ([`ReturnError`] or [`FallbackGlobal`](super::FallbackGlobal)).
+/// pages using either [`IntrusiveFreelist`] or [`BitmapTracker`](super::BitmapTracker). Requests
+/// that exceed `1 << SMALL_MAX_SHIFT` or require stricter alignment than any configured class
+/// satisfy route to `O` ([`ReturnError`] or `FallbackGlobal`).
 pub struct LocalSlabArena<
   'a,
   C: SizeClassTable = DefaultSlabClasses,

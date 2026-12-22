@@ -142,7 +142,7 @@ fn c7_exact_bitmap_geometry_spec_vectors_and_all_page_shifts() {
         continue;
       }
       let align = slot_align(slot_size, page_size);
-      assert_eq!(align, (slot_size & slot_size.wrapping_neg()).min(page_size));
+      assert_eq!(align, slot_size.isolate_lowest_one().min(page_size));
       let cap = max_bitmap_slots(page_size, slot_size, align);
       assert!(
         cap >= 2,
@@ -486,7 +486,8 @@ fn c7_4_slot_and_2_slot_bijection_freelist_and_bitmap() {
 
 #[test]
 fn c7_bitmap_tier_b_and_tier_c_full_lifecycle() {
-  // Tier B: 4 KiB page, 32 B slot -> cap = 125 (W = 2, data_origin = 32).
+  // Tier B: 4 KiB page, 32 B slot (align = 32): W = ceil(127/64) = 2 (16 B),
+  // data_origin = align_up(16, 32) = 32, 32 + 127 * 32 = 4096 -> cap = 127.
   let mut backing = AlignedBacking::new(64 * 1024, 0x5A);
   let (_region, mut pool, mut slab) = make_slab::<TierB4K, BitmapTracker, 12, 11>(
     backing.as_mut_slice(),
@@ -495,7 +496,7 @@ fn c7_bitmap_tier_b_and_tier_c_full_lifecycle() {
   );
   let l32 = Layout::from_size_align(32, 8).unwrap();
   let cap = max_bitmap_slots(4096, 32, 32);
-  assert_eq!(cap, 125);
+  assert_eq!(cap, 127);
   let mut ptrs = Vec::with_capacity(cap);
   for i in 0..cap {
     let p = slab.allocate(&mut pool, l32, true).unwrap();
@@ -791,4 +792,32 @@ fn slab_owned_storage_slot_uaf_and_redzone_poisoned_until_clean_drop() {
 
   check_owned::<IntrusiveFreelist>(false);
   check_owned::<BitmapTracker>(true);
+}
+
+#[test]
+fn c7_local_slab_arena_verify_invariants() {
+  use super::super::{LocalSlabArena, Options, PurgeMode};
+  use core::alloc::Allocator;
+
+  fn check<T: FreeTracker>() {
+    let mut backing = AlignedBacking::new(32 * 1024, 0x22);
+    let mut arena =
+      LocalSlabArena::<TierB4K, T, 12, 11>::try_from_slice(backing.as_mut_slice(), Options::new())
+        .unwrap();
+    let l32 = Layout::from_size_align(32, 8).unwrap();
+    let p1 = arena.allocate(l32).unwrap();
+    let p2 = arena.allocate(l32).unwrap();
+    arena.verify_invariants();
+    // SAFETY: p1 and p2 are live slots in arena.
+    unsafe {
+      arena.deallocate(p1.cast(), l32);
+      arena.deallocate(p2.cast(), l32);
+    }
+    arena.verify_invariants();
+    let _ = arena.purge(PurgeMode::ToPool).unwrap();
+    arena.verify_invariants();
+  }
+
+  check::<IntrusiveFreelist>();
+  check::<BitmapTracker>();
 }

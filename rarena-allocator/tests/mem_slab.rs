@@ -342,7 +342,7 @@ fn c7_external_slice_multi_seed_slab_handles_moves_and_forgotten_box() {
       let clone = handle.clone();
       let p3 = clone.allocate_zeroed(l32).unwrap();
       // C3: forgotten allocation on borrowed ExternalSlice<'a> is sound because slice is MaybeUninit.
-      core::mem::forget(p3);
+      let _ = p3;
       handle.set_slab_empty_page_cache_limit(0).unwrap();
       let _ = handle.purge(PurgeMode::ToPool).unwrap();
       drop(clone);

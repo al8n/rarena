@@ -246,23 +246,20 @@ fn run_w2_iter_timed<T: W2Target>(
   }
 
   if corrupt_idx_2131_tail {
-    let entry = &table[W2_NEG_VICTIM_IDX];
-    if entry.layout.size() != W2_NEG_VICTIM_SIZE || entry.tag != W2_NEG_VICTIM_HEAD {
+    let (victim_ptr, victim_size, victim_tag) = {
+      let entry = &table[W2_NEG_VICTIM_IDX];
+      (entry.ptr, entry.layout.size(), entry.tag)
+    };
+    if victim_size != W2_NEG_VICTIM_SIZE || victim_tag != W2_NEG_VICTIM_HEAD {
       free_table(target, table);
       return Err(format!(
-        "W2 index-2131 expected (size={W2_NEG_VICTIM_SIZE}, head={W2_NEG_VICTIM_HEAD:#018x}), got (size={}, head={:#018x})",
-        entry.layout.size(),
-        entry.tag
+        "W2 index-2131 expected (size={W2_NEG_VICTIM_SIZE}, head={W2_NEG_VICTIM_HEAD:#018x}), got (size={victim_size}, head={victim_tag:#018x})",
       ));
     }
     // Flip bit 0 of the prepopulation tail at index 2131 (first churn victim at step 0).
     // SAFETY: [sz - 8 .. sz) is live and initialized.
     unsafe {
-      write_u64(
-        entry.ptr,
-        entry.layout.size() - 8,
-        entry.tag.rotate_left(13) ^ 1,
-      );
+      write_u64(victim_ptr, victim_size - 8, victim_tag.rotate_left(13) ^ 1);
     }
   }
 

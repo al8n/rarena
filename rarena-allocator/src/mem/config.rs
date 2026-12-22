@@ -129,7 +129,7 @@ pub(crate) enum BitmapTier {
 /// Guaranteed alignment of every slot in a page-aligned slab of `slot_size`-byte slots.
 #[inline]
 pub(crate) const fn slot_align(slot_size: usize, page_size: usize) -> usize {
-  let low_bit = slot_size & slot_size.wrapping_neg();
+  let low_bit = slot_size.isolate_lowest_one();
   if low_bit < page_size {
     low_bit
   } else {
@@ -219,7 +219,7 @@ pub(crate) const fn max_bitmap_slots(page_size: usize, slot_size: usize, align: 
 #[inline]
 pub(crate) const fn slot_magic_mul(slot_size: usize) -> u64 {
   let s = slot_size as u64;
-  ((1u64 << 40) + s - 1) / s
+  (1u64 << 40).div_ceil(s)
 }
 
 /// Builds the 257-entry compile-time fast-path lookup table for any [`SizeClassTable`].
