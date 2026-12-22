@@ -23,7 +23,8 @@ fn write_u32(buf: &mut [u8], off: usize, val: u32) {
 
 fn write_node_v1(buf: &mut [u8], off: usize, total_size: u32, prev_all: u32, next_all: u32) {
   write_u32(buf, off, total_size);
-  write_u32(buf, off + 4, prev_all);
+  // The low three bits count the bytes of the span in front of the node.
+  write_u32(buf, off + 4, prev_all & !7);
   write_u32(buf, off + 8, next_all);
   write_u32(buf, off + 12, SENTINEL);
 }
@@ -175,12 +176,12 @@ fn preamble_and_header_v1_fault_matrix() {
     }
   }
 
-  // Mutable freelist mismatch.
+  // A file with a free list, opened without one.
   fs::write(&path, &clean).unwrap();
   // SAFETY: Private file with no concurrent writers.
   let err = unsafe {
     Options::new()
-      .with_freelist(Freelist::Pessimistic)
+      .with_freelist(Freelist::None)
       .with_read(true)
       .with_write(true)
       .map_mut::<unsync::Arena, _>(&path)
@@ -416,6 +417,25 @@ fn simulated_mid_freelist_crash_fault_matrix() {
   write_u32(&mut f, 8 + 20, 33);
   write_node_v1(&mut f, 128, 32, SENTINEL, SENTINEL);
   faults.push(("bytes_off_by_one", f));
+
+  // 15. The three bytes in front of the second node belong to the first span.
+  let mut f = clean.clone();
+  write_u32(&mut f, 8 + 12, 128);
+  write_u32(&mut f, 8 + 16, 2);
+  write_u32(&mut f, 8 + 20, 67);
+  write_node_v1(&mut f, 128, 32, SENTINEL, 160);
+  write_node_v1(&mut f, 160, 32, 128, SENTINEL);
+  write_u32(&mut f, 160 + 4, 128 | 3);
+  faults.push(("lead_overlaps_the_span_below", f));
+
+  // 16. A lead that the header does not count.
+  let mut f = clean.clone();
+  write_u32(&mut f, 8 + 12, 128);
+  write_u32(&mut f, 8 + 16, 1);
+  write_u32(&mut f, 8 + 20, 32);
+  write_node_v1(&mut f, 128, 32, SENTINEL, SENTINEL);
+  write_u32(&mut f, 128 + 4, (SENTINEL & !7) | 5);
+  faults.push(("lead_not_in_the_byte_count", f));
 
   for (label, bytes) in faults {
     check_freelist_fault_dual::<unsync::Arena>(&path, label, &bytes, payload_off, payload);
@@ -821,4 +841,146 @@ fn ondisk_freelist_mutations_and_create_truncate_leave_clean_state() {
     assert_eq!(discarded, 64);
     arena.flush().unwrap();
   }
+}
+
+/// Three parts of a file, whole pages on every system: the header, a reference to an object, and
+/// the object itself.
+const PART: usize = 64 * 1024;
+const OBJECT: &[u8] = b"REACHABLE-ONLY-WHEN-IT-IS-SAFE";
+
+/// Opens the parts as a loss of power left them. `None` if nothing refers to the object, else
+/// whether the arena still has it.
+fn object_after_power_loss(path: &Path, parts: [&[u8]; 3]) -> Option<bool> {
+  fs::write(path, parts.concat()).unwrap();
+  // SAFETY: Private file with no concurrent writers.
+  let arena = unsafe {
+    Options::new()
+      .with_read(true)
+      .with_write(true)
+      .map_mut::<unsync::Arena, _>(path)
+  }
+  .unwrap();
+  // SAFETY: The reference is initialized in both states of its part.
+  let offset = unsafe { arena.get_u64_le(PART) }.unwrap() as usize;
+  if offset == 0 {
+    return None;
+  }
+  let next = arena.alloc_uninit(1).unwrap().commit();
+  Some(next.offset() as usize >= offset + OBJECT.len())
+}
+
+#[test]
+fn the_documented_order_of_writes_survives_a_loss_of_power() {
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join("order.bin");
+  let opts = Options::new().with_read(true).with_write(true);
+  {
+    // SAFETY: Fresh exclusive temporary file.
+    let arena = unsafe {
+      opts
+        .with_capacity(3 * PART as u32)
+        .with_create_new(true)
+        .map_mut::<unsync::Arena, _>(&path)
+    }
+    .unwrap();
+    let fill = (PART - arena.data_offset()) as u32;
+    let _ = arena.alloc_uninit(fill).unwrap().commit();
+    let mut reference = arena.alloc_uninit(PART as u32).unwrap();
+    reference.put_u64_le(0).unwrap();
+    assert_eq!(reference.commit().offset() as usize, PART);
+  }
+  let before = fs::read(&path).unwrap();
+  {
+    // SAFETY: The arena above was dropped.
+    let arena = unsafe { opts.map_mut::<unsync::Arena, _>(&path) }.unwrap();
+    let mut object = arena.alloc_uninit(OBJECT.len() as u32).unwrap();
+    object.put_slice(OBJECT).unwrap();
+    let offset = object.commit().offset();
+    assert_eq!(offset as usize, 2 * PART);
+    arena
+      .flush_header_and_range(offset as usize, OBJECT.len())
+      .unwrap();
+    // SAFETY: The eight bytes are initialized, and nothing else uses them.
+    unsafe { arena.get_bytes_mut(PART, 8) }.copy_from_slice(&u64::from(offset).to_le_bytes());
+    arena.flush_range(PART, 8).unwrap();
+  }
+  let after = fs::read(&path).unwrap();
+
+  let old: Vec<&[u8]> = before.chunks(PART).collect();
+  let new: Vec<&[u8]> = after.chunks(PART).collect();
+  // The object and the header are flushed first, and either can arrive alone.
+  for parts in [
+    [old[0], old[1], old[2]],
+    [new[0], old[1], old[2]],
+    [old[0], old[1], new[2]],
+    [new[0], old[1], new[2]],
+  ] {
+    assert_eq!(object_after_power_loss(&path, parts), None);
+  }
+  let parts = [new[0], new[1], new[2]];
+  assert_eq!(object_after_power_loss(&path, parts), Some(true));
+  // This is what can be left when the reference is flushed together with the header.
+  let parts = [old[0], new[1], new[2]];
+  assert_eq!(object_after_power_loss(&path, parts), Some(false));
+}
+
+fn either_list_policy_goes_on<A: Allocator + core::fmt::Debug>(name: &str) {
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join(name);
+  let open = |freelist: Freelist| {
+    Options::new()
+      .with_freelist(freelist)
+      .with_read(true)
+      .with_write(true)
+  };
+  let (sizes, start, live);
+  {
+    // SAFETY: Fresh exclusive temporary file.
+    let arena = unsafe {
+      open(Freelist::Optimistic)
+        .with_capacity(1024)
+        .with_create_new(true)
+        .map_mut::<A, _>(&path)
+    }
+    .unwrap();
+    let _ = arena.alloc_uninit(3).unwrap().commit();
+    let blocks = [61u32, 90, 43].map(|size| arena.alloc_uninit(size).unwrap().commit());
+    let mut rest = arena.alloc_uninit(arena.remaining() as u32).unwrap();
+    rest.put_slice(b"LIVE").unwrap();
+    let rest = rest.commit();
+    live = rest.offset() as usize;
+    start = blocks[0].memory_offset();
+    sizes = 61 + 90 + 43;
+    for i in [1, 0, 2] {
+      // SAFETY: Exclusively owned spans, each freed once.
+      assert!(unsafe { arena.dealloc(blocks[i].memory_offset(), blocks[i].memory_size()) });
+    }
+    assert_eq!(arena.stats().freelist_bytes(), sizes);
+    arena.flush().unwrap();
+  }
+
+  for round in 0..3 {
+    let freelist = [Freelist::Pessimistic, Freelist::Optimistic][round % 2];
+    // SAFETY: The previous arena was dropped.
+    let arena = unsafe { open(freelist).map_mut::<A, _>(&path) }.unwrap();
+    let stats = arena.stats();
+    assert_eq!(stats.freelist_bytes(), sizes, "round {round}");
+    assert_eq!(stats.freelist_nodes(), if round == 0 { 3 } else { 1 });
+    let joined = arena.alloc_uninit(sizes - 7).unwrap().commit();
+    assert_eq!(joined.memory_offset(), start);
+    assert_eq!(joined.memory_size(), sizes);
+    // SAFETY: Exclusively owned span, freed once.
+    assert!(unsafe { arena.dealloc(joined.memory_offset(), joined.memory_size()) });
+    // SAFETY: Written when the file was made.
+    assert_eq!(unsafe { arena.get_bytes(live, 4) }, b"LIVE");
+    assert_eq!(arena.discarded(), 0);
+    arena.flush().unwrap();
+  }
+}
+
+#[test]
+fn a_file_goes_on_under_either_list_policy() {
+  either_list_policy_goes_on::<unsync::Arena>("policy_unsync.bin");
+  #[cfg(target_has_atomic = "64")]
+  either_list_policy_goes_on::<sync::Arena>("policy_sync.bin");
 }
