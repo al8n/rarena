@@ -913,8 +913,130 @@ fn run_callgrind_hybrid(detailed: bool) {
   }
 }
 
+// SPIKE, never merged: the same trace over the composite, named through today's aliases.
+use rarena_allocator::mem::spike::bridge;
+
+impl<M: MetricsPolicy> W4Target for bridge::LocalTlsfArena<'_, DefaultTlsfProfile, ReturnError, M> {
+  #[inline(always)]
+  fn alloc(&mut self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
+    Allocator::allocate(self, layout).map(NonNull::cast)
+  }
+  #[inline(always)]
+  unsafe fn dealloc(&mut self, ptr: NonNull<u8>, layout: Layout) {
+    // SAFETY: forwarded unchanged.
+    unsafe { Allocator::deallocate(self, ptr, layout) };
+  }
+}
+
+impl<M: MetricsPolicy> W4Target
+  for bridge::LocalHybridArena<
+    '_,
+    DefaultSlabClasses,
+    IntrusiveFreelist,
+    DefaultTlsfProfile,
+    16,
+    13,
+    true,
+    true,
+    ReturnError,
+    M,
+  >
+{
+  #[inline(always)]
+  fn alloc(&mut self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
+    Allocator::allocate(self, layout).map(NonNull::cast)
+  }
+  #[inline(always)]
+  unsafe fn dealloc(&mut self, ptr: NonNull<u8>, layout: Layout) {
+    // SAFETY: forwarded unchanged.
+    unsafe { Allocator::deallocate(self, ptr, layout) };
+  }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn spike_w4_tlsf(
+  arena: &mut bridge::LocalTlsfArena<'_, DefaultTlsfProfile, ReturnError, NoMetrics>,
+  small_live: &mut Vec<SmallEntry>,
+) -> u64 {
+  run_w4_cycles(arena, small_live, 2, 256, 256 * 1024, 64, false).expect("spike W4")
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn spike_w4_hybrid(
+  arena: &mut bridge::LocalHybridArena<
+    '_,
+    DefaultSlabClasses,
+    IntrusiveFreelist,
+    DefaultTlsfProfile,
+    16,
+    13,
+    true,
+    true,
+    ReturnError,
+    NoMetrics,
+  >,
+  small_live: &mut Vec<SmallEntry>,
+) -> u64 {
+  run_w4_cycles(arena, small_live, 2, 256, 256 * 1024, 64, false).expect("spike W4")
+}
+
+fn spike_tlsf() {
+  let mut storage = vec![MaybeUninit::<u8>::uninit(); 4 * 1024 * 1024];
+  let opts = Options::new();
+  let mut small_live = Vec::with_capacity(256);
+  let mut arena =
+    bridge::LocalTlsfArena::<DefaultTlsfProfile, ReturnError, NoMetrics>::try_from_slice(
+      &mut storage,
+      opts,
+    )
+    .expect("arena");
+  let cks = black_box(spike_w4_tlsf(&mut arena, &mut small_live));
+  assert_ne!(cks, 0);
+  println!("size {}", core::mem::size_of_val(&arena));
+}
+
+fn spike_hybrid() {
+  let mut storage = vec![MaybeUninit::<u8>::uninit(); 8 * 1024 * 1024 + 65536];
+  let opts = Options::new()
+    .with_epoch(
+      EpochOptions::new()
+        .with_chunk_size(64 * 1024)
+        .with_initial_chunks(1),
+    )
+    .with_tlsf(
+      TlsfOptions::new()
+        .with_span_size(512 * 1024)
+        .with_huge_direct_threshold(256 * 1024),
+    );
+  let mut small_live = Vec::with_capacity(256);
+  let mut arena = bridge::LocalHybridArena::<
+    DefaultSlabClasses,
+    IntrusiveFreelist,
+    DefaultTlsfProfile,
+    16,
+    13,
+    true,
+    true,
+    ReturnError,
+    NoMetrics,
+  >::try_from_slice(&mut storage, opts)
+  .expect("arena");
+  let cks = black_box(spike_w4_hybrid(&mut arena, &mut small_live));
+  assert_ne!(cks, 0);
+  println!("size {}", core::mem::size_of_val(&arena));
+}
 fn main() {
   let args: Vec<String> = std::env::args().skip(1).collect();
+  if args.iter().any(|a| a == "--spike-tlsf") {
+    spike_tlsf();
+    return;
+  }
+  if args.iter().any(|a| a == "--spike-hybrid") {
+    spike_hybrid();
+    return;
+  }
   if args.iter().any(|a| a == "--print-nometrics-size") {
     println!(
       "{}",

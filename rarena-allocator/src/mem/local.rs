@@ -3401,6 +3401,11 @@ impl<H: LocalOwner> Entry for H {
   }
 }
 
+/// SPIKE, never merged.
+#[cfg(feature = "std")]
+#[path = "local/spike.rs"]
+pub mod spike;
+
 macro_rules! control_methods {
   () => {
     /// Snapshot capacity, ownership and any enabled metrics.

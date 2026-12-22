@@ -1,0 +1,42 @@
+name: spike
+on:
+  pull_request:
+  workflow_dispatch:
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+  MSRV: "1.100.0"
+concurrency:
+  group: spike-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  shape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust and valgrind
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$MSRV" --no-self-update && rustup default "$MSRV"
+          sudo apt-get update && sudo apt-get install -y valgrind
+      - name: Library
+        run: cargo check -p rarena-allocator
+      - name: What a user writes
+        run: cargo run -p rarena-allocator --example spike_ok
+      - name: What the compiler says to a mistake
+        if: ${{ !cancelled() }}
+        run: |
+          for f in rarena-allocator/examples/probe_*.rs; do
+            n=$(basename "$f" .rs)
+            echo "=================== $n"
+            if cargo build -q -p rarena-allocator --example "$n" 2>&1 | grep -v '^warning: unused\|^$'; then :; fi
+          done
+      - name: Instructions
+        if: ${{ !cancelled() }}
+        run: python3 ci/spike.py
+      - name: What rustdoc shows
+        if: ${{ !cancelled() }}
+        run: |
+          cargo doc -q -p rarena-allocator --no-deps || true
+          python3 ci/spike_doc.py

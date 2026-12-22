@@ -44,6 +44,9 @@ pub use config::{TlsfSl4Align16Fl28, TlsfSl5Align16Fl32};
 pub use error::{
   ControlError, DestroyError, InitError, ResetError, TlsControlError, TlsResetError,
 };
+/// SPIKE, never merged.
+#[cfg(feature = "std")]
+pub use local::spike;
 pub use local::{
   LocalArenaBackend, LocalEpochArena, LocalEpochArenaRef, LocalEpochBackend, LocalEpochInner,
   LocalEpochRef, LocalHybridArena, LocalHybridInner, LocalHybridRef, LocalSlabArena,
