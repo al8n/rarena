@@ -1837,6 +1837,11 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
       )
     }
   }
+
+  #[cfg(test)]
+  pub(crate) fn descriptors_mut(&mut self) -> &mut DescriptorPool<TlsfSpanMeta> {
+    &mut self.descriptors
+  }
 }
 
 /// Measure one allocate/free cycle in a scratch span of 4 KiB granules.

@@ -1,0 +1,2 @@
+error[E0277]: the trait bound `LocalSlabInner<'static>: LocalEpochBackend` is not satisfied
+ --> tests/ui/tls_slab_no_epoch_view.rs:6:27

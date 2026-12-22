@@ -1,0 +1,2 @@
+error[E0277]: `NonNull<u8>` cannot be sent between threads safely
+ --> tests/ui/hybrid_not_send_sync.rs:9:17

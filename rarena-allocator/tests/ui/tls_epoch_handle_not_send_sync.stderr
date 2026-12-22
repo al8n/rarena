@@ -1,0 +1,2 @@
+error[E0277]: `*mut HybridA` cannot be sent between threads safely
+ --> tests/ui/tls_epoch_handle_not_send_sync.rs:13:17

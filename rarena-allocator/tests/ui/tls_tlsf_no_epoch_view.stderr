@@ -1,0 +1,2 @@
+error[E0277]: the trait bound `LocalTlsfInner<'static>: LocalEpochBackend` is not satisfied
+ --> tests/ui/tls_tlsf_no_epoch_view.rs:6:27

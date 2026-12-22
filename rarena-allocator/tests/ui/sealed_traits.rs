@@ -1,5 +1,6 @@
 use rarena_allocator::mem::{
-  FreeTracker, LocalArenaBackend, LocalSlabBackend, MetricsPolicy, OomPolicy, TlsfProfile,
+  FreeTracker, LocalArenaBackend, LocalSlabBackend, LocalTlsfCompositeBackend, MetricsPolicy,
+  OomPolicy, TlsfProfile,
 };
 
 struct BadOom;
@@ -17,6 +18,9 @@ impl LocalArenaBackend for BadBackend {}
 
 struct BadSlabBackend;
 impl LocalSlabBackend for BadSlabBackend {}
+
+struct BadTlsfCompositeBackend;
+impl LocalTlsfCompositeBackend for BadTlsfCompositeBackend {}
 
 struct BadFreeTracker;
 impl FreeTracker for BadFreeTracker {
