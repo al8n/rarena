@@ -1,9 +1,10 @@
 use core::{
   hash::{BuildHasher, Hasher},
+  num::NonZeroU32,
   ptr::NonNull,
 };
 
-use super::*;
+use super::{vacant::ReservationTarget, *};
 
 #[inline]
 fn aligned_pointer_offset<T>(base: *const u8, offset: usize, capacity: usize) -> usize {
@@ -24,10 +25,12 @@ macro_rules! impl_bytes_utils_for_allocator {
     const SIZE: usize = core::mem::size_of::<$ty>();
 
     let allocated = $this.allocated();
-    if $offset + SIZE > allocated {
+    if $offset.checked_add(SIZE).is_none_or(|end| end > allocated) {
       return Err(Error::OutOfBounds { $offset, allocated });
     }
 
+    // SAFETY: Checked `$offset + SIZE <= allocated`, and caller upholds initialized-extent
+    // and synchronization preconditions.
     let buf = unsafe {
       let ptr = $this.raw_ptr().add($offset);
       core::slice::from_raw_parts(ptr, SIZE)
@@ -38,6 +41,7 @@ macro_rules! impl_bytes_utils_for_allocator {
   (unsafe $this:ident::$from:ident($ty:ident, $offset:ident)) => {{
     const SIZE: usize = core::mem::size_of::<$ty>();
 
+    // SAFETY: Caller guarantees `$offset..$offset + SIZE` is in-bounds, initialized, and race-free.
     let buf = unsafe {
       let ptr = $this.raw_ptr().add($offset);
       core::slice::from_raw_parts(ptr, SIZE)
@@ -51,15 +55,20 @@ macro_rules! define_bytes_utils {
   ($($ty:ident:$endian:literal), +$(,)?) => {
     $(
       paste::paste! {
-        #[doc = "Returns a `" $ty "` from the allocator."]
-        fn [< get_ $ty _ $endian >](&self, offset: usize) -> Result<$ty, Error> {
+        #[doc = "Returns a `" $ty "` from the allocator at `offset`."]
+        ///
+        /// # Safety
+        /// - Every byte in `offset..offset + size_of::<T>()` must be initialized.
+        /// - No concurrent unsynchronized writes may overlap this range.
+        unsafe fn [< get_ $ty _ $endian >](&self, offset: usize) -> Result<$ty, Error> {
           impl_bytes_utils_for_allocator!(self::[< from_ $endian _bytes >]($ty, offset))
         }
 
-        #[doc = "Returns a `" $ty "` from the allocator without bounds checking."]
+        #[doc = "Returns a `" $ty "` from the allocator at `offset` without bounds checking."]
         ///
-        /// ## Safety
-        /// - `offset..offset + size` must be within allocated memory.
+        /// # Safety
+        /// - `offset..offset + size_of::<T>()` must be within allocated memory, initialized,
+        ///   and free of concurrent unsynchronized writes.
         unsafe fn [< get_ $ty _ $endian _unchecked>](&self, offset: usize) -> $ty {
           impl_bytes_utils_for_allocator!(unsafe self::[< from_ $endian _bytes >]($ty, offset))
         }
@@ -75,6 +84,8 @@ macro_rules! impl_leb128_utils_for_allocator {
       return Err(Error::OutOfBounds { $offset, allocated });
     }
 
+    // SAFETY: `$offset < allocated`, `gap <= allocated - $offset`, and caller guarantees
+    // initialized bytes and no concurrent unsynchronized writes in this range.
     let buf = unsafe {
       let ptr = $this.get_pointer($offset);
       let gap = (allocated - $offset).min($size);
@@ -91,11 +102,12 @@ macro_rules! define_leb128_utils {
   ($($ty:ident:$size:literal), +$(,)?) => {
     $(
       paste::paste! {
-        #[doc = "Returns a `" $ty "` in LEB128 format from the allocator at the given offset."]
+        #[doc = "Returns a `" $ty "` in LEB128 format from the allocator at `offset`."]
         ///
-        /// ## Safety
-        /// - `offset` must be within the allocated memory of the allocator.
-        fn [< get_ $ty _varint >](&self, offset: usize) -> Result<(NonZeroUsize, $ty), Error> {
+        /// # Safety
+        /// - Every byte read in `offset..min(allocated, offset + max_varint_len)` must be initialized.
+        /// - No concurrent unsynchronized writes may overlap this range.
+        unsafe fn [< get_ $ty _varint >](&self, offset: usize) -> Result<(NonZeroUsize, $ty), Error> {
           impl_leb128_utils_for_allocator!(self($ty, offset, $size))
         }
       }
@@ -103,9 +115,10 @@ macro_rules! define_leb128_utils {
   };
 }
 
-/// A trait for easily interacting with the sync and unsync allocator allocators.
+/// Unified interface implemented by [`sync::Arena`](crate::offset::sync::Arena) and
+/// [`unsync::Arena`](crate::offset::unsync::Arena).
 pub trait Allocator: sealed::Sealed {
-  /// The path type of the allocator.
+  /// The path handle type of the allocator.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -113,263 +126,149 @@ pub trait Allocator: sealed::Sealed {
   )]
   type Path;
 
-  /// Returns the number of bytes that are reserved by the allocator.
+  /// Returns the number of caller-reserved prefix bytes at the start of the arena.
   fn reserved_bytes(&self) -> usize;
 
-  /// Returns the reserved bytes of the allocator specified in the [`Options::with_reserved`].
+  /// Returns the caller-reserved prefix bytes `[0..reserved_bytes)`.
   fn reserved_slice(&self) -> &[u8];
 
-  /// Returns the mutable reserved bytes of the allocator specified in the [`Options::with_reserved`].
+  /// Returns the caller-reserved prefix bytes `[0..reserved_bytes)` mutably.
   ///
-  /// ## Safety
-  /// - The caller need to make sure there is no data-race
+  /// # Safety
+  /// The caller must ensure there are no concurrent accesses to the reserved slice.
   ///
-  /// # Panic
-  /// - If in read-only mode, and num of reserved bytes is greater than 0, this method will panic.
+  /// # Panics
+  /// Panics if the arena is read-only and `reserved_bytes() > 0`.
   #[allow(clippy::mut_from_ref)]
   unsafe fn reserved_slice_mut(&self) -> &mut [u8];
 
-  /// Allocates a `T` in the allocator.
+  /// Allocates a slot for `T` directly inside arena storage.
   ///
-  /// ## Safety
-  ///
-  /// - If `T` needs to be dropped and callers invoke [`RefMut::detach`](crate::offset::RefMut::detach),
-  ///   then the caller must ensure that the `T` is dropped before the allocator is dropped.
-  ///   Otherwise, it will lead to memory leaks.
-  ///
-  /// - If this is file backed allocator, then `T` must be recoverable from bytes.
-  ///   1. Types require allocation are not recoverable.
-  ///   2. Pointers are not recoverable, like `*const T`, `*mut T`, `NonNull` and any structs contains pointers,
-  ///      although those types are on stack, but they cannot be recovered, when reopens the file.
-  ///
-  /// ## Examples
-  ///
-  /// ## Memory leak
-  ///
-  /// The following example demonstrates the memory leak when the `T` is a heap allocated type and detached.
-  ///
-  /// ```ignore
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  ///
-  /// {
-  ///   let mut data = arena.alloc::<Vec<u8>>().unwrap();
-  ///   data.detach();
-  ///   data.write(vec![1, 2, 3]);
-  /// }
-  ///
-  /// drop(arena); // memory leak, the `Vec<u8>` is not dropped.
-  /// ```
-  ///
-  /// ## Undefined behavior
-  ///
-  /// The following example demonstrates the undefined behavior when the `T` is not recoverable.
-  ///
-  /// ```ignore
-  ///
-  /// struct TypeOnHeap {
-  ///   data: Vec<u8>,
-  /// }
-  ///
-  /// let arena = Options::new().with_create_new(1000).with_read(true).with_write(true).map_mut::<Arena, _>("path/to/file").unwrap();
-  ///
-  /// let mut data = arena.alloc::<TypeOnHeap>().unwrap();
-  /// data.detach();
-  /// data.write(TypeOnHeap { data: vec![1, 2, 3] });
-  /// let offset = data.offset();
-  /// drop(arena);
-  ///
-  /// // reopen the file
-  /// let arena = Options::new().with_read(true).map::<Arena, _>("path/to/file").unwrap();
-  ///
-  /// let foo = &*arena.get_aligned_pointer::<TypeOnHeap>(offset as usize);
-  /// let b = foo.data[1]; // undefined behavior, the `data`'s pointer stored in the file is not valid anymore.
-  /// ```
-  ///
-  /// ## Good practice
-  ///
-  /// Some examples about how to use this method correctly.
-  ///
-  /// ### Heap allocated type with carefull memory management
-  ///
-  /// ```ignore
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  ///
-  /// // Do not invoke detach, so when the data is dropped, the drop logic will be handled by the allocator.
-  /// // automatically.
-  /// {
-  ///   let mut data = arena.alloc::<Vec<u8>>().unwrap();
-  ///   data.write(vec![1, 2, 3]);
-  /// }
-  ///
-  ///
-  /// let mut detached_data = arena.alloc::<Vec<u8>>().unwrap();
-  /// detached_data.detach();
-  /// detached_data.write(vec![4, 5, 6]);
-  ///
-  /// // some other logic
-  ///
-  /// core::ptr::drop_in_place(detached_data.as_mut()); // drop the `Vec` manually.
-  ///
-  /// drop(arena); // it is safe, the `Vec` is already dropped.
-  /// ```
-  ///
-  /// ### Recoverable type with file backed allocator
-  ///
-  /// ```ignore
-  ///
-  /// struct Recoverable {
-  ///   field1: u64,
-  ///   field2: AtomicU32,
-  /// }
-  ///
-  /// let arena = Options::new().with_create_new(1000).with_read(true).with_write(true).map_mut::<Arena, _>("path/to/file").unwrap();
-  ///
-  /// let mut data = arena.alloc::<Recoverable>().unwrap();
-  /// data.write(Recoverable { field1: 10, field2: AtomicU32::new(20) });
-  /// data.detach();
-  /// let offset = data.offset();
-  /// drop(arena);
-  ///
-  /// // reopen the file
-  /// let arena = Options::new().with_read(true).map::<Arena, _>("path/to/file").unwrap();
-  ///
-  /// let foo = &*arena.get_aligned_pointer::<Recoverable>(offset as usize);
-  ///
-  /// assert_eq!(foo.field1, 10);
-  /// assert_eq!(foo.field2.load(Ordering::Acquire), 20);
-  /// ```
-  ///
-  /// For file-backed arenas, `core::mem::align_of::<T>()` must not exceed [`page_size`](Allocator::page_size)
-  /// so aligned offsets remain stable across reopen.
+  /// # Safety
+  /// - If `T` needs drop and callers invoke [`Buffer::detach`], the caller must drop `T` before
+  ///   the arena drops.
+  /// - For file-backed arenas, `T` must be byte-recoverable across process restarts.
   unsafe fn alloc<T>(&self) -> Result<RefMut<'_, T, Self>, Error>;
 
-  /// Allocates a byte slice that can hold a well-aligned `T` and extra `size` bytes.
-  ///
-  /// The layout of the allocated memory is:
-  ///
-  /// ```text
-  /// | T | [u8; size] |
-  /// ```
-  ///
-  /// For file-backed arenas, `core::mem::align_of::<T>()` must not exceed [`page_size`](Allocator::page_size)
-  /// so aligned offsets remain stable across reopen.
-  ///
-  /// ## Example
-  ///
-  /// ```ignore
-  /// let mut bytes = arena.alloc_aligned_bytes::<T>(extra).unwrap();
-  /// bytes.put(val).unwrap(); // write `T` to the byte slice.
-  /// ```
+  /// Allocates a byte slice aligned for `T` with room for `size_of::<T>() + size` bytes.
   fn alloc_aligned_bytes<T>(&self, size: u32) -> Result<BytesRefMut<'_, Self>, Error>;
 
-  /// Allocates an owned byte slice that can hold a well-aligned `T` and extra `size` bytes.
-  ///
-  /// The layout of the allocated memory is:
-  ///
-  /// ```text
-  /// | T | [u8; size] |
-  /// ```
-  ///
-  /// ## Example
-  ///
-  /// ```ignore
-  /// let mut bytes = arena.alloc_aligned_bytes_owned::<T>(extra).unwrap();
-  /// bytes.put(val).unwrap(); // write `T` to the byte slice.
-  /// ```
+  /// Allocates an owned byte slice aligned for `T` with room for `size_of::<T>() + size` bytes.
   fn alloc_aligned_bytes_owned<T>(&self, size: u32) -> Result<BytesMut<Self>, Error> {
     self
       .alloc_aligned_bytes::<T>(size)
       .map(|mut b| b.to_owned())
   }
 
-  // /// Allocates an owned byte slice that can hold a well-aligned `T` and extra `size` bytes.
-  // ///
-  // /// The layout of the allocated memory is:
-  // ///
-  // /// ```text
-  // /// | T | [u8; size] |
-  // /// ```
-  // ///
-  // /// ## Example
-  // ///
-  // /// ```ignore
-  // /// let mut bytes = arena.alloc_aligned_bytes_owned_within_page::<T>(extra).unwrap();
-  // /// bytes.put(val).unwrap(); // write `T` to the byte slice.
-  // /// ```
-  // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))))]
-  // fn alloc_aligned_bytes_owned_within_page<T>(&self, size: u32) -> Result<BytesMut<Self>, Error> {
-  //   self
-  //     .alloc_aligned_bytes_within_page::<T>(size)
-  //     .map(|mut b| b.to_owned())
-  // }
-
-  // /// Allocates a byte slice that can hold a well-aligned `T` and extra `size` bytes within a page.
-  // ///
-  // /// The layout of the allocated memory is:
-  // ///
-  // /// ```text
-  // /// | T | [u8; size] |
-  // /// ```
-  // ///
-  // /// ## Example
-  // ///
-  // /// ```ignore
-  // /// let mut bytes = arena.alloc_aligned_bytes_within_page::<T>(extra).unwrap();
-  // /// bytes.put(val).unwrap(); // write `T` to the byte slice.
-  // /// ```
-  // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))))]
-  // fn alloc_aligned_bytes_within_page<T>(&self, size: u32) -> Result<BytesRefMut<'_, Self>, Error>;
-
-  /// Allocates a slice of memory in the allocator.
-  ///
-  /// The [`BytesRefMut`](crate::offset::BytesRefMut) is zeroed out.
-  ///
-  /// If you want a [`BytesMut`](crate::offset::BytesMut), see [`alloc_bytes_owned`](Allocator::alloc_bytes_owned).
+  /// Allocates a byte buffer of `size` bytes (zeroed only when [`Allocator::zeroed`] is `true`).
   fn alloc_bytes(&self, size: u32) -> Result<BytesRefMut<'_, Self>, Error>;
 
-  /// Allocates an owned slice of memory in the allocator.
-  ///
-  /// The cost of this method is an extra atomic operation, compared to [`alloc_bytes`](Allocator::alloc_bytes).
+  /// Allocates an owned byte buffer of `size` bytes.
   fn alloc_bytes_owned(&self, size: u32) -> Result<BytesMut<Self>, Error> {
     self.alloc_bytes(size).map(|mut b| b.to_owned())
   }
 
-  // /// Allocates an owned slice of memory in the allocator in the same page.
-  // ///
-  // /// Compared to [`alloc_bytes_owned`](Self::alloc_bytes_owned), this method only allocates from the main memory, so
-  // /// the it means that if main memory does not have enough space but the freelist has segments can hold the size,
-  // /// this method will still return an error.
-  // ///
-  // /// The cost of this method is an extra atomic operation, compared to [`alloc_bytes_within_page`](Allocator::alloc_bytes_within_page).
-  // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))))]
-  // fn alloc_bytes_owned_within_page(&self, size: u32) -> Result<BytesMut<Self>, Error> {
-  //   self.alloc_bytes_within_page(size).map(|mut b| b.to_owned())
-  // }
+  /// Allocates a zero-initialized [`BytesRefMut`] of `size` bytes with `len() == size`.
+  #[inline]
+  fn alloc_bytes_zeroed(&self, size: u32) -> Result<BytesRefMut<'_, Self>, Error> {
+    match self.alloc_aligned_raw(size, 1, false, true)? {
+      None => Ok(BytesRefMut::null(self)),
+      Some(allocated) => {
+        // SAFETY: `alloc_aligned_raw(..., zero_payload = true)` initialized `ptr_size` bytes.
+        Ok(unsafe {
+          BytesRefMut::from_target_with_len(
+            ReservationTarget::arena_only(self),
+            allocated,
+            allocated.ptr_size as usize,
+            self.freelist_mode() == Freelist::Discard,
+          )
+        })
+      }
+    }
+  }
 
-  // /// Allocates a slice of memory in the allocator in the same page.
-  // ///
-  // /// Compared to [`alloc_bytes`](Allocator::alloc_bytes), this method only allocates from the main memory, so
-  // /// the it means that if main memory does not have enough space but the freelist has segments can hold the size,
-  // /// this method will still return an error.
-  // ///
-  // /// The [`BytesRefMut`](crate::offset::BytesRefMut) is zeroed out.
-  // ///
-  // /// If you want a [`BytesMut`](crate::offset::BytesMut), see [`alloc_bytes_owned_within_page`](Allocator::alloc_bytes_owned_within_page).
-  // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))))]
-  // fn alloc_bytes_within_page(&self, size: u32) -> Result<BytesRefMut<'_, Self>, Error>;
+  /// Allocates a zero-initialized [`BytesMut`] of `size` bytes with `len() == size`.
+  #[inline]
+  fn alloc_bytes_zeroed_owned(&self, size: u32) -> Result<BytesMut<Self>, Error> {
+    self.alloc_bytes_zeroed(size).map(|mut b| b.to_owned())
+  }
 
-  /// Allocates a `T` in the allocator. Like [`alloc`](Allocator::alloc), but returns an `Owned`.
+  /// Reserves `size` uninitialized bytes as a [`VacantBuffer`] without eager zero-filling.
+  #[inline(always)]
+  fn alloc_uninit(&self, size: u32) -> Result<VacantBuffer<'_, Self>, Error> {
+    self.alloc_uninit_aligned(size, 1)
+  }
+
+  /// Reserves `size` uninitialized bytes as an owned [`VacantBufferOwned`] without eager zero-filling.
+  #[inline]
+  fn alloc_uninit_owned(&self, size: u32) -> Result<VacantBufferOwned<Self>, Error> {
+    self.alloc_uninit_aligned_owned(size, 1)
+  }
+
+  /// Reserves `size` uninitialized bytes aligned to power-of-two `align` without eager zero-filling.
+  #[inline(always)]
+  fn alloc_uninit_aligned(&self, size: u32, align: u32) -> Result<VacantBuffer<'_, Self>, Error> {
+    let meta = self
+      .alloc_aligned_raw(size, align, false, false)?
+      .unwrap_or_else(|| Meta::null(self.raw_ptr()));
+    Ok(VacantBuffer::new(ReservationTarget::arena_only(self), meta))
+  }
+
+  /// Reserves `size` uninitialized bytes aligned to power-of-two `align` as an owned
+  /// [`VacantBufferOwned`] without eager zero-filling.
+  #[inline]
+  fn alloc_uninit_aligned_owned(
+    &self,
+    size: u32,
+    align: u32,
+  ) -> Result<VacantBufferOwned<Self>, Error> {
+    let meta = self
+      .alloc_aligned_raw(size, align, false, false)?
+      .unwrap_or_else(|| Meta::null(self.raw_ptr()));
+    Ok(VacantBufferOwned::new(self.clone(), meta))
+  }
+
+  /// Reserves one contiguous multi-part allocation described by `layout` without eager zero-filling.
+  #[inline(always)]
+  fn alloc_contiguous(
+    &self,
+    layout: &ContiguousLayout,
+  ) -> Result<ContiguousReservation<'_, Self>, Error> {
+    let meta = self
+      .alloc_aligned_raw(layout.total_size(), layout.max_align(), false, false)?
+      .unwrap_or_else(|| Meta::null(self.raw_ptr()));
+    Ok(ContiguousReservation::new(
+      ReservationTarget::arena_only(self),
+      meta,
+      *layout,
+    ))
+  }
+
+  /// Creates a borrowed [`SubBump`] carving checked `u32` chunks of `chunk_size` bytes from `self`.
+  #[inline]
+  fn sub_bump(&self, chunk_size: NonZeroU32) -> Result<SubBump<'_, Self>, Error> {
+    SubBump::new(self, chunk_size)
+  }
+
+  /// Creates a clone-backed [`SubBumpOwned`] carving checked `u32` chunks of `chunk_size` bytes.
+  #[inline]
+  fn sub_bump_owned(&self, chunk_size: NonZeroU32) -> Result<SubBumpOwned<Self>, Error> {
+    SubBumpOwned::new(self.clone(), chunk_size)
+  }
+
+  /// Returns a safe [`ReadOnlyView`] when `self.read_only()` is `true`, else [`Error::NotReadOnly`].
+  #[inline]
+  fn as_read_only(&self) -> Result<ReadOnlyView<'_, Self>, Error> {
+    ReadOnlyView::new(self)
+  }
+
+  /// Returns a consistent point-in-time [`OffsetStats`] snapshot.
+  fn stats(&self) -> OffsetStats;
+
+  /// Allocates a `T` directly in arena storage, returning an [`Owned`] guard.
   ///
-  /// The cost is one more atomic operation than [`alloc`](Allocator::alloc).
-  ///
-  /// ## Safety
-  ///
-  /// - See [`alloc`](Allocator::alloc) for safety.
+  /// # Safety
+  /// See [`Allocator::alloc`].
   ///
   /// ## Example
   ///
@@ -381,203 +280,87 @@ pub trait Allocator: sealed::Sealed {
   /// unsafe {
   ///   let mut data = arena.alloc_owned::<u64>().unwrap();
   ///   data.write(10);
-  ///
   ///   assert_eq!(*data.as_ref(), 10);
   /// }
   /// ```
   unsafe fn alloc_owned<T>(&self) -> Result<Owned<T, Self>, Error> {
+    // SAFETY: Caller upholds `Allocator::alloc` invariants.
     unsafe { self.alloc::<T>().map(|mut r| r.to_owned()) }
   }
 
-  // /// Allocates a `T` in the allocator in the same page. Like [`alloc_within_page`](Allocator::alloc_within_page), but returns an `Owned`.
-  // ///
-  // /// ## Safety
-  // /// - See [`alloc`](Allocator::alloc) for safety.
-  // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))))]
-  // unsafe fn alloc_owned_within_page<T>(&self) -> Result<Owned<T, Self>, Error> {
-  //   self.alloc_within_page::<T>().map(|mut r| r.to_owned())
-  // }
-
-  // /// Allocates a `T` in the allocator in the same page.
-  // ///
-  // /// ## Safety
-  // ///
-  // /// - See [`alloc`](Allocator::alloc) for safety.
-  // #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  // #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))))]
-  // unsafe fn alloc_within_page<T>(&self) -> Result<RefMut<'_, T, Self>, Error>;
-
-  /// Returns the number of bytes allocated by the allocator.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// let allocated = arena.allocated();
-  /// ```
+  /// Returns the current high-water bump offset in bytes.
   fn allocated(&self) -> usize;
 
-  /// Returns the whole main memory of the allocator as a byte slice.
+  /// Returns the allocated prefix `[0..allocated)` as a shared byte slice.
   ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// let memory = arena.allocated_memory();
-  /// ```
+  /// # Safety
+  /// - Every byte in `[0..allocated)` must be initialized.
+  /// - No concurrent unsynchronized writes may overlap `[0..allocated)`.
   #[inline]
-  fn allocated_memory(&self) -> &[u8] {
+  unsafe fn allocated_memory(&self) -> &[u8] {
     let allocated = self.allocated();
+    // SAFETY: Caller guarantees initialized bytes and absence of concurrent writes over `[0..allocated)`.
     unsafe { core::slice::from_raw_parts(self.raw_ptr(), allocated) }
   }
 
-  /// Returns the start pointer of the main memory of the allocator.
+  /// Returns the raw mutable base pointer of the arena backing.
   fn raw_mut_ptr(&self) -> *mut u8;
 
-  /// Returns the start pointer of the main memory of the allocator.
+  /// Returns the raw const base pointer of the arena backing.
   fn raw_ptr(&self) -> *const u8;
 
-  /// Returns the capacity of the allocator.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// let capacity = arena.capacity();
-  /// ```
+  /// Returns the total capacity of the arena in bytes.
   #[inline]
   fn capacity(&self) -> usize {
     self.as_ref().cap() as usize
   }
 
-  /// Clear the allocator.
+  /// Resets the arena back to its initial empty state, invalidating all outstanding reservations
+  /// and parked sub-bumps.
   ///
-  /// ## Safety
-  /// - The current pointers get from the allocator cannot be used anymore after calling this method.
-  /// - This method is not thread-safe.
-  ///
-  /// ## Examples
-  ///
-  /// Undefine behavior:
-  ///
-  /// ```ignore
-  /// let mut data = arena.alloc::<Vec<u8>>().unwrap();
-  ///
-  /// arena.clear();
-  ///
-  /// data.write(vec![1, 2, 3]); // undefined behavior
-  /// ```
-  ///
-  /// Good practice:
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  ///
-  /// unsafe {
-  ///   let mut data = arena.alloc::<Vec<u8>>().unwrap();
-  ///   data.write(vec![1, 2, 3]);
-  ///
-  ///   arena.clear().unwrap();
-  /// }
-  ///
-  /// ```
+  /// # Safety
+  /// - No live pointers, guards, or concurrent operations may access the arena during or after `clear`.
   unsafe fn clear(&self) -> Result<(), Error>;
 
-  /// Returns the data offset of the allocator. The offset is the end of the reserved bytes of the allocator.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// let data_offset = arena.data_offset();
-  /// ```
+  /// Returns the byte offset where allocatable data starts.
   #[inline]
   fn data_offset(&self) -> usize {
     self.as_ref().data_offset()
   }
 
-  /// Returns the data section of the allocator as a byte slice, header is not included.
+  /// Returns the allocated data section `[data_offset..allocated)` as a shared byte slice.
   ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// let data = arena.data();
-  /// ```
+  /// # Safety
+  /// - Every byte in `[data_offset..allocated)` must be initialized.
+  /// - No concurrent unsynchronized writes may overlap `[data_offset..allocated)`.
   #[inline]
-  fn data(&self) -> &[u8] {
-    unsafe {
-      let offset = self.data_offset();
-      let ptr = self.raw_ptr().add(offset);
-      let allocated = self.allocated();
-      core::slice::from_raw_parts(ptr, allocated - offset)
+  unsafe fn data(&self) -> &[u8] {
+    let offset = self.data_offset();
+    let allocated = self.allocated();
+    let len = allocated.saturating_sub(offset);
+    if len == 0 {
+      return &[];
     }
+    // SAFETY: Caller guarantees initialized bytes and absence of concurrent writes over `[offset..allocated)`.
+    unsafe { core::slice::from_raw_parts(self.raw_ptr().add(offset), len) }
   }
 
-  /// Deallocates the memory at the given offset and size, the `offset..offset + size` will be made to a segment,
-  /// returns `true` if the deallocation is successful.
+  /// Deallocates `[offset..offset + size)`, returning `true` if reclaimed or accounted.
   ///
-  /// ## Safety
-  /// - you must ensure the same `offset..offset + size` is not deallocated twice.
-  /// - `offset` must be larger than the [`Allocator::data_offset`].
-  /// - `offset + size` must be less than the [`Allocator::allocated`].
+  /// Immediately returns `false` when `self.read_only()` or `size == 0`.
+  ///
+  /// # Safety
+  /// - `[offset..offset + size)` must be an exclusively owned live allocation not deallocated twice.
+  /// - `offset >= self.data_offset()` and `offset + size <= self.allocated()`.
   unsafe fn dealloc(&self, offset: u32, size: u32) -> bool;
 
-  /// Discards all freelist nodes in the allocator.
-  ///
-  /// Returns the number of bytes discarded.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// arena.discard_freelist();
-  /// ```
+  /// Discards all nodes currently linked in the freelist, returning total discarded bytes.
   fn discard_freelist(&self) -> Result<u32, Error>;
 
-  /// Returns the number of bytes discarded by the allocator.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// let discarded = arena.discarded();
-  /// ```
+  /// Returns the cumulative saturating count of discarded bytes.
   fn discarded(&self) -> u32;
 
   /// Flushes the memory-mapped file to disk.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-  /// # std::fs::remove_file(&path);
-  ///
-  ///
-  ///
-  /// let mut arena = unsafe { Options::new().with_create_new(true).with_read(true).with_write(true).with_capacity(100).map_mut::<Arena, _>(&path).unwrap() };
-  /// arena.flush().unwrap();
-  ///
-  /// # std::fs::remove_file(path);
-  /// ```
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -588,23 +371,7 @@ pub trait Allocator: sealed::Sealed {
     self.as_ref().flush()
   }
 
-  /// Flushes the memory-mapped file to disk asynchronously.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-  /// # std::fs::remove_file(&path);
-  ///
-  ///
-  /// let mut arena = unsafe { Options::new().with_create_new(true).with_read(true).with_write(true).with_capacity(100).map_mut::<Arena, _>(&path).unwrap() };
-  ///
-  /// arena.flush_async().unwrap();
-  ///
-  /// # std::fs::remove_file(path);
-  /// ```
+  /// Asynchronously flushes the memory-mapped file to disk.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -615,22 +382,7 @@ pub trait Allocator: sealed::Sealed {
     self.as_ref().flush_async()
   }
 
-  /// Flushes outstanding memory map modifications in the range to disk.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-  /// # std::fs::remove_file(&path);
-  ///
-  ///
-  ///
-  /// let mut arena = unsafe { Options::new().with_create_new(true).with_read(true).with_write(true).with_capacity(100).map_mut::<Arena, _>(&path).unwrap() };
-  /// arena.flush_range(0, 100).unwrap();
-  ///
-  /// # std::fs::remove_file(path);
-  /// ```
+  /// Flushes outstanding modifications in `[offset..offset + len)` to disk.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -641,23 +393,7 @@ pub trait Allocator: sealed::Sealed {
     self.as_ref().flush_range(offset, len)
   }
 
-  /// Asynchronously flushes outstanding memory map modifications in the range to disk.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-  /// # std::fs::remove_file(&path);
-  ///
-  ///
-  /// let mut arena = unsafe { Options::new().with_create_new(true).with_read(true).with_write(true).with_capacity(100).map_mut::<Arena, _>(&path).unwrap() };
-  ///
-  /// arena.flush_async_range(0, 100).unwrap();
-  ///
-  /// # std::fs::remove_file(path);
-  /// ```
+  /// Asynchronously flushes outstanding modifications in `[offset..offset + len)` to disk.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -668,22 +404,7 @@ pub trait Allocator: sealed::Sealed {
     self.as_ref().flush_async_range(offset, len)
   }
 
-  /// Flushes outstanding memory map modifications in `Allocator`'s header to disk.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-  /// # std::fs::remove_file(&path);
-  ///
-  ///
-  ///
-  /// let mut arena = unsafe { Options::new().with_create_new(true).with_read(true).with_write(true).with_capacity(100).map_mut::<Arena, _>(&path).unwrap() };
-  /// arena.flush_header().unwrap();
-  ///
-  /// # std::fs::remove_file(path);
-  /// ```
+  /// Flushes the arena metadata prefix `[reserved..data_offset)` to disk.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -694,23 +415,7 @@ pub trait Allocator: sealed::Sealed {
     self.flush_header_and_range(0, 0)
   }
 
-  /// Asynchronously flushes outstanding memory map modifications `Allocator`'s header to disk.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-  /// # std::fs::remove_file(&path);
-  ///
-  ///
-  /// let mut arena = unsafe { Options::new().with_create_new(true).with_read(true).with_write(true).with_capacity(100).map_mut::<Arena, _>(&path).unwrap() };
-  ///
-  /// arena.flush_async_header().unwrap();
-  ///
-  /// # std::fs::remove_file(path);
-  /// ```
+  /// Asynchronously flushes the arena metadata prefix `[reserved..data_offset)` to disk.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -721,22 +426,7 @@ pub trait Allocator: sealed::Sealed {
     self.flush_async_header_and_range(0, 0)
   }
 
-  /// Flushes outstanding memory map modifications in the range and `Allocator`'s header to disk.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-  /// # std::fs::remove_file(&path);
-  ///
-  ///
-  ///
-  /// let mut arena = unsafe { Options::new().with_create_new(true).with_read(true).with_write(true).with_capacity(100).map_mut::<Arena, _>(&path).unwrap() };
-  /// arena.flush_header_and_range(0, 100).unwrap();
-  ///
-  /// # std::fs::remove_file(path);
-  /// ```
+  /// Flushes both the arena metadata prefix `[reserved..data_offset)` and `[offset..offset + len)`.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -747,23 +437,7 @@ pub trait Allocator: sealed::Sealed {
     self.as_ref().flush_header_and_range(offset, len)
   }
 
-  /// Asynchronously flushes outstanding memory map modifications in the range and `Allocator`'s header to disk.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-  /// # std::fs::remove_file(&path);
-  ///
-  ///
-  /// let mut arena = unsafe { Options::new().with_create_new(true).with_read(true).with_write(true).with_capacity(100).map_mut::<Arena, _>(&path).unwrap() };
-  ///
-  /// arena.flush_async_header_and_range(0, 100).unwrap();
-  ///
-  /// # std::fs::remove_file(path);
-  /// ```
+  /// Asynchronously flushes both `[reserved..data_offset)` and `[offset..offset + len)`.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -774,172 +448,164 @@ pub trait Allocator: sealed::Sealed {
     self.as_ref().flush_async_header_and_range(offset, len)
   }
 
-  /// Returns a pointer to the memory at the given offset.
-  ///
-  /// ## Safety
-  /// - `offset` must be less than the capacity of the allocator.
-  #[inline]
-  unsafe fn get_pointer(&self, offset: usize) -> *const u8 {
-    unsafe {
-      if offset == 0 {
-        return self.raw_ptr();
-      }
-
-      self.raw_ptr().add(offset)
-    }
-  }
-
-  /// Returns a pointer to the memory at the given offset.
-  /// If the allocator is read-only, then this method will return a null pointer.
-  ///
-  /// ## Safety
-  /// - `offset` must be less than the capacity of the allocator.
-  ///
-  /// # Panic
-  /// - If the allocator is read-only, then this method will panic.
-  #[inline]
-  unsafe fn get_pointer_mut(&self, offset: usize) -> *mut u8 {
-    unsafe {
-      assert!(!self.read_only(), "ARENA is read-only");
-
-      if offset == 0 {
-        return self.raw_mut_ptr();
-      }
-
-      self.raw_mut_ptr().add(offset)
-    }
-  }
-
-  /// Returns a pointer to the first address aligned for `T` at or after `offset`.
-  ///
-  /// Offset zero returns a null pointer and requires no allocation.
+  /// Returns a const pointer at `offset`.
   ///
   /// # Safety
-  /// A nonzero `offset` must be less than the arena capacity. The range starting
-  /// at that offset must be allocated for both the alignment padding and the
-  /// `mem::size_of::<T>()` bytes that follow it.
+  /// `offset` must be `<= self.capacity()`.
+  #[inline]
+  unsafe fn get_pointer(&self, offset: usize) -> *const u8 {
+    if offset == 0 {
+      return self.raw_ptr();
+    }
+    // SAFETY: Caller guarantees `offset <= self.capacity()`.
+    unsafe { self.raw_ptr().add(offset) }
+  }
+
+  /// Returns a mutable pointer at `offset`.
+  ///
+  /// # Safety
+  /// `offset` must be `<= self.capacity()`.
   ///
   /// # Panics
-  /// Panics if the aligned offset overflows `u32`, the aligned range exceeds
-  /// the arena capacity, or the arena is file-backed and
-  /// `core::mem::align_of::<T>() > self.page_size()`.
+  /// Panics if the arena is read-only.
+  #[inline]
+  unsafe fn get_pointer_mut(&self, offset: usize) -> *mut u8 {
+    assert!(!self.read_only(), "ARENA is read-only");
+    if offset == 0 {
+      return self.raw_mut_ptr();
+    }
+    // SAFETY: Caller guarantees `offset <= self.capacity()`.
+    unsafe { self.raw_mut_ptr().add(offset) }
+  }
+
+  /// Returns a const pointer to the first address aligned for `T` at or after `offset`.
+  ///
+  /// # Safety
+  /// A nonzero `offset` must cover both alignment padding and `size_of::<T>()` bytes within capacity.
+  ///
+  /// # Panics
+  /// Panics if the aligned offset overflows `u32`, exceeds capacity, or exceeds the effective
+  /// on-disk page alignment cap.
   #[inline]
   unsafe fn get_aligned_pointer<T>(&self, offset: usize) -> *const T {
     if offset == 0 {
       return core::ptr::null();
     }
     assert!(
-      !self.is_ondisk() || core::mem::align_of::<T>() <= self.page_size(),
+      !self.is_ondisk() || core::mem::align_of::<T>() <= self.effective_page_align_cap(),
       "alignment exceeds file-backed page alignment"
     );
 
     let base = self.raw_ptr();
     let aligned = aligned_pointer_offset::<T>(base, offset, self.capacity());
-    // SAFETY: The caller owns the allocated range including the alignment padding.
+    // SAFETY: `aligned + size_of::<T>() <= capacity` verified above.
     unsafe { base.add(aligned).cast() }
   }
 
   /// Returns a mutable pointer to the first address aligned for `T` at or after `offset`.
   ///
-  /// On a writable arena, offset zero returns [`NonNull::dangling()`] and
-  /// requires no allocation.
-  ///
   /// # Safety
-  /// A nonzero `offset` must be less than the arena capacity. The range starting
-  /// at that offset must be allocated for both the alignment padding and the
-  /// `mem::size_of::<T>()` bytes that follow it.
+  /// A nonzero `offset` must cover both alignment padding and `size_of::<T>()` bytes within capacity.
   ///
   /// # Panics
-  /// Panics if the arena is read-only, even for offset zero. Also panics if the
-  /// aligned offset overflows `u32`, the aligned range exceeds the arena capacity,
-  /// or the arena is file-backed and `core::mem::align_of::<T>() > self.page_size()`.
+  /// Panics if the arena is read-only, the aligned range overflows or exceeds capacity, or
+  /// `align_of::<T>()` exceeds the effective on-disk page alignment cap.
   unsafe fn get_aligned_pointer_mut<T>(&self, offset: usize) -> core::ptr::NonNull<T> {
     assert!(!self.read_only(), "ARENA is read-only");
     if offset == 0 {
       return NonNull::dangling();
     }
     assert!(
-      !self.is_ondisk() || core::mem::align_of::<T>() <= self.page_size(),
+      !self.is_ondisk() || core::mem::align_of::<T>() <= self.effective_page_align_cap(),
       "alignment exceeds file-backed page alignment"
     );
 
     let base = self.raw_mut_ptr();
     let aligned = aligned_pointer_offset::<T>(base, offset, self.capacity());
-    // SAFETY: The aligned range is in the caller's allocation within the non-null arena.
+    // SAFETY: `aligned + size_of::<T>() <= capacity` within non-null arena storage.
     unsafe { NonNull::new_unchecked(base.add(aligned).cast()) }
   }
 
-  /// Returns a bytes slice from the allocator.
+  /// Returns a shared byte slice over `[offset..offset + size)`.
   ///
-  /// ## Safety
-  /// - `offset..offset + size` must be allocated memory.
-  /// - `offset` must be less than the capacity of the allocator.
-  /// - `size` must be less than the capacity of the allocator.
-  /// - `offset + size` must be less than the capacity of the allocator.
+  /// # Safety
+  /// `offset..offset + size` must be within arena bounds, initialized, and free of concurrent writes.
   unsafe fn get_bytes(&self, offset: usize, size: usize) -> &[u8] {
+    if size == 0 {
+      return &[];
+    }
+    // SAFETY: Caller guarantees bounds, initialization, and race-free shared reads.
     unsafe {
-      if size == 0 {
-        return &[];
-      }
-
       let ptr = self.get_pointer(offset);
       core::slice::from_raw_parts(ptr, size)
     }
   }
 
-  /// Returns a `u8` from the allocator.
-  fn get_u8(&self, offset: usize) -> Result<u8, Error> {
+  /// Reads a `u8` at `offset`.
+  ///
+  /// # Safety
+  /// Byte `offset` must be initialized and free of concurrent unsynchronized writes.
+  unsafe fn get_u8(&self, offset: usize) -> Result<u8, Error> {
     let allocated = self.allocated();
     if offset >= allocated {
       return Err(Error::OutOfBounds { offset, allocated });
     }
-
+    // SAFETY: `offset < allocated`, and caller guarantees initialization and synchronization.
     Ok(unsafe { *self.raw_ptr().add(offset) })
   }
 
-  /// Returns a `i8` from the allocator.
-  fn get_i8(&self, offset: usize) -> Result<i8, Error> {
-    let allocated = self.allocated();
-    if offset >= allocated {
-      return Err(Error::OutOfBounds { offset, allocated });
-    }
-
-    Ok(unsafe { *self.raw_ptr().add(offset) as i8 })
+  /// Reads an `i8` at `offset`.
+  ///
+  /// # Safety
+  /// Byte `offset` must be initialized and free of concurrent unsynchronized writes.
+  unsafe fn get_i8(&self, offset: usize) -> Result<i8, Error> {
+    // SAFETY: Forwarded with identical preconditions.
+    unsafe { self.get_u8(offset).map(|b| b as i8) }
   }
 
-  /// Returns a `u8` from the allocator without bounds checking.
+  /// Reads a `u8` at `offset` without bounds checking.
   ///
-  /// ## Safety
-  /// - `offset + size` must be within the allocated memory of the allocator.
+  /// # Safety
+  /// `offset < allocated`, initialized, and free of concurrent unsynchronized writes.
   unsafe fn get_u8_unchecked(&self, offset: usize) -> u8 {
+    // SAFETY: Caller guarantees bounds, initialization, and synchronization.
     unsafe { *self.raw_ptr().add(offset) }
   }
 
-  /// Returns a `i8` from the allocator without bounds checking.
+  /// Reads an `i8` at `offset` without bounds checking.
   ///
-  /// ## Safety
-  /// - `offset + size` must be within the allocated memory of the allocator.
+  /// # Safety
+  /// `offset < allocated`, initialized, and free of concurrent unsynchronized writes.
   unsafe fn get_i8_unchecked(&self, offset: usize) -> i8 {
+    // SAFETY: Caller guarantees bounds, initialization, and synchronization.
     unsafe { *self.raw_ptr().add(offset) as i8 }
   }
 
   define_bytes_utils!(
     u16:"be",
     u16:"le",
+    u16:"ne",
     u32:"be",
     u32:"le",
+    u32:"ne",
     u64:"be",
     u64:"le",
+    u64:"ne",
     u128:"be",
     u128:"le",
+    u128:"ne",
     i16:"be",
     i16:"le",
+    i16:"ne",
     i32:"be",
     i32:"le",
+    i32:"ne",
     i64:"be",
     i64:"le",
+    i64:"ne",
     i128:"be",
     i128:"le",
+    i128:"ne",
   );
 
   define_leb128_utils!(
@@ -953,52 +619,29 @@ pub trait Allocator: sealed::Sealed {
     u128:19,
   );
 
-  /// Returns a mutable bytes slice from the allocator.
-  /// If the allocator is read-only, then this method will return an empty slice.
+  /// Returns a mutable byte slice over `[offset..offset + size)`.
   ///
-  /// ## Safety
-  /// - `offset..offset + size` must be allocated memory.
-  /// - `offset` must be less than the capacity of the allocator.
-  /// - `size` must be less than the capacity of the allocator.
-  /// - `offset + size` must be less than the capacity of the allocator.
+  /// # Safety
+  /// `offset..offset + size` must be within bounds, initialized, and exclusively owned.
   ///
-  /// # Panic
-  /// - If the allocator is read-only, then this method will panic.
+  /// # Panics
+  /// Panics if the arena is read-only and `size > 0`.
   #[allow(clippy::mut_from_ref)]
   unsafe fn get_bytes_mut(&self, offset: usize, size: usize) -> &mut [u8] {
+    if size == 0 {
+      return &mut [];
+    }
+    // SAFETY: Caller guarantees bounds, initialization, and exclusive mutable access.
     unsafe {
-      if size == 0 {
-        return &mut [];
-      }
-
       let ptr = self.get_pointer_mut(offset);
       core::slice::from_raw_parts_mut(ptr, size)
     }
   }
 
-  /// Forcelly increases the discarded bytes.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// arena.increase_discarded(100);
-  /// ```
+  /// Adds `size` to the saturating discarded byte counter.
   fn increase_discarded(&self, size: u32);
 
-  /// Returns `true` if the allocator is created through memory map.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Allocator, Options};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// let is_map = arena.is_map();
-  /// assert_eq!(is_map, false);
-  /// ```
+  /// Returns `true` if backed by an OS memory mapping.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -1009,49 +652,19 @@ pub trait Allocator: sealed::Sealed {
     self.as_ref().flag.contains(MemoryFlags::MMAP)
   }
 
-  /// Returns `true` if the allocator is on disk.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// let is_ondisk = arena.is_ondisk();
-  /// assert_eq!(is_ondisk, false);
-  /// ```
+  /// Returns `true` if backed by an on-disk file.
   #[inline]
   fn is_ondisk(&self) -> bool {
     self.as_ref().flag.contains(MemoryFlags::ON_DISK)
   }
 
-  /// Returns `true` if the allocator is in memory.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// let is_inmemory = arena.is_inmemory();
-  /// assert_eq!(is_inmemory, true);
-  /// ```
+  /// Returns `true` if backed strictly by in-memory storage (heap or anonymous mmap).
   #[inline]
   fn is_inmemory(&self) -> bool {
     !self.is_ondisk()
   }
 
-  /// Returns `true` if the allocator is on-disk and created through memory map.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).map_anon::<Arena>().unwrap();
-  /// let is_map_anon = arena.is_map_anon();
-  /// assert_eq!(is_map_anon, true);
-  /// ```
+  /// Returns `true` if backed by an anonymous OS memory mapping.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -1061,17 +674,7 @@ pub trait Allocator: sealed::Sealed {
     self.is_map() && !self.is_ondisk()
   }
 
-  /// Returns `true` if the allocator is on-disk and created through memory map.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// let is_map_file = arena.is_map_file();
-  /// assert_eq!(is_map_file, false);
-  /// ```
+  /// Returns `true` if backed by a file memory mapping.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -1081,22 +684,7 @@ pub trait Allocator: sealed::Sealed {
     self.is_map() && self.is_ondisk()
   }
 
-  /// Locks the underlying file for exclusive access, only works on mmap with a file backend.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-  /// # std::fs::remove_file(&path);
-  ///
-  ///
-  ///
-  /// let mut arena = unsafe { Options::new().with_create_new(true).with_read(true).with_write(true).with_capacity(100).map_mut::<Arena, _>(&path).unwrap() };
-  /// arena.lock_exclusive().unwrap();
-  ///
-  /// # std::fs::remove_file(path);
-  /// ```
+  /// Acquires an exclusive advisory lock on the backing file.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -1107,22 +695,7 @@ pub trait Allocator: sealed::Sealed {
     self.as_ref().lock_exclusive()
   }
 
-  /// Locks the underlying file for shared access, only works on mmap with a file backend.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-  /// # std::fs::remove_file(&path);
-  ///
-  ///
-  ///
-  /// let mut arena = unsafe { Options::new().with_create_new(true).with_read(true).with_write(true).with_capacity(100).map_mut::<Arena, _>(&path).unwrap() };
-  /// arena.lock_shared().unwrap();
-  ///
-  /// # std::fs::remove_file(path);
-  /// ```
+  /// Acquires a shared advisory lock on the backing file.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -1133,50 +706,29 @@ pub trait Allocator: sealed::Sealed {
     self.as_ref().lock_shared()
   }
 
-  /// Returns the magic version of the allocator. This value can be used to check the compatibility for application using
-  /// [`Allocator`].
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// let magic_version = arena.magic_version();
-  /// ```
+  /// Returns the application-defined magic version.
   fn magic_version(&self) -> u16;
 
-  /// Returns the whole main memory of the allocator as a byte slice.
+  /// Returns the entire arena backing `[0..capacity)` as a shared byte slice.
   ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// let memory = arena.memory();
-  /// ```
+  /// # Safety
+  /// - Every byte in `[0..capacity)` must be initialized.
+  /// - No concurrent unsynchronized writes may overlap `[0..capacity)`.
   #[inline]
-  fn memory(&self) -> &[u8] {
+  unsafe fn memory(&self) -> &[u8] {
+    // SAFETY: Caller guarantees initialization and absence of concurrent writes over `[0..capacity)`.
     unsafe { core::slice::from_raw_parts(self.raw_ptr(), self.capacity()) }
   }
 
-  /// Calculates the checksum of the allocated memory (excluding the reserved memory specified by users through [`Options::with_reserved`]) of the allocator.
-  ///
-  /// Bytes are fed to `cks` in chunks aligned to `self.page_size()`; callers requiring identical
-  /// digests across platforms with different OS page sizes should supply a chunk-boundary-invariant
-  /// [`BuildHasher`].
+  /// Computes a checksum over `[reserved_bytes..allocated)`.
   ///
   /// # Panics
-  /// - Panics if `self.reserved_bytes() > self.allocated()` or `self.allocated() > self.capacity()`.
+  /// Panics if `reserved_bytes() > allocated()` or `allocated() > capacity()`.
   ///
   /// # Safety
-  /// - All bytes in `self.reserved_bytes()..self.allocated()` must be initialized and valid for
-  ///   shared reads (including any typed allocations in that range).
-  /// - No concurrent writes or mutations to the arena's allocated memory or unified header may
-  ///   occur on other threads while `checksum` is executing.
-  /// - `cks` and the `Hasher` it produces must not reentrantly mutate, truncate, or remap this
-  ///   arena during `checksum`.
+  /// - All bytes in `reserved_bytes()..allocated()` must be initialized and valid for shared reads.
+  /// - No concurrent writes may occur while `checksum` executes, and `cks` must not reentrantly
+  ///   mutate or remap this arena.
   unsafe fn checksum<S: BuildHasher>(&self, cks: &S) -> u64 {
     let reserved = self.reserved_bytes();
     let allocated = self.allocated();
@@ -1190,9 +742,7 @@ pub trait Allocator: sealed::Sealed {
     let data = if total_len == 0 {
       &[]
     } else {
-      // SAFETY: `reserved <= allocated <= capacity`, and the caller guarantees all bytes in
-      // `[reserved..allocated]` are initialized, valid for shared reads, and unmutated/unremapped
-      // for the duration of `checksum`.
+      // SAFETY: Bounds checked above and caller guarantees initialized, race-free bytes.
       unsafe { core::slice::from_raw_parts(self.raw_ptr().add(reserved), total_len) }
     };
 
@@ -1216,58 +766,19 @@ pub trait Allocator: sealed::Sealed {
     hasher.finish()
   }
 
-  /// Returns the minimum segment size of the allocator.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// let min_segment_size = arena.minimum_segment_size();
-  /// ```
+  /// Returns the configured minimum segment size threshold.
   fn minimum_segment_size(&self) -> u32;
 
-  /// Sets the minimum segment size of the allocator.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// arena.set_minimum_segment_size(100);
-  /// ```
+  /// Sets the minimum segment size threshold.
   fn set_minimum_segment_size(&self, size: u32);
 
-  /// Returns `true` if the allocator is unify memory layout.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// assert_eq!(arena.unify(), false);
-  ///
-  /// let arena = Options::new().with_capacity(100).with_unify(true).alloc::<Arena>().unwrap();
-  /// assert_eq!(arena.unify(), true);
-  /// ```
+  /// Returns `true` if the arena uses the unified inline-header layout.
   #[inline]
   fn unify(&self) -> bool {
     self.as_ref().unify()
   }
 
-  /// Returns the path of the mmap file, only returns `Some` when the ARENA is backed by a mmap file.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// # use rarena_allocator::offset::{unsync::Arena, Allocator, Options};
-  ///
-  /// # let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// let path = arena.path();
-  /// ```
+  /// Returns the backing file path when backed by a file memory mapping.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -1275,196 +786,72 @@ pub trait Allocator: sealed::Sealed {
   )]
   fn path(&self) -> Option<&Self::Path>;
 
-  /// `mlock(ptr, len)`—Lock memory into RAM.
+  /// Locks `[offset..offset + len)` into RAM (`mlock` on Unix; no-op on Windows).
   ///
-  /// ## Safety
-  ///
-  /// This function operates on raw pointers, but it should only be used on
-  /// memory which the caller owns. Technically, locking memory shouldn't violate
-  /// any invariants, but since unlocking it can violate invariants, this
-  /// function is also unsafe for symmetry.
-  ///
-  /// Some implementations implicitly round the memory region out to the nearest
-  /// page boundaries, so this function may lock more memory than explicitly
-  /// requested if the memory isn't page-aligned. Other implementations fail if
-  /// the memory isn't page-aligned.
-  ///
-  /// # References
-  ///  - [POSIX]
-  ///  - [Linux]
-  ///  - [Apple]
-  ///  - [FreeBSD]
-  ///  - [NetBSD]
-  ///  - [OpenBSD]
-  ///  - [DragonFly BSD]
-  ///  - [illumos]
-  ///  - [glibc]
-  ///
-  /// [POSIX]: https://pubs.opengroup.org/onlinepubs/9699919799/functions/mlock.html
-  /// [Linux]: https://man7.org/linux/man-pages/man2/mlock.2.html
-  /// [Apple]: https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/mlock.2.html
-  /// [FreeBSD]: https://man.freebsd.org/cgi/man.cgi?query=mlock&sektion=2
-  /// [NetBSD]: https://man.netbsd.org/mlock.2
-  /// [OpenBSD]: https://man.openbsd.org/mlock.2
-  /// [DragonFly BSD]: https://man.dragonflybsd.org/?command=mlock&section=2
-  /// [illumos]: https://illumos.org/man/3C/mlock
-  /// [glibc]: https://www.gnu.org/software/libc/manual/html_node/Page-Lock-Functions.html#index-mlock
+  /// # Safety
+  /// Caller owns the mapped memory region.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
     doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
   )]
   unsafe fn mlock(&self, offset: usize, len: usize) -> std::io::Result<()> {
+    // SAFETY: Caller guarantees ownership of the mapped region.
     unsafe { self.as_ref().mlock(offset, len) }
   }
 
-  /// `munlock(ptr, len)`—Unlock memory.
+  /// Unlocks `[offset..offset + len)` from RAM (`munlock` on Unix; no-op on Windows).
   ///
-  /// ## Safety
-  ///
-  /// This function operates on raw pointers, but it should only be used on
-  /// memory which the caller owns, to avoid compromising the `mlock` invariants
-  /// of other unrelated code in the process.
-  ///
-  /// Some implementations implicitly round the memory region out to the nearest
-  /// page boundaries, so this function may unlock more memory than explicitly
-  /// requested if the memory isn't page-aligned.
-  ///
-  /// # References
-  ///  - [POSIX]
-  ///  - [Linux]
-  ///  - [Apple]
-  ///  - [FreeBSD]
-  ///  - [NetBSD]
-  ///  - [OpenBSD]
-  ///  - [DragonFly BSD]
-  ///  - [illumos]
-  ///  - [glibc]
-  ///
-  /// [POSIX]: https://pubs.opengroup.org/onlinepubs/9699919799/functions/munlock.html
-  /// [Linux]: https://man7.org/linux/man-pages/man2/munlock.2.html
-  /// [Apple]: https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/munlock.2.html
-  /// [FreeBSD]: https://man.freebsd.org/cgi/man.cgi?query=munlock&sektion=2
-  /// [NetBSD]: https://man.netbsd.org/munlock.2
-  /// [OpenBSD]: https://man.openbsd.org/munlock.2
-  /// [DragonFly BSD]: https://man.dragonflybsd.org/?command=munlock&section=2
-  /// [illumos]: https://illumos.org/man/3C/munlock
-  /// [glibc]: https://www.gnu.org/software/libc/manual/html_node/Page-Lock-Functions.html#index-munlock
+  /// # Safety
+  /// Caller owns the mapped memory region.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
     doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
   )]
   unsafe fn munlock(&self, offset: usize, len: usize) -> std::io::Result<()> {
+    // SAFETY: Caller guarantees ownership of the mapped region.
     unsafe { self.as_ref().munlock(offset, len) }
   }
 
-  /// Returns the offset to the start of the allocator.
+  /// Returns the byte offset of `ptr` relative to the start of this arena.
   ///
-  /// ## Safety
-  /// - `ptr` must be allocated by this allocator.
+  /// # Safety
+  /// `ptr` must point within (or one byte past) this arena's backing allocation.
   unsafe fn offset(&self, ptr: *const u8) -> usize;
 
-  /// Returns the offset to the start of the allocator as a [`NonZeroUsize`](core::num::NonZeroUsize).
+  /// Returns the non-zero byte offset of `ptr`, or `None` if `offset == 0`.
   ///
-  /// Returns `None` if the offset is zero.
-  ///
-  /// ## Safety
-  /// - `ptr` must be allocated by this allocator.
+  /// # Safety
+  /// `ptr` must point within (or one byte past) this arena's backing allocation.
   #[inline]
   unsafe fn non_zero_offset(&self, ptr: *const u8) -> Option<core::num::NonZeroUsize> {
+    // SAFETY: Forwarded with identical preconditions.
     unsafe { core::num::NonZeroUsize::new(self.offset(ptr)) }
   }
 
-  /// Returns the page size.
-  ///
-  /// If in no-std environment, then this method will return `4096`.
-  /// Otherwise, it will return the system's page size.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// let page_size = arena.page_size();
-  /// ```
+  /// Returns the host OS page size (`4096` in `no_std` / `wasm` builds).
   fn page_size(&self) -> usize;
 
   /// Returns `true` if the arena is read-only.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// let read_only = arena.read_only();
-  /// ```
   #[inline]
   fn read_only(&self) -> bool {
     self.as_ref().read_only()
   }
 
-  /// Returns whether the allocator zero-initializes allocated memory.
-  ///
-  /// When `true`, every allocation will be zero-initialized before being returned.
-  /// When `false`, allocated memory may contain stale data from previous allocations.
-  ///
-  /// The default value is `false`.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).with_zeroed(true).alloc::<Arena>().unwrap();
-  /// assert!(arena.zeroed());
-  /// ```
+  /// Returns whether eager zero-initialization is enabled.
   #[inline]
   fn zeroed(&self) -> bool {
     self.as_ref().zeroed()
   }
 
-  /// Returns the number of references to the allocator.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// let refs = arena.refs();
-  /// ```
+  /// Returns the current reference count across clones of this arena.
   fn refs(&self) -> usize;
 
-  /// Returns the number of bytes remaining bytes can be allocated by the allocator.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// let remaining = arena.remaining();
-  /// ```
+  /// Returns the remaining unallocated bump capacity (`capacity - allocated`).
   fn remaining(&self) -> usize;
 
-  /// Sets remove on drop, only works on mmap with a file backend.
-  ///
-  /// Default is `false`.
-  ///
-  /// > **WARNING:** Once set to `true`, the backed file will be removed when the allocator is dropped, even though the file is opened in
-  /// > read-only mode.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// # use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// # let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// arena.remove_on_drop(true);
-  /// ```
+  /// Configures whether the backing file is removed when the last handle drops.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -1474,32 +861,15 @@ pub trait Allocator: sealed::Sealed {
     self.as_ref().set_remove_on_drop(remove_on_drop);
   }
 
-  /// Set back the allocator's main memory cursor to the given position.
+  /// Moves the bump cursor to `pos`, pruning reclaimed freelist nodes on backward rewind and
+  /// invalidating parked sub-bumps.
   ///
-  /// ## Safety
-  /// - If the current position is larger than the given position,
-  ///   then the memory between the current position and the given position will be reclaimed,
-  ///   so must ensure the memory chunk between the current position and the given position will not
-  ///   be accessed anymore.
-  /// - This method is not thread safe.
+  /// # Safety
+  /// - No live pointers or concurrent operations may access reclaimed bytes or mutate the arena
+  ///   concurrently during `rewind`.
   unsafe fn rewind(&self, pos: ArenaPosition);
 
-  /// Try to lock the underlying file for exclusive access, only works on mmap with a file backend.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-  /// # std::fs::remove_file(&path);
-  ///
-  ///
-  ///
-  /// let mut arena = unsafe { Options::new().with_create_new(true).with_read(true).with_write(true).with_capacity(100).map_mut::<Arena, _>(&path).unwrap() };
-  /// arena.try_lock_exclusive().unwrap();
-  ///
-  /// # std::fs::remove_file(path);
-  /// ```
+  /// Attempts to acquire an exclusive advisory lock on the backing file without blocking.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -1510,22 +880,7 @@ pub trait Allocator: sealed::Sealed {
     self.as_ref().try_lock_exclusive()
   }
 
-  /// Try to lock the underlying file for shared access, only works on mmap with a file backend.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-  /// # std::fs::remove_file(&path);
-  ///
-  ///
-  ///
-  /// let mut arena = unsafe { Options::new().with_create_new(true).with_read(true).with_write(true).with_capacity(100).map_mut::<Arena, _>(&path).unwrap() };
-  /// arena.try_lock_shared().unwrap();
-  ///
-  /// # std::fs::remove_file(path);
-  /// ```
+  /// Attempts to acquire a shared advisory lock on the backing file without blocking.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -1536,25 +891,7 @@ pub trait Allocator: sealed::Sealed {
     self.as_ref().try_lock_shared()
   }
 
-  /// Unlocks the underlying file, only works on mmap with a file backend.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  /// # let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-  /// # std::fs::remove_file(&path);
-  ///
-  ///
-  ///
-  /// let mut arena = unsafe { Options::new().with_create_new(true).with_read(true).with_write(true).with_capacity(100).map_mut::<Arena, _>(&path).unwrap() };
-  /// arena.lock_exclusive().unwrap();
-  ///
-  /// // do some thing
-  /// arena.unlock().unwrap();
-  ///
-  /// # std::fs::remove_file(path);
-  /// ```
+  /// Releases any advisory lock held on the backing file.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -1565,15 +902,6 @@ pub trait Allocator: sealed::Sealed {
     self.as_ref().unlock()
   }
 
-  /// Returns the version of the allocator.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
-  ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
-  /// let version = arena.version();
-  /// ```
+  /// Returns the on-disk / unified format version (`0` for v0, `1` for v1).
   fn version(&self) -> u16;
 }

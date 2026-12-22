@@ -410,14 +410,15 @@ fn bench_sync_read_write_u8(c: &mut Criterion) {
       || {
         let arena = make_sync_arena(1 << 20, Freelist::Discard);
         for _ in 0..100 {
-          let _ = arena.alloc_bytes(64).unwrap();
+          let _ = arena.alloc_bytes_zeroed(64).unwrap();
         }
         arena
       },
       |arena| {
         for i in 0..1000u32 {
           let offset = arena.data_offset() + (i as usize % 100) * 64;
-          let _ = arena.get_u8(offset);
+          // SAFETY: `alloc_bytes_zeroed` initialized all 100 × 64 bytes with no concurrent writers.
+          let _ = unsafe { arena.get_u8(offset) };
         }
       },
       BatchSize::SmallInput,

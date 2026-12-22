@@ -2,9 +2,9 @@ use core::{ops, ptr::NonNull};
 
 use either::Either;
 
-use super::*;
+use super::{vacant::ReservationTarget, *};
 
-/// A owned buffer that allocated by the ARENA
+/// An owned byte buffer allocated from an `offset` arena.
 pub struct BytesMut<A: Allocator> {
   arena: Either<A, NonNull<u8>>,
   detach: bool,
@@ -14,7 +14,7 @@ pub struct BytesMut<A: Allocator> {
 
 impl<A: Allocator> core::fmt::Debug for BytesMut<A> {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-    f.debug_struct("BytesRefMut")
+    f.debug_struct("BytesMut")
       .field("len", &self.len)
       .field("meta", &self.allocated)
       .finish()
@@ -29,8 +29,11 @@ impl<A: Allocator> ops::Deref for BytesMut<A> {
 
   #[inline]
   fn deref(&self) -> &Self::Target {
+    if self.len == 0 {
+      return &[];
+    }
     match self.arena {
-      // SAFETY: The buffer is allocated by the ARENA, and the len and offset are valid.
+      // SAFETY: `[offset .. offset + self.len)` is initialized and exclusively owned by `self`.
       Either::Left(ref arena) => unsafe { arena.get_bytes(self.offset(), self.len) },
       Either::Right(_) => &[],
     }
@@ -40,9 +43,12 @@ impl<A: Allocator> ops::Deref for BytesMut<A> {
 impl<A: Allocator> ops::DerefMut for BytesMut<A> {
   #[inline]
   fn deref_mut(&mut self) -> &mut Self::Target {
+    if self.len == 0 {
+      return &mut [];
+    }
     let offset = self.offset();
     match self.arena {
-      // SAFETY: The buffer is allocated by the ARENA, and the len and offset are valid.
+      // SAFETY: `[offset .. offset + self.len)` is initialized and exclusively owned by `self`.
       Either::Left(ref mut arena) => unsafe { arena.get_bytes_mut(offset, self.len) },
       Either::Right(_) => &mut [],
     }
@@ -126,22 +132,22 @@ impl<A: Allocator> BytesMut<A> {
   impl_bytes_utils!(leb(u16, u32, u64, u128, i16, i32, i64, i128));
   impl_bytes_utils!(slice);
 
-  /// Returns the mutable pointer to the buffer.
+  /// Returns a mutable pointer to the start of the accessible buffer.
   #[inline]
   pub fn as_mut_ptr(&mut self) -> *mut u8 {
     let offset = self.offset();
-    // SAFETY: The buffer is allocated by the ARENA, and the offset is valid.
     match self.arena.as_mut() {
+      // SAFETY: `offset` is within the arena bounds owned by `self`.
       Either::Left(arena) => unsafe { arena.get_pointer_mut(offset) },
       Either::Right(ptr) => ptr.as_ptr(),
     }
   }
 
-  /// Returns the pointer to the buffer.
+  /// Returns a const pointer to the start of the accessible buffer.
   #[inline]
   pub fn as_ptr(&self) -> *const u8 {
-    // SAFETY: The buffer is allocated by the ARENA, and the offset is valid.
     match self.arena.as_ref() {
+      // SAFETY: `offset` is within the arena bounds owned by `self`.
       Either::Left(arena) => unsafe { arena.get_pointer(self.offset()) },
       Either::Right(ptr) => ptr.as_ptr(),
     }
@@ -156,34 +162,14 @@ impl<A: Allocator> BytesMut<A> {
       detach: false,
     }
   }
-
-  #[inline]
-  fn buffer(&self) -> &[u8] {
-    match self.arena {
-      // SAFETY: The buffer is allocated by the ARENA, and the len and offset are valid.
-      Either::Left(ref arena) => unsafe { arena.get_bytes(self.offset(), self.capacity()) },
-      Either::Right(_) => &[],
-    }
-  }
-
-  #[inline]
-  fn buffer_mut(&mut self) -> &mut [u8] {
-    let offset = self.offset();
-    let cap = self.capacity();
-    match self.arena {
-      // SAFETY: The buffer is allocated by the ARENA, and the len and offset are valid.
-      Either::Left(ref mut arena) => unsafe { arena.get_bytes_mut(offset, cap) },
-      Either::Right(_) => &mut [],
-    }
-  }
 }
 
 impl<A: Allocator> Drop for BytesMut<A> {
   #[inline]
   fn drop(&mut self) {
     match self.arena {
-      Either::Left(_) if self.detach => {}
-      // SAFETY: offset and offset + size are inbounds of the ARENA.
+      Either::Left(_) if self.detach || self.allocated.memory_size == 0 => {}
+      // SAFETY: `memory_offset..memory_offset + memory_size` is exclusively owned by `self`.
       Either::Left(ref mut arena) => unsafe {
         let _ = arena.dealloc(self.allocated.memory_offset, self.allocated.memory_size);
       },
@@ -192,9 +178,9 @@ impl<A: Allocator> Drop for BytesMut<A> {
   }
 }
 
-/// A buffer that allocated by the ARENA
+/// A borrowed mutable byte buffer allocated from an `offset` arena or [`SubBump`](super::SubBump).
 pub struct BytesRefMut<'a, A: Allocator> {
-  arena: &'a A,
+  arena: ReservationTarget<'a, A>,
   len: usize,
   pub(super) allocated: Meta,
   pub(super) detach: bool,
@@ -214,24 +200,25 @@ impl<A: Allocator> ops::Deref for BytesRefMut<'_, A> {
 
   #[inline]
   fn deref(&self) -> &Self::Target {
-    if self.allocated.ptr_size == 0 {
+    if self.len == 0 || self.allocated.ptr_size == 0 {
       return &[];
     }
 
-    // SAFETY: The buffer is allocated by the ARENA, and the len and offset are valid.
-    unsafe { self.arena.get_bytes(self.offset(), self.len) }
+    // SAFETY: `[offset .. offset + self.len)` is initialized and exclusively owned by `self`.
+    unsafe { self.arena.arena().get_bytes(self.offset(), self.len) }
   }
 }
 
 impl<A: Allocator> ops::DerefMut for BytesRefMut<'_, A> {
   #[inline]
   fn deref_mut(&mut self) -> &mut Self::Target {
-    if self.allocated.ptr_size == 0 {
+    if self.len == 0 || self.allocated.ptr_size == 0 {
       return &mut [];
     }
 
-    // SAFETY: The buffer is allocated by the ARENA, and the len and offset are valid.
-    unsafe { self.arena.get_bytes_mut(self.offset(), self.len) }
+    let offset = self.offset();
+    // SAFETY: `[offset .. offset + self.len)` is initialized and exclusively owned by `self`.
+    unsafe { self.arena.arena().get_bytes_mut(offset, self.len) }
   }
 }
 
@@ -279,7 +266,7 @@ impl<A: Allocator> crate::offset::Buffer for BytesRefMut<'_, A> {
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   fn flush(&self) -> std::io::Result<()> {
-    self.arena.flush_range(
+    self.arena.arena().flush_range(
       self.allocated.ptr_offset as usize,
       self.allocated.ptr_size as usize,
     )
@@ -287,7 +274,7 @@ impl<A: Allocator> crate::offset::Buffer for BytesRefMut<'_, A> {
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   fn flush_async(&self) -> std::io::Result<()> {
-    self.arena.flush_async_range(
+    self.arena.arena().flush_async_range(
       self.allocated.ptr_offset as usize,
       self.allocated.ptr_size as usize,
     )
@@ -306,44 +293,65 @@ impl<'a, A: Allocator> BytesRefMut<'a, A> {
   impl_bytes_utils!(leb(u16, u32, u64, u128, i16, i32, i64, i128));
   impl_bytes_utils!(slice);
 
-  /// Returns the mutable pointer to the buffer.
+  /// Returns a mutable pointer to the start of the accessible buffer.
   #[inline]
   pub fn as_mut_ptr(&mut self) -> *mut u8 {
-    // SAFETY: The buffer is allocated by the ARENA, and the offset is valid.
-    unsafe { self.arena.get_pointer_mut(self.offset()) }
+    let offset = self.offset();
+    // SAFETY: `offset` is within the arena bounds owned by `self`.
+    unsafe { self.arena.arena().get_pointer_mut(offset) }
   }
 
-  /// Returns the pointer to the buffer.
+  /// Returns a const pointer to the start of the accessible buffer.
   #[inline]
   pub fn as_ptr(&self) -> *const u8 {
-    // SAFETY: The buffer is allocated by the ARENA, and the offset is valid.
-    unsafe { self.arena.get_pointer(self.offset()) }
+    // SAFETY: `offset` is within the arena bounds owned by `self`.
+    unsafe { self.arena.arena().get_pointer(self.offset()) }
   }
 
-  /// Returns the length of the buffer.
+  /// Returns the initialized length of the buffer in bytes.
   #[inline]
   pub const fn len(&self) -> usize {
     self.len
   }
 
-  /// Returns `true` if the buffer is empty.
+  /// Returns `true` if the initialized length is zero.
   #[inline]
   pub const fn is_empty(&self) -> bool {
     self.len == 0
   }
 
-  /// Returns the remaining capacity.
+  /// Returns the remaining writable capacity (`capacity() - len()`).
   #[inline]
   pub const fn remaining(&self) -> usize {
     self.allocated.ptr_size as usize - self.len
   }
 
-  /// SAFETY: `len` and `offset` must be valid.
+  /// # Safety
+  /// `allocated` must describe an exclusively owned span inside `arena`.
   #[inline]
   pub(super) unsafe fn new(arena: &'a A, allocated: Meta, detach: bool) -> Self {
     Self {
-      arena,
+      arena: ReservationTarget::arena_only(arena),
       len: 0,
+      allocated,
+      detach,
+    }
+  }
+
+  /// # Safety
+  /// `allocated` must describe an exclusively owned span inside `target.arena()`,
+  /// and the first `len` bytes at `allocated.ptr_offset` must be initialized.
+  #[inline]
+  pub(super) unsafe fn from_target_with_len(
+    target: ReservationTarget<'a, A>,
+    allocated: Meta,
+    len: usize,
+    detach: bool,
+  ) -> Self {
+    debug_assert!(len <= allocated.ptr_size as usize);
+    Self {
+      arena: target,
+      len,
       allocated,
       detach,
     }
@@ -352,8 +360,8 @@ impl<'a, A: Allocator> BytesRefMut<'a, A> {
   #[inline]
   pub(super) fn null(arena: &'a A) -> Self {
     Self {
-      allocated: Meta::null(arena.raw_ptr() as _),
-      arena,
+      allocated: Meta::null(arena.raw_ptr()),
+      arena: ReservationTarget::arena_only(arena),
       len: 0,
       detach: false,
     }
@@ -363,51 +371,28 @@ impl<'a, A: Allocator> BytesRefMut<'a, A> {
   #[inline]
   pub(super) fn to_owned(&mut self) -> BytesMut<A> {
     if self.allocated.memory_size == 0 {
-      return BytesMut::null(self.arena.raw_ptr() as _);
+      return BytesMut::null(self.arena.arena().raw_ptr());
     }
     self.detach = true;
 
     BytesMut {
-      arena: Either::Left(self.arena.clone()),
+      arena: Either::Left(self.arena.arena().clone()),
       len: self.len,
       allocated: self.allocated,
       detach: false,
     }
-  }
-
-  #[inline]
-  fn buffer(&self) -> &[u8] {
-    if self.allocated.ptr_size == 0 {
-      return &[];
-    }
-
-    // SAFETY: The buffer is allocated by the ARENA, and the len and offset are valid.
-    unsafe { self.arena.get_bytes(self.offset(), self.capacity()) }
-  }
-
-  #[inline]
-  fn buffer_mut(&mut self) -> &mut [u8] {
-    if self.allocated.ptr_size == 0 {
-      return &mut [];
-    }
-
-    // SAFETY: The buffer is allocated by the ARENA, and the len and offset are valid.
-    unsafe { self.arena.get_bytes_mut(self.offset(), self.capacity()) }
   }
 }
 
 impl<A: Allocator> Drop for BytesRefMut<'_, A> {
   #[inline]
   fn drop(&mut self) {
-    if self.detach {
+    if self.detach || self.allocated.memory_size == 0 {
       return;
     }
 
-    // SAFETY: offset and offset + size are inbounds of the ARENA.
-    unsafe {
-      self
-        .arena
-        .dealloc(self.allocated.memory_offset, self.allocated.memory_size);
-    }
+    self
+      .arena
+      .abort_release(self.allocated.memory_offset, self.allocated.memory_size);
   }
 }
