@@ -35,6 +35,24 @@ pub(crate) const fn is_valid_small_max_shift(small_max_shift: u32, page_shift: u
 /// This is the only user-implementable slab configuration trait. It exposes only a compile-time
 /// slice of slot sizes — zero methods and zero runtime callbacks — and is validated at compile
 /// time against `PAGE_SHIFT`, `SMALL_MAX_SHIFT`, and the selected [`FreeTracker`].
+///
+/// Invalid tables fail to compile during monomorphization:
+///
+/// ```compile_fail
+/// use core::mem::MaybeUninit;
+/// use rarena_allocator::mem::{IntrusiveFreelist, LocalSlabArena, Options, SizeClassTable};
+///
+/// struct BadClasses;
+/// impl SizeClassTable for BadClasses {
+///   const SLOTS: &'static [usize] = &[64, 1024];
+/// }
+///
+/// let mut buf = [MaybeUninit::<u8>::uninit(); 16 * 1024];
+/// let _ = LocalSlabArena::<BadClasses, IntrusiveFreelist, 12, 11>::try_from_slice(
+///   &mut buf,
+///   Options::new(),
+/// );
+/// ```
 pub trait SizeClassTable: 'static {
   /// Strictly increasing slot sizes in bytes (`1..=64` classes), each `>= size_of::<usize>()`,
   /// a multiple of [`MIN_GUARANTEED_ALIGN`], with `SLOTS[last] == (1 << SMALL_MAX_SHIFT)`.
@@ -356,6 +374,8 @@ pub(crate) struct ClassGeom {
   pub(crate) slot_cap: u32,
   pub(crate) data_origin: u32,
   pub(crate) magic_mul: u64,
+  pub(crate) lut_start: u16,
+  pub(crate) lut_end: u16,
   pub(crate) l1_words: u8,
   pub(crate) tier: BitmapTier,
 }
@@ -367,6 +387,8 @@ impl ClassGeom {
     slot_cap: 0,
     data_origin: 0,
     magic_mul: 0,
+    lut_start: 0,
+    lut_end: 0,
     l1_words: 0,
     tier: BitmapTier::TierA,
   };
@@ -380,6 +402,7 @@ pub(crate) const fn build_class_geom<
   const SMALL_MAX_SHIFT: u32,
 >() -> [ClassGeom; MAX_SLAB_CLASSES] {
   assert_slab_config::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>();
+  let lut = build_lut_small::<C>();
   let mut table = [ClassGeom::EMPTY; MAX_SLAB_CLASSES];
   let page_size = granule_size(PAGE_SHIFT);
   let slots = C::SLOTS;
@@ -402,12 +425,26 @@ pub(crate) const fn build_class_geom<
     } else {
       (page_size / s, 0, BitmapTier::TierA, 0)
     };
+    let mut lut_start = 0u16;
+    let mut lut_end = 0u16;
+    let mut k = 1usize;
+    while k <= 256 {
+      if lut[k] == i as u8 {
+        if lut_start == 0 {
+          lut_start = k as u16;
+        }
+        lut_end = (k + 1) as u16;
+      }
+      k += 1;
+    }
     table[i] = ClassGeom {
       slot_size: s as u32,
       slot_align: align as u32,
       slot_cap: cap as u32,
       data_origin: data_origin as u32,
       magic_mul: slot_magic_mul(s),
+      lut_start,
+      lut_end,
       l1_words,
       tier,
     };

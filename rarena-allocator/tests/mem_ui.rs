@@ -14,7 +14,6 @@ fn c3_n1_compile_fail_ui_tests() {
   t.compile_fail("tests/ui/slab_static_from_slice.rs");
   t.compile_fail("tests/ui/slab_handle_escape.rs");
   t.compile_fail("tests/ui/slab_not_send_sync.rs");
-  t.compile_fail("tests/ui/slab_invalid_table.rs");
 
   #[cfg(all(
     not(target_family = "wasm"),

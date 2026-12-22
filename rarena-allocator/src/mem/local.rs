@@ -566,11 +566,11 @@ pub struct LocalSlabInner<
   O: OomPolicy = ReturnError,
   M: MetricsPolicy = NoMetrics,
 > {
-  slab: SlabCore<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>,
-  counts: Accounting<M::Storage>,
   region: Region<'a>,
-  _policy: PhantomData<O>,
   pool: GranuleSpanPool<PAGE_SHIFT>,
+  slab: SlabCore<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>,
+  _policy: PhantomData<O>,
+  counts: Accounting<M::Storage>,
 }
 
 impl<
@@ -605,11 +605,11 @@ impl<
       counts.diagnostics.record_hugepage_fallback();
     }
     Ok(Self {
-      slab,
-      counts,
       region,
-      _policy: PhantomData,
       pool,
+      slab,
+      _policy: PhantomData,
+      counts,
     })
   }
 }
@@ -691,6 +691,8 @@ impl<C: SizeClassTable, T: FreeTracker, const P: u32, const S: u32, O: OomPolicy
   fn stats(&self) -> ArenaStats {
     let region = &self.region;
     let metadata_reserved_bytes = self.pool.metadata_reserved_bytes();
+    let slab_stats = self.slab.stats();
+    let region_live_allocs = slab_stats.live_slots();
     ArenaStats {
       pool: PoolStats {
         requested_capacity: region.requested_capacity,
@@ -707,8 +709,8 @@ impl<C: SizeClassTable, T: FreeTracker, const P: u32, const S: u32, O: OomPolicy
       },
       epoch: None,
       tlsf: None,
-      slab: Some(self.slab.stats()),
-      region_live_allocs: self.slab.slab_region_live_allocs(),
+      slab: Some(slab_stats),
+      region_live_allocs,
       fallback_live_allocs: self.counts.fallback_live_allocs,
       retained_region_frees: 0,
       retained_fallback_frees: 0,

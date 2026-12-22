@@ -224,7 +224,7 @@ fn c7_geometric_classes_waste_bounds_and_alignment_escalation() {
 fn c7_custom_sparse_lut_and_validator_rejections() {
   let lut = build_lut_small::<SparseCustom4K>();
   assert_eq!(lut[0], u8::MAX);
-  for k in 1..=256 {
+  for (k, &actual) in lut.iter().enumerate().skip(1) {
     let req = k * MIN_GUARANTEED_ALIGN;
     let expected = if req <= 64 {
       0u8
@@ -235,7 +235,7 @@ fn c7_custom_sparse_lut_and_validator_rejections() {
     } else {
       u8::MAX
     };
-    assert_eq!(lut[k], expected, "k={k} req={req}");
+    assert_eq!(actual, expected, "k={k} req={req}");
   }
 
   assert_eq!(

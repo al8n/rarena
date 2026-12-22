@@ -15,8 +15,8 @@ use core::{
 
 use super::{
   config::{
-    BitmapTier, ClassGeom, FreeTracker, MAX_SLAB_CLASSES, SizeClassTable, SlabTable,
-    assert_slab_config, bitmap_words,
+    BitmapTier, ClassGeom, FreeTracker, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN, SizeClassTable,
+    SlabTable, assert_slab_config, bitmap_words,
   },
   error::InitError,
   granule::{DESC_NONE, DescriptorPool, GranuleSpanPool, MetadataLayout, Span, TagMode},
@@ -113,14 +113,14 @@ enum PageListState {
 
 /// 64-byte cache-line-aligned descriptor for a single slab page.
 ///
-/// Offsets are region-relative (`page_offset`) or page-relative (`data_origin`, `free_head_off`,
-/// `bump_cursor`). Every data pointer is reconstructed from `Region::usable_base`.
+/// `page_base` is derived from `Region::usable_base` at page commit and remains stable across
+/// moves of the owning arena. Freelist and bitmap offsets are page-relative.
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub(crate) struct SlabMeta {
   inline_bits: u64,
   magic_mul: u64,
-  page_offset: usize,
+  page_base: NonNull<u8>,
   granule_start: u32,
   slot_size: u32,
   slot_cap: u32,
@@ -140,7 +140,12 @@ const _: () = assert!(size_of::<SlabMeta>() == 64 && align_of::<SlabMeta>() == 6
 
 impl SlabMeta {
   #[inline]
-  fn new<T: FreeTracker>(span: Span, class_idx: u8, geom: ClassGeom) -> Self {
+  fn new<T: FreeTracker>(
+    span: Span,
+    page_base: NonNull<u8>,
+    class_idx: u8,
+    geom: ClassGeom,
+  ) -> Self {
     let inline_bits = if T::IS_BITMAP {
       let cap = geom.slot_cap as usize;
       match geom.tier {
@@ -154,7 +159,7 @@ impl SlabMeta {
     Self {
       inline_bits,
       magic_mul: geom.magic_mul,
-      page_offset: span.offset,
+      page_base,
       granule_start: span.start,
       slot_size: geom.slot_size,
       slot_cap: geom.slot_cap,
@@ -182,16 +187,11 @@ struct SlabAccess {
 
 impl SlabAccess {
   /// # Safety
-  /// `off` is a valid aligned `u32` offset inside a free slot of length `slot_size` in `pool`.
+  /// `page_base + off` is a valid aligned `u32` offset inside a free slot of length `slot_size`.
   #[inline(always)]
-  unsafe fn read_free_link<const PAGE_SHIFT: u32>(
-    self,
-    pool: &GranuleSpanPool<PAGE_SHIFT>,
-    off: usize,
-    slot_size: usize,
-  ) -> u32 {
-    // SAFETY: `off` lies inside this live slab page owned by `pool`.
-    let ptr = unsafe { pool.ptr_at(off) };
+  unsafe fn read_free_link(self, page_base: NonNull<u8>, off: usize, slot_size: usize) -> u32 {
+    // SAFETY: `off` lies inside this live slab page derived from `Region::usable_base`.
+    let ptr = unsafe { page_base.byte_add(off) };
     #[cfg(rarena_asan_poison)]
     let repoison = self.poison && slot_granule_aligned(ptr, slot_size);
     #[cfg(not(rarena_asan_poison))]
@@ -212,17 +212,11 @@ impl SlabAccess {
   }
 
   /// # Safety
-  /// `off` is a valid aligned `u32` offset inside a relinquished free slot of length `slot_size`.
+  /// `page_base + off` is a valid aligned `u32` offset inside a relinquished free slot.
   #[inline(always)]
-  unsafe fn write_free_link<const PAGE_SHIFT: u32>(
-    self,
-    pool: &GranuleSpanPool<PAGE_SHIFT>,
-    off: usize,
-    slot_size: usize,
-    next: u32,
-  ) {
-    // SAFETY: `off` lies inside this live slab page owned by `pool`.
-    let ptr = unsafe { pool.ptr_at(off) };
+  unsafe fn write_free_link(self, page_base: NonNull<u8>, off: usize, slot_size: usize, next: u32) {
+    // SAFETY: `off` lies inside this live slab page derived from `Region::usable_base`.
+    let ptr = unsafe { page_base.byte_add(off) };
     #[cfg(rarena_asan_poison)]
     let repoison = self.poison && slot_granule_aligned(ptr, slot_size);
     #[cfg(not(rarena_asan_poison))]
@@ -242,15 +236,11 @@ impl SlabAccess {
   }
 
   /// # Safety
-  /// `off` is an 8-byte aligned offset inside an initialized bitmap word in `pool`.
+  /// `page_base + off` is an 8-byte aligned offset inside an initialized bitmap word.
   #[inline(always)]
-  unsafe fn read_bitmap_u64<const PAGE_SHIFT: u32>(
-    self,
-    pool: &GranuleSpanPool<PAGE_SHIFT>,
-    off: usize,
-  ) -> u64 {
+  unsafe fn read_bitmap_u64(self, page_base: NonNull<u8>, off: usize) -> u64 {
     // SAFETY: `off` lies inside the 8-byte aligned page-start bitmap region.
-    let ptr = unsafe { pool.ptr_at(off) };
+    let ptr = unsafe { page_base.byte_add(off) };
     #[cfg(rarena_asan_poison)]
     if self.poison {
       // SAFETY: This 8-byte aligned granule belongs exclusively to slab bitmap metadata.
@@ -267,16 +257,11 @@ impl SlabAccess {
   }
 
   /// # Safety
-  /// `off` is an 8-byte aligned offset inside a bitmap word owned exclusively by this slab page.
+  /// `page_base + off` is an 8-byte aligned offset inside an owned bitmap word.
   #[inline(always)]
-  unsafe fn write_bitmap_u64<const PAGE_SHIFT: u32>(
-    self,
-    pool: &GranuleSpanPool<PAGE_SHIFT>,
-    off: usize,
-    val: u64,
-  ) {
+  unsafe fn write_bitmap_u64(self, page_base: NonNull<u8>, off: usize, val: u64) {
     // SAFETY: `off` lies inside the 8-byte aligned page-start bitmap region.
-    let ptr = unsafe { pool.ptr_at(off) };
+    let ptr = unsafe { page_base.byte_add(off) };
     #[cfg(rarena_asan_poison)]
     if self.poison {
       // SAFETY: This 8-byte aligned granule belongs exclusively to slab bitmap metadata.
@@ -291,6 +276,74 @@ impl SlabAccess {
     }
   }
 
+  /// Out-of-line 3-level Tier C bitmap slot allocation (`4,097..=262,144` slots/page).
+  ///
+  /// # Safety
+  /// `meta` is a Live `TierC` bitmap descriptor with initialized `l1`/`l2` arrays at `page_base`.
+  #[inline(never)]
+  unsafe fn alloc_bitmap_tier_c(self, meta: &mut SlabMeta) -> Option<usize> {
+    let l0 = meta.inline_bits;
+    if l0 == 0 {
+      return None;
+    }
+    let s = l0.trailing_zeros() as usize;
+    let l1_off = s * 8;
+    // SAFETY: `s` is an occupied summary word index `< S`.
+    let l1 = unsafe { self.read_bitmap_u64(meta.page_base, l1_off) };
+    if l1 == 0 {
+      return None;
+    }
+    let b1 = l1.trailing_zeros() as usize;
+    let w = (s << 6) | b1;
+    let l2_off = ((meta.l1_words as usize) + w) * 8;
+    // SAFETY: `w` is an occupied leaf word index `< W`.
+    let l2 = unsafe { self.read_bitmap_u64(meta.page_base, l2_off) };
+    if l2 == 0 {
+      return None;
+    }
+    let b2 = l2.trailing_zeros() as usize;
+    let new_l2 = l2 & (l2 - 1);
+    // SAFETY: `l2_off` is the exact leaf word read above.
+    unsafe { self.write_bitmap_u64(meta.page_base, l2_off, new_l2) };
+    if new_l2 == 0 {
+      let new_l1 = l1 & (l1 - 1);
+      // SAFETY: `l1_off` is the exact summary word read above.
+      unsafe { self.write_bitmap_u64(meta.page_base, l1_off, new_l1) };
+      if new_l1 == 0 {
+        meta.inline_bits = l0 & (l0 - 1);
+      }
+    }
+    let slot_idx = (w << 6) | b2;
+    Some((meta.data_origin as usize) + slot_idx * (meta.slot_size as usize))
+  }
+
+  /// Out-of-line 3-level Tier C bitmap slot release (`4,097..=262,144` slots/page).
+  ///
+  /// # Safety
+  /// `meta` is a Live `TierC` bitmap descriptor and `slot_idx < meta.slot_cap`.
+  #[inline(never)]
+  unsafe fn free_bitmap_tier_c(self, meta: &mut SlabMeta, slot_idx: usize) {
+    let w = slot_idx >> 6;
+    let b2 = slot_idx & 63;
+    let s = w >> 6;
+    let b1 = w & 63;
+    let l2_off = ((meta.l1_words as usize) + w) * 8;
+    // SAFETY: `slot_idx < slot_cap <= 262_144` implies `w < W` and `s < S`.
+    let l2 = unsafe { self.read_bitmap_u64(meta.page_base, l2_off) };
+    // SAFETY: `l2_off` is the exact leaf word read above.
+    unsafe { self.write_bitmap_u64(meta.page_base, l2_off, l2 | (1u64 << b2)) };
+    if l2 == 0 {
+      let l1_off = s * 8;
+      // SAFETY: `s < S` is within `[0..S)`.
+      let l1 = unsafe { self.read_bitmap_u64(meta.page_base, l1_off) };
+      // SAFETY: `l1_off` is the exact summary word read above.
+      unsafe { self.write_bitmap_u64(meta.page_base, l1_off, l1 | (1u64 << b1)) };
+      if s < 64 {
+        meta.inline_bits |= 1u64 << s;
+      }
+    }
+  }
+
   /// Allocates one free slot from `meta`'s tracker and returns its page-relative byte offset.
   ///
   /// # Safety
@@ -298,20 +351,14 @@ impl SlabAccess {
   #[inline(always)]
   unsafe fn tracker_alloc_slot<T: FreeTracker, const PAGE_SHIFT: u32>(
     self,
-    pool: &GranuleSpanPool<PAGE_SHIFT>,
     meta: &mut SlabMeta,
   ) -> Option<usize> {
     if !T::IS_BITMAP {
       let off = meta.free_head_off;
       if off != FREE_NONE {
         // SAFETY: `off` is a valid free-slot offset inside `meta`'s page.
-        let next = unsafe {
-          self.read_free_link(
-            pool,
-            meta.page_offset + off as usize,
-            meta.slot_size as usize,
-          )
-        };
+        let next =
+          unsafe { self.read_free_link(meta.page_base, off as usize, meta.slot_size as usize) };
         meta.free_head_off = next;
         return Some(off as usize);
       }
@@ -340,16 +387,16 @@ impl SlabAccess {
           return None;
         }
         let w = l1.trailing_zeros() as usize;
-        let l2_off = meta.page_offset + w * 8;
+        let l2_off = w * 8;
         // SAFETY: `w` is an occupied leaf word index `< W`.
-        let l2 = unsafe { self.read_bitmap_u64(pool, l2_off) };
+        let l2 = unsafe { self.read_bitmap_u64(meta.page_base, l2_off) };
         if l2 == 0 {
           return None;
         }
         let b = l2.trailing_zeros() as usize;
         let new_l2 = l2 & (l2 - 1);
         // SAFETY: `l2_off` is the exact leaf word read above.
-        unsafe { self.write_bitmap_u64(pool, l2_off, new_l2) };
+        unsafe { self.write_bitmap_u64(meta.page_base, l2_off, new_l2) };
         if new_l2 == 0 {
           meta.inline_bits = l1 & (l1 - 1);
         }
@@ -357,39 +404,8 @@ impl SlabAccess {
         Some((meta.data_origin as usize) + slot_idx * (meta.slot_size as usize))
       }
       BitmapTier::TierC => {
-        let l0 = meta.inline_bits;
-        if l0 == 0 {
-          return None;
-        }
-        let s = l0.trailing_zeros() as usize;
-        let l1_off = meta.page_offset + s * 8;
-        // SAFETY: `s` is an occupied summary word index `< S`.
-        let l1 = unsafe { self.read_bitmap_u64(pool, l1_off) };
-        if l1 == 0 {
-          return None;
-        }
-        let b1 = l1.trailing_zeros() as usize;
-        let w = (s << 6) | b1;
-        let l2_off = meta.page_offset + ((meta.l1_words as usize) + w) * 8;
-        // SAFETY: `w` is an occupied leaf word index `< W`.
-        let l2 = unsafe { self.read_bitmap_u64(pool, l2_off) };
-        if l2 == 0 {
-          return None;
-        }
-        let b2 = l2.trailing_zeros() as usize;
-        let new_l2 = l2 & (l2 - 1);
-        // SAFETY: `l2_off` is the exact leaf word read above.
-        unsafe { self.write_bitmap_u64(pool, l2_off, new_l2) };
-        if new_l2 == 0 {
-          let new_l1 = l1 & (l1 - 1);
-          // SAFETY: `l1_off` is the exact summary word read above.
-          unsafe { self.write_bitmap_u64(pool, l1_off, new_l1) };
-          if new_l1 == 0 {
-            meta.inline_bits = l0 & (l0 - 1);
-          }
-        }
-        let slot_idx = (w << 6) | b2;
-        Some((meta.data_origin as usize) + slot_idx * (meta.slot_size as usize))
+        // SAFETY: `meta` is a Live `TierC` descriptor with initialized page-start arrays.
+        unsafe { self.alloc_bitmap_tier_c(meta) }
       }
     }
   }
@@ -401,17 +417,16 @@ impl SlabAccess {
   #[inline(always)]
   unsafe fn tracker_free_slot<T: FreeTracker, const PAGE_SHIFT: u32>(
     self,
-    pool: &GranuleSpanPool<PAGE_SHIFT>,
     meta: &mut SlabMeta,
     ptr_off_in_page: usize,
   ) {
     if !T::IS_BITMAP {
       let prev_head = meta.free_head_off;
-      // SAFETY: The relinquished slot starts at `page_offset + ptr_off_in_page`.
+      // SAFETY: The relinquished slot starts at `page_base + ptr_off_in_page`.
       unsafe {
         self.write_free_link(
-          pool,
-          meta.page_offset + ptr_off_in_page,
+          meta.page_base,
+          ptr_off_in_page,
           meta.slot_size as usize,
           prev_head,
         )
@@ -433,35 +448,18 @@ impl SlabAccess {
       BitmapTier::TierB => {
         let w = slot_idx >> 6;
         let b = slot_idx & 63;
-        let l2_off = meta.page_offset + w * 8;
+        let l2_off = w * 8;
         // SAFETY: `slot_idx < slot_cap <= 4096` implies `w < W`.
-        let l2 = unsafe { self.read_bitmap_u64(pool, l2_off) };
+        let l2 = unsafe { self.read_bitmap_u64(meta.page_base, l2_off) };
         // SAFETY: `l2_off` is the exact leaf word read above.
-        unsafe { self.write_bitmap_u64(pool, l2_off, l2 | (1u64 << b)) };
+        unsafe { self.write_bitmap_u64(meta.page_base, l2_off, l2 | (1u64 << b)) };
         if w < 64 {
           meta.inline_bits |= 1u64 << w;
         }
       }
       BitmapTier::TierC => {
-        let w = slot_idx >> 6;
-        let b2 = slot_idx & 63;
-        let s = w >> 6;
-        let b1 = w & 63;
-        let l2_off = meta.page_offset + ((meta.l1_words as usize) + w) * 8;
-        // SAFETY: `slot_idx < slot_cap <= 262_144` implies `w < W` and `s < S`.
-        let l2 = unsafe { self.read_bitmap_u64(pool, l2_off) };
-        // SAFETY: `l2_off` is the exact leaf word read above.
-        unsafe { self.write_bitmap_u64(pool, l2_off, l2 | (1u64 << b2)) };
-        if l2 == 0 {
-          let l1_off = meta.page_offset + s * 8;
-          // SAFETY: `s < S` is within `[0..S)`.
-          let l1 = unsafe { self.read_bitmap_u64(pool, l1_off) };
-          // SAFETY: `l1_off` is the exact summary word read above.
-          unsafe { self.write_bitmap_u64(pool, l1_off, l1 | (1u64 << b1)) };
-          if s < 64 {
-            meta.inline_bits |= 1u64 << s;
-          }
-        }
+        // SAFETY: `slot_idx < meta.slot_cap` for this live `TierC` allocation.
+        unsafe { self.free_bitmap_tier_c(meta, slot_idx) };
       }
     }
   }
@@ -476,9 +474,11 @@ pub(crate) struct SlabCore<
   const PAGE_SHIFT: u32,
   const SMALL_MAX_SHIFT: u32,
 > {
+  direct_meta: [Option<NonNull<u8>>; 257],
+  partial_meta: [Option<NonNull<u8>>; MAX_SLAB_CLASSES],
+  first_meta_granule: Option<NonNull<u8>>,
   partial_head: [u32; MAX_SLAB_CLASSES],
   descriptors: DescriptorPool<SlabMeta>,
-  slab_region_live_allocs: usize,
   empty_page_cache_limit: usize,
   zero_on_free: bool,
   #[cfg(rarena_asan_poison)]
@@ -524,10 +524,12 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
       assert_slab_config::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>();
     }
     Ok(Self {
+      direct_meta: [None; 257],
+      partial_meta: [None; MAX_SLAB_CLASSES],
+      first_meta_granule: None,
       partial_head: [DESC_NONE; MAX_SLAB_CLASSES],
       // SAFETY: The caller exclusively claims `directory` in `pool`.
       descriptors: unsafe { DescriptorPool::new(pool, directory, 1 << 30)? },
-      slab_region_live_allocs: 0,
       empty_page_cache_limit: opts.empty_page_cache_limit(),
       zero_on_free,
       #[cfg(rarena_asan_poison)]
@@ -575,9 +577,27 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     SlabTable::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>::class_for(size, align)
   }
 
-  #[inline]
+  /// Counts total live slab allocations across all active `Partial` and `Full` pages.
   pub(crate) fn slab_region_live_allocs(&self) -> usize {
-    self.slab_region_live_allocs
+    let mut live = 0usize;
+    let class_count = C::SLOTS.len();
+    for cls in 0..class_count {
+      let mut cur = self.partial_head.get(cls).copied().unwrap_or(DESC_NONE);
+      while cur != DESC_NONE {
+        // SAFETY: Every node on `partial_head[cls]` is a Live descriptor.
+        let meta = unsafe { self.descriptors.get(cur) };
+        live = live.saturating_add(meta.used as usize);
+        cur = meta.next;
+      }
+      let mut cur = self.full_head.get(cls).copied().unwrap_or(DESC_NONE);
+      while cur != DESC_NONE {
+        // SAFETY: Every node on `full_head[cls]` is a Live descriptor.
+        let meta = unsafe { self.descriptors.get(cur) };
+        live = live.saturating_add(meta.used as usize);
+        cur = meta.next;
+      }
+    }
+    live
   }
 
   #[cfg(any(feature = "std", feature = "alloc"))]
@@ -591,11 +611,33 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     granules_to_bytes(self.descriptors.active_meta_granules(), PAGE_SHIFT).unwrap_or(0)
   }
 
+  /// Synchronizes `partial_meta[cls]` and its contiguous `direct_meta` slice with `partial_head[cls]`.
+  #[inline]
+  fn sync_partial_cache(&mut self, cls: usize) {
+    let head = self.partial_head.get(cls).copied().unwrap_or(DESC_NONE);
+    let ptr = if head != DESC_NONE {
+      // SAFETY: `head` is a Live descriptor owned by `self.descriptors`.
+      Some(unsafe { self.descriptors.slot_ptr_const::<PAGE_SHIFT>(head) })
+    } else {
+      None
+    };
+    if let Some(slot) = self.partial_meta.get_mut(cls) {
+      *slot = ptr;
+    }
+    if let Some(geom) = SlabTable::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>::CLASS_GEOM.get(cls) {
+      let start = geom.lut_start as usize;
+      let end = geom.lut_end as usize;
+      if let Some(slice) = self.direct_meta.get_mut(start..end) {
+        slice.fill(ptr);
+      }
+    }
+  }
+
   /// Initializes page-resident `l1`/`l2` bitmap words on a fresh unpoisoned granule.
   ///
   /// # Safety
-  /// `meta` describes a freshly acquired, unpoisoned `BitmapTracker` page in `pool`.
-  unsafe fn init_fresh_bitmap_words(pool: &GranuleSpanPool<PAGE_SHIFT>, meta: &SlabMeta) {
+  /// `meta` describes a freshly acquired, unpoisoned `BitmapTracker` page.
+  unsafe fn init_fresh_bitmap_words(meta: &SlabMeta) {
     let cap = meta.slot_cap as usize;
     match meta.tier {
       BitmapTier::TierA => {}
@@ -603,9 +645,9 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
         let w = bitmap_words(cap);
         let last = w.saturating_sub(1);
         let tail_bits = cap.saturating_sub(last * 64);
-        // SAFETY: `[page_offset .. page_offset + 8 * w)` is an unpoisoned aligned `u64` array.
+        // SAFETY: `[0 .. 8 * w)` at `page_base` is an unpoisoned aligned `u64` array.
         unsafe {
-          let base = pool.ptr_at(meta.page_offset).cast::<u64>().as_ptr();
+          let base = meta.page_base.cast::<u64>().as_ptr();
           for i in 0..last {
             base.add(i).write(u64::MAX);
           }
@@ -619,9 +661,9 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
         let last_w = w.saturating_sub(1);
         let l1_tail = w.saturating_sub(last_s * 64);
         let l2_tail = cap.saturating_sub(last_w * 64);
-        // SAFETY: `[page_offset .. page_offset + 8 * (s + w))` is an unpoisoned aligned `u64` array.
+        // SAFETY: `[0 .. 8 * (s + w))` at `page_base` is an unpoisoned aligned `u64` array.
         unsafe {
-          let base = pool.ptr_at(meta.page_offset).cast::<u64>().as_ptr();
+          let base = meta.page_base.cast::<u64>().as_ptr();
           for i in 0..last_s {
             base.add(i).write(u64::MAX);
           }
@@ -690,46 +732,49 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
 
   #[cold]
   #[inline(never)]
-  fn move_partial_to_full(&mut self, cls: usize, pid: u32) {
-    Self::unlink(&mut self.partial_head, &mut self.descriptors, cls, pid);
-    Self::push_front(
-      &mut self.full_head,
-      &mut self.descriptors,
-      cls,
-      pid,
-      PageListState::Full,
-    );
+  fn move_partial_head_to_full(&mut self, cls: usize) {
+    let pid = self.partial_head.get(cls).copied().unwrap_or(DESC_NONE);
+    if pid != DESC_NONE {
+      Self::unlink(&mut self.partial_head, &mut self.descriptors, cls, pid);
+      self.sync_partial_cache(cls);
+      Self::push_front(
+        &mut self.full_head,
+        &mut self.descriptors,
+        cls,
+        pid,
+        PageListState::Full,
+      );
+    }
   }
 
   fn retire_page(&mut self, pool: &mut GranuleSpanPool<PAGE_SHIFT>, pid: u32) {
-    let (granule_start, page_offset) = {
+    let (granule_start, page_base) = {
       // SAFETY: `pid` is a detached Live descriptor with `used == 0`.
       let meta = unsafe { self.descriptors.get_mut(pid) };
       meta.list_state = PageListState::Retired;
-      (meta.granule_start, meta.page_offset)
+      (meta.granule_start, meta.page_base)
     };
     #[cfg(rarena_asan_poison)]
     if self.poison {
       // SAFETY: The entire retired granule returns to the pool and must be accessible for reuse.
-      unsafe { restore(pool.ptr_at(page_offset), granule_size(PAGE_SHIFT)) };
+      unsafe { restore(page_base, granule_size(PAGE_SHIFT)) };
     }
     #[cfg(not(rarena_asan_poison))]
-    let _ = page_offset;
+    let _ = page_base;
     pool.release_span(granule_start, 1);
     // SAFETY: `pid` is unlinked from all lists and its PageMap entry has been cleared.
     unsafe { self.descriptors.retire_id(pid) };
   }
 
-  /// Acquires or reactivates a page for `cls` when `partial_head[cls]` is empty, allocates its
-  /// first slot, and links the page into `Partial`.
+  /// Acquires or reactivates a page for `cls` when `partial_head[cls]` is empty, links it at
+  /// `partial_head[cls]`, and returns its root-derived `SlabMeta` pointer.
   #[cold]
   #[inline(never)]
-  fn allocate_cold(
+  fn acquire_partial_page(
     &mut self,
     pool: &mut GranuleSpanPool<PAGE_SHIFT>,
     cls: usize,
-    zeroed: bool,
-  ) -> Result<NonNull<[u8]>, AllocError> {
+  ) -> Result<NonNull<u8>, AllocError> {
     let geom = SlabTable::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>::CLASS_GEOM
       .get(cls)
       .copied()
@@ -748,44 +793,32 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
         granule_size(PAGE_SHIFT),
         TagMode::SmallSlab,
         |span| Ok(span.offset),
-        |span, _| SlabMeta::new::<T>(span, cls as u8, geom),
+        |span, _| {
+          // SAFETY: `span.offset` lies within `pool`'s operational window.
+          let page_base = unsafe { pool.ptr_at(span.offset) };
+          SlabMeta::new::<T>(span, page_base, cls as u8, geom)
+        },
       )?;
+      if self.first_meta_granule.is_none() && (pid as usize) < (1usize << (PAGE_SHIFT - 6)) {
+        // SAFETY: `pid` lies in directory chunk 0, so slot 0 of chunk 0 is provisioned.
+        self.first_meta_granule = Some(unsafe { self.descriptors.slot_ptr_const::<PAGE_SHIFT>(0) });
+      }
       if T::IS_BITMAP {
         // SAFETY: `pid` was just committed and its granule is currently unpoisoned.
         let meta = unsafe { self.descriptors.get(pid) };
-        // SAFETY: `meta` names the freshly acquired bitmap page in `pool`.
-        unsafe { Self::init_fresh_bitmap_words(pool, meta) };
+        // SAFETY: `meta` names the freshly acquired bitmap page.
+        unsafe { Self::init_fresh_bitmap_words(meta) };
       }
       #[cfg(rarena_asan_poison)]
       if self.poison {
         // SAFETY: `pid` owns the entire fresh granule exclusively.
-        let page_offset = unsafe { self.descriptors.get(pid) }.page_offset;
+        let page_base = unsafe { self.descriptors.get(pid) }.page_base;
         // SAFETY: Poison the whole page so unallocated slots, bitmap header, and padding trap.
-        unsafe { invalidate(pool.ptr_at(page_offset), granule_size(PAGE_SHIFT)) };
+        unsafe { invalidate(page_base, granule_size(PAGE_SHIFT)) };
       }
       pid
     };
 
-    let access = self.access();
-    let allocated = {
-      // SAFETY: `pid` is a freshly initialized or cached-empty Live page with `slot_cap >= 2`.
-      let meta = unsafe { self.descriptors.get_mut(pid) };
-      // SAFETY: `meta` has `used == 0 < slot_cap`, so at least two slots are free.
-      unsafe { access.tracker_alloc_slot::<T, PAGE_SHIFT>(pool, meta) }.map(|slot_off| {
-        meta.used = 1;
-        // SAFETY: `page_offset + slot_off` lies inside this live page in `pool`.
-        (
-          unsafe { pool.ptr_at(meta.page_offset + slot_off) },
-          meta.slot_size as usize,
-        )
-      })
-    };
-    let Some((slot_ptr, slot_size)) = allocated else {
-      self.retire_page(pool, pid);
-      return Err(AllocError);
-    };
-
-    // Because `slot_cap >= 2`, a page with `used == 1` is strictly in `Partial`.
     Self::push_front(
       &mut self.partial_head,
       &mut self.descriptors,
@@ -793,20 +826,12 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
       pid,
       PageListState::Partial,
     );
-    self.slab_region_live_allocs += 1;
-    #[cfg(rarena_asan_poison)]
-    if self.poison {
-      // SAFETY: The allocated slot belongs exclusively to the caller.
-      unsafe { unpoison_slot(slot_ptr, slot_size) };
-    }
-    if zeroed {
-      // SAFETY: The caller exclusively owns `0..slot_size`.
-      unsafe { slot_ptr.as_ptr().write_bytes(0, slot_size) };
-    }
-    Ok(NonNull::slice_from_raw_parts(slot_ptr, slot_size))
+    self.sync_partial_cache(cls);
+    // SAFETY: `pid` is a Live descriptor just linked at `partial_head[cls]`.
+    Ok(unsafe { self.descriptors.slot_ptr_const::<PAGE_SHIFT>(pid) })
   }
 
-  /// Allocates a slot fitting `layout` using peek-not-pop `Partial` lookup.
+  /// Allocates a slot fitting `layout` using direct-mapped peek-not-pop `Partial` lookup.
   #[inline(always)]
   pub(crate) fn allocate(
     &mut self,
@@ -814,31 +839,48 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     layout: Layout,
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, AllocError> {
-    let cls = Self::class_for(layout.size(), layout.align()).ok_or(AllocError)?;
-    let pid = match self.partial_head.get(cls).copied() {
-      Some(pid) if pid != DESC_NONE => pid,
-      Some(_) => return self.allocate_cold(pool, cls, zeroed),
-      None => return Err(AllocError),
+    let size = layout.size();
+    let align = layout.align();
+    let meta_raw = if size <= 256 * MIN_GUARANTEED_ALIGN && align <= MIN_GUARANTEED_ALIGN {
+      let idx = (size + (MIN_GUARANTEED_ALIGN - 1)) >> MIN_GUARANTEED_ALIGN.trailing_zeros();
+      match self.direct_meta.get(idx).copied().flatten() {
+        Some(ptr) => ptr,
+        None => {
+          let cls = Self::class_for(size, align).ok_or(AllocError)?;
+          self.acquire_partial_page(pool, cls)?
+        }
+      }
+    } else {
+      let cls = Self::class_for(size, align).ok_or(AllocError)?;
+      match self.partial_meta.get(cls).copied().flatten() {
+        Some(ptr) => ptr,
+        None => self.acquire_partial_page(pool, cls)?,
+      }
     };
 
     // Peek `partial_head[cls]` WITHOUT unlinking it.
     let access = self.access();
-    let (slot_ptr, slot_size, became_full) = {
-      // SAFETY: `pid` is a Live descriptor on `partial_head[cls]` (`0 < used < slot_cap`).
-      let meta = unsafe { self.descriptors.get_mut(pid) };
-      // SAFETY: `meta` describes a `Partial` page with at least one free slot.
+    let (slot_ptr, slot_size, became_full, cls) = {
+      // SAFETY: `meta_raw` is a Live `Partial` descriptor (`used < slot_cap`).
+      let meta = unsafe { meta_raw.cast::<SlabMeta>().as_mut() };
+      // SAFETY: `meta` describes a page with at least one free slot (`slot_cap >= 2`).
       let slot_off =
-        unsafe { access.tracker_alloc_slot::<T, PAGE_SHIFT>(pool, meta) }.ok_or(AllocError)?;
-      meta.used += 1;
-      let became_full = meta.used == meta.slot_cap;
-      // SAFETY: `page_offset + slot_off` lies inside `pid`'s live page.
-      let ptr = unsafe { pool.ptr_at(meta.page_offset + slot_off) };
-      (ptr, meta.slot_size as usize, became_full)
+        unsafe { access.tracker_alloc_slot::<T, PAGE_SHIFT>(meta) }.ok_or(AllocError)?;
+      let next_used = meta.used.wrapping_add(1);
+      meta.used = next_used;
+      let became_full = next_used == meta.slot_cap;
+      // SAFETY: `slot_off` lies within `[0 .. granule_size(PAGE_SHIFT))` of this live page.
+      let ptr = unsafe { meta.page_base.byte_add(slot_off) };
+      (
+        ptr,
+        meta.slot_size as usize,
+        became_full,
+        meta.class_idx as usize,
+      )
     };
     if became_full {
-      self.move_partial_to_full(cls, pid);
+      self.move_partial_head_to_full(cls);
     }
-    self.slab_region_live_allocs += 1;
     #[cfg(rarena_asan_poison)]
     if self.poison {
       // SAFETY: The allocated slot belongs exclusively to the caller.
@@ -861,10 +903,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     pool: &GranuleSpanPool<PAGE_SHIFT>,
     addr: usize,
   ) -> usize {
-    let Some(off) = addr.checked_sub(pool.root_addr()) else {
-      return 0;
-    };
-    let Some(pid) = pool.slab_id(off) else {
+    let Some(pid) = pool.slab_id_for_addr(addr) else {
       return 0;
     };
     // SAFETY: `pid` came from `PageMapEntry::SmallSlab(pid)` for this live slot.
@@ -882,6 +921,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
   ) {
     if used == 0 {
       Self::unlink(&mut self.partial_head, &mut self.descriptors, cls, pid);
+      self.sync_partial_cache(cls);
       let cached = self.empty_count.get(cls).copied().unwrap_or(0) as usize;
       if cached < self.empty_page_cache_limit {
         if !T::IS_BITMAP {
@@ -913,6 +953,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
         pid,
         PageListState::Partial,
       );
+      self.sync_partial_cache(cls);
     }
   }
 
@@ -926,19 +967,31 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     pool: &mut GranuleSpanPool<PAGE_SHIFT>,
     addr: usize,
   ) {
-    let off = addr.wrapping_sub(pool.root_addr());
-    let Some(pid) = pool.slab_id(off) else {
+    let Some(pid) = pool.slab_id_for_addr(addr) else {
       return;
     };
-    let ptr_off_in_page = off & (granule_size(PAGE_SHIFT) - 1);
+    let ptr_off_in_page = addr & (granule_size(PAGE_SHIFT) - 1);
     let access = self.access();
     let zero_on_free = self.zero_on_free;
     let (used, cap, cls) = {
-      // SAFETY: `pid` came from `PageMapEntry::SmallSlab(pid)` for this live slot.
-      let meta = unsafe { self.descriptors.get_mut(pid) };
+      let meta = if (pid as usize) < (1usize << (PAGE_SHIFT - 6))
+        && let Some(base) = self.first_meta_granule
+      {
+        // SAFETY: `pid` is a Live descriptor in directory chunk 0; `base` is the
+        // root-derived base of chunk 0 and each slot is 64 bytes.
+        unsafe {
+          base
+            .byte_add((pid as usize) * size_of::<SlabMeta>())
+            .cast::<SlabMeta>()
+            .as_mut()
+        }
+      } else {
+        // SAFETY: `pid` came from `PageMapEntry::SmallSlab(pid)` for this live slot.
+        unsafe { self.descriptors.get_mut_const::<PAGE_SHIFT>(pid) }
+      };
       let slot_size = meta.slot_size as usize;
-      // SAFETY: `off` equals `meta.page_offset + ptr_off_in_page` inside this live page.
-      let slot_ptr = unsafe { pool.ptr_at(off) };
+      // SAFETY: `ptr_off_in_page` lies inside `meta`'s live page.
+      let slot_ptr = unsafe { meta.page_base.byte_add(ptr_off_in_page) };
       if zero_on_free {
         // SAFETY: Scrub `0..slot_size` BEFORE writing freelist link or updating bitmap bits.
         unsafe { scrub(slot_ptr, slot_size) };
@@ -949,12 +1002,11 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
         unsafe { poison_slot(slot_ptr, slot_size) };
       }
       // SAFETY: `ptr_off_in_page` is a live allocated slot offset in `meta`'s page.
-      unsafe { access.tracker_free_slot::<T, PAGE_SHIFT>(pool, meta, ptr_off_in_page) };
+      unsafe { access.tracker_free_slot::<T, PAGE_SHIFT>(meta, ptr_off_in_page) };
       let used = meta.used.wrapping_sub(1);
       meta.used = used;
       (used, meta.slot_cap, meta.class_idx as usize)
     };
-    self.slab_region_live_allocs = self.slab_region_live_allocs.wrapping_sub(1);
     // Since `cap >= 2`, `used == 0 || used == cap - 1` iff `used.wrapping_sub(1) >= cap - 2`.
     if used.wrapping_sub(1) >= cap.wrapping_sub(2) {
       self.transition_on_dealloc(pool, cls, pid, used);
@@ -977,14 +1029,14 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     new: Layout,
     grow_zeroed: bool,
   ) -> Option<NonNull<[u8]>> {
-    let off = addr.checked_sub(pool.root_addr())?;
-    let pid = pool.slab_id(off)?;
+    let pid = pool.slab_id_for_addr(addr)?;
     // SAFETY: `pid` is a Live descriptor for this live allocation.
     let meta = unsafe { self.descriptors.get(pid) };
     let slot_size = meta.slot_size as usize;
     if new.size() <= slot_size && (addr & (new.align() - 1)) == 0 {
-      // SAFETY: `off` is the verified in-region byte offset of this live slot.
-      let ptr = unsafe { pool.ptr_at(off) };
+      let ptr_off_in_page = addr & (granule_size(PAGE_SHIFT) - 1);
+      // SAFETY: `ptr_off_in_page` is the verified in-page offset of this live slot.
+      let ptr = unsafe { meta.page_base.byte_add(ptr_off_in_page) };
       if grow_zeroed {
         // SAFETY: `old` fits inside `0..slot_size` and the caller owns the entire slot.
         unsafe {
@@ -1099,6 +1151,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
   SlabCore<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>
 {
   pub(crate) fn verify_invariants(&self, pool: &GranuleSpanPool<PAGE_SHIFT>) {
+    use super::config::LUT_NONE;
     use std::collections::BTreeSet;
 
     pool.verify_invariants();
@@ -1108,7 +1161,26 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     let class_count = C::SLOTS.len();
     let page_size = granule_size(PAGE_SHIFT);
 
+    if let Some(base) = self.first_meta_granule {
+      // SAFETY: `first_meta_granule` is only populated after directory chunk 0 is provisioned.
+      assert_eq!(base, unsafe {
+        self.descriptors.slot_ptr_const::<PAGE_SHIFT>(0)
+      });
+    }
+
     for cls in 0..MAX_SLAB_CLASSES {
+      let expected_partial = if self.partial_head[cls] != DESC_NONE {
+        // SAFETY: `partial_head[cls]` is a Live descriptor.
+        Some(unsafe {
+          self
+            .descriptors
+            .slot_ptr_const::<PAGE_SHIFT>(self.partial_head[cls])
+        })
+      } else {
+        None
+      };
+      assert_eq!(self.partial_meta[cls], expected_partial);
+
       if cls >= class_count {
         assert_eq!(self.partial_head[cls], DESC_NONE);
         assert_eq!(self.full_head[cls], DESC_NONE);
@@ -1137,11 +1209,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
             assert!(seen_free.insert(cur), "cycle in slab intrusive freelist");
             // SAFETY: `cur` is a valid free-slot offset inside this live page.
             cur = unsafe {
-              access.read_free_link(
-                pool,
-                meta.page_offset + cur as usize,
-                meta.slot_size as usize,
-              )
+              access.read_free_link(meta.page_base, cur as usize, meta.slot_size as usize)
             };
           }
           assert_eq!(meta.bump_cursor % meta.slot_size, 0);
@@ -1170,7 +1238,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
               );
               for i in 0..w {
                 // SAFETY: `i < w` is within the initialized leaf array.
-                let word = unsafe { access.read_bitmap_u64(pool, meta.page_offset + i * 8) };
+                let word = unsafe { access.read_bitmap_u64(meta.page_base, i * 8) };
                 if i == w - 1 {
                   let tail = cap - (w - 1) * 64;
                   assert_eq!(
@@ -1193,7 +1261,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
               );
               for si in 0..s {
                 // SAFETY: `si < s` is within the initialized l1 array.
-                let l1 = unsafe { access.read_bitmap_u64(pool, meta.page_offset + si * 8) };
+                let l1 = unsafe { access.read_bitmap_u64(meta.page_base, si * 8) };
                 if si == s - 1 {
                   let l1_tail = w - (s - 1) * 64;
                   assert_eq!(
@@ -1208,7 +1276,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
                 for wi in w_start..w_end {
                   let b1 = wi - w_start;
                   // SAFETY: `wi < w` is within the initialized l2 array.
-                  let l2 = unsafe { access.read_bitmap_u64(pool, meta.page_offset + (s + wi) * 8) };
+                  let l2 = unsafe { access.read_bitmap_u64(meta.page_base, (s + wi) * 8) };
                   if wi == w - 1 {
                     let l2_tail = cap - (w - 1) * 64;
                     assert_eq!(
@@ -1237,7 +1305,10 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
         assert_eq!(meta.prev, prev);
         assert_eq!(meta.list_state, PageListState::Partial);
         assert!(meta.used > 0 && meta.used < meta.slot_cap);
-        assert_eq!(pool.slab_id(meta.page_offset), Some(cur));
+        assert_eq!(
+          pool.slab_id_for_addr(meta.page_base.addr().get()),
+          Some(cur)
+        );
         verify_page_tracker(meta);
         total_live += meta.used as usize;
         prev = cur;
@@ -1254,7 +1325,10 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
         assert_eq!(meta.prev, prev);
         assert_eq!(meta.list_state, PageListState::Full);
         assert_eq!(meta.used, meta.slot_cap);
-        assert_eq!(pool.slab_id(meta.page_offset), Some(cur));
+        assert_eq!(
+          pool.slab_id_for_addr(meta.page_base.addr().get()),
+          Some(cur)
+        );
         verify_page_tracker(meta);
         total_live += meta.used as usize;
         prev = cur;
@@ -1272,7 +1346,10 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
         assert_eq!(meta.prev, prev);
         assert_eq!(meta.list_state, PageListState::EmptyCached);
         assert_eq!(meta.used, 0);
-        assert_eq!(pool.slab_id(meta.page_offset), Some(cur));
+        assert_eq!(
+          pool.slab_id_for_addr(meta.page_base.addr().get()),
+          Some(cur)
+        );
         verify_page_tracker(meta);
         empty_seen += 1;
         prev = cur;
@@ -1282,7 +1359,19 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
       assert!(empty_seen as usize <= self.empty_page_cache_limit);
     }
 
-    assert_eq!(total_live, self.slab_region_live_allocs);
+    assert!(self.direct_meta[0].is_none());
+    let lut = &SlabTable::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>::LUT_SMALL;
+    for (k, &cached) in self.direct_meta.iter().enumerate().skip(1) {
+      let cls = lut[k];
+      let expected = if cls == LUT_NONE {
+        None
+      } else {
+        self.partial_meta[cls as usize]
+      };
+      assert_eq!(cached, expected, "direct_meta[{k}] drifted");
+    }
+
+    assert_eq!(total_live, self.slab_region_live_allocs());
 
     // Every SmallSlab granule in PageMap must match a visited descriptor.
     let mut map_slabs = BTreeSet::new();

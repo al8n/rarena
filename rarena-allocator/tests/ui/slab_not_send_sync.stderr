@@ -3,3 +3,273 @@ error[E0277]: `NonNull<u8>` cannot be sent between threads safely
   |
 7 |   assert_send::<LocalSlabArena<'static>>();
   |                 ^^^^^^^^^^^^^^^^^^^^^^^ `NonNull<u8>` cannot be sent between threads safely
+  |
+  = help: within `LocalSlabArena<'static>`, the trait `Send` is not implemented for `NonNull<u8>`
+note: required because it appears within the type `rarena_allocator::mem::region::Region<'static>`
+ --> src/mem/region.rs
+  |
+  | pub(crate) struct Region<'a> {
+  |                   ^^^^^^
+note: required because it appears within the type `LocalSlabInner<'static>`
+ --> src/mem/local.rs
+  |
+  | pub struct LocalSlabInner<
+  |            ^^^^^^^^^^^^^^
+note: required because it appears within the type `UnsafeCell<LocalSlabInner<'static>>`
+ --> $RUST/core/src/cell.rs
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalSlabInner<'static>>`
+ --> src/mem/local.rs
+  |
+  | pub(crate) struct LocalCell<A: LocalArenaBackend> {
+  |                   ^^^^^^^^^
+note: required because it appears within the type `LocalSlabArena<'static>`
+ --> src/mem/local.rs
+  |
+  | pub struct LocalSlabArena<
+  |            ^^^^^^^^^^^^^^
+note: required by a bound in `assert_send`
+ --> tests/ui/slab_not_send_sync.rs:3:19
+  |
+3 | fn assert_send<T: Send>() {}
+  |                   ^^^^ required by this bound in `assert_send`
+
+error[E0277]: `NonNull<rarena_allocator::mem::granule::SpanLink>` cannot be sent between threads safely
+ --> tests/ui/slab_not_send_sync.rs:7:17
+  |
+7 |   assert_send::<LocalSlabArena<'static>>();
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^ `NonNull<rarena_allocator::mem::granule::SpanLink>` cannot be sent between threads safely
+  |
+  = help: within `LocalSlabArena<'static>`, the trait `Send` is not implemented for `NonNull<rarena_allocator::mem::granule::SpanLink>`
+note: required because it appears within the type `rarena_allocator::mem::granule::GranuleSpanPool<16>`
+ --> src/mem/granule.rs
+  |
+  | pub(crate) struct GranuleSpanPool<const PAGE_SHIFT: u32> {
+  |                   ^^^^^^^^^^^^^^^
+note: required because it appears within the type `LocalSlabInner<'static>`
+ --> src/mem/local.rs
+  |
+  | pub struct LocalSlabInner<
+  |            ^^^^^^^^^^^^^^
+note: required because it appears within the type `UnsafeCell<LocalSlabInner<'static>>`
+ --> $RUST/core/src/cell.rs
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalSlabInner<'static>>`
+ --> src/mem/local.rs
+  |
+  | pub(crate) struct LocalCell<A: LocalArenaBackend> {
+  |                   ^^^^^^^^^
+note: required because it appears within the type `LocalSlabArena<'static>`
+ --> src/mem/local.rs
+  |
+  | pub struct LocalSlabArena<
+  |            ^^^^^^^^^^^^^^
+note: required by a bound in `assert_send`
+ --> tests/ui/slab_not_send_sync.rs:3:19
+  |
+3 | fn assert_send<T: Send>() {}
+  |                   ^^^^ required by this bound in `assert_send`
+
+error[E0277]: `NonNull<rarena_allocator::mem::granule::PageMapEntry>` cannot be sent between threads safely
+ --> tests/ui/slab_not_send_sync.rs:7:17
+  |
+7 |   assert_send::<LocalSlabArena<'static>>();
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^ `NonNull<rarena_allocator::mem::granule::PageMapEntry>` cannot be sent between threads safely
+  |
+  = help: within `LocalSlabArena<'static>`, the trait `Send` is not implemented for `NonNull<rarena_allocator::mem::granule::PageMapEntry>`
+note: required because it appears within the type `rarena_allocator::mem::granule::GranuleSpanPool<16>`
+ --> src/mem/granule.rs
+  |
+  | pub(crate) struct GranuleSpanPool<const PAGE_SHIFT: u32> {
+  |                   ^^^^^^^^^^^^^^^
+note: required because it appears within the type `LocalSlabInner<'static>`
+ --> src/mem/local.rs
+  |
+  | pub struct LocalSlabInner<
+  |            ^^^^^^^^^^^^^^
+note: required because it appears within the type `UnsafeCell<LocalSlabInner<'static>>`
+ --> $RUST/core/src/cell.rs
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalSlabInner<'static>>`
+ --> src/mem/local.rs
+  |
+  | pub(crate) struct LocalCell<A: LocalArenaBackend> {
+  |                   ^^^^^^^^^
+note: required because it appears within the type `LocalSlabArena<'static>`
+ --> src/mem/local.rs
+  |
+  | pub struct LocalSlabArena<
+  |            ^^^^^^^^^^^^^^
+note: required by a bound in `assert_send`
+ --> tests/ui/slab_not_send_sync.rs:3:19
+  |
+3 | fn assert_send<T: Send>() {}
+  |                   ^^^^ required by this bound in `assert_send`
+
+error[E0277]: `NonNull<*mut u8>` cannot be sent between threads safely
+ --> tests/ui/slab_not_send_sync.rs:7:17
+  |
+7 |   assert_send::<LocalSlabArena<'static>>();
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^ `NonNull<*mut u8>` cannot be sent between threads safely
+  |
+  = help: within `LocalSlabArena<'static>`, the trait `Send` is not implemented for `NonNull<*mut u8>`
+note: required because it appears within the type `rarena_allocator::mem::granule::DescriptorPool<rarena_allocator::mem::slab::SlabMeta>`
+ --> src/mem/granule.rs
+  |
+  | pub(crate) struct DescriptorPool<T> {
+  |                   ^^^^^^^^^^^^^^
+note: required because it appears within the type `rarena_allocator::mem::slab::SlabCore<GeometricClasses, IntrusiveFreelist, 16, 13>`
+ --> src/mem/slab.rs
+  |
+  | pub(crate) struct SlabCore<
+  |                   ^^^^^^^^
+note: required because it appears within the type `LocalSlabInner<'static>`
+ --> src/mem/local.rs
+  |
+  | pub struct LocalSlabInner<
+  |            ^^^^^^^^^^^^^^
+note: required because it appears within the type `UnsafeCell<LocalSlabInner<'static>>`
+ --> $RUST/core/src/cell.rs
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalSlabInner<'static>>`
+ --> src/mem/local.rs
+  |
+  | pub(crate) struct LocalCell<A: LocalArenaBackend> {
+  |                   ^^^^^^^^^
+note: required because it appears within the type `LocalSlabArena<'static>`
+ --> src/mem/local.rs
+  |
+  | pub struct LocalSlabArena<
+  |            ^^^^^^^^^^^^^^
+note: required by a bound in `assert_send`
+ --> tests/ui/slab_not_send_sync.rs:3:19
+  |
+3 | fn assert_send<T: Send>() {}
+  |                   ^^^^ required by this bound in `assert_send`
+
+error[E0277]: `Cell<rarena_allocator::mem::local::LocalBorrowState>` cannot be shared between threads safely
+ --> tests/ui/slab_not_send_sync.rs:8:17
+  |
+8 |   assert_sync::<LocalSlabArena<'static>>();
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^ `Cell<rarena_allocator::mem::local::LocalBorrowState>` cannot be shared between threads safely
+  |
+  = help: within `LocalSlabArena<'static>`, the trait `Sync` is not implemented for `Cell<rarena_allocator::mem::local::LocalBorrowState>`
+  = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalSlabInner<'static>>`
+ --> src/mem/local.rs
+  |
+  | pub(crate) struct LocalCell<A: LocalArenaBackend> {
+  |                   ^^^^^^^^^
+note: required because it appears within the type `LocalSlabArena<'static>`
+ --> src/mem/local.rs
+  |
+  | pub struct LocalSlabArena<
+  |            ^^^^^^^^^^^^^^
+note: required by a bound in `assert_sync`
+ --> tests/ui/slab_not_send_sync.rs:4:19
+  |
+4 | fn assert_sync<T: Sync>() {}
+  |                   ^^^^ required by this bound in `assert_sync`
+
+error[E0277]: `UnsafeCell<LocalSlabInner<'static>>` cannot be shared between threads safely
+ --> tests/ui/slab_not_send_sync.rs:8:17
+  |
+8 |   assert_sync::<LocalSlabArena<'static>>();
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^ `UnsafeCell<LocalSlabInner<'static>>` cannot be shared between threads safely
+  |
+  = help: within `LocalSlabArena<'static>`, the trait `Sync` is not implemented for `UnsafeCell<LocalSlabInner<'static>>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalSlabInner<'static>>`
+ --> src/mem/local.rs
+  |
+  | pub(crate) struct LocalCell<A: LocalArenaBackend> {
+  |                   ^^^^^^^^^
+note: required because it appears within the type `LocalSlabArena<'static>`
+ --> src/mem/local.rs
+  |
+  | pub struct LocalSlabArena<
+  |            ^^^^^^^^^^^^^^
+note: required by a bound in `assert_sync`
+ --> tests/ui/slab_not_send_sync.rs:4:19
+  |
+4 | fn assert_sync<T: Sync>() {}
+  |                   ^^^^ required by this bound in `assert_sync`
+
+error[E0277]: `Cell<usize>` cannot be shared between threads safely
+ --> tests/ui/slab_not_send_sync.rs:8:17
+  |
+8 |   assert_sync::<LocalSlabArena<'static>>();
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^ `Cell<usize>` cannot be shared between threads safely
+  |
+  = help: within `LocalSlabArena<'static>`, the trait `Sync` is not implemented for `Cell<usize>`
+  = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicUsize` instead
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalSlabInner<'static>>`
+ --> src/mem/local.rs
+  |
+  | pub(crate) struct LocalCell<A: LocalArenaBackend> {
+  |                   ^^^^^^^^^
+note: required because it appears within the type `LocalSlabArena<'static>`
+ --> src/mem/local.rs
+  |
+  | pub struct LocalSlabArena<
+  |            ^^^^^^^^^^^^^^
+note: required by a bound in `assert_sync`
+ --> tests/ui/slab_not_send_sync.rs:4:19
+  |
+4 | fn assert_sync<T: Sync>() {}
+  |                   ^^^^ required by this bound in `assert_sync`
+
+error[E0277]: `Cell<u64>` cannot be shared between threads safely
+ --> tests/ui/slab_not_send_sync.rs:8:17
+  |
+8 |   assert_sync::<LocalSlabArena<'static>>();
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^ `Cell<u64>` cannot be shared between threads safely
+  |
+  = help: within `LocalSlabArena<'static>`, the trait `Sync` is not implemented for `Cell<u64>`
+  = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicU64` instead
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalSlabInner<'static>>`
+ --> src/mem/local.rs
+  |
+  | pub(crate) struct LocalCell<A: LocalArenaBackend> {
+  |                   ^^^^^^^^^
+note: required because it appears within the type `LocalSlabArena<'static>`
+ --> src/mem/local.rs
+  |
+  | pub struct LocalSlabArena<
+  |            ^^^^^^^^^^^^^^
+note: required by a bound in `assert_sync`
+ --> tests/ui/slab_not_send_sync.rs:4:19
+  |
+4 | fn assert_sync<T: Sync>() {}
+  |                   ^^^^ required by this bound in `assert_sync`
+
+error[E0277]: `Rc<rarena_allocator::mem::local::LocalCell<LocalSlabInner<'static>>>` cannot be sent between threads safely
+ --> tests/ui/slab_not_send_sync.rs:9:17
+  |
+9 |   assert_send::<LocalSlabArenaHandle<'static>>();
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Rc<rarena_allocator::mem::local::LocalCell<LocalSlabInner<'static>>>` cannot be sent between threads safely
+  |
+  = help: within `LocalHandle<LocalSlabInner<'static>>`, the trait `Send` is not implemented for `Rc<rarena_allocator::mem::local::LocalCell<LocalSlabInner<'static>>>`
+note: required because it appears within the type `LocalHandle<LocalSlabInner<'static>>`
+ --> src/mem/local.rs
+  |
+  |   pub struct LocalHandle<A: LocalArenaBackend> {
+  |              ^^^^^^^^^^^
+note: required by a bound in `assert_send`
+ --> tests/ui/slab_not_send_sync.rs:3:19
+  |
+3 | fn assert_send<T: Send>() {}
+  |                   ^^^^ required by this bound in `assert_send`
+
+error[E0277]: `Rc<rarena_allocator::mem::local::LocalCell<LocalSlabInner<'static>>>` cannot be shared between threads safely
+  --> tests/ui/slab_not_send_sync.rs:10:17
+   |
+10 |   assert_sync::<LocalSlabArenaHandle<'static>>();
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Rc<rarena_allocator::mem::local::LocalCell<LocalSlabInner<'static>>>` cannot be shared between threads safely
+   |
+   = help: within `LocalHandle<LocalSlabInner<'static>>`, the trait `Sync` is not implemented for `Rc<rarena_allocator::mem::local::LocalCell<LocalSlabInner<'static>>>`
+note: required because it appears within the type `LocalHandle<LocalSlabInner<'static>>`
+  --> src/mem/local.rs
+   |
+   |   pub struct LocalHandle<A: LocalArenaBackend> {
+   |              ^^^^^^^^^^^
+note: required by a bound in `assert_sync`
+  --> tests/ui/slab_not_send_sync.rs:4:19
+   |
+ 4 | fn assert_sync<T: Sync>() {}
+   |                   ^^^^ required by this bound in `assert_sync`
