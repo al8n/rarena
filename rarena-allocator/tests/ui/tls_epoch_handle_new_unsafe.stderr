@@ -1,4 +1,4 @@
-error[E0133]: call to unsafe function `rarena_allocator::mem::tls::TlsEpochHandle::<H>::__new` is unsafe and requires unsafe block
+error[E0133]: call to unsafe function `TlsEpochHandle::<H>::__new` is unsafe and requires unsafe block
  --> tests/ui/tls_epoch_handle_new_unsafe.rs:4:11
   |
 4 |   let _ = TlsEpochHandle::<()>::__new();
