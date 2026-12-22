@@ -92,7 +92,8 @@ impl Options {
   ///
   /// If a [capacity](Options::with_capacity) is set, a file that holds nothing yet counts as
   /// missing: it has nothing but zeros where the arena goes, or ends before that. A loss of power
-  /// can leave such a file behind while an arena is created.
+  /// can leave such a file behind while an arena is created. Only a file that begins like this is
+  /// read as far as the arena would go.
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(

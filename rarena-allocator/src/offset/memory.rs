@@ -1518,8 +1518,10 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     };
 
     if is_new {
-      // From here on, a loss of power leaves an arena and not a file without a header.
+      // The header reaches the disk before anything else can, so that no loss of power leaves
+      // data without it. On macOS, the flush alone ends in the cache of the drive.
       mmap.flush_range(reserved, data_offset - reserved)?;
+      file.sync_all()?;
     }
 
     let effective_page_align_cap = match version {

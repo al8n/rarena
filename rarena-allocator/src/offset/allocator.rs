@@ -132,6 +132,10 @@ macro_rules! define_leb128_utils {
 ///   overwrites it.
 /// - **To free an object:** remove the last reference to it and flush that. Only then free it. A
 ///   freed range is written to at once, by the free list or by its next owner.
+///
+/// On macOS, a flush ends in the cache of the drive, and a loss of power can keep a later write
+/// and lose an earlier one. To keep the order there, follow each flush with
+/// `std::fs::File::sync_all` on the same file.
 pub trait Allocator: sealed::Sealed {
   /// The path handle type of the allocator.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
