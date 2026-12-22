@@ -949,11 +949,13 @@ pub fn measure_v1_freelist_steps(count: usize, freelist: Freelist) -> (usize, us
     cur += sz + 8;
   }
 
-  let mut ring = std::vec::Vec::with_capacity(64);
+  let ring_len = (count / 4).clamp(16, 64);
+  let churn_steps = (count * 4).min(4096);
+  let mut ring = std::vec::Vec::with_capacity(ring_len);
   let mut max_steps = 0usize;
   let mut total_steps = 0usize;
 
-  for _ in 0..64 {
+  for _ in 0..ring_len {
     let sz = log_uniform(splitmix64(&mut rng), 5, 8);
     let _tag = splitmix64(&mut rng);
     let (meta, steps) = pop_v1(
@@ -975,8 +977,8 @@ pub fn measure_v1_freelist_steps(count: usize, freelist: Freelist) -> (usize, us
     ring.push((meta.memory_offset, meta.memory_size));
   }
 
-  for step in 0..4096usize {
-    let slot = step & 63;
+  for step in 0..churn_steps {
+    let slot = step % ring_len;
     let (old_off, old_sz) = ring[slot];
     let (aligned_off, pad, usable) = check_v1_segment(old_off, old_sz, 16)
       .expect("ring entry must be 8-byte aligned and >= 16 bytes");

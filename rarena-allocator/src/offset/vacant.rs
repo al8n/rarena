@@ -351,7 +351,6 @@ pub struct VacantBuffer<'a, A: Allocator> {
   target: ReservationTarget<'a, A>,
   meta: Meta,
   len: u32,
-  committed: bool,
   zero_on_abort: bool,
 }
 
@@ -361,25 +360,23 @@ impl<A: Allocator> core::fmt::Debug for VacantBuffer<'_, A> {
       .field("offset", &self.meta.ptr_offset)
       .field("len", &self.len)
       .field("capacity", &self.meta.ptr_size)
-      .field("committed", &self.committed)
       .finish()
   }
 }
 
 impl<'a, A: Allocator> VacantBuffer<'a, A> {
-  #[inline]
+  #[inline(always)]
   pub(crate) fn new(target: ReservationTarget<'a, A>, meta: Meta) -> Self {
     Self {
       target,
       meta,
       len: 0,
-      committed: false,
       zero_on_abort: false,
     }
   }
 
   /// Returns the accessible aligned start offset (`ptr_offset`) in the arena.
-  #[inline]
+  #[inline(always)]
   pub const fn offset(&self) -> u32 {
     self.meta.ptr_offset
   }
@@ -553,22 +550,22 @@ impl<'a, A: Allocator> VacantBuffer<'a, A> {
   impl_vacant_writers!();
 
   /// Publishes the initialized prefix `[0..len)` without trimming any unused tail.
-  #[inline]
-  pub fn commit(mut self) -> PublishedSpan {
-    self.committed = true;
-    PublishedSpan {
+  #[inline(always)]
+  pub fn commit(self) -> PublishedSpan {
+    let span = PublishedSpan {
       offset: self.meta.ptr_offset,
       len: self.len,
       memory_offset: self.meta.memory_offset,
       memory_size: self.meta.memory_size,
-    }
+    };
+    core::mem::forget(self);
+    span
   }
 
   /// Publishes the initialized prefix `[0..len)` and attempts non-shrinking reclaim of any
   /// trailing unused bytes.
-  #[inline]
+  #[inline(always)]
   pub fn commit_and_trim(mut self) -> PublishedSpan {
-    self.committed = true;
     let used_end = self.meta.ptr_offset + self.len;
     let memory_end = self.meta.memory_offset + self.meta.memory_size;
     let tail_rem = memory_end.saturating_sub(used_end);
@@ -582,12 +579,14 @@ impl<'a, A: Allocator> VacantBuffer<'a, A> {
     } else {
       self.meta.memory_size
     };
-    PublishedSpan {
+    let span = PublishedSpan {
       offset: self.meta.ptr_offset,
       len: self.len,
       memory_offset: self.meta.memory_offset,
       memory_size,
-    }
+    };
+    core::mem::forget(self);
+    span
   }
 
   /// Publishes the reservation only if `self.len() == self.capacity()`, otherwise returning
@@ -607,7 +606,7 @@ impl<'a, A: Allocator> VacantBuffer<'a, A> {
 impl<A: Allocator> Drop for VacantBuffer<'_, A> {
   #[inline]
   fn drop(&mut self) {
-    if self.committed || self.meta.memory_size == 0 {
+    if self.meta.memory_size == 0 {
       return;
     }
 

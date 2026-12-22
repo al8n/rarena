@@ -1,6 +1,9 @@
 use core::{hint::black_box, num::NonZeroU32, ptr};
 use std::{
-  sync::{Arc, Barrier},
+  sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+  },
   thread,
   time::Instant,
 };
@@ -272,15 +275,6 @@ pub struct O2Spec {
   tag: u64,
 }
 
-#[derive(Clone, Copy, Default)]
-pub struct O2Handle {
-  node_off: u32,
-  tower_off: u32,
-  key_off: u32,
-  val_off: u32,
-  height: u32,
-}
-
 fn build_o2_workload() -> (Vec<O2Spec>, Vec<usize>) {
   let mut rng = SplitMix64::new(O2_SEED);
   let mut specs = Vec::with_capacity(O2_NODES);
@@ -304,20 +298,24 @@ fn build_o2_workload() -> (Vec<O2Spec>, Vec<usize>) {
 }
 
 #[inline]
-fn verify_o2_reads(base: *const u8, handles: &[O2Handle], reads: &[usize]) -> Result<u64, String> {
+fn verify_o2_reads(base: *const u8, handles: &[u32], reads: &[usize]) -> Result<u64, String> {
   let mut acc = ACC_INIT;
   for &idx in reads {
-    let h = handles[idx];
-    // SAFETY: All 4 tag fields were initialized during the insert phase.
-    let (node_tag, tower0_tag, key_tag, val_tag) = unsafe {
+    let node_off = handles[idx];
+    // SAFETY: `node_off` points to an initialized `SklNode` followed by `TowerSlot[0]`,
+    // and `node.key_off` / `node.val_off` point to initialized key and value tags.
+    let (node, tower0_tag, key_tag, val_tag) = unsafe {
+      let node = ptr::read_unaligned(base.add(node_off as usize).cast::<SklNode>());
+      let tower_off = node_off + core::mem::size_of::<SklNode>() as u32;
       (
-        read_u64_unaligned(base, h.node_off),
-        read_u64_unaligned(base, h.tower_off),
-        read_u64_unaligned(base, h.key_off),
-        read_u64_unaligned(base, h.val_off),
+        node,
+        read_u64_unaligned(base, tower_off),
+        read_u64_unaligned(base, node.key_off),
+        read_u64_unaligned(base, node.val_off),
       )
     };
-    let exp_tower = node_tag ^ ((h.height as u64) << 32) ^ O2_TOWER_XOR;
+    let node_tag = node.tag;
+    let exp_tower = node_tag ^ ((node.height as u64) << 32) ^ O2_TOWER_XOR;
     let exp_key = node_tag ^ O2_KEY_XOR;
     let exp_val = node_tag ^ O2_VAL_XOR;
     if tower0_tag != exp_tower || key_tag != exp_key || val_tag != exp_val {
@@ -336,7 +334,7 @@ fn run_o2_v08_contiguous(
   mut sb: Option<&mut rarena_allocator::offset::SubBump<'_, sync::Arena>>,
   specs: &[O2Spec],
   reads: &[usize],
-  handles: &mut Vec<O2Handle>,
+  handles: &mut Vec<u32>,
   corrupt_node0: bool,
 ) -> Result<u64, String> {
   let base = arena.raw_mut_ptr();
@@ -353,7 +351,6 @@ fn run_o2_v08_contiguous(
     .map_err(|e| format!("O2 v0.8 alloc_contiguous failed: {e}"))?;
 
     let node_off = res.part_offset(p_node).unwrap();
-    let tower_off = res.part_offset(p_tower).unwrap();
     let key_off = res.part_offset(p_key).unwrap();
     let val_off = res.part_offset(p_val).unwrap();
 
@@ -383,13 +380,7 @@ fn run_o2_v08_contiguous(
       write_u64_unaligned(base, val_off, val_tag);
     }
     let _ = res.commit();
-    handles.push(O2Handle {
-      node_off,
-      tower_off,
-      key_off,
-      val_off,
-      height: spec.height,
-    });
+    handles.push(node_off);
   }
   verify_o2_reads(base, handles, reads)
 }
@@ -398,15 +389,15 @@ fn run_o2_v07_3way(
   arena: &sync::Arena,
   specs: &[O2Spec],
   reads: &[usize],
-  handles: &mut Vec<O2Handle>,
+  handles: &mut Vec<u32>,
   corrupt_node0: bool,
 ) -> Result<u64, String> {
-  const BATCH: usize = 16;
+  const BATCH: usize = 64;
   let base = arena.raw_mut_ptr();
   let mut key_offs = [0u32; BATCH];
   let mut val_offs = [0u32; BATCH];
 
-  // Process in 16-entry batches across 3 separate allocation phases, matching concurrent
+  // Process in 64-entry batches across 3 separate allocation phases, matching concurrent
   // 3-allocation placement where Node+Tower, Key, and Value land on separate cache lines.
   for (chunk_idx, chunk) in specs.chunks(BATCH).enumerate() {
     let base_idx = chunk_idx * BATCH;
@@ -455,13 +446,7 @@ fn run_o2_v07_3way(
           });
         write_u64_unaligned(base, tower_off, tower0_tag);
       }
-      handles.push(O2Handle {
-        node_off,
-        tower_off,
-        key_off: key_offs[j],
-        val_off: val_offs[j],
-        height: spec.height,
-      });
+      handles.push(node_off);
     }
   }
   verify_o2_reads(base, handles, reads)
@@ -677,89 +662,134 @@ fn run_o3_worker_once(
   Ok(acc)
 }
 
-struct O3Pool {
-  arena: sync::Arena,
-  start_barrier: Arc<Barrier>,
-  end_barrier: Arc<Barrier>,
-  stop: Arc<std::sync::atomic::AtomicBool>,
-  results: Arc<[std::sync::Mutex<Result<u64, String>>; O3_THREADS]>,
+fn make_o3_arena(mode: O3Mode) -> sync::Arena {
+  match mode {
+    O3Mode::SubBump16k | O3Mode::DirectContiguous => Options::new()
+      .with_capacity(O3_ARENA_CAP)
+      .with_freelist(Freelist::Discard)
+      .alloc::<sync::Arena>()
+      .unwrap(),
+    O3Mode::V07ThreeWayZeroed => Options::new()
+      .with_capacity(O3_ARENA_CAP)
+      .with_format_version(FormatVersion::V0)
+      .with_zeroed(true)
+      .with_freelist(Freelist::Discard)
+      .alloc::<sync::Arena>()
+      .unwrap(),
+  }
+}
+
+#[repr(align(64))]
+struct PadAtomU64(AtomicU64);
+
+#[repr(align(64))]
+struct PadAtomUsize(AtomicUsize);
+
+struct O3SpinState {
+  epoch: PadAtomU64,
+  done: PadAtomUsize,
+  use_b: AtomicBool,
+  stop: AtomicBool,
+  results: [AtomicU64; O3_THREADS],
+}
+
+/// Shared 4-thread pool (`tid = 0` on main thread + 3 persistent workers) synchronized by a
+/// low-jitter atomic spin barrier so 4-vCPU runners experience zero thread oversubscription.
+struct O3AbbaPool {
+  arena_a: sync::Arena,
+  mode_a: O3Mode,
+  arena_b: sync::Arena,
+  mode_b: O3Mode,
+  specs0: Vec<O2Spec>,
+  state: Arc<O3SpinState>,
   handles: Vec<thread::JoinHandle<()>>,
 }
 
-impl O3Pool {
-  fn new(mode: O3Mode) -> Self {
-    let arena = match mode {
-      O3Mode::SubBump16k | O3Mode::DirectContiguous => Options::new()
-        .with_capacity(O3_ARENA_CAP)
-        .with_freelist(Freelist::Discard)
-        .alloc::<sync::Arena>()
-        .unwrap(),
-      O3Mode::V07ThreeWayZeroed => Options::new()
-        .with_capacity(O3_ARENA_CAP)
-        .with_format_version(FormatVersion::V0)
-        .with_zeroed(true)
-        .with_freelist(Freelist::Discard)
-        .alloc::<sync::Arena>()
-        .unwrap(),
-    };
-    let start_barrier = Arc::new(Barrier::new(O3_THREADS + 1));
-    let end_barrier = Arc::new(Barrier::new(O3_THREADS + 1));
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let results = Arc::new(core::array::from_fn(|_| std::sync::Mutex::new(Ok(0u64))));
-    let mut handles = Vec::with_capacity(O3_THREADS);
+impl O3AbbaPool {
+  fn new(mode_a: O3Mode, mode_b: O3Mode) -> Self {
+    let arena_a = make_o3_arena(mode_a);
+    let arena_b = make_o3_arena(mode_b);
+    let specs0 = build_o3_thread_specs(0);
+    let state = Arc::new(O3SpinState {
+      epoch: PadAtomU64(AtomicU64::new(0)),
+      done: PadAtomUsize(AtomicUsize::new(0)),
+      use_b: AtomicBool::new(false),
+      stop: AtomicBool::new(false),
+      results: core::array::from_fn(|_| AtomicU64::new(0)),
+    });
+    let mut handles = Vec::with_capacity(O3_THREADS - 1);
 
-    for tid in 0..O3_THREADS {
-      let a = arena.clone();
-      let sb = Arc::clone(&start_barrier);
-      let eb = Arc::clone(&end_barrier);
-      let st = Arc::clone(&stop);
-      let res_arr = Arc::clone(&results);
+    for tid in 1..O3_THREADS {
+      let aa = arena_a.clone();
+      let ab = arena_b.clone();
+      let st = Arc::clone(&state);
       let specs = build_o3_thread_specs(tid);
       handles.push(thread::spawn(move || {
+        let mut seen = 0u64;
         loop {
-          sb.wait();
-          if st.load(std::sync::atomic::Ordering::Acquire) {
+          let cur = loop {
+            let e = st.epoch.0.load(Ordering::Acquire);
+            if e != seen {
+              break e;
+            }
+            core::hint::spin_loop();
+          };
+          if st.stop.load(Ordering::Acquire) {
             break;
           }
-          let out = run_o3_worker_once(&a, mode, tid, &specs, false);
-          *res_arr[tid].lock().unwrap() = out;
-          eb.wait();
+          seen = cur;
+          let use_b = st.use_b.load(Ordering::Relaxed);
+          let (arena, mode) = if use_b { (&ab, mode_b) } else { (&aa, mode_a) };
+          let acc = run_o3_worker_once(arena, mode, tid, &specs, false).unwrap();
+          st.results[tid].store(acc, Ordering::Relaxed);
+          st.done.0.fetch_add(1, Ordering::Release);
         }
       }));
     }
 
     Self {
-      arena,
-      start_barrier,
-      end_barrier,
-      stop,
-      results,
+      arena_a,
+      mode_a,
+      arena_b,
+      mode_b,
+      specs0,
+      state,
       handles,
     }
   }
 
-  fn sample_ns(&self) -> (f64, u64) {
-    // SAFETY: All worker threads are parked at `start_barrier` outside the timed window.
-    unsafe { self.arena.clear().unwrap() };
+  fn sample_ns(&self, use_b: bool) -> (f64, u64) {
+    let (arena, mode) = if use_b {
+      (&self.arena_b, self.mode_b)
+    } else {
+      (&self.arena_a, self.mode_a)
+    };
+    // SAFETY: Prior round completed (`done == O3_THREADS - 1` Acquire); workers are spinning on `epoch`.
+    unsafe { arena.clear().unwrap() };
+    self.state.use_b.store(use_b, Ordering::Relaxed);
+    self.state.done.0.store(0, Ordering::Relaxed);
+
     let t0 = Instant::now();
-    self.start_barrier.wait();
-    self.end_barrier.wait();
+    self.state.epoch.0.fetch_add(1, Ordering::Release);
+    let acc0 = run_o3_worker_once(arena, mode, 0, &self.specs0, false).unwrap();
+    while self.state.done.0.load(Ordering::Acquire) < O3_THREADS - 1 {
+      core::hint::spin_loop();
+    }
     let elapsed = t0.elapsed().as_nanos() as f64;
 
-    let mut final_acc = ACC_INIT;
-    for slot in self.results.iter() {
-      let tid_acc = slot.lock().unwrap().as_ref().copied().unwrap();
-      final_acc = fold(final_acc, tid_acc);
+    let mut final_acc = fold(ACC_INIT, acc0);
+    for slot in self.state.results.iter().skip(1) {
+      final_acc = fold(final_acc, slot.load(Ordering::Relaxed));
     }
     assert_eq!(final_acc, O3_REF_CHECKSUM, "O3 checksum mismatch");
     (elapsed, final_acc)
   }
 }
 
-impl Drop for O3Pool {
+impl Drop for O3AbbaPool {
   fn drop(&mut self) {
-    self.stop.store(true, std::sync::atomic::Ordering::Release);
-    self.start_barrier.wait();
+    self.state.stop.store(true, Ordering::Release);
+    self.state.epoch.0.fetch_add(1, Ordering::Release);
     for h in self.handles.drain(..) {
       h.join().unwrap();
     }
@@ -978,7 +1008,7 @@ pub fn callgrind_o2_v08(
   sb: &mut rarena_allocator::offset::SubBump<'_, sync::Arena>,
   specs: &[O2Spec],
   reads: &[usize],
-  handles: &mut Vec<O2Handle>,
+  handles: &mut Vec<u32>,
 ) -> u64 {
   black_box(run_o2_v08_contiguous(arena, Some(sb), specs, reads, handles, false).unwrap())
 }
@@ -989,7 +1019,7 @@ pub fn callgrind_o2_v07(
   arena: &sync::Arena,
   specs: &[O2Spec],
   reads: &[usize],
-  handles: &mut Vec<O2Handle>,
+  handles: &mut Vec<u32>,
 ) -> u64 {
   black_box(run_o2_v07_3way(arena, specs, reads, handles, false).unwrap())
 }
@@ -1145,8 +1175,8 @@ fn run_verify() {
     O3Mode::DirectContiguous,
     O3Mode::V07ThreeWayZeroed,
   ] {
-    let pool = O3Pool::new(mode);
-    let (_, cks) = pool.sample_ns();
+    let pool = O3AbbaPool::new(mode, mode);
+    let (_, cks) = pool.sample_ns(false);
     assert_eq!(cks, O3_REF_CHECKSUM);
   }
   {
@@ -1244,15 +1274,21 @@ fn collect_abba_json(
     let mut b1 = Vec::with_capacity(samples);
     let mut b2 = Vec::with_capacity(samples);
     let mut a2 = Vec::with_capacity(samples);
+    // One untimed transition warm-up at the start of each half-block eliminates deterministic
+    // cold-cache spikes after switching from the other contender's multi-MiB arena.
+    black_box(run_a());
     for _ in 0..samples {
       a1.push(run_a());
     }
+    black_box(run_b());
     for _ in 0..samples {
       b1.push(run_b());
     }
+    black_box(run_b());
     for _ in 0..samples {
       b2.push(run_b());
     }
+    black_box(run_a());
     for _ in 0..samples {
       a2.push(run_a());
     }
@@ -1303,22 +1339,28 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
         max_blocks,
         samples,
         || {
-          let _ = a_sb.flush();
-          // SAFETY: Exclusive untimed per-sample reset.
-          unsafe { a_arena.clear().unwrap() };
-          let t0 = Instant::now();
-          let cks = run_o1_v08_sub_bump(&a_arena, &mut a_sb, &reqs, false).unwrap();
-          let dt = t0.elapsed().as_nanos() as f64;
-          assert_eq!(cks, O1_REF_CHECKSUM);
+          let mut dt = 0.0;
+          for _ in 0..4 {
+            let _ = a_sb.flush();
+            // SAFETY: Exclusive untimed per-sample reset.
+            unsafe { a_arena.clear().unwrap() };
+            let t0 = Instant::now();
+            let cks = run_o1_v08_sub_bump(&a_arena, &mut a_sb, &reqs, false).unwrap();
+            dt += t0.elapsed().as_nanos() as f64;
+            assert_eq!(cks, O1_REF_CHECKSUM);
+          }
           dt
         },
         || {
-          // SAFETY: Exclusive untimed per-sample reset.
-          unsafe { b_arena.clear().unwrap() };
-          let t0 = Instant::now();
-          let cks = run_o1_v07_zeroed(&b_arena, &reqs, false).unwrap();
-          let dt = t0.elapsed().as_nanos() as f64;
-          assert_eq!(cks, O1_REF_CHECKSUM);
+          let mut dt = 0.0;
+          for _ in 0..4 {
+            // SAFETY: Exclusive untimed per-sample reset.
+            unsafe { b_arena.clear().unwrap() };
+            let t0 = Instant::now();
+            let cks = run_o1_v07_zeroed(&b_arena, &reqs, false).unwrap();
+            dt += t0.elapsed().as_nanos() as f64;
+            assert_eq!(cks, O1_REF_CHECKSUM);
+          }
           dt
         },
       );
@@ -1342,21 +1384,27 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
         max_blocks,
         samples,
         || {
-          // SAFETY: Exclusive untimed per-sample reset.
-          unsafe { a_arena.clear().unwrap() };
-          let t0 = Instant::now();
-          let cks = run_o1_v08_unsync(&a_arena, &reqs, false).unwrap();
-          let dt = t0.elapsed().as_nanos() as f64;
-          assert_eq!(cks, O1_REF_CHECKSUM);
+          let mut dt = 0.0;
+          for _ in 0..4 {
+            // SAFETY: Exclusive untimed per-sample reset.
+            unsafe { a_arena.clear().unwrap() };
+            let t0 = Instant::now();
+            let cks = run_o1_v08_unsync(&a_arena, &reqs, false).unwrap();
+            dt += t0.elapsed().as_nanos() as f64;
+            assert_eq!(cks, O1_REF_CHECKSUM);
+          }
           dt
         },
         || {
-          // SAFETY: Exclusive untimed per-sample reset.
-          unsafe { b_arena.clear().unwrap() };
-          let t0 = Instant::now();
-          let cks = run_o1_v07_zeroed(&b_arena, &reqs, false).unwrap();
-          let dt = t0.elapsed().as_nanos() as f64;
-          assert_eq!(cks, O1_REF_CHECKSUM);
+          let mut dt = 0.0;
+          for _ in 0..4 {
+            // SAFETY: Exclusive untimed per-sample reset.
+            unsafe { b_arena.clear().unwrap() };
+            let t0 = Instant::now();
+            let cks = run_o1_v07_zeroed(&b_arena, &reqs, false).unwrap();
+            dt += t0.elapsed().as_nanos() as f64;
+            assert_eq!(cks, O1_REF_CHECKSUM);
+          }
           dt
         },
       );
@@ -1459,25 +1507,47 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
       );
     }
     "o3_vs_v07" => {
-      let pool_a = O3Pool::new(O3Mode::SubBump16k);
-      let pool_b = O3Pool::new(O3Mode::V07ThreeWayZeroed);
+      let pool = O3AbbaPool::new(O3Mode::SubBump16k, O3Mode::V07ThreeWayZeroed);
       collect_abba_json(
         O3_REF_CHECKSUM,
         max_blocks,
         samples,
-        || pool_a.sample_ns().0,
-        || pool_b.sample_ns().0,
+        || {
+          let mut dt = 0.0;
+          for _ in 0..4 {
+            dt += pool.sample_ns(false).0;
+          }
+          dt
+        },
+        || {
+          let mut dt = 0.0;
+          for _ in 0..4 {
+            dt += pool.sample_ns(true).0;
+          }
+          dt
+        },
       );
     }
     "o3_vs_direct" => {
-      let pool_a = O3Pool::new(O3Mode::SubBump16k);
-      let pool_b = O3Pool::new(O3Mode::DirectContiguous);
+      let pool = O3AbbaPool::new(O3Mode::SubBump16k, O3Mode::DirectContiguous);
       collect_abba_json(
         O3_REF_CHECKSUM,
         max_blocks,
         samples,
-        || pool_a.sample_ns().0,
-        || pool_b.sample_ns().0,
+        || {
+          let mut dt = 0.0;
+          for _ in 0..4 {
+            dt += pool.sample_ns(false).0;
+          }
+          dt
+        },
+        || {
+          let mut dt = 0.0;
+          for _ in 0..4 {
+            dt += pool.sample_ns(true).0;
+          }
+          dt
+        },
       );
     }
     "o4_opt" | "o4_pess" => {

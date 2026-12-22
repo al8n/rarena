@@ -50,7 +50,7 @@ impl Default for ContiguousLayout {
 
 impl ContiguousLayout {
   /// Creates an empty contiguous layout (`part_count = 0`, `max_align = 1`, `total_size = 0`).
-  #[inline]
+  #[inline(always)]
   pub const fn new() -> Self {
     Self {
       parts: [LayoutPart::EMPTY; MAX_CONTIGUOUS_PARTS],
@@ -62,7 +62,7 @@ impl ContiguousLayout {
 
   /// Appends a raw part of `size` bytes with power-of-two alignment `align`, returning the
   /// updated layout and the assigned part index.
-  #[inline]
+  #[inline(always)]
   pub const fn push_layout(mut self, size: u32, align: u32) -> Result<(Self, usize), LayoutError> {
     if !align.is_power_of_two() {
       return Err(LayoutError::InvalidAlignment);
@@ -91,7 +91,7 @@ impl ContiguousLayout {
   }
 
   /// Appends a typed part sized and aligned for `T`.
-  #[inline]
+  #[inline(always)]
   pub const fn push_typed<T>(self) -> Result<(Self, usize), LayoutError> {
     let size = mem::size_of::<T>();
     let align = mem::align_of::<T>();
@@ -102,7 +102,7 @@ impl ContiguousLayout {
   }
 
   /// Appends a typed slice part for `len` contiguous elements of `T`.
-  #[inline]
+  #[inline(always)]
   pub const fn push_slice<T>(self, len: u32) -> Result<(Self, usize), LayoutError> {
     let elem_size = mem::size_of::<T>();
     if elem_size == 0 {
@@ -119,19 +119,19 @@ impl ContiguousLayout {
   }
 
   /// Appends an unaligned byte-slice part of `len` bytes (`align = 1`).
-  #[inline]
+  #[inline(always)]
   pub const fn push_bytes(self, len: u32) -> Result<(Self, usize), LayoutError> {
     self.push_layout(len, 1)
   }
 
   /// Returns the number of parts currently in this layout.
-  #[inline]
+  #[inline(always)]
   pub const fn part_count(&self) -> usize {
     self.count as usize
   }
 
   /// Returns the descriptor for part `idx`, or `None` if out of range.
-  #[inline]
+  #[inline(always)]
   pub const fn part(&self, idx: usize) -> Option<LayoutPart> {
     if idx < self.count as usize {
       Some(self.parts[idx])
@@ -141,13 +141,13 @@ impl ContiguousLayout {
   }
 
   /// Returns the maximum alignment across all parts (`1` when empty).
-  #[inline]
+  #[inline(always)]
   pub const fn max_align(&self) -> u32 {
     self.max_align
   }
 
   /// Returns the total contiguous byte size across all parts including inter-part padding.
-  #[inline]
+  #[inline(always)]
   pub const fn total_size(&self) -> u32 {
     self.total_size
   }
@@ -205,7 +205,6 @@ pub struct ContiguousReservation<'a, A: Allocator> {
   target: ReservationTarget<'a, A>,
   meta: Meta,
   layout: ContiguousLayout,
-  committed: bool,
   zero_on_abort: bool,
 }
 
@@ -216,13 +215,12 @@ impl<A: Allocator> core::fmt::Debug for ContiguousReservation<'_, A> {
       .field("memory_offset", &self.meta.memory_offset)
       .field("memory_size", &self.meta.memory_size)
       .field("part_count", &self.layout.count)
-      .field("committed", &self.committed)
       .finish()
   }
 }
 
 impl<'a, A: Allocator> ContiguousReservation<'a, A> {
-  #[inline]
+  #[inline(always)]
   pub(crate) fn new(
     target: ReservationTarget<'a, A>,
     meta: Meta,
@@ -232,7 +230,6 @@ impl<'a, A: Allocator> ContiguousReservation<'a, A> {
       target,
       meta,
       layout,
-      committed: false,
       zero_on_abort: false,
     }
   }
@@ -269,7 +266,7 @@ impl<'a, A: Allocator> ContiguousReservation<'a, A> {
   }
 
   /// Returns the absolute arena byte offset of part `idx`, or `None` if out of range.
-  #[inline]
+  #[inline(always)]
   pub const fn part_offset(&self, idx: usize) -> Option<u32> {
     match self.layout.part(idx) {
       Some(part) => Some(self.meta.ptr_offset + part.rel_offset),
@@ -278,7 +275,7 @@ impl<'a, A: Allocator> ContiguousReservation<'a, A> {
   }
 
   /// Returns part `idx` as a mutable slice of uninitialized bytes.
-  #[inline]
+  #[inline(always)]
   pub fn part_as_uninit_bytes_mut(&mut self, idx: usize) -> Option<&mut [MaybeUninit<u8>]> {
     let part = self.layout.part(idx)?;
     if part.size == 0 {
@@ -298,13 +295,13 @@ impl<'a, A: Allocator> ContiguousReservation<'a, A> {
   }
 
   /// Returns a [`VacantSlice`] cursor over part `idx`.
-  #[inline]
+  #[inline(always)]
   pub fn part_vacant(&mut self, idx: usize) -> Option<VacantSlice<'_>> {
     self.part_as_uninit_bytes_mut(idx).map(VacantSlice::new)
   }
 
   /// Returns part `idx` as `&mut MaybeUninit<T>`, validating size and alignment strictly in `usize`.
-  #[inline]
+  #[inline(always)]
   pub fn part_as_uninit_mut<T>(&mut self, idx: usize) -> Result<&mut MaybeUninit<T>, LayoutError> {
     let count = self.layout.part_count();
     let Some(part) = self.layout.part(idx) else {
@@ -344,7 +341,7 @@ impl<'a, A: Allocator> ContiguousReservation<'a, A> {
 
   /// Returns part `idx` as `&mut [MaybeUninit<T>]`, validating divisibility and alignment strictly
   /// in `usize`.
-  #[inline]
+  #[inline(always)]
   pub fn part_as_uninit_slice_mut<T>(
     &mut self,
     idx: usize,
@@ -388,7 +385,7 @@ impl<'a, A: Allocator> ContiguousReservation<'a, A> {
     }
   }
 
-  #[inline]
+  #[inline(always)]
   fn build_published(
     &self,
     memory_size: u32,
@@ -420,15 +417,16 @@ impl<'a, A: Allocator> ContiguousReservation<'a, A> {
   }
 
   /// Publishes all parts of this reservation without trimming any tail bytes.
-  #[inline]
-  pub fn commit(mut self) -> ContiguousPublished {
-    self.committed = true;
-    self.build_published(self.meta.memory_size, None)
+  #[inline(always)]
+  pub fn commit(self) -> ContiguousPublished {
+    let published = self.build_published(self.meta.memory_size, None);
+    core::mem::forget(self);
+    published
   }
 
   /// Publishes all parts, recording `actual_last_len` for the final part and attempting
   /// non-shrinking reclaim of trailing unused bytes.
-  #[inline]
+  #[inline(always)]
   pub fn commit_trim_last(
     mut self,
     actual_last_len: u32,
@@ -445,7 +443,6 @@ impl<'a, A: Allocator> ContiguousReservation<'a, A> {
       });
     }
 
-    self.committed = true;
     let used_end = self.meta.ptr_offset + last.rel_offset + actual_last_len;
     let memory_end = self.meta.memory_offset + self.meta.memory_size;
     let tail_rem = memory_end.saturating_sub(used_end);
@@ -459,14 +456,16 @@ impl<'a, A: Allocator> ContiguousReservation<'a, A> {
     } else {
       self.meta.memory_size
     };
-    Ok(self.build_published(memory_size, Some(actual_last_len)))
+    let published = self.build_published(memory_size, Some(actual_last_len));
+    core::mem::forget(self);
+    Ok(published)
   }
 }
 
 impl<A: Allocator> Drop for ContiguousReservation<'_, A> {
   #[inline]
   fn drop(&mut self) {
-    if self.committed || self.meta.memory_size == 0 {
+    if self.meta.memory_size == 0 {
       return;
     }
 

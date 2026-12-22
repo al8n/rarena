@@ -109,8 +109,41 @@ impl SubBumpState {
   /// to `arena`'s freelist when the bump tail is exhausted.
   ///
   /// Returns `(Meta, from_sub_bump)`.
-  #[inline]
+  #[inline(always)]
   fn carve_aligned<A: Allocator>(
+    &mut self,
+    arena: &A,
+    size: u32,
+    align: u32,
+    absorb_into_ptr_size: bool,
+  ) -> Result<(Meta, bool), Error> {
+    if !arena.read_only()
+      && align.is_power_of_two()
+      && (!arena.is_ondisk() || (align as usize) <= arena.effective_page_align_cap())
+      && size != 0
+      && arena.generation() == self.chunk_gen
+    {
+      let base = arena.raw_mut_ptr();
+      if let Some(aligned_start) = align_offset_for_base_align(base, self.cursor, align)
+        && let Some(aligned_end) = aligned_start.checked_add(size)
+        && aligned_end <= self.end
+      {
+        let mem_off = self.cursor;
+        let mem_sz = aligned_end - mem_off;
+        self.cursor = aligned_end;
+        let mut meta = Meta::new(base, mem_off, mem_sz);
+        meta.ptr_offset = aligned_start;
+        meta.ptr_size = size;
+        return Ok((meta, true));
+      }
+    }
+
+    self.carve_aligned_slow(arena, size, align, absorb_into_ptr_size)
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn carve_aligned_slow<A: Allocator>(
     &mut self,
     arena: &A,
     size: u32,
@@ -135,21 +168,6 @@ impl SubBumpState {
 
     let cur_gen = self.sync_generation(arena);
     let base = arena.raw_mut_ptr();
-
-    // Hot local bump path: 0 atomics, 0 locks.
-    if self.end > 0
-      && let Some(aligned_start) = align_offset_for_base_align(base, self.cursor, align)
-      && let Some(aligned_end) = aligned_start.checked_add(size)
-      && aligned_end <= self.end
-    {
-      let mem_off = self.cursor;
-      let mem_sz = aligned_end - mem_off;
-      self.cursor = aligned_end;
-      let mut meta = Meta::new(base, mem_off, mem_sz);
-      meta.ptr_offset = aligned_start;
-      meta.ptr_size = size;
-      return Ok((meta, true));
-    }
 
     // Oversized bypass: keep the current local chunk intact and allocate directly from `arena`.
     if size
@@ -190,7 +208,7 @@ impl SubBumpState {
     Ok((meta, false))
   }
 
-  #[inline]
+  #[inline(always)]
   fn alloc_uninit_aligned<'b, A: Allocator>(
     &'b mut self,
     arena: &'b A,
@@ -206,7 +224,7 @@ impl SubBumpState {
     Ok(VacantBuffer::new(target, meta))
   }
 
-  #[inline]
+  #[inline(always)]
   fn alloc_contiguous<'b, A: Allocator>(
     &'b mut self,
     arena: &'b A,
@@ -343,13 +361,13 @@ impl<'a, A: Allocator> SubBump<'a, A> {
   }
 
   /// Reserves `size` uninitialized bytes from the local chunk (or parent arena on refill/bypass).
-  #[inline]
+  #[inline(always)]
   pub fn alloc_uninit(&mut self, size: u32) -> Result<VacantBuffer<'_, A>, Error> {
     self.state.alloc_uninit_aligned(self.arena, size, 1)
   }
 
   /// Reserves `size` uninitialized bytes aligned to power-of-two `align`.
-  #[inline]
+  #[inline(always)]
   pub fn alloc_uninit_aligned(
     &mut self,
     size: u32,
@@ -377,7 +395,7 @@ impl<'a, A: Allocator> SubBump<'a, A> {
   }
 
   /// Allocates a single contiguous multi-part [`ContiguousReservation`] from the local chunk.
-  #[inline]
+  #[inline(always)]
   pub fn alloc_contiguous(
     &mut self,
     layout: &ContiguousLayout,
@@ -444,13 +462,13 @@ impl<A: Allocator> SubBumpOwned<A> {
   }
 
   /// Reserves `size` uninitialized bytes from the local chunk (or parent arena on refill/bypass).
-  #[inline]
+  #[inline(always)]
   pub fn alloc_uninit(&mut self, size: u32) -> Result<VacantBuffer<'_, A>, Error> {
     self.state.alloc_uninit_aligned(&self.arena, size, 1)
   }
 
   /// Reserves `size` uninitialized bytes aligned to power-of-two `align`.
-  #[inline]
+  #[inline(always)]
   pub fn alloc_uninit_aligned(
     &mut self,
     size: u32,
@@ -478,7 +496,7 @@ impl<A: Allocator> SubBumpOwned<A> {
   }
 
   /// Allocates a single contiguous multi-part [`ContiguousReservation`] from the local chunk.
-  #[inline]
+  #[inline(always)]
   pub fn alloc_contiguous(
     &mut self,
     layout: &ContiguousLayout,

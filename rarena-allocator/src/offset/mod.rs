@@ -294,7 +294,7 @@ pub const fn align_offset<T>(current_offset: u32) -> u32 {
 
 // The backing allocation can be less aligned than `align`; only the low address bits
 // determine padding, even when the hypothetical cursor wraps `usize`.
-#[inline]
+#[inline(always)]
 pub(crate) fn align_offset_for_base_align(
   base: *const u8,
   current_offset: u32,
@@ -305,8 +305,8 @@ pub(crate) fn align_offset_for_base_align(
     return Some(current_offset);
   }
   let addr = base.addr().wrapping_add(current_offset as usize);
-  let padding = addr.wrapping_neg() & ((align as usize) - 1);
-  current_offset.checked_add(u32::try_from(padding).ok()?)
+  let padding = (addr.wrapping_neg() & ((align as usize) - 1)) as u32;
+  current_offset.checked_add(padding)
 }
 
 #[inline]

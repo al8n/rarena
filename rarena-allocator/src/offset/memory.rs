@@ -167,7 +167,7 @@ fn read_u64_ne(bytes: &[u8], off: usize) -> u64 {
   any(test, all(feature = "memmap", not(target_family = "wasm")))
 ))]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn validate_existing_bytes<H0, H1>(
+pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
   existing: &[u8],
   reserved: usize,
   expected_freelist: Option<Freelist>,
