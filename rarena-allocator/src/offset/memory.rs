@@ -30,6 +30,7 @@ enum MemoryBackend<P: PathRefCounter> {
     file: Option<std::fs::File>,
     opts: Options,
     remove_on_drop: AtomicBool,
+    is_copy: bool,
   },
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   Mmap {
@@ -945,6 +946,9 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
 
     match &mut self.backend {
       MemoryBackend::Vec(aligned_vec, _) => {
+        if size > AlignedVec::max_capacity(aligned_vec.align) {
+          return Err(invalid_input("arena capacity exceeds maximum aligned size"));
+        }
         let new = AlignedVec::new_with_align(size, aligned_vec.align, zeroed);
         // SAFETY: `allocated <= size` and old/new heap allocations are disjoint.
         unsafe {
@@ -955,46 +959,100 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
         *aligned_vec = new;
       }
       MemoryBackend::MmapMut {
-        buf, file, opts, ..
+        buf,
+        file,
+        opts,
+        is_copy,
+        ..
       } => {
+        if *is_copy {
+          return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "cannot truncate copy-on-write file mapping",
+          ));
+        }
+
         let target_len = opts
           .offset
           .checked_add(size_u32 as u64)
           .ok_or_else(|| invalid_input("arena file length overflow"))?;
-        if should_lock_meta && !buf.is_null() {
-          // SAFETY: Unlock before unmapping on Unix.
-          #[cfg(not(windows))]
-          unsafe {
-            let old_ref = &**buf;
-            if data_offset <= old_ref.len() {
-              let _ =
-                rustix::mm::munlock(old_ref.as_ptr().add(reserved) as _, data_offset - reserved);
-            }
-          }
-        }
-        if !buf.is_null() {
-          // SAFETY: Caller holds `&mut Memory` with `refs == 1`; null before drop to stay safe on error.
-          let old = unsafe { Box::from_raw(*buf) };
-          *buf = ptr::null_mut();
-          drop(old);
-        }
-
         let file_ref = file
           .as_ref()
           .ok_or_else(|| invalid_input("backing file already closed"))?;
         let current_file_size = file_ref.metadata()?.len();
-        if current_file_size < target_len {
-          file_ref.set_len(target_len)?;
+
+        #[cfg(not(windows))]
+        {
+          if current_file_size < target_len {
+            file_ref.set_len(target_len)?;
+          }
+          let mut mmap = mmap_mut(opts.with_capacity(size_u32).to_mmap_options(), file_ref)?;
+          if should_lock_meta {
+            // SAFETY: Lock metadata prefix strictly before deriving `as_mut_ptr()` and `Box::into_raw`.
+            unsafe { mlock_slice(&mmap[reserved..data_offset])? };
+          }
+          let ptr = mmap.as_mut_ptr();
+          let new_buf = Box::into_raw(Box::new(mmap));
+
+          if !buf.is_null() {
+            if should_lock_meta {
+              // SAFETY: Unlock old metadata prefix before unmapping on Unix.
+              unsafe {
+                let old_ref = &**buf;
+                if data_offset <= old_ref.len() {
+                  let _ = rustix::mm::munlock(
+                    old_ref.as_ptr().add(reserved) as _,
+                    data_offset - reserved,
+                  );
+                }
+              }
+            }
+            // SAFETY: Caller holds `&mut Memory` with `refs == 1`; old mapping is replaced by `new_buf`.
+            let old = unsafe { Box::from_raw(*buf) };
+            *buf = new_buf;
+            drop(old);
+          } else {
+            *buf = new_buf;
+          }
+          self.ptr = ptr;
         }
 
-        let mut mmap = mmap_mut(opts.with_capacity(size_u32).to_mmap_options(), file_ref)?;
-        if should_lock_meta {
-          // SAFETY: Lock metadata prefix strictly before deriving `as_mut_ptr()` and `Box::into_raw`.
-          unsafe { mlock_slice(&mmap[reserved..data_offset])? };
+        #[cfg(windows)]
+        {
+          let old_cap = self.cap;
+          if !buf.is_null() {
+            // SAFETY: Windows requires unmapping existing views before resizing the file handle.
+            let old = unsafe { Box::from_raw(*buf) };
+            *buf = ptr::null_mut();
+            drop(old);
+          }
+
+          let mut restore_or_abort = |err: std::io::Error| -> std::io::Error {
+            match mmap_mut(opts.with_capacity(old_cap).to_mmap_options(), file_ref) {
+              Ok(mut restored) => {
+                let ptr = restored.as_mut_ptr();
+                *buf = Box::into_raw(Box::new(restored));
+                self.ptr = ptr;
+                err
+              }
+              Err(_) => super::abort(),
+            }
+          };
+
+          if current_file_size < target_len
+            && let Err(err) = file_ref.set_len(target_len)
+          {
+            return Err(restore_or_abort(err));
+          }
+
+          let mut mmap = match mmap_mut(opts.with_capacity(size_u32).to_mmap_options(), file_ref) {
+            Ok(m) => m,
+            Err(err) => return Err(restore_or_abort(err)),
+          };
+          let ptr = mmap.as_mut_ptr();
+          *buf = Box::into_raw(Box::new(mmap));
+          self.ptr = ptr;
         }
-        let ptr = mmap.as_mut_ptr();
-        *buf = Box::into_raw(Box::new(mmap));
-        self.ptr = ptr;
       }
       MemoryBackend::Mmap { .. } => return Ok(()),
       MemoryBackend::AnonymousMmap { buf, opts } => {
@@ -1144,7 +1202,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     path: P,
     opts: Options,
   ) -> std::io::Result<Self> {
-    Self::map_mut_in(path.as_ref().to_path_buf(), opts, mmap_mut)
+    Self::map_mut_in(path.as_ref().to_path_buf(), opts, false, mmap_mut)
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -1156,7 +1214,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     PB: FnOnce() -> Result<std::path::PathBuf, E>,
   {
     let path = path_builder().map_err(either::Either::Left)?;
-    Self::map_mut_in(path, opts, mmap_mut).map_err(either::Either::Right)
+    Self::map_mut_in(path, opts, false, mmap_mut).map_err(either::Either::Right)
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -1164,7 +1222,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     path: P,
     opts: Options,
   ) -> std::io::Result<Self> {
-    Self::map_mut_in(path.as_ref().to_path_buf(), opts, mmap_copy)
+    Self::map_mut_in(path.as_ref().to_path_buf(), opts, true, mmap_copy)
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -1176,15 +1234,30 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     PB: FnOnce() -> Result<std::path::PathBuf, E>,
   {
     let path = path_builder().map_err(either::Either::Left)?;
-    Self::map_mut_in(path, opts, mmap_copy).map_err(either::Either::Right)
+    Self::map_mut_in(path, opts, true, mmap_copy).map_err(either::Either::Right)
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_mut_in(
     path: std::path::PathBuf,
     opts: Options,
+    is_copy: bool,
     f: impl FnOnce(MmapOptions, &std::fs::File) -> std::io::Result<memmap2::MmapMut>,
   ) -> std::io::Result<Self> {
+    let opts = if is_copy {
+      // Never allow copy-on-write mapping to create, truncate, or append to the backing file.
+      // Explicit `with_write(true)` is preserved solely for callers extending a validated image
+      // prior to private copy-on-write mapping.
+      opts
+        .with_create(false)
+        .with_create_new(false)
+        .with_read(true)
+        .with_append(false)
+        .with_truncate(false)
+    } else {
+      opts
+    };
+    let allow_file_extend = !is_copy || opts.write();
     let reserved = opts.reserved() as usize;
 
     // 1. Version-independent pre-open validation.
@@ -1210,7 +1283,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       return Err(invalid_input("unaligned arena header"));
     }
 
-    if opts.create_new() || opts.truncate() {
+    if !is_copy && (opts.create_new() || opts.truncate()) {
       let cap = opts
         .capacity
         .ok_or_else(|| invalid_input("arena capacity is required when creating or truncating"))?;
@@ -1237,13 +1310,17 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       if original_available < min_preamble {
         return Err(invalid_input("file is not in a valid layout"));
       }
-      if opts.capacity.is_none() {
-        validate_mmap_capacity(original_available, min_preamble)?;
+      if opts.capacity.is_none() || !allow_file_extend {
+        let mapped_len = opts
+          .capacity
+          .map_or(original_available, |cap| original_available.min(cap as u64));
+        validate_mmap_capacity(mapped_len, min_preamble)?;
       }
     }
 
     // 3. Pre-extension validation before calling `file.set_len(target_len)`.
-    if let Some(target_len) = target_len
+    if allow_file_extend
+      && let Some(target_len) = target_len
       && file_size < target_len
     {
       if !is_new {
@@ -1275,7 +1352,16 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     }
 
     // 4. Final mapping, validation, pre-`Box::into_raw` `mlock`, and post-`Deref` `as_mut_ptr()`.
-    let mut mmap = f(opts.to_mmap_options(), &file)?;
+    let mmap_opts = if !allow_file_extend {
+      let mapped_len = opts
+        .capacity
+        .map_or(original_available, |cap| original_available.min(cap as u64));
+      let mapped_u32 = validate_mmap_capacity(mapped_len, (reserved + PREAMBLE_SIZE) as u64)?;
+      opts.with_capacity(mapped_u32).to_mmap_options()
+    } else {
+      opts.to_mmap_options()
+    };
+    let mut mmap = f(mmap_opts, &file)?;
     let cap_u32 = validate_mmap_capacity(mmap.len() as u64, (reserved + PREAMBLE_SIZE) as u64)?;
     let cap = cap_u32 as usize;
 
@@ -1439,6 +1525,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
         buf: Box::into_raw(Box::new(mmap)),
         opts,
         file: Some(file),
+        is_copy,
       },
       segregated_index,
       format_version: version,
@@ -1927,13 +2014,13 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       }
     };
 
-    if len == 0 {
-      return do_flush(header_start, header_len);
-    }
-
     let Some(flush_end) = offset.checked_add(len).filter(|&end| end <= mmap_len) else {
       return Err(range_out_of_bounds(offset, len, mmap_len));
     };
+
+    if len == 0 {
+      return do_flush(header_start, header_len);
+    }
 
     let page_size = (*PAGE_SIZE) as usize;
     let header_start_page = header_start / page_size;
@@ -2013,6 +2100,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
           file,
           path,
           remove_on_drop,
+          is_copy,
           ..
         } => {
           let remove = remove_on_drop.load(Ordering::Acquire);
@@ -2023,7 +2111,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
           if remove {
             drop(file.take());
             let _ = std::fs::remove_file(path.as_path());
-          } else if let Some(f) = file.as_ref() {
+          } else if !*is_copy && let Some(f) = file.as_ref() {
             let _ = f.sync_all();
           }
         }

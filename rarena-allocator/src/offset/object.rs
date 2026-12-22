@@ -1,4 +1,5 @@
 use core::{
+  marker::PhantomData,
   mem,
   ptr::{self, NonNull},
 };
@@ -14,6 +15,7 @@ pub struct Owned<T, A: Allocator> {
   detached: bool,
   initialized: bool,
   pub(super) allocated: Meta,
+  _marker: PhantomData<T>,
 }
 
 unsafe impl<A: Allocator + Send, T: Send> Send for Owned<T, A> {}
@@ -150,6 +152,7 @@ pub struct RefMut<'a, T, A: Allocator> {
   detached: bool,
   initialized: bool,
   pub(super) allocated: Meta,
+  _marker: PhantomData<T>,
 }
 
 impl<T, A: Allocator> crate::offset::Buffer for RefMut<'_, T, A> {
@@ -260,6 +263,7 @@ impl<'a, T, A: Allocator> RefMut<'a, T, A> {
       detached: false,
       initialized: false,
       allocated,
+      _marker: PhantomData,
     }
   }
 
@@ -271,6 +275,7 @@ impl<'a, T, A: Allocator> RefMut<'a, T, A> {
       arena,
       detached: false,
       initialized: false,
+      _marker: PhantomData,
     }
   }
 
@@ -287,6 +292,7 @@ impl<'a, T, A: Allocator> RefMut<'a, T, A> {
       detached: false,
       initialized,
       allocated: self.allocated,
+      _marker: PhantomData,
     }
   }
 }

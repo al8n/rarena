@@ -255,14 +255,14 @@ mod sealed {
     fn set_dirty_freelist(&self) {
       self
         .state_flags
-        .fetch_or(DIRTY_FREELIST_FLAG, Ordering::Release);
+        .fetch_or(DIRTY_FREELIST_FLAG, Ordering::AcqRel);
     }
 
     #[inline]
     fn clear_dirty_freelist(&self) {
       self
         .state_flags
-        .fetch_and(!DIRTY_FREELIST_FLAG, Ordering::Release);
+        .fetch_and(!DIRTY_FREELIST_FLAG, Ordering::AcqRel);
     }
   }
 }

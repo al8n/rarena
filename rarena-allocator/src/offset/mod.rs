@@ -563,6 +563,7 @@ macro_rules! impl_bytes_mut_utils {
     /// - The cursor must be aligned for `T` if `T` is not zero-sized (call `align_to::<T>()` first).
     /// - If `T` needs drop and the buffer is detached, the caller must drop `T` before the arena drops.
     /// - For file-backed arenas, `T` must be byte-recoverable across process restarts.
+    /// - If the buffer is subsequently read as `&[u8]`, `T` must contain no uninitialized padding bytes.
     pub unsafe fn put<T>(&mut self, val: T) -> Result<&mut T, InsufficientSpace> {
       let size = core::mem::size_of::<T>();
 
@@ -596,6 +597,7 @@ macro_rules! impl_bytes_mut_utils {
     /// # Safety
     /// - If `T` needs drop and the buffer is detached, the caller must drop `T` before the arena drops.
     /// - For file-backed arenas, `T` must be byte-recoverable across process restarts.
+    /// - If the buffer is subsequently read as `&[u8]`, `T` must contain no uninitialized padding bytes.
     pub unsafe fn put_aligned<T>(&mut self, val: T) -> Result<&mut T, InsufficientSpace> {
       let size = mem::size_of::<T>();
       let mut ptr = self.aligned_ptr::<T>(size)?;

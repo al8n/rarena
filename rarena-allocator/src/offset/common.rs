@@ -98,8 +98,8 @@ impl Drop for AlignedVec {
 impl AlignedVec {
   #[inline]
   pub(super) fn new_with_align(capacity: usize, align: usize, zeroed: bool) -> Self {
-    debug_assert!(align.is_power_of_two());
-    debug_assert!(capacity > 0);
+    assert!(align.is_power_of_two(), "`align` must be a power of two");
+    assert!(capacity > 0, "`capacity` must be greater than zero");
     assert!(
       capacity <= Self::max_capacity(align),
       "`capacity` cannot exceed isize::MAX - {}",

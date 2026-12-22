@@ -292,10 +292,10 @@ pub(crate) fn commit_v1_segment<H: V1HeaderOps>(
     header.set_dirty_freelist();
   }
   insert_node_raw(base, data_offset, cap, header, idx, aligned_off, usable);
+  header.add_discarded(pad);
   if is_ondisk {
     header.clear_dirty_freelist();
   }
-  header.add_discarded(pad);
 }
 
 /// Attempts to insert trailing trim slack into the v1 freelist without charging `discarded`
@@ -927,10 +927,13 @@ pub fn measure_v1_freelist_steps(count: usize, freelist: Freelist) -> (usize, us
       log_uniform(r, 9, 13)
     };
     pre_sizes.push(sz);
-    total_need += sz as usize + 8;
+    total_need = total_need
+      .checked_add(sz as usize + 8)
+      .expect("capacity overflow");
   }
 
-  let cap = (total_need + 64) as u32;
+  let cap = u32::try_from(total_need.checked_add(64).expect("capacity overflow"))
+    .expect("capacity exceeds u32::MAX");
   let data_offset = 64u32;
   let mut buf = super::common::AlignedVec::new_with_align(cap as usize, 8, false);
   let base = buf.as_mut_ptr();
@@ -950,7 +953,7 @@ pub fn measure_v1_freelist_steps(count: usize, freelist: Freelist) -> (usize, us
   }
 
   let ring_len = (count / 4).clamp(16, 64);
-  let churn_steps = (count * 4).min(4096);
+  let churn_steps = count.saturating_mul(4).min(4096);
   let mut ring = std::vec::Vec::with_capacity(ring_len);
   let mut max_steps = 0usize;
   let mut total_steps = 0usize;

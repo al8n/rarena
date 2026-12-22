@@ -591,3 +591,234 @@ fn pre_open_truncate_create_orphan_lock_meta_and_alignment_traps() {
     })
   ));
 }
+
+#[test]
+fn map_copy_rejects_truncate_without_unmapping_or_mutating_file() {
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join("cow_truncate.bin");
+
+  let payload_off = {
+    // SAFETY: Private temporary file with exclusive writer.
+    let arena = unsafe {
+      Options::new()
+        .with_capacity(4096)
+        .with_freelist(Freelist::Optimistic)
+        .with_create_new(true)
+        .with_read(true)
+        .with_write(true)
+        .map_mut::<unsync::Arena, _>(&path)
+    }
+    .unwrap();
+    let mut vb = arena.alloc_uninit(12).unwrap();
+    vb.put_slice(b"COW-ORIGINAL").unwrap();
+    let span = vb.commit();
+    arena.flush().unwrap();
+    span.offset() as usize
+  };
+
+  let original_bytes = fs::read(&path).unwrap();
+  assert_eq!(original_bytes.len(), 4096);
+
+  // Read-only `map_copy`: `try_truncate` and `truncate` must fail cleanly without unmapping.
+  {
+    // SAFETY: Private temporary file, never mutated externally while mapped.
+    let mut cow = unsafe {
+      Options::new()
+        .with_freelist(Freelist::Optimistic)
+        .with_read(true)
+        .map_copy::<unsync::Arena, _>(&path)
+    }
+    .unwrap();
+    let mut vb = cow.alloc_uninit(16).unwrap();
+    vb.put_slice(b"PRIVATE-COW-DATA").unwrap();
+    let priv_span = vb.commit();
+    let alloc_before = cow.allocated();
+
+    assert!(cow.try_truncate(8192).is_err());
+    assert_eq!(
+      cow.truncate(8192).unwrap_err().kind(),
+      ErrorKind::Unsupported
+    );
+    assert_eq!(
+      cow.truncate(2048).unwrap_err().kind(),
+      ErrorKind::Unsupported
+    );
+
+    // Arena must remain live and usable with valid `ptr` and `allocated_ptr`.
+    assert_eq!(cow.allocated(), alloc_before);
+    assert_eq!(cow.stats().allocated() as usize, alloc_before);
+    assert_eq!(cow.capacity(), 4096);
+    // SAFETY: Private initialized payload written above.
+    assert_eq!(
+      unsafe { cow.get_bytes(priv_span.offset() as usize, 16) },
+      b"PRIVATE-COW-DATA"
+    );
+    assert!(cow.alloc_uninit(32).is_ok());
+  }
+  assert_eq!(fs::read(&path).unwrap(), original_bytes);
+
+  // `map_copy` with `.with_write(true).with_truncate(true)` must never truncate the disk file
+  // and must still reject `truncate` without converting to a shared mapping.
+  {
+    // SAFETY: Private temporary file, never mutated externally while mapped.
+    let mut cow = unsafe {
+      Options::new()
+        .with_capacity(4096)
+        .with_freelist(Freelist::Optimistic)
+        .with_read(true)
+        .with_write(true)
+        .with_truncate(true)
+        .map_copy::<unsync::Arena, _>(&path)
+    }
+    .unwrap();
+    // SAFETY: Original committed payload is initialized at `payload_off`.
+    assert_eq!(unsafe { cow.get_bytes(payload_off, 12) }, b"COW-ORIGINAL");
+    let alloc_before = cow.allocated();
+    assert_eq!(
+      cow.truncate(8192).unwrap_err().kind(),
+      ErrorKind::Unsupported
+    );
+    assert_eq!(cow.allocated(), alloc_before);
+  }
+  assert_eq!(fs::read(&path).unwrap(), original_bytes);
+}
+
+#[test]
+fn map_mut_truncate_error_preserves_mapping_and_growth_persists() {
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join("mut_truncate.bin");
+
+  let off = {
+    // SAFETY: Private temporary file with exclusive writer.
+    let mut arena = unsafe {
+      Options::new()
+        .with_capacity(4096)
+        .with_freelist(Freelist::Optimistic)
+        .with_create_new(true)
+        .with_read(true)
+        .with_write(true)
+        .map_mut::<unsync::Arena, _>(&path)
+    }
+    .unwrap();
+    let mut vb = arena.alloc_uninit(12).unwrap();
+    vb.put_slice(b"TRUNC-KEEP!!").unwrap();
+    let span = vb.commit();
+    let alloc_before = arena.allocated();
+
+    // Recoverable capacity error must leave `arena` intact.
+    assert!(arena.truncate(usize::MAX).is_err());
+    assert!(arena.try_truncate(usize::MAX).is_err());
+    assert_eq!(arena.allocated(), alloc_before);
+    assert_eq!(arena.capacity(), 4096);
+
+    // Out-of-bounds offset with `len == 0` must be rejected by `flush_*header_and_range`.
+    assert_eq!(
+      arena
+        .flush_header_and_range(usize::MAX, 0)
+        .unwrap_err()
+        .kind(),
+      ErrorKind::InvalidInput
+    );
+    assert_eq!(
+      arena
+        .flush_async_header_and_range(usize::MAX, 0)
+        .unwrap_err()
+        .kind(),
+      ErrorKind::InvalidInput
+    );
+    arena.flush_header().unwrap();
+
+    // Transactional growth preserves existing bytes and updates capacity/file length.
+    arena.truncate(8192).unwrap();
+    assert_eq!(arena.capacity(), 8192);
+    assert_eq!(arena.allocated(), alloc_before);
+    arena.flush().unwrap();
+    span.offset() as usize
+  };
+
+  assert_eq!(fs::metadata(&path).unwrap().len(), 8192);
+  // SAFETY: Writer dropped; reopen read-only and verify preserved payload.
+  let ro = unsafe {
+    Options::new()
+      .with_read(true)
+      .map::<unsync::Arena, _>(&path)
+  }
+  .unwrap();
+  assert_eq!(ro.capacity(), 8192);
+  let view = ro.as_read_only().unwrap();
+  assert_eq!(view.get_bytes(off, 12).unwrap(), b"TRUNC-KEEP!!");
+}
+
+#[test]
+fn ondisk_freelist_mutations_and_create_truncate_leave_clean_state() {
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join("create_trunc_freelist.bin");
+
+  // `with_create(true).with_truncate(true)` on a fresh path creates cleanly.
+  {
+    // SAFETY: Private temporary file with exclusive writer.
+    let arena = unsafe {
+      Options::new()
+        .with_capacity(4096)
+        .with_freelist(Freelist::Optimistic)
+        .with_minimum_segment_size(16)
+        .with_create(true)
+        .with_truncate(true)
+        .with_read(true)
+        .with_write(true)
+        .map_mut::<unsync::Arena, _>(&path)
+    }
+    .unwrap();
+    let _pad = arena.alloc_uninit(3).unwrap().commit();
+    let s1 = arena.alloc_uninit(48).unwrap().commit();
+    let s2 = arena.alloc_uninit(64).unwrap().commit();
+    let _anchor = arena.alloc_uninit(16).unwrap().commit();
+    // SAFETY: Exclusively owned spans.
+    unsafe {
+      assert!(arena.dealloc(s1.memory_offset(), s1.memory_size()));
+      assert!(arena.dealloc(s2.memory_offset(), s2.memory_size()));
+    }
+    let _reused = arena.alloc_uninit(32).unwrap().commit();
+    arena.flush().unwrap();
+  }
+
+  // Reopen under strict recovery to verify `DIRTY_FREELIST == 0` and intact freelist metadata.
+  {
+    // SAFETY: Writer dropped.
+    let ro = unsafe {
+      Options::new()
+        .with_read(true)
+        .with_recovery_mode(RecoveryMode::Strict)
+        .map::<unsync::Arena, _>(&path)
+    }
+    .unwrap();
+    assert_eq!(ro.stats().format_version(), FormatVersion::V1);
+  }
+
+  // `with_create(true).with_truncate(true)` on an existing path resets cleanly (`sync::Arena`).
+  #[cfg(target_has_atomic = "64")]
+  {
+    // SAFETY: Previous reader dropped; exclusive writer on private temp file.
+    let arena = unsafe {
+      Options::new()
+        .with_capacity(4096)
+        .with_freelist(Freelist::Pessimistic)
+        .with_minimum_segment_size(16)
+        .with_create(true)
+        .with_truncate(true)
+        .with_read(true)
+        .with_write(true)
+        .map_mut::<sync::Arena, _>(&path)
+    }
+    .unwrap();
+    let s1 = arena.alloc_uninit(64).unwrap().commit();
+    let _anchor = arena.alloc_uninit(16).unwrap().commit();
+    // SAFETY: Exclusively owned span.
+    unsafe {
+      assert!(arena.dealloc(s1.memory_offset(), s1.memory_size()));
+    }
+    let discarded = arena.discard_freelist().unwrap();
+    assert_eq!(discarded, 64);
+    arena.flush().unwrap();
+  }
+}

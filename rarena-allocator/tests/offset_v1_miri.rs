@@ -473,3 +473,20 @@ fn emit_offset_stats_snapshot_executes_cleanly() {
   let stats = arena.stats();
   rarena_allocator::tracing::emit_offset_stats(&stats);
 }
+
+#[cfg(target_has_atomic = "64")]
+#[test]
+fn object_guards_propagate_unwind_safety_for_sync_arena() {
+  use core::panic::{RefUnwindSafe, UnwindSafe};
+  use rarena_allocator::offset::{Owned, RefMut};
+
+  fn assert_unwind_safe<T: UnwindSafe + RefUnwindSafe>() {}
+  assert_unwind_safe::<Owned<u64, sync::Arena>>();
+  assert_unwind_safe::<RefMut<'static, u64, sync::Arena>>();
+}
+
+#[test]
+#[should_panic]
+fn measure_v1_freelist_steps_rejects_huge_count_without_truncation() {
+  let _ = rarena_allocator::offset::measure_v1_freelist_steps(usize::MAX, Freelist::Optimistic);
+}

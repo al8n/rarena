@@ -243,16 +243,24 @@ mod sealed {
 
     #[inline]
     fn set_dirty_freelist(&self) {
-      self
-        .state_flags
-        .set(self.state_flags.get() | DIRTY_FREELIST_FLAG);
+      let next = self.state_flags.get() | DIRTY_FREELIST_FLAG;
+      // SAFETY: `self.state_flags` is exclusively owned by this single-threaded arena; volatile
+      // store plus compiler fence prevents dead-store elimination and reordering before mutations.
+      unsafe {
+        ptr::write_volatile(self.state_flags.as_ptr(), next);
+      }
+      core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::AcqRel);
     }
 
     #[inline]
     fn clear_dirty_freelist(&self) {
-      self
-        .state_flags
-        .set(self.state_flags.get() & !DIRTY_FREELIST_FLAG);
+      let next = self.state_flags.get() & !DIRTY_FREELIST_FLAG;
+      core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::AcqRel);
+      // SAFETY: `self.state_flags` is exclusively owned by this single-threaded arena; compiler
+      // fence plus volatile store orders preceding freelist writes before clearing the dirty bit.
+      unsafe {
+        ptr::write_volatile(self.state_flags.as_ptr(), next);
+      }
     }
   }
 }
@@ -1053,23 +1061,24 @@ impl Arena {
       size = allocated;
     }
 
-    {
+    let res = {
       // SAFETY: `self` holds `&mut Self` and verified `refs == 1`, so `Memory` is exclusively owned.
       let memory = unsafe { self.inner.as_mut() };
       #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-      memory
+      let res = memory
         .truncate(allocated, size)
         .map_err(|_| Error::InsufficientSpace {
           requested: u32::try_from(size).unwrap_or(u32::MAX),
-          available: self.cap,
-        })?;
+          available: memory.cap(),
+        });
       #[cfg(not(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))]
-      memory.truncate(allocated, size)?;
+      let res = memory.truncate(allocated, size);
       self.ptr = memory.as_mut_ptr();
       self.cap = memory.cap();
-    }
+      res
+    };
     self.allocated_ptr = Self::project_allocated_ptr(self.inner);
-    Ok(())
+    res
   }
 
   /// Truncates or grows the arena to a new capacity.
@@ -1096,15 +1105,16 @@ impl Arena {
       size = allocated;
     }
 
-    {
+    let res = {
       // SAFETY: `self` holds `&mut Self` and verified `refs == 1`, so `Memory` is exclusively owned.
       let memory = unsafe { self.inner.as_mut() };
-      memory.truncate(allocated, size)?;
+      let res = memory.truncate(allocated, size);
       self.ptr = memory.as_mut_ptr();
       self.cap = memory.cap();
-    }
+      res
+    };
     self.allocated_ptr = Self::project_allocated_ptr(self.inner);
-    Ok(())
+    res
   }
 
   /// Truncates or grows the arena to a new capacity.

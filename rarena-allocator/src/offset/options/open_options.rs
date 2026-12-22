@@ -470,11 +470,30 @@ impl Options {
     }
 
     if self.truncate {
+      if self.create {
+        let mut create_opts = self.base_open_options();
+        create_opts.create_new(true);
+        match create_opts.open(path) {
+          Ok(file) => {
+            if let Some(cap) = self.capacity {
+              let target_len = self.offset + cap as u64;
+              if let Err(err) = file.set_len(target_len) {
+                drop(file);
+                let _ = std::fs::remove_file(path);
+                return Err(err);
+              }
+            }
+            return Ok((true, file));
+          }
+          Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            // File already existed; truncate it below without leaving a new orphan on error.
+          }
+          Err(err) => return Err(err),
+        }
+      }
+
       let mut open_opts = self.base_open_options();
       open_opts.truncate(true);
-      if self.create {
-        open_opts.create(true);
-      }
       let file = open_opts.open(path)?;
       if let Some(cap) = self.capacity {
         let target_len = self.offset + cap as u64;
