@@ -65,10 +65,10 @@ varing = { version = "0.14", default-features = false, optional = true }
 vitrina = { version = "0.1", default-features = false, optional = true, features = ["derive"] }
 
 [target.'cfg(all(unix, not(target_family = "wasm")))'.dependencies]
-rustix = { version = "1", default-features = false, optional = true, features = ["mm", "param", "use-libc-auxv"] }
+rustix = { version = "1", default-features = false, optional = true, features = ["mm", "param", "thread", "use-libc-auxv"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", default-features = false, optional = true, features = ["Win32_System_Memory", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61", default-features = false, optional = true, features = ["Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 allocator-api2-02 = { package = "allocator-api2", version = "0.2", default-features = false }
@@ -121,6 +121,11 @@ required-features = ["std", "mem"]
 
 [[bench]]
 name = "w5_overaligned"
+harness = false
+required-features = ["std", "mem"]
+
+[[bench]]
+name = "w6_concurrent"
 harness = false
 required-features = ["std", "mem"]
 

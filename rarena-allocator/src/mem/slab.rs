@@ -26,7 +26,7 @@ use super::{
 };
 
 /// Sentinel page-relative offset indicating an empty intrusive freelist.
-const FREE_NONE: u32 = u32::MAX;
+pub(crate) const FREE_NONE: u32 = u32::MAX;
 
 #[cfg(rarena_asan_poison)]
 unsafe extern "C" {
@@ -63,7 +63,7 @@ fn slot_granule_aligned(ptr: NonNull<u8>, len: usize) -> bool {
 /// The caller relinquishes `[ptr, ptr + len)` exclusively.
 #[cfg(rarena_asan_poison)]
 #[inline]
-unsafe fn poison_slot(ptr: NonNull<u8>, len: usize) {
+pub(crate) unsafe fn poison_slot(ptr: NonNull<u8>, len: usize) {
   if slot_granule_aligned(ptr, len) {
     // SAFETY: The slot occupies complete, disjoint 8-byte shadow granules.
     unsafe { invalidate(ptr, len) };
@@ -74,7 +74,7 @@ unsafe fn poison_slot(ptr: NonNull<u8>, len: usize) {
 /// The caller owns `[ptr, ptr + len)` and grants access to the next holder.
 #[cfg(rarena_asan_poison)]
 #[inline]
-unsafe fn unpoison_slot(ptr: NonNull<u8>, len: usize) {
+pub(crate) unsafe fn unpoison_slot(ptr: NonNull<u8>, len: usize) {
   if slot_granule_aligned(ptr, len) {
     // SAFETY: The slot occupies complete, disjoint 8-byte shadow granules.
     unsafe { restore(ptr, len) };
@@ -88,7 +88,7 @@ unsafe fn unpoison_slot(ptr: NonNull<u8>, len: usize) {
 /// The caller owns the entire unpoisoned `[page_base, page_base + page_size)` granule exclusively.
 #[cfg(rarena_asan_poison)]
 #[inline]
-unsafe fn poison_fresh_page(page_base: NonNull<u8>, geom: ClassGeom, page_size: usize) {
+pub(crate) unsafe fn poison_fresh_page(page_base: NonNull<u8>, geom: ClassGeom, page_size: usize) {
   let slot_size = geom.slot_size as usize;
   if (slot_size & 7) == 0 {
     // SAFETY: `page_base` and `geom.data_origin` are 8-byte aligned and `slot_size` is an 8-byte
@@ -113,14 +113,14 @@ unsafe fn poison_fresh_page(page_base: NonNull<u8>, geom: ClassGeom, page_size: 
 /// The caller exclusively owns `[block, block + len)`.
 #[cold]
 #[inline(never)]
-unsafe fn scrub(block: NonNull<u8>, len: usize) {
+pub(crate) unsafe fn scrub(block: NonNull<u8>, len: usize) {
   // SAFETY: The caller relinquished these bytes before metadata update or reuse.
   unsafe { block.as_ptr().write_bytes(0, len) };
 }
 
 /// Returns a bitmask with the lowest `n` bits set (`0..=64`).
 #[inline]
-const fn mask_low_bits(n: usize) -> u64 {
+pub(crate) const fn mask_low_bits(n: usize) -> u64 {
   if n == 0 {
     0
   } else if n >= 64 {
@@ -132,7 +132,7 @@ const fn mask_low_bits(n: usize) -> u64 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-enum PageListState {
+pub(crate) enum PageListState {
   Partial = 0,
   Full = 1,
   EmptyCached = 2,
@@ -146,29 +146,29 @@ enum PageListState {
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub(crate) struct SlabMeta {
-  inline_bits: u64,
-  magic_mul: u64,
-  page_base: NonNull<u8>,
-  granule_start: u32,
-  slot_size: u32,
-  slot_cap: u32,
-  used: u32,
-  data_origin: u32,
-  free_head_off: u32,
-  bump_cursor: u32,
-  prev: u32,
-  next: u32,
-  class_idx: u8,
-  list_state: PageListState,
-  tier: BitmapTier,
-  l1_words: u8,
+  pub(crate) inline_bits: u64,
+  pub(crate) magic_mul: u64,
+  pub(crate) page_base: NonNull<u8>,
+  pub(crate) granule_start: u32,
+  pub(crate) slot_size: u32,
+  pub(crate) slot_cap: u32,
+  pub(crate) used: u32,
+  pub(crate) data_origin: u32,
+  pub(crate) free_head_off: u32,
+  pub(crate) bump_cursor: u32,
+  pub(crate) prev: u32,
+  pub(crate) next: u32,
+  pub(crate) class_idx: u8,
+  pub(crate) list_state: PageListState,
+  pub(crate) tier: BitmapTier,
+  pub(crate) l1_words: u8,
 }
 
 const _: () = assert!(size_of::<SlabMeta>() == 64 && align_of::<SlabMeta>() == 64);
 
 impl SlabMeta {
   #[inline]
-  fn new<T: FreeTracker>(
+  pub(crate) fn new<T: FreeTracker>(
     span: Span,
     page_base: NonNull<u8>,
     class_idx: u8,
@@ -208,9 +208,9 @@ impl SlabMeta {
 /// Disjoint page-memory accessor allowing in-place `SlabMeta` updates while reading or writing
 /// page-resident freelist links and bitmap words.
 #[derive(Clone, Copy)]
-struct SlabAccess {
+pub(crate) struct SlabAccess {
   #[cfg(rarena_asan_poison)]
-  poison: bool,
+  pub(crate) poison: bool,
 }
 
 impl SlabAccess {
@@ -377,7 +377,7 @@ impl SlabAccess {
   /// # Safety
   /// `meta` is a Live descriptor for a page with at least one free slot (`used < slot_cap`).
   #[inline(always)]
-  unsafe fn tracker_alloc_slot<T: FreeTracker, const PAGE_SHIFT: u32>(
+  pub(crate) unsafe fn tracker_alloc_slot<T: FreeTracker, const PAGE_SHIFT: u32>(
     self,
     meta: &mut SlabMeta,
   ) -> Option<usize> {
@@ -443,7 +443,7 @@ impl SlabAccess {
   /// # Safety
   /// `ptr_off_in_page` identifies a live allocated slot inside `meta`'s page.
   #[inline(always)]
-  unsafe fn tracker_free_slot<T: FreeTracker, const PAGE_SHIFT: u32>(
+  pub(crate) unsafe fn tracker_free_slot<T: FreeTracker, const PAGE_SHIFT: u32>(
     self,
     meta: &mut SlabMeta,
     ptr_off_in_page: usize,
@@ -690,7 +690,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
   ///
   /// # Safety
   /// `meta` describes a freshly acquired, unpoisoned `BitmapTracker` page.
-  unsafe fn init_fresh_bitmap_words(meta: &SlabMeta) {
+  pub(crate) unsafe fn init_fresh_bitmap_words(meta: &SlabMeta) {
     let cap = meta.slot_cap as usize;
     match meta.tier {
       BitmapTier::TierA => {}

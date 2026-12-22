@@ -21,9 +21,9 @@ use super::{
 };
 
 pub(crate) const DESC_NONE: u32 = u32::MAX;
-const LINK_NONE: u32 = u32::MAX;
-const PARTIAL_BIN_SCAN_LIMIT: usize = 64;
-const SLOT_BYTES: usize = 64;
+pub(crate) const LINK_NONE: u32 = u32::MAX;
+pub(crate) const PARTIAL_BIN_SCAN_LIMIT: usize = 64;
+pub(crate) const SLOT_BYTES: usize = 64;
 
 #[cfg(rarena_asan_poison)]
 unsafe extern "C" {
@@ -35,7 +35,7 @@ unsafe extern "C" {
 /// The caller transfers exclusive ownership of `[start, start + len)` to the pool.
 #[cfg(rarena_asan_poison)]
 #[inline]
-unsafe fn invalidate(start: NonNull<u8>, len: usize) {
+pub(crate) unsafe fn invalidate(start: NonNull<u8>, len: usize) {
   // SAFETY: The range belongs exclusively to this allocator.
   unsafe { __asan_poison_memory_region(start.as_ptr(), len) };
 }
@@ -51,13 +51,13 @@ pub(crate) unsafe fn restore(start: NonNull<u8>, len: usize) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
-struct SpanLink {
-  prev: u32,
-  next: u32,
+pub(crate) struct SpanLink {
+  pub(crate) prev: u32,
+  pub(crate) next: u32,
 }
 
 impl SpanLink {
-  const EMPTY: Self = Self {
+  pub(crate) const EMPTY: Self = Self {
     prev: LINK_NONE,
     next: LINK_NONE,
   };
@@ -263,18 +263,18 @@ pub(crate) fn map_granule_search(req: u32) -> Option<(usize, usize)> {
 }
 
 #[repr(C)]
-struct RunIndex {
-  small_heads: [u32; 15],
-  large_heads: [[u32; 8]; 24],
-  fl_bitmap: u32,
-  sl_bitmap: [u8; 24],
-  small_bitmap: u16,
+pub(crate) struct RunIndex {
+  pub(crate) small_heads: [u32; 15],
+  pub(crate) large_heads: [[u32; 8]; 24],
+  pub(crate) fl_bitmap: u32,
+  pub(crate) sl_bitmap: [u8; 24],
+  pub(crate) small_bitmap: u16,
 }
 
 const _: () = assert!(size_of::<RunIndex>() == 860);
 
 impl RunIndex {
-  const EMPTY: Self = Self {
+  pub(crate) const EMPTY: Self = Self {
     small_heads: [LINK_NONE; 15],
     large_heads: [[LINK_NONE; 8]; 24],
     fl_bitmap: 0,
@@ -283,7 +283,7 @@ impl RunIndex {
   };
 
   #[inline]
-  fn head(&self, bin: GranuleBin) -> u32 {
+  pub(crate) fn head(&self, bin: GranuleBin) -> u32 {
     match bin {
       GranuleBin::Small(i) => self.small_heads.get(i),
       GranuleBin::Large(fl, sl) => self.large_heads.get(fl).and_then(|row| row.get(sl)),
@@ -295,7 +295,7 @@ impl RunIndex {
   // This is the sole writer of bucket heads and availability bits. The checked
   // accesses also bound every shift, including on targets without native atomics.
   #[inline]
-  fn set_head(&mut self, bin: GranuleBin, head: u32) {
+  pub(crate) fn set_head(&mut self, bin: GranuleBin, head: u32) {
     match bin {
       GranuleBin::Small(i) => {
         if let Some(slot) = self.small_heads.get_mut(i) {
@@ -327,7 +327,7 @@ impl RunIndex {
   }
 
   #[inline]
-  fn first_large(&self, fl: usize, sl: usize) -> Option<u32> {
+  pub(crate) fn first_large(&self, fl: usize, sl: usize) -> Option<u32> {
     let mask = *self.sl_bitmap.get(fl)? & (!0u8 << sl);
     if mask != 0 {
       return Some(self.head(GranuleBin::Large(fl, mask.trailing_zeros() as usize)));

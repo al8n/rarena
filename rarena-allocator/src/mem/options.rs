@@ -368,6 +368,57 @@ impl Default for SlabOptions {
   }
 }
 
+/// Configuration for concurrent (`Send + Sync`) sharded arenas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, vitrina::View)]
+#[view(
+  get(by = copy, const, attrs(inline)),
+  with(const, attrs(inline)),
+  set(const, attrs(inline)),
+  view = none
+)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SyncOptions {
+  /// Maximum number of dynamic thread-owned shards (`1..=4095`).
+  ///
+  /// An additional permanent shared overflow shard (`index = max_shards`) always exists for
+  /// threads beyond this count, non-native-TLS or `no_std + alloc` callers, and thread-teardown
+  /// callers.
+  max_shards: u16,
+  /// Maximum number of remote-free nodes opportunistically drained on a local fast-path
+  /// `allocate` before proceeding (`0` disables opportunistic fast-path draining; slow paths,
+  /// `stats`, `purge`, scavenge, and `Drop` always drain completely).
+  remote_drain_batch: u16,
+  /// Whether pool or `EpochOptions::max_chunks` exhaustion automatically runs one coalesced
+  /// cross-shard scavenge pass before failing or invoking `FallbackGlobal`.
+  scavenge_on_oom: bool,
+}
+
+impl SyncOptions {
+  /// Maximum valid dynamic shard count (`4095`).
+  ///
+  /// Index `max_shards` is reserved for the permanent overflow shard, fitting all shard indices
+  /// `0..=4095` into 12 bits of the atomic page map entry.
+  pub const MAX_DYNAMIC_SHARDS: u16 = 4095;
+
+  /// Creates default concurrent arena options (`32` dynamic shards, `64`-node fast-path remote
+  /// drain batch, automatic scavenge on pool or chunk-cap exhaustion enabled).
+  #[inline]
+  pub const fn new() -> Self {
+    Self {
+      max_shards: 32,
+      remote_drain_batch: 64,
+      scavenge_on_oom: true,
+    }
+  }
+}
+
+impl Default for SyncOptions {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
 /// Top-level configuration for `mem` arenas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(
@@ -388,6 +439,9 @@ pub struct Options {
   /// Slab engine configuration.
   #[cfg_attr(feature = "serde", serde(default))]
   slab: SlabOptions,
+  /// Concurrent sharded arena configuration.
+  #[cfg_attr(feature = "serde", serde(default))]
+  sync: SyncOptions,
 }
 
 impl Options {
@@ -399,7 +453,17 @@ impl Options {
       epoch: EpochOptions::new(),
       tlsf: TlsfOptions::new(),
       slab: SlabOptions::new(),
+      sync: SyncOptions::new(),
     }
+  }
+
+  /// Validates concurrent sharding option invariants (`1 <= max_shards <= 4095`).
+  #[inline]
+  pub const fn validate_sync(&self) -> Result<(), InitError> {
+    if self.sync.max_shards == 0 || self.sync.max_shards > SyncOptions::MAX_DYNAMIC_SHARDS {
+      return Err(InitError::InvalidOptions);
+    }
+    Ok(())
   }
 
   /// Validates common option invariants for the given `PAGE_SHIFT` (`12..=20`) for an owned backing.

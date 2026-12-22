@@ -180,9 +180,9 @@ impl BlockWords {
 /// the construction of a composite span descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SpanBounds {
-  first_header: usize,
-  end_sentinel: usize,
-  initial_size: usize,
+  pub(crate) first_header: usize,
+  pub(crate) end_sentinel: usize,
+  pub(crate) initial_size: usize,
 }
 
 impl SpanBounds {
@@ -307,8 +307,8 @@ fn mapping_search<P: TlsfProfile>(size: usize) -> Option<Bin> {
 /// A prevalidated allocation plan. The caller keeps the free block linked,
 /// or the fresh span unpublished, until all fallible work is complete.
 #[derive(Clone, Copy)]
-struct Carve {
-  hdr: usize,
+pub(crate) struct Carve {
+  pub(crate) hdr: usize,
   end: usize,
   flags: usize,
   aligned_hdr: usize,
@@ -355,7 +355,11 @@ impl Carve {
     })
   }
 
-  fn fresh<P: TlsfProfile>(root: NonNull<u8>, bounds: SpanBounds, layout: Layout) -> Option<Self> {
+  pub(crate) fn fresh<P: TlsfProfile>(
+    root: NonNull<u8>,
+    bounds: SpanBounds,
+    layout: Layout,
+  ) -> Option<Self> {
     Self::check_fit::<P>(
       root,
       bounds.first_header,
@@ -368,11 +372,11 @@ impl Carve {
 
 /// The free run detached by coalescing. An empty composite span can retire
 /// directly, without transiently publishing a block in the free index.
-struct Merged {
-  hdr: usize,
-  end: usize,
+pub(crate) struct Merged {
+  pub(crate) hdr: usize,
+  pub(crate) end: usize,
   flags: usize,
-  prev_phys: usize,
+  pub(crate) prev_phys: usize,
   // Absorbing a free successor leaves the final PREV_FREE_BIT set already.
   successor: Option<usize>,
 }
@@ -447,7 +451,7 @@ const _: () = {
 };
 
 impl<P: TlsfProfile> TlsfCore<P> {
-  fn new(#[cfg(rarena_asan_poison)] poison: bool) -> Self {
+  pub(crate) fn new(#[cfg(rarena_asan_poison)] poison: bool) -> Self {
     Self {
       fl_bitmap: 0,
       sl_bitmap: P::zero_sl_bitmap(),
@@ -455,6 +459,12 @@ impl<P: TlsfProfile> TlsfCore<P> {
       #[cfg(rarena_asan_poison)]
       poison,
     }
+  }
+
+  #[cfg(rarena_asan_poison)]
+  #[inline]
+  pub(crate) fn is_poisoned(&self) -> bool {
+    self.poison
   }
 
   /// # Safety
@@ -581,7 +591,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
   /// # Safety
   /// hdr is a currently linked free block of this size in this region.
   #[inline]
-  unsafe fn unlink(&mut self, root: NonNull<u8>, hdr: usize, size: usize) {
+  pub(crate) unsafe fn unlink(&mut self, root: NonNull<u8>, hdr: usize, size: usize) {
     // SAFETY: The linked block belongs to the bin for its physical size.
     unsafe { self.unlink_in_bin(root, hdr, mapping_insert::<P>(size)) };
   }
@@ -720,7 +730,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
   /// root backs every free node of this index. The index stays unchanged
   /// through the search and until commit or abandonment of its result.
   #[inline]
-  unsafe fn find_candidate(&self, root: NonNull<u8>, layout: Layout) -> Option<Carve> {
+  pub(crate) unsafe fn find_candidate(&self, root: NonNull<u8>, layout: Layout) -> Option<Carve> {
     let required = req_block_size::<P>(layout.size())?;
     let align = layout.align();
     let search = search_size::<P>(required, align).filter(|&s| s <= tlsf_max_block_size::<P>());
@@ -928,7 +938,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
   /// plan is an unchanged find_candidate or scan_bin result from this
   /// index and root.
   #[inline]
-  unsafe fn allocate_from_block(
+  pub(crate) unsafe fn allocate_from_block(
     &mut self,
     root: NonNull<u8>,
     plan: Carve,
@@ -952,7 +962,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
   /// # Safety
   /// plan is a validated fresh span in this region whose descriptor has
   /// just committed. None of the span is currently indexed or user-owned.
-  unsafe fn allocate_fresh(
+  pub(crate) unsafe fn allocate_fresh(
     &mut self,
     root: NonNull<u8>,
     plan: Carve,
@@ -1150,7 +1160,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
   /// addr identifies a live nonempty allocation in this region. The caller
   /// relinquishes the complete physical payload, including any unused tail.
   #[inline]
-  unsafe fn coalesce(
+  pub(crate) unsafe fn coalesce(
     &mut self,
     root: NonNull<u8>,
     addr: usize,
@@ -1199,7 +1209,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
   /// # Safety
   /// merged is the unpublished result of coalesce in this same region.
   #[inline]
-  unsafe fn publish(&mut self, root: NonNull<u8>, merged: Merged) {
+  pub(crate) unsafe fn publish(&mut self, root: NonNull<u8>, merged: Merged) {
     // SAFETY: A live successor or sentinel is unchanged since coalescing.
     // After absorbing a right neighbor its successor already follows free storage.
     unsafe {
@@ -1483,7 +1493,7 @@ use super::{
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SpanState {
+pub(crate) enum SpanState {
   Active,
   EmptyCached,
   Retired,
@@ -1492,13 +1502,13 @@ enum SpanState {
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub(crate) struct TlsfSpanMeta {
-  span: Span,
-  first_hdr_off: usize,
-  sentinel_off: usize,
-  live_allocs: usize,
-  prev: u32,
-  next: u32,
-  cache_state: SpanState,
+  pub(crate) span: Span,
+  pub(crate) first_hdr_off: usize,
+  pub(crate) sentinel_off: usize,
+  pub(crate) live_allocs: usize,
+  pub(crate) prev: u32,
+  pub(crate) next: u32,
+  pub(crate) cache_state: SpanState,
 }
 
 const _: () = {
