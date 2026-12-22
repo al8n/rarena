@@ -6,7 +6,7 @@ mod optimistic_slow_path;
 mod pessimistic_slow_path;
 
 common_unit_tests!("sync": Arena {
-  type Header = crate::offset::sync::sealed::Header;
+  type Header = crate::offset::sync::sealed::HeaderV0;
   type SegmentNode = super::SegmentNode;
 });
 
@@ -29,10 +29,9 @@ fn oversized_typed_allocation_preserves_arena() {
       .alloc::<Arena>()
       .unwrap();
     let allocated = arena.allocated();
-    // RefMut contains an inline MaybeUninit<T>, so use the same private allocation
-    // path without placing the oversized return type on the test thread's stack.
+    // SAFETY: Oversized type fails validation before touching storage.
     assert!(matches!(
-      arena.alloc_in::<[u8; u32::MAX as usize + 1]>(),
+      unsafe { arena.alloc::<[u8; u32::MAX as usize + 1]>() },
       Err(Error::InsufficientSpace { .. })
     ));
     assert_eq!(arena.allocated(), allocated);
@@ -67,9 +66,9 @@ fn over_page_aligned_typed_allocation_rejected_on_disk() {
   .unwrap();
   assert!(arena.is_ondisk());
   assert!(arena.page_size() < mem::align_of::<OverPageAligned>());
-  // Exercise `alloc_in` directly so `RefMut<OverPageAligned>` is not placed on the stack.
+  // SAFETY: Over-page-aligned type fails validation before touching storage.
   assert!(matches!(
-    arena.alloc_in::<OverPageAligned>(),
+    unsafe { arena.alloc::<OverPageAligned>() },
     Err(Error::InsufficientSpace {
       requested: 131072,
       available: 0,
@@ -558,6 +557,7 @@ fn aligned_reuse_skips_node_and_preserves_split_tail() {
     let arena = Options::new()
       .with_capacity(256)
       .with_unify(true)
+      .with_format_version(FormatVersion::V0)
       .with_zeroed(true)
       .with_freelist(freelist)
       .alloc::<Arena>()
@@ -595,6 +595,7 @@ mod loom_freelist {
     let arena = Options::new()
       .with_capacity(512)
       .with_unify(true)
+      .with_format_version(FormatVersion::V0)
       .with_maximum_retries(1)
       .with_freelist(freelist)
       .alloc::<Arena>()
@@ -612,10 +613,10 @@ mod loom_freelist {
   // Follow exactly the expected links so a cycle or duplicate fails immediately.
   fn assert_list(arena: &Arena, expected: &[(u32, u32)]) {
     let guard = arena.lock_freelist();
-    let mut offset = Link::load(&arena.header().sentinel).next;
+    let mut offset = Link::load(&arena.header_v0().sentinel).next;
     for &(expected_offset, size) in expected {
       assert_eq!(offset, expected_offset);
-      let node = guard.link(offset);
+      let node = guard.link_v0(offset);
       assert_eq!(node.size, size);
       offset = node.next;
     }
@@ -684,6 +685,7 @@ mod loom_freelist {
         let arena = Options::new()
           .with_capacity(512)
           .with_unify(true)
+          .with_format_version(FormatVersion::V0)
           .with_maximum_retries(1)
           .with_freelist(freelist)
           .alloc::<Arena>()
@@ -727,6 +729,7 @@ mod loom_freelist {
         let arena = Options::new()
           .with_capacity(512)
           .with_unify(true)
+          .with_format_version(FormatVersion::V0)
           .with_minimum_segment_size(1)
           .with_maximum_retries(1)
           .with_freelist(freelist)
@@ -774,6 +777,7 @@ mod loom_freelist {
         let arena = Options::new()
           .with_capacity(512)
           .with_unify(true)
+          .with_format_version(FormatVersion::V0)
           .with_minimum_segment_size(16)
           .with_maximum_retries(1)
           .with_freelist(freelist)
@@ -823,6 +827,7 @@ mod loom_freelist {
         let arena = Options::new()
           .with_capacity(512)
           .with_unify(true)
+          .with_format_version(FormatVersion::V0)
           .with_minimum_segment_size(16)
           .with_maximum_retries(1)
           .with_freelist(freelist)
@@ -874,6 +879,7 @@ mod loom_freelist {
         let arena = Options::new()
           .with_capacity(512)
           .with_unify(true)
+          .with_format_version(FormatVersion::V0)
           .with_minimum_segment_size(64)
           .with_maximum_retries(1)
           .with_freelist(freelist)
@@ -923,6 +929,7 @@ mod loom_freelist {
         let arena = Options::new()
           .with_capacity(512)
           .with_unify(true)
+          .with_format_version(FormatVersion::V0)
           .with_minimum_segment_size(64)
           .with_maximum_retries(1)
           .with_freelist(freelist)
@@ -962,6 +969,7 @@ mod loom_freelist {
         let arena = Options::new()
           .with_capacity(512)
           .with_unify(true)
+          .with_format_version(FormatVersion::V0)
           .with_maximum_retries(1)
           .with_freelist(freelist)
           .alloc::<Arena>()
@@ -1008,6 +1016,7 @@ mod loom_freelist {
         let arena = Options::new()
           .with_capacity(1024)
           .with_unify(true)
+          .with_format_version(FormatVersion::V0)
           .with_minimum_segment_size(16)
           .with_maximum_retries(1)
           .with_freelist(freelist)
@@ -1054,6 +1063,395 @@ mod loom_freelist {
   }
 }
 
+#[cfg(all(loom, test))]
+#[test]
+fn loom_offset_v1_witness_active() {
+  loom::model(|| {
+    let arena = Options::new()
+      .with_capacity(256)
+      .with_unify(false)
+      .with_freelist(Freelist::Optimistic)
+      .alloc::<Arena>()
+      .unwrap();
+    assert_eq!(arena.version(), FormatVersion::V1 as u16);
+    let mut sb = arena
+      .sub_bump(core::num::NonZeroU32::new(64).unwrap())
+      .unwrap();
+    let mut v = sb.alloc_uninit(16).unwrap();
+    v.put_u64_le(0xDEAD_BEEF).unwrap();
+    let span = v.commit();
+    assert_eq!(span.len(), 8);
+    let _ = sb.flush();
+
+    let unified = Options::new()
+      .with_capacity(1024)
+      .with_unify(true)
+      .with_freelist(Freelist::Optimistic)
+      .alloc::<Arena>()
+      .unwrap();
+    assert_eq!(unified.version(), FormatVersion::V1 as u16);
+    let mut b = unified.alloc_uninit(16).unwrap();
+    b.put_u32_le(7).unwrap();
+    let _ = b.commit();
+  });
+}
+
+#[cfg(all(loom, test))]
+mod loom_offset_v1 {
+  use core::num::NonZeroU32;
+
+  use super::*;
+
+  fn assert_v1_bijection_and_conservation(arena: &Arena, live_bytes: u32) {
+    let stats = arena.stats();
+    assert_eq!(stats.allocated() + stats.remaining(), stats.capacity());
+    assert_eq!(
+      stats.allocated() - stats.data_offset(),
+      live_bytes + stats.freelist_bytes() + stats.discarded()
+    );
+
+    let guard = arena.lock_freelist();
+    let header = arena.header_v1();
+    let mut all_nodes = std::vec::Vec::new();
+    let mut cur = header.all_free_head.load(Ordering::Acquire);
+    let mut prev = SENTINEL_SEGMENT_NODE_OFFSET;
+    let mut all_bytes = 0u32;
+    while cur != SENTINEL_SEGMENT_NODE_OFFSET {
+      // SAFETY: Validated v1 node offset under `FreelistGuard`.
+      let node = unsafe { ptr::read(arena.ptr.add(cur as usize).cast::<freelist::NodeV1>()) };
+      assert_eq!(node.prev_all, prev);
+      assert!(node.total_size >= freelist::NODE_V1_SIZE);
+      all_nodes.push((cur, node.total_size));
+      all_bytes += node.total_size;
+      prev = cur;
+      cur = node.next_all;
+    }
+    assert_eq!(all_nodes.len() as u32, stats.freelist_nodes());
+    assert_eq!(all_bytes, stats.freelist_bytes());
+
+    let mut bin_nodes = std::vec::Vec::new();
+    arena.with_segregated_index(|idx| {
+      for fl in 0..freelist::FL_COUNT {
+        let fl_bit = (idx.fl_bitmap & (1u32 << fl)) != 0;
+        assert_eq!(fl_bit, idx.sl_bitmap[fl] != 0);
+        for sl in 0..freelist::SL_LEN {
+          let bin = fl * freelist::SL_LEN + sl;
+          let sl_bit = (idx.sl_bitmap[fl] & (1u8 << sl)) != 0;
+          assert_eq!(sl_bit, idx.heads[bin] != freelist::SENTINEL_OFFSET);
+          let mut bcur = idx.heads[bin];
+          while bcur != freelist::SENTINEL_OFFSET {
+            // SAFETY: Validated v1 node offset under `FreelistGuard`.
+            let node =
+              unsafe { ptr::read(arena.ptr.add(bcur as usize).cast::<freelist::NodeV1>()) };
+            assert_eq!(freelist::mapping_insert(node.total_size), (fl, sl));
+            bin_nodes.push((bcur, node.total_size));
+            bcur = node.next_bin;
+          }
+        }
+      }
+    });
+    drop(guard);
+
+    all_nodes.sort_unstable();
+    bin_nodes.sort_unstable();
+    assert_eq!(all_nodes, bin_nodes);
+  }
+
+  #[test]
+  fn sub_bump_refill_abort_trim_flush() {
+    for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+      let mut builder = loom::model::Builder::new();
+      builder.preemption_bound = Some(3);
+      builder.check(move || {
+        let arena = Options::new()
+          .with_capacity(512)
+          .with_unify(false)
+          .with_minimum_segment_size(16)
+          .with_freelist(freelist)
+          .alloc::<Arena>()
+          .unwrap();
+
+        let other = arena.clone();
+        let worker = loom::thread::spawn(move || {
+          let mut sb = other.sub_bump(NonZeroU32::new(64).unwrap()).unwrap();
+          let mut v = sb.alloc_uninit(24).unwrap();
+          v.put_u64_le(1).unwrap();
+          let span = v.commit_and_trim();
+          let aborted = sb.alloc_uninit(16).unwrap();
+          drop(aborted);
+          let _ = sb.flush();
+          span
+        });
+
+        let mut sb = arena.sub_bump(NonZeroU32::new(64).unwrap()).unwrap();
+        let mut v = sb.alloc_uninit(24).unwrap();
+        v.put_u64_le(2).unwrap();
+        let main_span = v.commit_and_trim();
+        let _ = sb.flush();
+        let worker_span = worker.join().unwrap();
+
+        let a_end = main_span.memory_offset() + main_span.memory_size();
+        let b_end = worker_span.memory_offset() + worker_span.memory_size();
+        assert!(
+          a_end <= worker_span.memory_offset() || b_end <= main_span.memory_offset(),
+          "sub-bump spans must remain disjoint"
+        );
+        assert_v1_bijection_and_conservation(
+          &arena,
+          main_span.memory_size() + worker_span.memory_size(),
+        );
+      });
+    }
+  }
+
+  #[test]
+  fn multi_bin_segregated_alloc_dealloc() {
+    for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+      let mut builder = loom::model::Builder::new();
+      builder.preemption_bound = Some(2);
+      builder.check(move || {
+        let arena = Options::new()
+          .with_capacity(512)
+          .with_unify(false)
+          .with_minimum_segment_size(16)
+          .with_maximum_retries(1)
+          .with_freelist(freelist)
+          .alloc::<Arena>()
+          .unwrap();
+        let mut pad = arena.alloc_bytes(7).unwrap();
+        // SAFETY: Keep 7-byte prefix live so subsequent allocations start 8-byte aligned.
+        unsafe { pad.detach() };
+        let live_pad = pad.buffer_capacity() as u32;
+        drop(pad);
+
+        let b1 = arena.alloc_bytes_owned(32).unwrap();
+        let b2 = arena.alloc_bytes_owned(80).unwrap();
+        let mut fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+        let live_fill = fill.buffer_capacity() as u32;
+        // SAFETY: Keep bump tail pinned so allocations exercise the segregated freelist.
+        unsafe { fill.detach() };
+        drop(fill);
+        drop(b1);
+        drop(b2);
+
+        let other = arena.clone();
+        let worker = loom::thread::spawn(move || {
+          let got = other.alloc_uninit(32).unwrap();
+          let span = got.commit();
+          // SAFETY: Span belongs exclusively to this worker.
+          unsafe { other.dealloc(span.memory_offset(), span.memory_size()) };
+        });
+
+        let got = arena.alloc_uninit(48).unwrap();
+        let span = got.commit();
+        // SAFETY: Span belongs exclusively to the main thread.
+        unsafe { arena.dealloc(span.memory_offset(), span.memory_size()) };
+        worker.join().unwrap();
+
+        assert_v1_bijection_and_conservation(&arena, live_pad + live_fill);
+      });
+    }
+  }
+
+  #[test]
+  fn min_segment_size_oscillation_and_discarded() {
+    for freelist in [
+      Freelist::None,
+      Freelist::Discard,
+      Freelist::Optimistic,
+      Freelist::Pessimistic,
+    ] {
+      let mut builder = loom::model::Builder::new();
+      builder.preemption_bound = Some(3);
+      builder.check(move || {
+        let arena = Options::new()
+          .with_capacity(256)
+          .with_unify(false)
+          .with_minimum_segment_size(16)
+          .with_maximum_retries(1)
+          .with_freelist(freelist)
+          .alloc::<Arena>()
+          .unwrap();
+        let mut pad = arena.alloc_bytes(7).unwrap();
+        // SAFETY: Align following block to 8 bytes.
+        unsafe { pad.detach() };
+        drop(pad);
+
+        let mut a = arena.alloc_bytes(24).unwrap();
+        let a_off = a.buffer_offset() as u32;
+        let a_sz = a.buffer_capacity() as u32;
+        // SAFETY: Ownership transferred to manual `dealloc`.
+        unsafe { a.detach() };
+        drop(a);
+
+        let mut tail = arena.alloc_bytes(16).unwrap();
+        let t_off = tail.buffer_offset() as u32;
+        let t_sz = tail.buffer_capacity() as u32;
+        // SAFETY: Ownership transferred to worker thread.
+        unsafe { tail.detach() };
+        drop(tail);
+
+        let other = arena.clone();
+        let worker = loom::thread::spawn(move || {
+          // SAFETY: Worker exclusively owns `tail`.
+          let _ = unsafe { other.dealloc(t_off, t_sz) };
+          other.set_minimum_segment_size(48);
+          other.discarded()
+        });
+
+        // SAFETY: Main thread exclusively owns `a`.
+        let _ = unsafe { arena.dealloc(a_off, a_sz) };
+        let observed_discarded = worker.join().unwrap();
+        let final_stats = arena.stats();
+
+        if matches!(freelist, Freelist::None | Freelist::Discard) {
+          assert!(
+            final_stats.allocated() == a_off || observed_discarded >= a_sz,
+            "dealloc must either roll back or publish discarded"
+          );
+        } else {
+          assert!(
+            final_stats.allocated() == a_off
+              || final_stats.freelist_bytes() >= a_sz
+              || final_stats.discarded() >= a_sz
+          );
+        }
+      });
+    }
+  }
+
+  #[test]
+  fn slow_path_prefers_recovered_bump_tail() {
+    for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+      let mut builder = loom::model::Builder::new();
+      builder.preemption_bound = Some(3);
+      builder.check(move || {
+        let arena = Options::new()
+          .with_capacity(512)
+          .with_unify(false)
+          .with_minimum_segment_size(16)
+          .with_maximum_retries(1)
+          .with_freelist(freelist)
+          .alloc::<Arena>()
+          .unwrap();
+        let mut pad = arena.alloc_bytes(7).unwrap();
+        // SAFETY: Align following block to 8 bytes.
+        unsafe { pad.detach() };
+        drop(pad);
+
+        let big = arena.alloc_bytes_owned(160).unwrap();
+        let sep_len = arena.remaining() as u32 - 32;
+        let mut sep = arena.alloc_bytes(sep_len).unwrap();
+        // SAFETY: Keep separator live so `big` stays non-tail.
+        unsafe { sep.detach() };
+        drop(sep);
+        let tail = arena.alloc_bytes_owned(32).unwrap();
+        assert_eq!(arena.remaining(), 0);
+        arena.increase_discarded(u32::MAX);
+
+        let worker = loom::thread::spawn(move || {
+          drop(tail);
+          drop(big);
+        });
+
+        if let Ok(mut small) = arena.alloc_bytes(32) {
+          // SAFETY: Detach so Loom focuses on the recovery preference race.
+          unsafe { small.detach() };
+        }
+        worker.join().unwrap();
+
+        let mut large = arena.alloc_bytes(160).unwrap();
+        assert_eq!(large.capacity(), 160);
+        // SAFETY: Detach to avoid post-assertion freelist branches.
+        unsafe { large.detach() };
+      });
+    }
+  }
+
+  #[test]
+  fn vacant_contiguous_abort_and_reclaim_tail() {
+    for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+      let mut builder = loom::model::Builder::new();
+      builder.preemption_bound = Some(2);
+      builder.check(move || {
+        let arena = Options::new()
+          .with_capacity(512)
+          .with_unify(false)
+          .with_minimum_segment_size(16)
+          .with_freelist(freelist)
+          .alloc::<Arena>()
+          .unwrap();
+        let (layout, p0) = ContiguousLayout::new().push_typed::<u64>().unwrap();
+        let (layout, p1) = layout.push_bytes(48).unwrap();
+
+        let other = arena.clone();
+        let worker = loom::thread::spawn(move || {
+          let mut v = other.alloc_uninit(40).unwrap();
+          v.put_u64_le(7).unwrap();
+          drop(v);
+        });
+
+        let mut res = arena.alloc_contiguous(&layout).unwrap();
+        res.part_as_uninit_mut::<u64>(p0).unwrap().write(42);
+        res.part_vacant(p1).unwrap().put_slice(b"trim").unwrap();
+        let pub_span = res.commit_trim_last(4).unwrap();
+        worker.join().unwrap();
+
+        assert_v1_bijection_and_conservation(&arena, pub_span.memory_size());
+      });
+    }
+  }
+
+  #[test]
+  fn discard_freelist_stats_and_dealloc_linearizable() {
+    for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
+      let mut builder = loom::model::Builder::new();
+      builder.preemption_bound = Some(2);
+      builder.check(move || {
+        let arena = Options::new()
+          .with_capacity(512)
+          .with_unify(false)
+          .with_minimum_segment_size(16)
+          .with_freelist(freelist)
+          .alloc::<Arena>()
+          .unwrap();
+        let mut pad = arena.alloc_bytes(7).unwrap();
+        // SAFETY: Align blocks to 8 bytes.
+        unsafe { pad.detach() };
+        let live_pad = pad.buffer_capacity() as u32;
+        drop(pad);
+
+        let a = arena.alloc_bytes_owned(32).unwrap();
+        let b = arena.alloc_bytes_owned(48).unwrap();
+        let mut fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+        let live_fill = fill.buffer_capacity() as u32;
+        // SAFETY: Pin bump tail so deallocs enter the freelist.
+        unsafe { fill.detach() };
+        drop(fill);
+        drop(a);
+
+        let other = arena.clone();
+        let worker = loom::thread::spawn(move || {
+          let _ = other.discard_freelist().unwrap();
+          other.stats()
+        });
+
+        drop(b);
+        let mid_stats = worker.join().unwrap();
+        assert_eq!(
+          mid_stats.allocated() + mid_stats.remaining(),
+          mid_stats.capacity()
+        );
+        assert_eq!(
+          mid_stats.freelist_nodes() == 0,
+          mid_stats.freelist_bytes() == 0
+        );
+        assert_v1_bijection_and_conservation(&arena, live_pad + live_fill);
+      });
+    }
+  }
+}
+
 /// Test SegmentNode Debug impl for sync Arena
 #[test]
 #[cfg(not(all(loom, test)))]
@@ -1064,7 +1462,7 @@ fn test_sync_segment_node_debug() {
   };
   let debug_str = format!("{:?}", node);
   assert!(debug_str.contains("SegmentNode"));
-  assert!(debug_str.contains("offset"));
+  assert!(debug_str.contains("size"));
   assert!(debug_str.contains("next"));
 }
 

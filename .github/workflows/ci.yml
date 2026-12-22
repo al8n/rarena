@@ -81,6 +81,8 @@ jobs:
               "--no-default-features --features mem,alloc,tracing" \
               "--no-default-features --features mem,std" \
               "--no-default-features --features offset,alloc" \
+              "--no-default-features --features offset,alloc,serde" \
+              "--no-default-features --features offset,alloc,tracing" \
               "--no-default-features --features offset,std" \
               "--no-default-features --features offset,std,memmap" \
               "--no-default-features --features offset,std,allocator_api2" \
@@ -133,7 +135,7 @@ jobs:
               exit 1
             fi
           done
-          for feat in "mem,alloc" "mem,alloc,tracing" "offset,alloc"; do
+          for feat in "mem,alloc" "mem,alloc,tracing" "offset,alloc" "offset,alloc,tracing" "offset,alloc,serde"; do
             tree="$(cargo tree -p rarena-allocator --no-default-features --features "$feat" -e features,no-dev)"
             echo "=== tree ($feat) ==="
             echo "$tree"
@@ -161,7 +163,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for feat in "mem" "mem,alloc" "mem,serde" "mem,alloc,tracing" "offset,alloc"; do
+          for feat in "mem" "mem,alloc" "mem,serde" "mem,alloc,tracing" "offset,alloc" "offset,alloc,serde"; do
             RUSTFLAGS="-D warnings" cargo check -p rarena-allocator --lib --target thumbv7em-none-eabihf --no-default-features --features "$feat"
           done
       - name: Cross-check wasm32 targets
@@ -169,10 +171,18 @@ jobs:
         run: |
           set -euo pipefail
           for target in wasm32-unknown-unknown wasm32-wasip1; do
-            for feat in "mem" "mem,alloc" "mem,std" "mem,serde" "mem,alloc,tracing"; do
+            for feat in "mem" "mem,alloc" "mem,std" "mem,serde" "mem,alloc,tracing" "offset,alloc" "offset,std" "offset,alloc,tracing" "offset,alloc,serde"; do
               RUSTFLAGS="-D warnings" cargo check -p rarena-allocator --lib --target "$target" --no-default-features --features "$feat"
             done
           done
+      - name: Verify zero get_unchecked in offset production source
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -rnE 'get_unchecked(_mut)?\s*\(' rarena-allocator/src/offset/ --exclude='*tests*'; then
+            echo "::error::unexpected get_unchecked call in rarena-allocator/src/offset/"
+            exit 1
+          fi
       - name: Cross-check non-TLS and 32-bit targets
         shell: bash
         run: |
@@ -303,24 +313,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          witnesses=(
+            'offset::tests::loom_cfg_witness_active'
+            'offset::sync::tests::loom_offset_v1_witness_active'
+            'mem::sync::tests::loom_sync_cfg_witness_active'
+          )
           plain_list="$(cargo test -p rarena-allocator --features std,mem,offset --lib -- --list)"
-          if grep -Fq 'offset::tests::loom_cfg_witness_active' <<< "$plain_list"; then
-            echo "::error::offset::tests::loom_cfg_witness_active must NOT be listed without --cfg loom"
-            exit 1
-          fi
-          if grep -Fq 'mem::sync::tests::loom_sync_cfg_witness_active' <<< "$plain_list"; then
-            echo "::error::mem::sync::tests::loom_sync_cfg_witness_active must NOT be listed without --cfg loom"
-            exit 1
-          fi
+          for witness in "${witnesses[@]}"; do
+            if grep -Fq "$witness" <<< "$plain_list"; then
+              echo "::error::$witness must NOT be listed without --cfg loom"
+              exit 1
+            fi
+          done
           loom_list="$(RUSTFLAGS="--cfg loom" cargo test -p rarena-allocator --features std,mem,offset --lib -- --list)"
-          if ! grep -Fq 'offset::tests::loom_cfg_witness_active' <<< "$loom_list"; then
-            echo "::error::offset::tests::loom_cfg_witness_active MUST be listed under --cfg loom"
-            exit 1
-          fi
-          if ! grep -Fq 'mem::sync::tests::loom_sync_cfg_witness_active' <<< "$loom_list"; then
-            echo "::error::mem::sync::tests::loom_sync_cfg_witness_active MUST be listed under --cfg loom"
-            exit 1
-          fi
+          for witness in "${witnesses[@]}"; do
+            if ! grep -Fq "$witness" <<< "$loom_list"; then
+              echo "::error::$witness MUST be listed under --cfg loom"
+              exit 1
+            fi
+          done
           RUSTFLAGS="--cfg loom" cargo test -p rarena-allocator --no-default-features --features std,offset,memmap --lib
           RUSTFLAGS="--cfg loom" cargo test -p rarena-allocator --features std,mem --lib --release -- mem::sync::tests::
 

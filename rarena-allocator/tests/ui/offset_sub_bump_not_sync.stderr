@@ -1,0 +1,41 @@
+error[E0277]: `Cell<()>` cannot be shared between threads safely
+ --> tests/ui/offset_sub_bump_not_sync.rs:6:17
+  |
+6 |   assert_sync::<SubBump<'static, sync::Arena>>();
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Cell<()>` cannot be shared between threads safely
+  |
+  = help: within `SubBump<'static, rarena_allocator::offset::sync::Arena>`, the trait `Sync` is not implemented for `Cell<()>`
+  = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `PhantomData<Cell<()>>`
+ --> $RUST/core/src/marker.rs
+note: required because it appears within the type `SubBump<'static, rarena_allocator::offset::sync::Arena>`
+ --> src/offset/sub_bump.rs
+  |
+  | pub struct SubBump<'a, A: Allocator> {
+  |            ^^^^^^^
+note: required by a bound in `assert_sync`
+ --> tests/ui/offset_sub_bump_not_sync.rs:3:19
+  |
+3 | fn assert_sync<T: Sync>() {}
+  |                   ^^^^ required by this bound in `assert_sync`
+
+error[E0277]: `Cell<()>` cannot be shared between threads safely
+ --> tests/ui/offset_sub_bump_not_sync.rs:7:17
+  |
+7 |   assert_sync::<SubBumpOwned<sync::Arena>>();
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^^^ `Cell<()>` cannot be shared between threads safely
+  |
+  = help: within `SubBumpOwned<rarena_allocator::offset::sync::Arena>`, the trait `Sync` is not implemented for `Cell<()>`
+  = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `PhantomData<Cell<()>>`
+ --> $RUST/core/src/marker.rs
+note: required because it appears within the type `SubBumpOwned<rarena_allocator::offset::sync::Arena>`
+ --> src/offset/sub_bump.rs
+  |
+  | pub struct SubBumpOwned<A: Allocator> {
+  |            ^^^^^^^^^^^^
+note: required by a bound in `assert_sync`
+ --> tests/ui/offset_sub_bump_not_sync.rs:3:19
+  |
+3 | fn assert_sync<T: Sync>() {}
+  |                   ^^^^ required by this bound in `assert_sync`

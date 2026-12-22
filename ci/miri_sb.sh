@@ -35,9 +35,11 @@ cargo miri test -p rarena-allocator --target "$TARGET" --test mem_reentry --test
 cargo miri test -p rarena-allocator --target "$TARGET" --features std,mem,tracing --test mem_tracing
 cargo miri test -p rarena-allocator --target "$TARGET" --doc
 
-echo "=== Miri Stacked Borrows: Job A (retained offset surface) ==="
+echo "=== Miri Stacked Borrows: Job A (offset surface) ==="
 MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check" \
-  cargo miri test -p rarena-allocator --target "$TARGET" --no-default-features --features offset,std --lib -- --test-threads=1
+  cargo miri test -p rarena-allocator --target "$TARGET" --no-default-features --features offset,std,allocator_api2 --lib -- --test-threads=1
+MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check" \
+  cargo miri test -p rarena-allocator --target "$TARGET" --no-default-features --features offset,std,allocator_api2 --test offset_v1_miri
 
 echo "=== Miri Stacked Borrows: Job B (strict provenance multi-seed ExternalSlice) ==="
 for seed in 0 1 42; do

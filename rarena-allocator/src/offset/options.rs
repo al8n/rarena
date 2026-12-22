@@ -1,8 +1,4 @@
-use core::mem;
-
-use crate::offset::align_offset;
-
-use super::{Allocator, Error};
+use super::{Allocator, Error, memory::header_meta_for_version};
 
 /// Unknown freelist error.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
@@ -15,27 +11,25 @@ impl core::fmt::Display for UnknownFreelist {
   }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for UnknownFreelist {}
+impl core::error::Error for UnknownFreelist {}
 
-/// The freelist configuration for the ARENA.
+/// The freelist configuration for an `offset` arena.
 #[derive(Default, Debug, Clone, Copy, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(u8)]
 #[non_exhaustive]
 pub enum Freelist {
-  /// Disable freelist, once main memory is consumed out, then this ARENA cannot allocate anymore.
+  /// Disable freelist; once bump memory is exhausted, no further allocations succeed.
   None = 0,
 
-  /// A lock-free linked list which ordered by segment size (descending), when the main memory is consumed out, the following allocation will just use the head (largest segment) from freelist.
+  /// Largest-fit freelist (`O(1)` segregated highest-bin lookup in v1; descending list in v0).
   #[default]
   Optimistic = 1,
 
-  /// A lock-free linked list which ordered by segment size (ascending), when the main memory is consumed out, the following allocation will find the most suitable segment from freelist.
+  /// Best-fit freelist (`O(1)` segregated lowest-fitting-bin lookup in v1; ascending list in v0).
   Pessimistic = 2,
 
-  /// Disable freelist and skip deallocation entirely. Allocated buffers become no-ops on drop
-  /// (pure bump allocator with zero drop overhead). Once main memory is consumed, no further
-  /// allocation is possible.
+  /// Disable freelist and auto-detach legacy byte buffers on drop (pure bump allocation).
   Discard = 3,
 }
 
@@ -53,7 +47,49 @@ impl TryFrom<u8> for Freelist {
   }
 }
 
-/// Options for creating an ARENA
+/// On-disk and unified-memory format version of an `offset` arena.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[repr(u16)]
+#[non_exhaustive]
+pub enum FormatVersion {
+  /// Legacy v0.7 format (24-byte header, sorted singly-linked freelist).
+  V0 = 0,
+  /// Modernized v0.8 format (48-byte header, `O(1)` segregated freelist, endianness and crash flags).
+  #[default]
+  V1 = 1,
+}
+
+/// Compatibility policy when opening an existing legacy v0 (`format_version == 0`) file.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum LegacyV0Policy {
+  /// Allow read-only reopen (`map`, `map_copy_read_only`) of v0 files, and reject mutable reopen
+  /// (`map_mut`, `map_copy`) fail-closed with `InvalidData`.
+  #[default]
+  ReadOnlyOnly,
+  /// Allow both read-only and mutable reopen of v0 files, dispatching runtime header and freelist
+  /// operations through the v0 compatibility engine without altering the file's v0 format.
+  ReadWriteCompat,
+  /// Reject v0 files on both read-only and mutable reopen with `InvalidData`.
+  Reject,
+}
+
+/// Freelist validation and crash-recovery policy when opening an existing v1 file.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum RecoveryMode {
+  /// Reject any file with a dirty or structurally damaged freelist with `InvalidData`.
+  #[default]
+  Strict,
+  /// Validate the preamble and header strictly; if the freelist is dirty or damaged, discard the
+  /// freelist while preserving `allocated` and all committed data in `[data_offset .. allocated)`.
+  DiscardCorruptFreelist,
+}
+
+/// Configuration options for creating or opening an `offset` arena.
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
   maximum_alignment: usize,
@@ -65,6 +101,9 @@ pub struct Options {
   freelist: Freelist,
   reserved: u32,
   zeroed: bool,
+  format_version: FormatVersion,
+  legacy_v0_policy: LegacyV0Policy,
+  recovery_mode: RecoveryMode,
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   lock_meta: bool,
@@ -98,7 +137,8 @@ impl Default for Options {
 }
 
 impl Options {
-  /// Create an options for creating an ARENA with default values.
+  /// Creates options with default values (`FormatVersion::V1`, `Freelist::Optimistic`,
+  /// `LegacyV0Policy::ReadOnlyOnly`, `RecoveryMode::Strict`).
   #[inline]
   pub const fn new() -> Self {
     Self {
@@ -111,6 +151,9 @@ impl Options {
       freelist: Freelist::Optimistic,
       reserved: 0,
       zeroed: false,
+      format_version: FormatVersion::V1,
+      legacy_v0_policy: LegacyV0Policy::ReadOnlyOnly,
+      recovery_mode: RecoveryMode::Strict,
 
       #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       lock_meta: false,
@@ -137,16 +180,44 @@ impl Options {
     }
   }
 
-  /// Returns the data offset of the ARENA if the ARENA is in unified memory layout.
+  /// Returns the checked data offset for a unified layout with the specified format version,
+  /// or `None` if the prefix overflows `u32`.
+  #[inline]
+  pub fn data_offset_for_version<A: Allocator>(&self, version: FormatVersion) -> Option<usize> {
+    header_meta_for_version::<A::HeaderV0, A::HeaderV1>(self.reserved as usize, true, version)
+      .map(|(_, data_offset)| data_offset)
+  }
+
+  /// Returns the checked data offset for a unified layout with `self.format_version()`,
+  /// or `None` if the prefix overflows `u32`.
+  #[inline]
+  pub fn data_offset_unify_checked<A: Allocator>(&self) -> Option<usize> {
+    self.data_offset_for_version::<A>(self.format_version)
+  }
+
+  /// Returns the checked data offset for a non-unified layout, or `None` if `reserved + 1`
+  /// overflows `u32`.
+  #[inline]
+  pub fn data_offset_checked<A: Allocator>(&self) -> Option<usize> {
+    header_meta_for_version::<A::HeaderV0, A::HeaderV1>(
+      self.reserved as usize,
+      false,
+      self.format_version,
+    )
+    .map(|(_, data_offset)| data_offset)
+  }
+
+  /// Returns the data offset of the arena in unified memory layout for `self.format_version()`.
   ///
-  /// See also [`Options::data_offset`].
+  /// # Panics
+  /// Panics if `reserved` plus the unified header prefix overflows `u32`.
+  /// Use [`Options::data_offset_unify_checked`] for a non-panicking alternative.
   ///
   /// ## Example
   ///
   /// ```rust
   /// use rarena_allocator::offset::{sync, unsync, Options, Allocator};
   ///
-  /// // Create a sync ARENA.
   /// let opts = Options::new().with_capacity(100);
   /// let data_offset_from_opts = opts.data_offset::<sync::Arena>();
   /// let arena = opts.alloc::<sync::Arena>().unwrap();
@@ -156,7 +227,6 @@ impl Options {
   /// let arena = opts.with_unify(true).alloc::<sync::Arena>().unwrap();
   /// assert_eq!(data_offset_from_opts, arena.data_offset());
   ///
-  /// // Create a unsync ARENA.
   /// let opts = Options::new().with_capacity(100);
   /// let data_offset_from_opts = opts.data_offset::<unsync::Arena>();
   /// let arena = opts.alloc::<unsync::Arena>().unwrap();
@@ -167,91 +237,78 @@ impl Options {
   /// assert_eq!(data_offset_from_opts, arena.data_offset());
   /// ```
   pub fn data_offset_unify<A: Allocator>(&self) -> usize {
-    let reserved = self.reserved() as usize;
-    Self::data_offset_in::<A::Header>(reserved, true)
+    self
+      .data_offset_unify_checked::<A>()
+      .expect("reserved prefix exceeds u32::MAX")
   }
 
-  /// Returns the data offset of the ARENA if the ARENA is not in unified memory layout.
+  /// Returns the data offset of the arena in non-unified memory layout.
   ///
-  /// As the file backed ARENA will only use the unified memory layout and ignore the unify configuration of `Options`,
-  /// so see also [`Options::data_offset_unify`], if you want to get the data offset of the ARENA in unified memory layout.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{sync, unsync, Options, Allocator};
-  ///
-  /// // Create a sync ARENA.
-  /// let opts = Options::new().with_capacity(100);
-  /// let data_offset_from_opts = opts.data_offset::<sync::Arena>();
-  /// let arena = opts.alloc::<sync::Arena>().unwrap();
-  /// assert_eq!(data_offset_from_opts, arena.data_offset());
-  ///
-  /// let data_offset_from_opts = opts.data_offset_unify::<sync::Arena>();
-  /// let arena = opts.with_unify(true).alloc::<sync::Arena>().unwrap();
-  /// assert_eq!(data_offset_from_opts, arena.data_offset());
-  ///
-  /// // Create a unsync ARENA.
-  /// let opts = Options::new().with_capacity(100);
-  /// let data_offset_from_opts = opts.data_offset::<unsync::Arena>();
-  /// let arena = opts.alloc::<unsync::Arena>().unwrap();
-  /// assert_eq!(data_offset_from_opts, arena.data_offset());
-  ///
-  /// let data_offset_from_opts = opts.data_offset_unify::<unsync::Arena>();
-  /// let arena = opts.with_unify(true).alloc::<unsync::Arena>().unwrap();
-  /// assert_eq!(data_offset_from_opts, arena.data_offset());
-  /// ```
+  /// # Panics
+  /// Panics if `reserved + 1` overflows `u32`.
+  /// Use [`Options::data_offset_checked`] for a non-panicking alternative.
   pub fn data_offset<A: Allocator>(&self) -> usize {
-    let reserved = self.reserved() as usize;
-    Self::data_offset_in::<A::Header>(reserved, false)
+    self
+      .data_offset_checked::<A>()
+      .expect("reserved prefix exceeds u32::MAX")
   }
 
+  /// Sets the format version for newly created arenas.
+  ///
+  /// Defaults to [`FormatVersion::V1`].
   #[inline]
-  fn data_offset_in<H>(reserved: usize, unify: bool) -> usize {
-    if unify {
-      let offset = align_offset::<H>(reserved as u32) as usize + mem::align_of::<H>();
-      offset + mem::size_of::<H>()
-    } else {
-      reserved + 1
-    }
+  pub const fn with_format_version(mut self, version: FormatVersion) -> Self {
+    self.format_version = version;
+    self
   }
 
-  /// Set the reserved of the ARENA.
+  /// Returns the configured format version for newly created arenas.
+  #[inline]
+  pub const fn format_version(&self) -> FormatVersion {
+    self.format_version
+  }
+
+  /// Sets the compatibility policy when opening an existing legacy v0 file.
   ///
-  /// The reserved is used to configure the start position of the ARENA. This is useful
-  /// when you want to add some bytes before the ARENA, e.g. when using the memory map file backed ARENA,
-  /// you can set the reserved to the size to `8` to store a 8 bytes checksum.
+  /// Defaults to [`LegacyV0Policy::ReadOnlyOnly`].
+  #[inline]
+  pub const fn with_legacy_v0_policy(mut self, policy: LegacyV0Policy) -> Self {
+    self.legacy_v0_policy = policy;
+    self
+  }
+
+  /// Returns the configured legacy v0 compatibility policy.
+  #[inline]
+  pub const fn legacy_v0_policy(&self) -> LegacyV0Policy {
+    self.legacy_v0_policy
+  }
+
+  /// Sets the crash-recovery policy when opening an existing v1 file.
   ///
-  /// The default reserved is `0`.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::Options;
-  ///
-  /// let opts = Options::new().with_reserved(8);
-  /// ```
+  /// Defaults to [`RecoveryMode::Strict`].
+  #[inline]
+  pub const fn with_recovery_mode(mut self, mode: RecoveryMode) -> Self {
+    self.recovery_mode = mode;
+    self
+  }
+
+  /// Returns the configured v1 crash-recovery policy.
+  #[inline]
+  pub const fn recovery_mode(&self) -> RecoveryMode {
+    self.recovery_mode
+  }
+
+  /// Sets the number of caller-reserved prefix bytes at the start of the arena.
   #[inline]
   pub const fn with_reserved(mut self, reserved: u32) -> Self {
     self.reserved = reserved;
     self
   }
 
-  /// Set the maximum alignment of the ARENA.
+  /// Sets the base alignment of the backing allocation (must be a power of two).
   ///
-  /// If you are trying to allocate a `T` which requires a larger alignment than this value,
-  /// then will lead to `read_unaligned`, which is undefined behavior on some platforms.
-  ///
-  /// The alignment must be a power of 2.
-  /// The default maximum alignment is `8`.
-  ///
-  /// ## Example
-  ///
-  /// ```
-  /// use rarena_allocator::offset::Options;
-  ///
-  /// let opts = Options::new().with_maximum_alignment(16);
-  /// ```
+  /// # Panics
+  /// Panics if `alignment` is not a power of two.
   #[inline]
   pub const fn with_maximum_alignment(mut self, alignment: usize) -> Self {
     assert!(
@@ -262,241 +319,85 @@ impl Options {
     self
   }
 
-  /// Set the capacity of the ARENA. If the ARENA is backed by a memory map and the original file size is less than the capacity,
-  /// then the file will be resized to the capacity.
-  ///
-  /// For vec backed ARENA and anonymous memory map backed ARENA, this configuration is required.
-  ///
-  /// For file backed ARENA, this configuration is optional, if the capacity is not set, then the capacity will be the original file size.
-  ///
-  /// The capacity must be greater than the minimum capacity of the ARENA.
-  ///
-  /// ## Example
-  ///
-  /// ```
-  /// use rarena_allocator::offset::Options;
-  ///
-  /// let opts = Options::new().with_capacity(2048);
-  /// ```
+  /// Sets the capacity of the arena in bytes.
   #[inline]
   pub const fn with_capacity(mut self, capacity: u32) -> Self {
     self.capacity = Some(capacity);
     self
   }
 
-  /// Set or unset the capacity of the ARENA. If the ARENA is backed by a memory map and the original file size is less than the capacity,
-  /// then the file will be resized to the capacity.
-  ///
-  /// For vec backed ARENA and anonymous memory map backed ARENA, this configuration is required.
-  ///
-  /// For file backed ARENA, this configuration is optional, if the capacity is not set, then the capacity will be the original file size.
-  ///
-  /// The capacity must be greater than the minimum capacity of the ARENA.
-  ///
-  /// ## Example
-  ///
-  /// ```
-  /// use rarena_allocator::offset::Options;
-  ///
-  /// let opts = Options::new().with_capacity(2048);
-  ///
-  /// /// some business logic
-  /// let opts = opts.maybe_capacity(None);
-  /// ```
+  /// Sets or clears the optional capacity of the arena in bytes.
   #[inline]
   pub const fn maybe_capacity(mut self, capacity: Option<u32>) -> Self {
     self.capacity = capacity;
     self
   }
 
-  /// Set the minimum segment size of the ARENA.
-  ///
-  /// This value controls the size of the holes.
-  ///
-  /// The default minimum segment size is `48 bytes`.
-  ///
-  /// ## Example
-  ///
-  /// ```
-  /// use rarena_allocator::offset::Options;
-  ///
-  /// let opts = Options::new().with_minimum_segment_size(64);
-  /// ```
+  /// Sets the minimum segment size threshold for freelist admission.
   #[inline]
   pub const fn with_minimum_segment_size(mut self, minimum_segment_size: u32) -> Self {
     self.minimum_segment_size = minimum_segment_size;
     self
   }
 
-  /// Set the maximum retries of the ARENA.
-  ///
-  /// This value controls how many times the ARENA will retry to allocate from slow path.
-  ///
-  /// The default maximum retries is `5`.
-  ///
-  /// ## Example
-  ///
-  /// ```
-  /// use rarena_allocator::offset::Options;
-  ///
-  /// let opts = Options::new().with_maximum_retries(10);
-  /// ```
+  /// Sets the maximum slow-path allocation retries.
   #[inline]
   pub const fn with_maximum_retries(mut self, maximum_retries: u8) -> Self {
     self.maximum_retries = maximum_retries;
     self
   }
 
-  /// Set if use the unify memory layout of the ARENA.
+  /// Sets whether in-memory arenas use the unified inline-header layout.
   ///
-  /// File backed ARENA has different memory layout with other kind backed ARENA,
-  /// set this value to `true` will unify the memory layout of the ARENA, which means
-  /// all kinds of backed ARENA will have the same memory layout.
-  ///
-  /// This value will be ignored if the ARENA is backed by a file backed memory map.
-  ///
-  /// The default value is `false`.
-  ///
-  /// ## Example
-  ///
-  /// ```
-  /// use rarena_allocator::offset::Options;
-  ///
-  /// let opts = Options::new().with_unify(true);
-  /// ```
+  /// File-backed arenas always use the unified layout.
   #[inline]
   pub const fn with_unify(mut self, unify: bool) -> Self {
     self.unify = unify;
     self
   }
 
-  /// Set the external version of the ARENA,
-  /// this is used by the application using [`Allocator`](crate::offset::Allocator)
-  /// to ensure that it doesn't open the [`Allocator`](crate::offset::Allocator)
-  /// with incompatible data format.
-  ///
-  /// The default value is `0`.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::Options;
-  ///
-  /// let opts = Options::new().with_magic_version(1);
-  /// ```
+  /// Sets the application-defined magic version checked on reopen.
   #[inline]
   pub const fn with_magic_version(mut self, magic_version: u16) -> Self {
     self.magic_version = magic_version;
     self
   }
 
-  /// Set the freelist configuration for the ARENA.
-  /// The default freelist is `Freelist::Optimistic`.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{Options, Freelist};
-  ///
-  /// let opts = Options::new().with_freelist(Freelist::Pessimistic);
-  /// ```
+  /// Sets the freelist mode. Defaults to [`Freelist::Optimistic`].
   #[inline]
   pub const fn with_freelist(mut self, freelist: Freelist) -> Self {
     self.freelist = freelist;
     self
   }
 
-  /// Set whether the ARENA should zero-initialize allocated memory.
+  /// Sets whether legacy allocation APIs and backing storage eagerly zero-initialize data bytes.
   ///
-  /// When `true`, every allocation will be zero-initialized before being returned.
-  /// When `false`, allocated memory may contain stale data from previous allocations
-  /// (the initial arena memory is still zeroed by the OS/allocator, but reused freelist
-  /// memory is not).
-  ///
-  /// The default value is `false`.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::Options;
-  ///
-  /// let opts = Options::new().with_zeroed(true);
-  ///
-  /// assert_eq!(opts.zeroed(), true);
-  /// ```
+  /// Defaults to `false`.
   #[inline]
   pub const fn with_zeroed(mut self, zeroed: bool) -> Self {
     self.zeroed = zeroed;
     self
   }
 
-  /// Get whether the ARENA zero-initializes allocated memory.
-  ///
-  /// The default value is `false`.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::Options;
-  ///
-  /// let opts = Options::new().with_zeroed(true);
-  ///
-  /// assert_eq!(opts.zeroed(), true);
-  /// ```
+  /// Returns whether eager zero-initialization is enabled.
   #[inline]
   pub const fn zeroed(&self) -> bool {
     self.zeroed
   }
 
-  /// Get the reserved of the ARENA.
-  ///
-  /// The reserved is used to configure the start position of the ARENA. This is useful
-  /// when you want to add some bytes before the ARENA, e.g. when using the memory map file backed ARENA,
-  /// you can set the reserved to the size to `8` to store a 8 bytes checksum.
-  ///
-  /// The default reserved is `0`.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::Options;
-  ///
-  /// let opts = Options::new().with_reserved(8);
-  ///
-  /// assert_eq!(opts.reserved(), 8);
-  /// ```
+  /// Returns the number of caller-reserved prefix bytes.
   #[inline]
   pub const fn reserved(&self) -> u32 {
     self.reserved
   }
 
-  /// Get the maximum alignment of the ARENA.
-  ///
-  /// ## Example
-  ///
-  /// ```
-  /// use rarena_allocator::offset::Options;
-  ///
-  /// let opts = Options::new().with_maximum_alignment(16);
-  ///
-  /// assert_eq!(opts.maximum_alignment(), 16);
-  /// ```
+  /// Returns the configured base alignment.
   #[inline]
   pub const fn maximum_alignment(&self) -> usize {
     self.maximum_alignment
   }
 
-  /// Get the capacity of the ARENA.
-  ///
-  /// ## Example
-  ///
-  /// ```
-  /// use rarena_allocator::offset::Options;
-  ///
-  /// let opts = Options::new().with_capacity(2048);
-  ///
-  /// assert_eq!(opts.capacity(), 2048);
-  /// ```
+  /// Returns the configured capacity, or `0` if unset.
   #[inline]
   pub const fn capacity(&self) -> u32 {
     match self.capacity {
@@ -505,97 +406,31 @@ impl Options {
     }
   }
 
-  /// Get the minimum segment size of the ARENA.
-  ///
-  /// ## Example
-  ///
-  /// ```
-  /// use rarena_allocator::offset::Options;
-  ///
-  /// let opts = Options::new().with_minimum_segment_size(64);
-  ///
-  /// assert_eq!(opts.minimum_segment_size(), 64);
-  /// ```
+  /// Returns the configured minimum segment size threshold.
   #[inline]
   pub const fn minimum_segment_size(&self) -> u32 {
     self.minimum_segment_size
   }
 
-  /// Get the maximum retries of the ARENA.
-  /// This value controls how many times the ARENA will retry to allocate from slow path.
-  ///
-  /// The default maximum retries is `5`.
-  ///
-  /// ## Example
-  ///
-  /// ```
-  /// use rarena_allocator::offset::Options;
-  ///
-  /// let opts = Options::new().with_maximum_retries(10);
-  ///
-  /// assert_eq!(opts.maximum_retries(), 10);
-  /// ```
+  /// Returns the configured maximum slow-path retries.
   #[inline]
   pub const fn maximum_retries(&self) -> u8 {
     self.maximum_retries
   }
 
-  /// Get if use the unify memory layout of the ARENA.
-  ///
-  /// File backed ARENA has different memory layout with other kind backed ARENA,
-  /// set this value to `true` will unify the memory layout of the ARENA, which means
-  /// all kinds of backed ARENA will have the same memory layout.
-  ///
-  /// This value will be ignored if the ARENA is backed by a file backed memory map.
-  ///  
-  /// The default value is `false`.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::Options;
-  ///
-  /// let opts = Options::new().with_unify(true);
-  ///
-  /// assert_eq!(opts.unify(), true);
-  /// ```
+  /// Returns whether unified memory layout is enabled for in-memory arenas.
   #[inline]
   pub const fn unify(&self) -> bool {
     self.unify
   }
 
-  /// Get the external version of the ARENA,
-  /// this is used by the application using [`Allocator`](crate::offset::Allocator)
-  /// to ensure that it doesn't open the [`Allocator`](crate::offset::Allocator)
-  /// with incompatible data format.
-  ///
-  /// The default value is `0`.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::Options;
-  ///
-  /// let opts = Options::new().with_magic_version(1);
-  ///
-  /// assert_eq!(opts.magic_version(), 1);
-  /// ```
+  /// Returns the configured application magic version.
   #[inline]
   pub const fn magic_version(&self) -> u16 {
     self.magic_version
   }
 
-  /// Get the freelist configuration for the ARENA.
-  ///
-  /// ## Example
-  ///
-  /// ```rust
-  /// use rarena_allocator::offset::{Options, Freelist};
-  ///
-  /// let opts = Options::new().with_freelist(Freelist::Pessimistic);
-  ///
-  /// assert_eq!(opts.freelist(), Freelist::Pessimistic);
-  /// ```
+  /// Returns the configured freelist mode.
   #[inline]
   pub const fn freelist(&self) -> Freelist {
     self.freelist
@@ -604,22 +439,26 @@ impl Options {
 
 macro_rules! constructor {
   ($this:ident.$fn:ident ($($path:ident)?)) => {{
-    $crate::offset::memory::Memory::<A::RefCounter, A::PathRefCounter, A::Header>::$fn($($path,)? $this).map(::core::convert::Into::into)
+    $crate::offset::memory::Memory::<
+      A::RefCounter,
+      A::PathRefCounter,
+      A::HeaderV0,
+      A::HeaderV1,
+      A::Generation,
+    >::$fn($($path,)? $this)
+      .map(::core::convert::Into::into)
   }};
 }
 
 impl Options {
-  /// Create a new [`Allocator`](super::Allocator) which is backed by a `Vec`.
+  /// Creates a new [`Allocator`] backed by an aligned heap allocation.
   ///
   /// ## Example
   ///
   /// ```rust
   /// use rarena_allocator::offset::{sync, unsync, Options};
   ///
-  /// // Create a sync ARENA.
   /// let arena = Options::new().with_capacity(100).alloc::<sync::Arena>().unwrap();
-  ///
-  /// // Create a unsync ARENA.
   /// let arena = Options::new().with_capacity(100).alloc::<unsync::Arena>().unwrap();
   /// ```
   #[inline]
