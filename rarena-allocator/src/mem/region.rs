@@ -31,7 +31,7 @@ enum RegionBacking {
 
 /// The raw allocation is the unit of destruction. All arena pointers descend from
 /// the aligned usable window, which may be a strict subrange of that allocation.
-pub(crate) struct Region<'a> {
+pub struct Region<'a> {
   pub(crate) raw_base: NonNull<u8>,
   pub(crate) raw_len: usize,
   pub(crate) usable_base: NonNull<u8>,

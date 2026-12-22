@@ -180,9 +180,9 @@ impl BlockWords {
 /// the construction of a composite span descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SpanBounds {
-  first_header: usize,
-  end_sentinel: usize,
-  initial_size: usize,
+  pub(crate) first_header: usize,
+  pub(crate) end_sentinel: usize,
+  pub(crate) initial_size: usize,
 }
 
 impl SpanBounds {
@@ -307,8 +307,8 @@ fn mapping_search<P: TlsfProfile>(size: usize) -> Option<Bin> {
 /// A prevalidated allocation plan. The caller keeps the free block linked,
 /// or the fresh span unpublished, until all fallible work is complete.
 #[derive(Clone, Copy)]
-struct Carve {
-  hdr: usize,
+pub(crate) struct Carve {
+  pub(crate) hdr: usize,
   end: usize,
   flags: usize,
   aligned_hdr: usize,
@@ -355,8 +355,11 @@ impl Carve {
     })
   }
 
-  #[allow(dead_code, reason = "Used by the composite TLSF span manager")]
-  fn fresh<P: TlsfProfile>(root: NonNull<u8>, bounds: SpanBounds, layout: Layout) -> Option<Self> {
+  pub(crate) fn fresh<P: TlsfProfile>(
+    root: NonNull<u8>,
+    bounds: SpanBounds,
+    layout: Layout,
+  ) -> Option<Self> {
     Self::check_fit::<P>(
       root,
       bounds.first_header,
@@ -369,11 +372,11 @@ impl Carve {
 
 /// The free run detached by coalescing. An empty composite span can retire
 /// directly, without transiently publishing a block in the free index.
-struct Merged {
-  hdr: usize,
-  end: usize,
+pub(crate) struct Merged {
+  pub(crate) hdr: usize,
+  pub(crate) end: usize,
   flags: usize,
-  prev_phys: usize,
+  pub(crate) prev_phys: usize,
   // Absorbing a free successor leaves the final PREV_FREE_BIT set already.
   successor: Option<usize>,
 }
@@ -448,7 +451,7 @@ const _: () = {
 };
 
 impl<P: TlsfProfile> TlsfCore<P> {
-  fn new(#[cfg(rarena_asan_poison)] poison: bool) -> Self {
+  pub(crate) fn new(#[cfg(rarena_asan_poison)] poison: bool) -> Self {
     Self {
       fl_bitmap: 0,
       sl_bitmap: P::zero_sl_bitmap(),
@@ -456,6 +459,12 @@ impl<P: TlsfProfile> TlsfCore<P> {
       #[cfg(rarena_asan_poison)]
       poison,
     }
+  }
+
+  #[cfg(rarena_asan_poison)]
+  #[inline]
+  pub(crate) fn is_poisoned(&self) -> bool {
+    self.poison
   }
 
   /// # Safety
@@ -582,7 +591,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
   /// # Safety
   /// hdr is a currently linked free block of this size in this region.
   #[inline]
-  unsafe fn unlink(&mut self, root: NonNull<u8>, hdr: usize, size: usize) {
+  pub(crate) unsafe fn unlink(&mut self, root: NonNull<u8>, hdr: usize, size: usize) {
     // SAFETY: The linked block belongs to the bin for its physical size.
     unsafe { self.unlink_in_bin(root, hdr, mapping_insert::<P>(size)) };
   }
@@ -721,7 +730,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
   /// root backs every free node of this index. The index stays unchanged
   /// through the search and until commit or abandonment of its result.
   #[inline]
-  unsafe fn find_candidate(&self, root: NonNull<u8>, layout: Layout) -> Option<Carve> {
+  pub(crate) unsafe fn find_candidate(&self, root: NonNull<u8>, layout: Layout) -> Option<Carve> {
     let required = req_block_size::<P>(layout.size())?;
     let align = layout.align();
     let search = search_size::<P>(required, align).filter(|&s| s <= tlsf_max_block_size::<P>());
@@ -929,7 +938,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
   /// plan is an unchanged find_candidate or scan_bin result from this
   /// index and root.
   #[inline]
-  unsafe fn allocate_from_block(
+  pub(crate) unsafe fn allocate_from_block(
     &mut self,
     root: NonNull<u8>,
     plan: Carve,
@@ -953,8 +962,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
   /// # Safety
   /// plan is a validated fresh span in this region whose descriptor has
   /// just committed. None of the span is currently indexed or user-owned.
-  #[allow(dead_code, reason = "Used by the composite TLSF span manager")]
-  unsafe fn allocate_fresh(
+  pub(crate) unsafe fn allocate_fresh(
     &mut self,
     root: NonNull<u8>,
     plan: Carve,
@@ -1152,7 +1160,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
   /// addr identifies a live nonempty allocation in this region. The caller
   /// relinquishes the complete physical payload, including any unused tail.
   #[inline]
-  unsafe fn coalesce(
+  pub(crate) unsafe fn coalesce(
     &mut self,
     root: NonNull<u8>,
     addr: usize,
@@ -1201,7 +1209,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
   /// # Safety
   /// merged is the unpublished result of coalesce in this same region.
   #[inline]
-  unsafe fn publish(&mut self, root: NonNull<u8>, merged: Merged) {
+  pub(crate) unsafe fn publish(&mut self, root: NonNull<u8>, merged: Merged) {
     // SAFETY: A live successor or sentinel is unchanged since coalescing.
     // After absorbing a right neighbor its successor already follows free storage.
     unsafe {
@@ -1479,13 +1487,13 @@ impl<P: TlsfProfile> TlsfCore<P> {
 // indexed free block. Its descriptor also links it into the eviction list.
 use super::{
   granule::{DESC_NONE, DescriptorPool, GranuleSpanPool, Span, TagMode},
-  math::{granule_size, granules_to_bytes},
+  math::{granule_size, granules_to_bytes, meta_granules_for_descriptors},
   options::TlsfOptions,
 };
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SpanState {
+pub(crate) enum SpanState {
   Active,
   EmptyCached,
   Retired,
@@ -1494,13 +1502,13 @@ enum SpanState {
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub(crate) struct TlsfSpanMeta {
-  span: Span,
-  first_hdr_off: usize,
-  sentinel_off: usize,
-  live_allocs: usize,
-  prev: u32,
-  next: u32,
-  cache_state: SpanState,
+  pub(crate) span: Span,
+  pub(crate) first_hdr_off: usize,
+  pub(crate) sentinel_off: usize,
+  pub(crate) live_allocs: usize,
+  pub(crate) prev: u32,
+  pub(crate) next: u32,
+  pub(crate) cache_state: SpanState,
 }
 
 const _: () = {
@@ -1508,16 +1516,13 @@ const _: () = {
   assert!(align_of::<TlsfSpanMeta>() == 64);
 };
 
-#[allow(
-  dead_code,
-  reason = "Composite TLSF span manager is exercised independently before composite routing"
-)]
 pub(crate) struct CompositeTlsf<P: TlsfProfile, const PAGE_SHIFT: u32> {
   core: TlsfCore<P>,
   descriptors: DescriptorPool<TlsfSpanMeta>,
   root: NonNull<u8>,
   usable_len: usize,
   span_granules: u32,
+  live_allocs: usize,
   active_spans: usize,
   empty_span_list: u32,
   empty_spans_cached: usize,
@@ -1525,11 +1530,14 @@ pub(crate) struct CompositeTlsf<P: TlsfProfile, const PAGE_SHIFT: u32> {
   zero_on_free: bool,
 }
 
-#[allow(
-  dead_code,
-  reason = "Composite TLSF span manager is exercised independently before composite routing"
-)]
 impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
+  /// Minimum data granules required to hold one composite TLSF span plus one descriptor granule.
+  pub(crate) fn min_data_granules(span_granules: u32) -> Result<usize, InitError> {
+    meta_granules_for_descriptors(1, PAGE_SHIFT)
+      .and_then(|meta| meta.checked_add(span_granules as usize))
+      .ok_or(InitError::CapacityTooSmall)
+  }
+
   /// # Safety
   /// The caller assigns the fresh, zeroed directory exclusively to this
   /// engine and keeps the pool and backing alive for its entire lifetime.
@@ -1563,6 +1571,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
       root: unsafe { pool.ptr_at(0) },
       usable_len,
       span_granules,
+      live_allocs: 0,
       active_spans: 0,
       empty_span_list: DESC_NONE,
       empty_spans_cached: 0,
@@ -1571,7 +1580,18 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
     })
   }
 
+  #[inline]
+  pub(crate) fn live_allocs(&self) -> usize {
+    self.live_allocs
+  }
+
+  #[inline]
+  pub(crate) fn internal_meta_active_bytes(&self) -> usize {
+    granules_to_bytes(self.descriptors.active_meta_granules(), PAGE_SHIFT).unwrap_or(0)
+  }
+
   /// The outer allocator handles empty layouts and admission.
+  #[inline]
   pub(crate) fn allocate(
     &mut self,
     pool: &mut GranuleSpanPool<PAGE_SHIFT>,
@@ -1592,14 +1612,34 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
     }?;
     // SAFETY: A linked free block belongs to a Live descriptor. The full
     // fit was checked while that block was still linked.
-    if unsafe { self.descriptors.get(id) }.cache_state == SpanState::EmptyCached {
-      self.unlink_cached(id);
+    let cached_links = {
+      let meta = unsafe { self.descriptors.get_mut_const::<PAGE_SHIFT>(id) };
+      meta.live_allocs += 1;
+      if meta.cache_state == SpanState::EmptyCached {
+        let links = (meta.prev, meta.next);
+        meta.prev = DESC_NONE;
+        meta.next = DESC_NONE;
+        meta.cache_state = SpanState::Active;
+        Some(links)
+      } else {
+        None
+      }
+    };
+    if let Some((prev, next)) = cached_links {
+      if prev == DESC_NONE {
+        self.empty_span_list = next;
+      } else {
+        // SAFETY: Each present link names another Live cache member.
+        unsafe { self.descriptors.get_mut_const::<PAGE_SHIFT>(prev) }.next = next;
+      }
+      if next != DESC_NONE {
+        // SAFETY: The successor is still linked and Live.
+        unsafe { self.descriptors.get_mut_const::<PAGE_SHIFT>(next) }.prev = prev;
+      }
+      self.empty_spans_cached -= 1;
       self.active_spans += 1;
     }
-    // SAFETY: The ID still names the same retained span, now off the cache list.
-    let meta = unsafe { self.descriptors.get_mut(id) };
-    meta.live_allocs += 1;
-    meta.cache_state = SpanState::Active;
+    self.live_allocs += 1;
     Ok(block)
   }
 
@@ -1634,6 +1674,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
       },
     )?;
     self.active_spans += 1;
+    self.live_allocs += 1;
     // SAFETY: This span was acquired exclusively and its complete carve
     // plan validated before the transaction's single descriptor write.
     Ok(unsafe {
@@ -1653,6 +1694,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
   /// # Safety
   /// addr identifies an exclusively owned TLSF block in this region.
   /// The nonempty layouts satisfy the allocator contract for kind.
+  #[inline]
   pub(crate) unsafe fn resize_in_place(
     &mut self,
     addr: usize,
@@ -1677,23 +1719,23 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
   }
 
   /// # Safety
-  /// The caller relinquishes the complete, live TLSF allocation at addr.
-  pub(crate) unsafe fn deallocate(
+  /// `id` came from `PageMapEntry::TlsfSpan(id)` for the complete, live TLSF allocation at `addr`.
+  #[inline]
+  pub(crate) unsafe fn deallocate_with_id(
     &mut self,
     pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    id: u32,
     addr: usize,
   ) -> usize {
-    let Some(id) = pool.tlsf_span_id(addr.wrapping_sub(pool.root_addr())) else {
-      return 0;
-    };
     // SAFETY: The live payload is ours again. Detach any free neighbors
     // before deciding whether to return the entire span to the pool.
     let Some(merged) = (unsafe { self.core.coalesce(self.root, addr, self.zero_on_free) }) else {
       return 0;
     };
     let previous = merged.prev_phys;
+    self.live_allocs -= 1;
     // SAFETY: The page map names the Active owner of the relinquished block.
-    let meta = unsafe { self.descriptors.get_mut(id) };
+    let meta = unsafe { self.descriptors.get_mut_const::<PAGE_SHIFT>(id) };
     meta.live_allocs -= 1;
     if meta.live_allocs != 0 {
       // SAFETY: Other allocations still keep this span in the index.
@@ -1714,7 +1756,12 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
       meta.next = self.empty_span_list;
       if self.empty_span_list != DESC_NONE {
         // SAFETY: The previous head is a distinct Live cached descriptor.
-        unsafe { self.descriptors.get_mut(self.empty_span_list) }.prev = id;
+        unsafe {
+          self
+            .descriptors
+            .get_mut_const::<PAGE_SHIFT>(self.empty_span_list)
+        }
+        .prev = id;
       }
       self.empty_span_list = id;
       self.empty_spans_cached += 1;
@@ -1723,6 +1770,21 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
       self.retire(pool, id);
     }
     previous
+  }
+
+  /// # Safety
+  /// The caller relinquishes the complete, live TLSF allocation at addr.
+  #[cfg(test)]
+  pub(crate) unsafe fn deallocate(
+    &mut self,
+    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    addr: usize,
+  ) -> usize {
+    let Some(id) = pool.tlsf_span_id(addr.wrapping_sub(pool.root_addr())) else {
+      return 0;
+    };
+    // SAFETY: `id` came from `PageMapEntry::TlsfSpan(id)` for this live allocation.
+    unsafe { self.deallocate_with_id(pool, id, addr) }
   }
 
   // Only cached, Live descriptors are passed here. Search can choose any
@@ -1812,6 +1874,11 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
       )
     }
   }
+
+  #[cfg(test)]
+  pub(crate) fn descriptors_mut(&mut self) -> &mut DescriptorPool<TlsfSpanMeta> {
+    &mut self.descriptors
+  }
 }
 
 /// Measure one allocate/free cycle in a scratch span of 4 KiB granules.
@@ -1872,7 +1939,14 @@ pub fn measure_tlsf_vs_pagemap_ops(granules: u32) -> (usize, usize) {
     let root = region.usable_base;
     // SAFETY: The scratch region is private to this call, aligned, checked
     // against this layout and initialized before installing the pool.
-    let mut pool = unsafe { GranuleSpanPool::<SHIFT>::new(root, prefix) };
+    let mut pool = unsafe {
+      GranuleSpanPool::<SHIFT>::new(
+        root,
+        prefix,
+        #[cfg(rarena_asan_poison)]
+        false,
+      )
+    };
     let span = pool.alloc_granules_aligned(granules, granule_size(SHIFT), TagMode::TlsfSpan(0))?;
     let end = span.offset.checked_add(span.bytes)?;
     let bounds =
@@ -1941,4 +2015,4 @@ pub fn measure_tlsf_vs_pagemap_ops(granules: u32) -> (usize, usize) {
 mod tests;
 
 #[cfg(test)]
-pub(crate) use tests::verify_standalone_invariants;
+pub(crate) use tests::{verify_composite_invariants, verify_standalone_invariants};

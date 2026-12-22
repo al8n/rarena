@@ -8,7 +8,14 @@ pub(crate) mod local;
 pub(crate) mod math;
 pub(crate) mod options;
 pub(crate) mod region;
+pub(crate) mod slab;
 pub(crate) mod stats;
+#[cfg(all(
+  any(feature = "std", feature = "alloc"),
+  target_has_atomic = "64",
+  target_has_atomic = "ptr"
+))]
+pub(crate) mod sync;
 /// Native thread-local arena definitions for supported targets.
 pub mod tls;
 pub(crate) mod tlsf;
@@ -24,7 +31,12 @@ pub(crate) mod sealed {
   pub trait Sealed {}
 }
 
-pub use config::{DefaultTlsfProfile, TlsfProfile};
+#[cfg(target_pointer_width = "32")]
+pub use config::GeometricClasses32;
+pub use config::{
+  BitmapTracker, DefaultSlabClasses, DefaultTlsfProfile, FreeTracker, GeometricClasses,
+  IntrusiveFreelist, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN, SizeClassTable, TlsfProfile,
+};
 #[cfg(target_pointer_width = "32")]
 pub use config::{TlsfSl4Align8Fl28, TlsfSl5Align8Fl28};
 #[cfg(target_pointer_width = "64")]
@@ -34,21 +46,54 @@ pub use error::{
 };
 pub use local::{
   LocalArenaBackend, LocalEpochArena, LocalEpochArenaRef, LocalEpochBackend, LocalEpochInner,
-  LocalEpochRef, LocalTlsfArena, LocalTlsfInner,
+  LocalEpochRef, LocalHybridArena, LocalHybridInner, LocalHybridRef, LocalSlabArena,
+  LocalSlabBackend, LocalSlabEpochArena, LocalSlabEpochArenaRef, LocalSlabEpochInner,
+  LocalSlabInner, LocalSlabTlsfArena, LocalSlabTlsfInner, LocalTlsfArena,
+  LocalTlsfCompositeBackend, LocalTlsfEpochArena, LocalTlsfEpochArenaRef, LocalTlsfEpochInner,
+  LocalTlsfInner,
 };
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub use local::{
   LocalEpochArenaEpochHandle, LocalEpochArenaHandle, LocalEpochHandle, LocalHandle,
-  LocalTlsfArenaHandle,
+  LocalHybridEpochHandle, LocalHybridHandle, LocalSlabArenaHandle, LocalSlabEpochArenaEpochHandle,
+  LocalSlabEpochArenaHandle, LocalSlabTlsfArenaHandle, LocalTlsfArenaHandle,
+  LocalTlsfEpochArenaEpochHandle, LocalTlsfEpochArenaHandle,
 };
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub use options::FallbackGlobal;
 pub use options::{
   BackingKind, DetailedMetrics, EpochOptions, HugePageFallback, HugePagePolicy, MemoryOptions,
-  MetricsPolicy, NoMetrics, OomPolicy, Options, PreFault, PurgeMode, ReturnError, TlsfOptions,
+  MetricsPolicy, NoMetrics, OomPolicy, Options, PreFault, PurgeMode, ReturnError, SlabOptions,
+  SyncOptions, TlsfOptions,
 };
 pub use stats::{
-  ArenaStats, DiagnosticsSnapshot, EpochStats, MetricsSnapshot, PoolStats, PurgeReport, TlsfStats,
+  ArenaStats, DiagnosticsSnapshot, EpochStats, MetricsSnapshot, PoolStats, PurgeReport, SlabStats,
+  SyncStats, TlsfStats,
+};
+#[cfg(all(
+  any(feature = "std", feature = "alloc"),
+  target_has_atomic = "64",
+  target_has_atomic = "ptr"
+))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(
+    feature = "mem",
+    any(feature = "std", feature = "alloc"),
+    target_has_atomic = "64",
+    target_has_atomic = "ptr"
+  )))
+)]
+pub use sync::{
+  SyncArenaBackend, SyncEpochArena, SyncEpochArenaEpochHandle, SyncEpochArenaHandle,
+  SyncEpochArenaRef, SyncEpochBackend, SyncEpochHandle, SyncEpochInner, SyncEpochRef, SyncHandle,
+  SyncHybridArena, SyncHybridArenaEpochHandle, SyncHybridArenaHandle, SyncHybridArenaRef,
+  SyncHybridInner, SyncSlabArena, SyncSlabArenaHandle, SyncSlabBackend, SyncSlabEpochArena,
+  SyncSlabEpochArenaEpochHandle, SyncSlabEpochArenaHandle, SyncSlabEpochArenaRef,
+  SyncSlabEpochInner, SyncSlabInner, SyncSlabTlsfArena, SyncSlabTlsfArenaHandle, SyncSlabTlsfInner,
+  SyncTlsfArena, SyncTlsfArenaHandle, SyncTlsfBackend, SyncTlsfEpochArena,
+  SyncTlsfEpochArenaEpochHandle, SyncTlsfEpochArenaHandle, SyncTlsfEpochArenaRef,
+  SyncTlsfEpochInner, SyncTlsfInner,
 };
 /// Measure TLSF operations and page map writes for the operation-count benchmark.
 #[cfg(feature = "std")]

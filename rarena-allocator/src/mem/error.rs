@@ -164,7 +164,7 @@ impl fmt::Display for TlsResetError {
 
 impl core::error::Error for TlsResetError {}
 
-/// Error returned by thread-local `try_destroy()`.
+/// Error returned by explicit `try_destroy()` operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DestroyError {
@@ -179,6 +179,11 @@ pub enum DestroyError {
     /// Number of currently live (plus retained) allocations blocking destruction.
     live_allocs: usize,
   },
+  /// Other shared handles still reference the same concurrent arena (`strong_count >= 2`).
+  SharedHandles {
+    /// Number of live strong handle references to the shared arena.
+    strong_count: usize,
+  },
 }
 
 impl fmt::Display for DestroyError {
@@ -192,7 +197,13 @@ impl fmt::Display for DestroyError {
       Self::Busy { live_allocs } => {
         write!(
           f,
-          "cannot destroy thread-local arena while {live_allocs} allocation(s) remain live or retained"
+          "cannot destroy arena while {live_allocs} allocation(s) remain live or retained"
+        )
+      }
+      Self::SharedHandles { strong_count } => {
+        write!(
+          f,
+          "cannot destroy shared arena while {strong_count} handle reference(s) remain live"
         )
       }
     }
