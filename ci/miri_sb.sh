@@ -30,6 +30,7 @@ cargo miri test -p rarena-allocator --target "$TARGET" --test mem_local -- --ski
 cargo miri test -p rarena-allocator --target "$TARGET" --test mem_tlsf -- --skip external_slice
 cargo miri test -p rarena-allocator --target "$TARGET" --test mem_slab -- --skip external_slice
 cargo miri test -p rarena-allocator --target "$TARGET" --test mem_composite -- --skip external_slice
+cargo miri test -p rarena-allocator --target "$TARGET" --test mem_sync -- --skip external_slice
 cargo miri test -p rarena-allocator --target "$TARGET" --test mem_reentry --test mem_tls
 cargo miri test -p rarena-allocator --target "$TARGET" --features std,mem,tracing --test mem_tracing
 cargo miri test -p rarena-allocator --target "$TARGET" --doc
@@ -48,6 +49,8 @@ for seed in 0 1 42; do
     cargo miri test -p rarena-allocator --target "$TARGET" --test mem_slab -- external_slice
   MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-seed=${seed}" \
     cargo miri test -p rarena-allocator --target "$TARGET" --test mem_composite -- external_slice
+  MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-seed=${seed}" \
+    cargo miri test -p rarena-allocator --target "$TARGET" --test mem_sync -- external_slice
 done
 
 echo "=== Miri Stacked Borrows: Job C (isolated leak tests) ==="

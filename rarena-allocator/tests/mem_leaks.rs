@@ -740,3 +740,101 @@ fn hybrid_forgotten_alloc_and_cross_view_retained_frees() {
   unsafe { handle.deallocate(fb2.cast(), l64k) };
   drop(handle);
 }
+
+#[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
+#[test]
+fn sync_hybrid_box_leak_escaping_worker_thread_keeps_backing_valid() {
+  use rarena_allocator::mem::{SizeClassTable, SyncHybridArena, SyncOptions};
+
+  struct Small4K;
+  impl SizeClassTable for Small4K {
+    const SLOTS: &'static [usize] = &[8, 16, 32, 64, 128, 256, 512, 1024, 2048];
+  }
+
+  let opts = Options::new()
+    .with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AlignedHeap)
+        .with_virtual_capacity(24 * 4096),
+    )
+    .with_epoch(EpochOptions::new().with_chunk_size(4096))
+    .with_tlsf(
+      TlsfOptions::new()
+        .with_span_size(4096)
+        .with_huge_direct_threshold(8192),
+    )
+    .with_sync(SyncOptions::new().with_max_shards(4));
+
+  let handle = SyncHybridArena::<
+    12,
+    11,
+    Small4K,
+    IntrusiveFreelist,
+    DefaultTlsfProfile,
+    true,
+    true,
+    ReturnError,
+    DetailedMetrics,
+  >::try_new(opts)
+  .unwrap()
+  .into_handle();
+
+  let worker_handle = handle.clone();
+  let leaked: &'static mut [u64; 8] = std::thread::spawn(move || {
+    let boxed = Box::new_in([0xCAFE_BABE_1234_5678u64; 8], worker_handle);
+    Box::leak(boxed)
+  })
+  .join()
+  .unwrap();
+
+  // Dropping the final handle with a live leaked allocation must leak the owned backing so
+  // `leaked` remains valid without use-after-free.
+  drop(handle);
+  assert!(leaked.iter().all(|&v| v == 0xCAFE_BABE_1234_5678));
+  leaked[0] = 0xDEAD_BEEF_8765_4321;
+  assert_eq!(leaked[0], 0xDEAD_BEEF_8765_4321);
+}
+
+#[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
+#[test]
+fn sync_external_slice_forgotten_box_leaves_backing_accessible() {
+  use core::mem::MaybeUninit;
+  use rarena_allocator::mem::{SizeClassTable, SyncHybridArena, SyncOptions};
+
+  struct Small4K;
+  impl SizeClassTable for Small4K {
+    const SLOTS: &'static [usize] = &[8, 16, 32, 64, 128, 256, 512, 1024, 2048];
+  }
+
+  #[derive(Clone, Copy)]
+  #[repr(C, align(4096))]
+  struct Page4K([MaybeUninit<u8>; 4096]);
+
+  let mut pages = vec![Page4K([MaybeUninit::new(0); 4096]); 24];
+  let byte_len = pages.len() * 4096;
+  {
+    // SAFETY: Contiguous `Page4K` array reinterpreted as `[MaybeUninit<u8>]`.
+    let slice = unsafe {
+      core::slice::from_raw_parts_mut(pages.as_mut_ptr().cast::<MaybeUninit<u8>>(), byte_len)
+    };
+    let opts = Options::new()
+      .with_epoch(EpochOptions::new().with_chunk_size(4096))
+      .with_tlsf(
+        TlsfOptions::new()
+          .with_span_size(4096)
+          .with_huge_direct_threshold(8192),
+      )
+      .with_sync(SyncOptions::new().with_max_shards(2));
+
+    let arena = SyncHybridArena::<12, 11, Small4K>::try_from_slice(slice, opts).unwrap();
+    let boxed = Box::new_in([0x5Au8; 64], &arena);
+    core::mem::forget(boxed);
+    drop(arena);
+  }
+
+  // Borrowed backing is never poisoned under ASan and stays readable/writable after `'a` ends.
+  for page in &mut pages {
+    page.0[0] = MaybeUninit::new(0x33);
+    page.0[4095] = MaybeUninit::new(0x44);
+  }
+}

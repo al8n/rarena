@@ -383,6 +383,7 @@ impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy>
       fallback_live_allocs: self.counts.fallback_live_allocs,
       retained_region_frees: 0,
       retained_fallback_frees: 0,
+      sync: None,
       metrics: self.counts.metrics.snapshot(),
     }
   }
@@ -589,6 +590,7 @@ impl<P: TlsfProfile, O: OomPolicy, M: MetricsPolicy> Backend for LocalTlsfInner<
       fallback_live_allocs: self.counts.fallback_live_allocs,
       retained_region_frees: 0,
       retained_fallback_frees: 0,
+      sync: None,
       metrics: self.counts.metrics.snapshot(),
     }
   }
@@ -830,6 +832,7 @@ impl<C: SizeClassTable, T: FreeTracker, const P: u32, const S: u32, O: OomPolicy
       fallback_live_allocs: self.counts.fallback_live_allocs,
       retained_region_frees: 0,
       retained_fallback_frees: 0,
+      sync: None,
       metrics: self.counts.metrics.snapshot(),
     }
   }
@@ -1208,6 +1211,7 @@ impl<
       fallback_live_allocs: self.counts.fallback_live_allocs,
       retained_region_frees: 0,
       retained_fallback_frees: 0,
+      sync: None,
       metrics: self.counts.metrics.snapshot(),
     }
   }
@@ -1556,6 +1560,7 @@ impl<TP: TlsfProfile, const P: u32, const TL: bool, const AR: bool, O: OomPolicy
       fallback_live_allocs: self.counts.fallback_live_allocs,
       retained_region_frees: 0,
       retained_fallback_frees: 0,
+      sync: None,
       metrics: self.counts.metrics.snapshot(),
     }
   }
@@ -2016,6 +2021,7 @@ impl<
       fallback_live_allocs: self.counts.fallback_live_allocs,
       retained_region_frees: 0,
       retained_fallback_frees: 0,
+      sync: None,
       metrics: self.counts.metrics.snapshot(),
     }
   }
@@ -2617,6 +2623,7 @@ impl<
       fallback_live_allocs: self.counts.fallback_live_allocs,
       retained_region_frees: 0,
       retained_fallback_frees: 0,
+      sync: None,
       metrics: self.counts.metrics.snapshot(),
     }
   }

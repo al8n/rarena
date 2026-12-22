@@ -175,6 +175,186 @@ def strip_metrics_from_local_rs(source: str) -> str:
     return out
 
 
+def strip_metrics_from_sync_rs(source: str) -> str:
+    """Produce a genuinely uninstrumented sync.rs with zero MetricsTracker fields or calls."""
+    out = source
+    replacements = [
+        ("  metrics: M,\n", "  _metrics: PhantomData<M>,\n", 1),
+        ("        metrics: M::default(),\n", "        _metrics: PhantomData,\n", 1),
+        (
+            "  global_metrics: <<A::Metrics as MetricsPolicy>::Storage as MetricsTracker>::GlobalSync,\n",
+            "  _global_metrics: PhantomData<A::Metrics>,\n",
+            1,
+        ),
+        (
+            "      global_metrics: <<<A::Metrics as MetricsPolicy>::Storage as MetricsTracker>::GlobalSync>::new(\n      ),\n",
+            "      _global_metrics: PhantomData,\n",
+            1,
+        ),
+        (
+            "  const METRICS_ENABLED: bool = <A::Metrics as MetricsPolicy>::ENABLED;\n",
+            "",
+            1,
+        ),
+        (
+            "    let is_realloc = Self::METRICS_ENABLED && (raw_off & REMOTE_REALLOC_FLAG) != 0;\n"
+            "    let off = if Self::METRICS_ENABLED {\n"
+            "      raw_off & !REMOTE_REALLOC_FLAG\n"
+            "    } else {\n"
+            "      raw_off\n"
+            "    };\n",
+            "    let off = raw_off;\n",
+            1,
+        ),
+        (
+            "    let prev_phys = match entry.decode(g) {\n",
+            "    let _ = match entry.decode(g) {\n",
+            1,
+        ),
+        (
+            "            let prev_phys = unsafe {\n",
+            "            let _ = unsafe {\n",
+            2,
+        ),
+        (
+            "            let tail_lifo_hit = match unsafe { inner.engine.try_dealloc_epoch_active(addr, old) } {\n",
+            "            let _ = match unsafe { inner.engine.try_dealloc_epoch_active(addr, old) } {\n",
+            1,
+        ),
+        (
+            "        if let Some((block, tail_lifo_hit)) = in_place {\n",
+            "        if let Some((block, _)) = in_place {\n",
+            1,
+        ),
+        (
+            "        let (prev_phys, tail_lifo_hit) = match owner {\n",
+            "        let (_, _) = match owner {\n",
+            1,
+        ),
+        (
+            "        let raw_off = if Self::METRICS_ENABLED {\n"
+            "          off | REMOTE_REALLOC_FLAG\n"
+            "        } else {\n"
+            "          off\n"
+            "        };\n",
+            "        let raw_off = off;\n",
+            1,
+        ),
+        (
+            "        if let Some((block, prev_bytes)) = in_place {\n",
+            "        if let Some((block, _)) = in_place {\n",
+            1,
+        ),
+        (
+            "    let mut shard_metrics = if Self::METRICS_ENABLED {\n"
+            "      Some(MetricsSnapshot::default())\n"
+            "    } else {\n"
+            "      None\n"
+            "    };\n",
+            "",
+            1,
+        ),
+        (
+            "    let metrics = self.global_metrics.finalize_snapshot(shard_metrics);\n",
+            "    let metrics = None;\n",
+            1,
+        ),
+    ]
+    for old, new, expected_count in replacements:
+        if out.count(old) != expected_count:
+            raise ValueError(
+                f"Expected {expected_count} occurrences in sync.rs for {old!r}, found {out.count(old)}"
+            )
+        out = out.replace(old, new)
+
+    # Remove metrics-only prev_phys read in resize_impl
+    prev_phys_pat = re.compile(
+        r"(?m)^        let prev_phys = if Self::METRICS_ENABLED \{\n"
+        r"(?:          [^\n]*\n)+"
+        r"        \} else \{\n"
+        r"          0\n"
+        r"        \};\n"
+    )
+    out, n_prev = prev_phys_pat.subn("", out)
+    if n_prev != 1:
+        raise ValueError(f"Expected 1 prev_phys metrics read in sync.rs, removed {n_prev}")
+
+    # Remove stats() shard metrics aggregation guard
+    stats_agg_pat = re.compile(
+        r"(?m)^      if Self::METRICS_ENABLED\n"
+        r"        && let \(Some\(acc\), Some\(snap\)\) = \(shard_metrics\.as_mut\(\), inner\.metrics\.snapshot\(\)\)\n"
+        r"      \{\n"
+        r"(?:        [^\n]*\n)+"
+        r"      \}\n"
+    )
+    out, n_agg = stats_agg_pat.subn("", out)
+    if n_agg != 1:
+        raise ValueError(f"Expected 1 shard_metrics aggregation block in sync.rs, removed {n_agg}")
+
+    allowed_methods = {
+        "add_live",
+        "sub_live",
+        "apply_net_delta",
+        "record_region_alloc",
+        "record_region_dealloc",
+        "record_region_to_region_realloc",
+        "record_region_to_global_realloc",
+        "record_tail_lifo_hit",
+        "record_in_place_grow_hit",
+        "record_global_region_alloc",
+        "record_global_fallback_alloc",
+        "record_global_fallback_dealloc",
+        "record_global_region_dealloc",
+        "record_global_region_to_region_realloc",
+        "record_global_region_to_global_realloc",
+        "record_global_to_global_realloc",
+        "record_foreign_to_region_realloc_queued",
+        "record_foreign_to_global_realloc_queued",
+        "record_global_failed_alloc",
+        "size",
+        "len",
+    }
+
+    def remove_sync_guard(match: re.Match[str]) -> str:
+        body = match.group("body")
+        calls = re.findall(r"\.\s*([a-zA-Z0-9_]+)\s*\(", body)
+        if not calls:
+            raise ValueError(f"Empty sync.rs metrics guard body:\n{body}")
+        unknown = [c for c in calls if c not in allowed_methods]
+        if unknown or re.search(
+            r"\b(diagnostics|fallback_live_allocs|huge_live_allocs|Global)\b", body
+        ):
+            raise ValueError(f"Unexpected call {unknown} inside sync.rs metrics guard:\n{body}")
+        return ""
+
+    guard_pat = re.compile(
+        r"(?m)^(?P<i> *)if (?:RECORD_ALLOC && )?Self::METRICS_ENABLED \{\n"
+        r"(?P<body>(?:(?P=i) [^\n]*\n)+)(?P=i)\}\n(?!\s*else\b)"
+    )
+    out, n_guards = guard_pat.subn(remove_sync_guard, out)
+    if n_guards != 30:
+        raise ValueError(f"Expected 30 metrics guards in sync.rs, removed {n_guards}")
+
+    cell_start = out.index("impl<A: SyncArenaBackend> SyncCell<A> {")
+    cell_tail = out[cell_start:]
+    if re.search(r"\bMETRICS_ENABLED\b|\bglobal_metrics\b|inner\.metrics\b", cell_tail):
+        raise ValueError("Residual metrics instrumentation remained in SyncCell after stripping sync.rs")
+
+    for required in (
+        "diagnostics",
+        "fallback_live_allocs",
+        "huge_live_allocs",
+        "dealloc_slab",
+        "dealloc_tlsf",
+        "alloc_epoch",
+        "Global.",
+    ):
+        if out.count(required) != source.count(required):
+            raise ValueError(f"Metrics stripping altered required sync.rs symbol count: {required}")
+
+    return out
+
+
 def parse_callgrind_ir(path: pathlib.Path) -> int:
     text = path.read_text(encoding="utf-8")
     for line in text.splitlines():
@@ -485,6 +665,26 @@ def run_selftest() -> int:
             print_callgrind_fn_diff("W3", nm, un)
         assert "W3 function self Ir diagnostic unavailable:" in output.getvalue()
 
+    print("check_nometrics_parity.py selftest (local.rs): OK")
+
+    sync_rs = pathlib.Path(__file__).resolve().parent.parent / "rarena-allocator/src/mem/sync.rs"
+    sync_src = sync_rs.read_text(encoding="utf-8")
+    sync_stripped = strip_metrics_from_sync_rs(sync_src)
+    assert "_metrics: PhantomData<M>," in sync_stripped
+    assert "_global_metrics: PhantomData<A::Metrics>," in sync_stripped
+    assert "METRICS_ENABLED" not in sync_stripped
+    bad_sync = sync_src.replace(
+        "self.global_metrics.record_global_failed_alloc();",
+        "self.diagnostics.record_oom();\n      self.global_metrics.record_global_failed_alloc();",
+        1,
+    )
+    try:
+        strip_metrics_from_sync_rs(bad_sync)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("sync stripper accepted unrelated statement inside metrics guard")
+
     print("check_nometrics_parity.py selftest: OK")
     return 0
 
@@ -521,6 +721,11 @@ def main(argv: Sequence[str]) -> int:
         strip_metrics_from_local_rs(uninstr_local.read_text(encoding="utf-8")),
         encoding="utf-8",
     )
+    uninstr_sync = uninstr_dir / "rarena-allocator" / "src" / "mem" / "sync.rs"
+    uninstr_sync.write_text(
+        strip_metrics_from_sync_rs(uninstr_sync.read_text(encoding="utf-8")),
+        encoding="utf-8",
+    )
 
     real_w1 = build_bench(repo_root, "w1_slab")
     uninstr_w1 = build_bench(uninstr_dir, "w1_slab")
@@ -532,6 +737,8 @@ def main(argv: Sequence[str]) -> int:
     uninstr_w4 = build_bench(uninstr_dir, "w4_tlsf")
     real_w5 = build_bench(repo_root, "w5_overaligned")
     uninstr_w5 = build_bench(uninstr_dir, "w5_overaligned")
+    real_w6 = build_bench(repo_root, "w6_concurrent")
+    uninstr_w6 = build_bench(uninstr_dir, "w6_concurrent")
 
     w1_fl_size_real = measure_size(real_w1, "--print-nometrics-size")
     w1_fl_size_uninstr = measure_size(uninstr_w1, "--print-nometrics-size")
@@ -552,6 +759,10 @@ def main(argv: Sequence[str]) -> int:
     w4_size_real = measure_size(real_w4)
     w4_size_uninstr = measure_size(uninstr_w4)
     w4_size_delta = w4_size_real - w4_size_uninstr
+
+    w6_size_real = measure_size(real_w6)
+    w6_size_uninstr = measure_size(uninstr_w6)
+    w6_size_delta = w6_size_real - w6_size_uninstr
 
     w1_fl_ir_nm = run_callgrind(
         real_w1, "rarena_w1_freelist_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w1fl.nm.out"
@@ -685,6 +896,17 @@ def main(argv: Sequence[str]) -> int:
     )
     w5_hyb_ir_delta = w5_hyb_ir_nm - w5_hyb_ir_un
 
+    w6_sync_ir_nm = run_callgrind(
+        real_w6, "rarena_w6_sync_hybrid_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w6sync.nm.out"
+    )
+    w6_sync_ir_un = run_callgrind(
+        uninstr_w6, "rarena_w6_sync_hybrid_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w6sync.un.out"
+    )
+    w6_sync_ir_det = run_callgrind(
+        real_w6, "rarena_w6_sync_hybrid_hot_detailed", "--callgrind-detailed", work_dir / "cg.w6sync.det.out"
+    )
+    w6_sync_ir_delta = w6_sync_ir_nm - w6_sync_ir_un
+
     rows = [
         "## NoMetrics Callgrind `Ir` & `size_of` Parity",
         "",
@@ -695,6 +917,7 @@ def main(argv: Sequence[str]) -> int:
         f"| `size_of::<LocalHybridArena>()` (bytes) | {w1_hyb_size_real} | {w1_hyb_size_uninstr} | — | {w1_hyb_size_delta} |",
         f"| `size_of::<LocalEpochArena>()` (bytes) | {w3_size_real} | {w3_size_uninstr} | — | {w3_size_delta} |",
         f"| `size_of::<LocalTlsfArena>()` (bytes) | {w4_size_real} | {w4_size_uninstr} | — | {w4_size_delta} |",
+        f"| `size_of::<SyncHybridArena>()` (bytes) | {w6_size_real} | {w6_size_uninstr} | — | {w6_size_delta} |",
         f"| Callgrind `Ir` (W1 Slab Freelist 1k LIFO) | {w1_fl_ir_nm} | {w1_fl_ir_un} | {w1_fl_ir_det} | {w1_fl_ir_delta} |",
         f"| Callgrind `Ir` (W1 Slab Bitmap 1k LIFO) | {w1_bm_ir_nm} | {w1_bm_ir_un} | {w1_bm_ir_det} | {w1_bm_ir_delta} |",
         f"| Callgrind `Ir` (W1 Hybrid 1k LIFO) | {w1_hyb_ir_nm} | {w1_hyb_ir_un} | {w1_hyb_ir_det} | {w1_hyb_ir_delta} |",
@@ -707,6 +930,7 @@ def main(argv: Sequence[str]) -> int:
         f"| Callgrind `Ir` (W4 Hybrid 2 cycles) | {w4_hyb_ir_nm} | {w4_hyb_ir_un} | {w4_hyb_ir_det} | {w4_hyb_ir_delta} |",
         f"| Callgrind `Ir` (W5 TLSF 1024 ops) | {w5_ir_nm} | {w5_ir_un} | {w5_ir_det} | {w5_ir_delta} |",
         f"| Callgrind `Ir` (W5 Hybrid 1024 ops) | {w5_hyb_ir_nm} | {w5_hyb_ir_un} | {w5_hyb_ir_det} | {w5_hyb_ir_delta} |",
+        f"| Callgrind `Ir` (W6 SyncHybrid 1T 1k ops) | {w6_sync_ir_nm} | {w6_sync_ir_un} | {w6_sync_ir_det} | {w6_sync_ir_delta} |",
     ]
 
     errors = []
@@ -716,6 +940,7 @@ def main(argv: Sequence[str]) -> int:
         ("LocalHybridArena", w1_hyb_size_delta),
         ("LocalEpochArena", w3_size_delta),
         ("LocalTlsfArena", w4_size_delta),
+        ("SyncHybridArena", w6_size_delta),
     ]:
         if delta != 0:
             errors.append(f"{label} NoMetrics size_of delta is non-zero: {delta} bytes")
@@ -732,6 +957,7 @@ def main(argv: Sequence[str]) -> int:
         ("W4[Hybrid]", "w4hyb", w4_hyb_ir_nm, w4_hyb_ir_un, w4_hyb_ir_det, w4_hyb_ir_delta),
         ("W5", "w5", w5_ir_nm, w5_ir_un, w5_ir_det, w5_ir_delta),
         ("W5[Hybrid]", "w5hyb", w5_hyb_ir_nm, w5_hyb_ir_un, w5_hyb_ir_det, w5_hyb_ir_delta),
+        ("W6[SyncHybrid 1T]", "w6sync", w6_sync_ir_nm, w6_sync_ir_un, w6_sync_ir_det, w6_sync_ir_delta),
     ]:
         if delta != 0:
             errors.append(f"{name} NoMetrics Callgrind Ir delta is non-zero: {delta} ({nm} vs {un})")

@@ -10,6 +10,12 @@ pub(crate) mod options;
 pub(crate) mod region;
 pub(crate) mod slab;
 pub(crate) mod stats;
+#[cfg(all(
+  any(feature = "std", feature = "alloc"),
+  target_has_atomic = "64",
+  target_has_atomic = "ptr"
+))]
+pub(crate) mod sync;
 /// Native thread-local arena definitions for supported targets.
 pub mod tls;
 pub(crate) mod tlsf;
@@ -58,11 +64,36 @@ pub use options::FallbackGlobal;
 pub use options::{
   BackingKind, DetailedMetrics, EpochOptions, HugePageFallback, HugePagePolicy, MemoryOptions,
   MetricsPolicy, NoMetrics, OomPolicy, Options, PreFault, PurgeMode, ReturnError, SlabOptions,
-  TlsfOptions,
+  SyncOptions, TlsfOptions,
 };
 pub use stats::{
   ArenaStats, DiagnosticsSnapshot, EpochStats, MetricsSnapshot, PoolStats, PurgeReport, SlabStats,
-  TlsfStats,
+  SyncStats, TlsfStats,
+};
+#[cfg(all(
+  any(feature = "std", feature = "alloc"),
+  target_has_atomic = "64",
+  target_has_atomic = "ptr"
+))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(
+    feature = "mem",
+    any(feature = "std", feature = "alloc"),
+    target_has_atomic = "64",
+    target_has_atomic = "ptr"
+  )))
+)]
+pub use sync::{
+  SyncArenaBackend, SyncEpochArena, SyncEpochArenaEpochHandle, SyncEpochArenaHandle,
+  SyncEpochArenaRef, SyncEpochBackend, SyncEpochHandle, SyncEpochInner, SyncEpochRef, SyncHandle,
+  SyncHybridArena, SyncHybridArenaEpochHandle, SyncHybridArenaHandle, SyncHybridArenaRef,
+  SyncHybridInner, SyncSlabArena, SyncSlabArenaHandle, SyncSlabBackend, SyncSlabEpochArena,
+  SyncSlabEpochArenaEpochHandle, SyncSlabEpochArenaHandle, SyncSlabEpochArenaRef,
+  SyncSlabEpochInner, SyncSlabInner, SyncSlabTlsfArena, SyncSlabTlsfArenaHandle, SyncSlabTlsfInner,
+  SyncTlsfArena, SyncTlsfArenaHandle, SyncTlsfBackend, SyncTlsfEpochArena,
+  SyncTlsfEpochArenaEpochHandle, SyncTlsfEpochArenaHandle, SyncTlsfEpochArenaRef,
+  SyncTlsfEpochInner, SyncTlsfInner,
 };
 /// Measure TLSF operations and page map writes for the operation-count benchmark.
 #[cfg(feature = "std")]

@@ -24,6 +24,8 @@ pub fn emit_stats(stats: &ArenaStats) {
   let slab_empty_cached_pages = stats.slab().map_or(0, |s| s.empty_cached_pages());
   let slab_live_slots = stats.slab().map_or(0, |s| s.live_slots());
   let slab_live_slot_bytes = stats.slab().map_or(0, |s| s.live_slot_bytes());
+  let sync = stats.sync().unwrap_or_default();
+  let is_sync = stats.sync().is_some();
   tracing::info!(
     target: "rarena::stats",
     requested_capacity = pool.requested_capacity(),
@@ -54,6 +56,16 @@ pub fn emit_stats(stats: &ArenaStats) {
     slab_empty_cached_pages = slab_empty_cached_pages,
     slab_live_slots = slab_live_slots,
     slab_live_slot_bytes = slab_live_slot_bytes,
+    sync_arena = is_sync,
+    sync_max_shards = sync.max_shards(),
+    sync_active_shards = sync.active_shards(),
+    sync_abandoned_shards = sync.abandoned_shards(),
+    sync_free_shards = sync.free_shards(),
+    sync_reaping_shards = sync.reaping_shards(),
+    sync_exhausted_shards = sync.exhausted_shards(),
+    sync_overflow_live_allocs = sync.overflow_live_allocs(),
+    sync_huge_live_allocs = sync.huge_live_allocs(),
+    sync_stalled_queues_observed = sync.stalled_queues_observed(),
     detailed_metrics = has_metrics,
     live_returned_bytes = m.live_returned_bytes(),
     peak_live_returned_bytes = m.peak_live_returned_bytes(),
@@ -93,6 +105,8 @@ pub fn emit_diagnostics(diag: &DiagnosticsSnapshot) {
     hugepage_fallback_events = diag.hugepage_fallback_events(),
     purge_calls = diag.purge_calls(),
     reentry_rejected_events = diag.reentry_rejected_events(),
+    scavenge_calls = diag.scavenge_calls(),
+    shard_overflow_events = diag.shard_overflow_events(),
     "rarena diagnostics snapshot"
   );
 }

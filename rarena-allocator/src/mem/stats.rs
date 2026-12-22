@@ -150,6 +150,31 @@ pub struct MetricsSnapshot {
   pub(crate) in_place_grow_hits: u64,
 }
 
+/// Concurrent sharding and remote-free state snapshot returned inside [`ArenaStats`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vitrina::View)]
+#[view(get(by = copy, const, attrs(inline)), view = none)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct SyncStats {
+  /// Configured number of dynamic shard slots (`1..=4095`, excluding the overflow shard).
+  pub(crate) max_shards: u16,
+  /// Dynamic shards currently in `Active` state (bound to a live thread).
+  pub(crate) active_shards: u16,
+  /// Dynamic shards currently in `Abandoned` state (eligible for adoption or reaping).
+  pub(crate) abandoned_shards: u16,
+  /// Dynamic shards currently in `Free` state (empty and quiescent).
+  pub(crate) free_shards: u16,
+  /// Dynamic shards observed in `Reaping` state during this snapshot.
+  pub(crate) reaping_shards: u16,
+  /// Dynamic shards permanently in `Exhausted` state after generation saturation.
+  pub(crate) exhausted_shards: u16,
+  /// Live allocations currently owned by the permanent shared overflow shard.
+  pub(crate) overflow_live_allocs: usize,
+  /// Live direct `HugeSpan` allocations owned directly by the shared granule pool.
+  pub(crate) huge_live_allocs: usize,
+  /// Number of shards whose remote-free queue observed a transient stalled producer during snapshot.
+  pub(crate) stalled_queues_observed: u16,
+}
+
 /// Resettable diagnostic event counters drained and zeroed by `take_diagnostics()`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(get(by = copy, const, attrs(inline)), view = none)]
@@ -165,6 +190,10 @@ pub struct DiagnosticsSnapshot {
   pub(crate) purge_calls: u64,
   /// Non-ZST allocator or maintenance calls rejected due to an in-flight/occupied state.
   pub(crate) reentry_rejected_events: u64,
+  /// Coalesced cross-shard scavenge passes executed on concurrent arenas.
+  pub(crate) scavenge_calls: u64,
+  /// Shard-binding misses that routed to the permanent overflow shard due to shard exhaustion.
+  pub(crate) shard_overflow_events: u64,
 }
 
 /// Point-in-time arena statistics snapshot returned by `stats()`.
@@ -180,6 +209,8 @@ pub struct ArenaStats {
   pub(crate) tlsf: Option<TlsfStats>,
   /// Slab engine statistics (when the arena includes a slab engine).
   pub(crate) slab: Option<SlabStats>,
+  /// Concurrent sharding statistics (`Some(...)` on concurrent arenas, `None` on local/TLS arenas).
+  pub(crate) sync: Option<SyncStats>,
   /// Mandatory non-resettable count of currently live in-region allocations.
   pub(crate) region_live_allocs: usize,
   /// Mandatory non-resettable count of currently live `FallbackGlobal` allocations.
@@ -207,6 +238,13 @@ pub trait MetricsTracker: Default + Copy {
   /// Whether the allocator needs to compute and record metric-only events.
   const ENABLED: bool;
 
+  #[cfg(all(
+    any(feature = "std", feature = "alloc"),
+    target_has_atomic = "64",
+    target_has_atomic = "ptr"
+  ))]
+  type GlobalSync: super::sync::SyncMetricsTracker;
+
   fn record_region_alloc(&mut self, requested: usize, returned: usize);
   fn record_fallback_alloc(&mut self, requested: usize);
   fn record_region_to_region_realloc(
@@ -231,6 +269,13 @@ pub struct NoMetricsStorage;
 
 impl MetricsTracker for NoMetricsStorage {
   const ENABLED: bool = false;
+
+  #[cfg(all(
+    any(feature = "std", feature = "alloc"),
+    target_has_atomic = "64",
+    target_has_atomic = "ptr"
+  ))]
+  type GlobalSync = super::sync::NoSyncMetricsStorage;
 
   #[inline(always)]
   fn record_region_alloc(&mut self, _requested: usize, _returned: usize) {}
@@ -282,6 +327,13 @@ pub struct DetailedMetricsStorage {
 
 impl MetricsTracker for DetailedMetricsStorage {
   const ENABLED: bool = true;
+
+  #[cfg(all(
+    any(feature = "std", feature = "alloc"),
+    target_has_atomic = "64",
+    target_has_atomic = "ptr"
+  ))]
+  type GlobalSync = super::sync::DetailedSyncMetricsStorage;
 
   #[inline]
   fn record_region_alloc(&mut self, requested: usize, returned: usize) {
@@ -419,6 +471,8 @@ impl DiagnosticsCounters {
       hugepage_fallback_events: self.hugepage_fallback_events,
       purge_calls: self.purge_calls,
       reentry_rejected_events,
+      scavenge_calls: 0,
+      shard_overflow_events: 0,
     };
     self.oom_events = 0;
     self.fallback_events = 0;

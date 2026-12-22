@@ -12,11 +12,13 @@ use core::{
 };
 use std::sync::{Arc, Mutex};
 
+#[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
+use rarena_allocator::mem::SyncHybridArena;
 use rarena_allocator::mem::{
   BackingKind, BitmapTracker, DefaultSlabClasses, DefaultTlsfProfile, DetailedMetrics,
   EpochOptions, FallbackGlobal, IntrusiveFreelist, LocalEpochArena, LocalHybridArena,
   LocalSlabArena, LocalTlsfArena, MemoryOptions, NoMetrics, Options, PurgeMode, ReturnError,
-  TlsfOptions,
+  SyncOptions, TlsfOptions,
 };
 use tracing::{Event, Id, Metadata, Subscriber, span};
 
@@ -225,6 +227,44 @@ fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
     let _ = hybrid.take_diagnostics().unwrap();
     drop(hybrid);
 
+    #[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
+    let (sync_stats, sync_diag) = {
+      let sync_opts = hyb_opts.with_sync(SyncOptions::new().with_max_shards(4));
+      let sync_arena = SyncHybridArena::<
+        16,
+        13,
+        DefaultSlabClasses,
+        IntrusiveFreelist,
+        DefaultTlsfProfile,
+        true,
+        true,
+        ReturnError,
+        DetailedMetrics,
+      >::try_new(sync_opts)
+      .unwrap();
+      let ss = sync_arena.allocate(l64).unwrap();
+      let st = sync_arena.allocate(l16k).unwrap();
+      let sh = sync_arena.allocate(l256k).unwrap();
+      let se = sync_arena.epoch().allocate(l64).unwrap();
+      let stats_snap = sync_arena.stats();
+      // SAFETY: All four allocations are live with their layouts.
+      unsafe {
+        sync_arena.deallocate(ss.cast(), l64);
+        sync_arena.deallocate(st.cast(), l16k);
+        sync_arena.deallocate(sh.cast(), l256k);
+        sync_arena.epoch().deallocate(se.cast(), l64);
+      }
+      let _ = sync_arena.set_slab_empty_page_cache_limit(1);
+      let _ = sync_arena.set_tlsf_empty_span_cache_limit(1);
+      sync_arena.advance_epoch();
+      sync_arena.reset_idle();
+      sync_arena.try_reset_all().unwrap();
+      let _ = sync_arena.purge(PurgeMode::ToPool);
+      let diag_snap = sync_arena.take_diagnostics();
+      drop(sync_arena);
+      (stats_snap, diag_snap)
+    };
+
     // Zero events emitted during all library-controlled mem calls!
     assert!(targets.lock().unwrap().is_empty());
 
@@ -234,20 +274,35 @@ fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
     rarena_allocator::tracing::emit_stats(&tlsf_stats);
     rarena_allocator::tracing::emit_stats(&slab_stats);
     rarena_allocator::tracing::emit_stats(&hybrid_stats);
+    #[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
+    {
+      rarena_allocator::tracing::emit_stats(&sync_stats);
+      rarena_allocator::tracing::emit_diagnostics(&sync_diag);
+    }
     rarena_allocator::tracing::emit_purge(&report);
     rarena_allocator::tracing::emit_diagnostics(&diag);
 
     let recorded = targets.lock().unwrap().clone();
-    assert_eq!(
-      recorded,
-      vec![
-        "rarena::stats".to_string(),
-        "rarena::stats".to_string(),
-        "rarena::stats".to_string(),
-        "rarena::stats".to_string(),
-        "rarena::purge".to_string(),
-        "rarena::diagnostics".to_string(),
-      ]
-    );
+    #[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
+    let expected = vec![
+      "rarena::stats".to_string(),
+      "rarena::stats".to_string(),
+      "rarena::stats".to_string(),
+      "rarena::stats".to_string(),
+      "rarena::stats".to_string(),
+      "rarena::diagnostics".to_string(),
+      "rarena::purge".to_string(),
+      "rarena::diagnostics".to_string(),
+    ];
+    #[cfg(not(all(target_has_atomic = "64", target_has_atomic = "ptr")))]
+    let expected = vec![
+      "rarena::stats".to_string(),
+      "rarena::stats".to_string(),
+      "rarena::stats".to_string(),
+      "rarena::stats".to_string(),
+      "rarena::purge".to_string(),
+      "rarena::diagnostics".to_string(),
+    ];
+    assert_eq!(recorded, expected);
   });
 }
