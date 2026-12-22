@@ -208,7 +208,7 @@ fn run_w1_iter<T: W1Target, const DEPTH: usize, const CORRUPT_FIRST: bool>(
     // SAFETY: 0..8 was written in Phase 1 and entry.ptr is live.
     let got = unsafe { read_u64(entry.ptr, 0) };
     if got != entry.tag {
-      // Detect corruption BEFORE deallocating this entry, then release all live blocks cleanly.
+      // Detect corruption before deallocating this entry, then release all live blocks.
       // SAFETY: entry.ptr is live with entry.layout.
       unsafe { target.dealloc(entry.ptr, entry.layout) };
       free_remaining(target, stack);

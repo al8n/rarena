@@ -278,7 +278,7 @@ fn c3_r64_tlsf_retained_region_and_fallback_frees() {
 }
 
 #[test]
-fn c3_slab_forgotten_owned_heap_allocation_leaks_backing_safely() {
+fn slab_forgotten_owned_heap_allocation_leaks_backing_safely() {
   let opts = Options::new().with_memory(
     MemoryOptions::new()
       .with_backing(BackingKind::AlignedHeap)
@@ -332,7 +332,7 @@ fn c3_slab_forgotten_owned_heap_allocation_leaks_backing_safely() {
 }
 
 #[test]
-fn c3_r64_slab_retained_region_and_fallback_frees() {
+fn slab_retained_region_and_fallback_frees() {
   type Handle = LocalSlabArenaHandle<
     'static,
     DefaultSlabClasses,

@@ -295,7 +295,6 @@ fn c8_c9_tls_tlsf_lifecycle_reinit_and_detailed_metrics() {
     let l64 = Layout::from_size_align(64, 16).unwrap();
     let l128 = Layout::from_size_align(128, 64).unwrap();
 
-    // Uninitialized state: pure ZST succeeds; nonzero fails / no-ops.
     assert_eq!(h.allocate(zst).unwrap().len(), 0);
     // SAFETY: zst has size 0.
     unsafe { h.deallocate(zst.dangling_ptr(), zst) };
@@ -367,7 +366,7 @@ fn c8_c9_tls_tlsf_lifecycle_reinit_and_detailed_metrics() {
 }
 
 #[test]
-fn c8_c9_tls_slab_lifecycle_reinit_cache_limit_and_detailed_metrics() {
+fn tls_slab_lifecycle_reinit_cache_limit_and_detailed_metrics() {
   define_tls_arena!(struct TlsSlabFl: LocalSlabInner<'static, DefaultSlabClasses, IntrusiveFreelist, 16, 13, ReturnError, DetailedMetrics>;);
   define_tls_arena!(struct TlsSlabBm: LocalSlabInner<'static, DefaultSlabClasses, BitmapTracker, 16, 13, ReturnError, NoMetrics>;);
 
@@ -380,7 +379,6 @@ fn c8_c9_tls_slab_lifecycle_reinit_cache_limit_and_detailed_metrics() {
     let l40 = Layout::from_size_align(40, 8).unwrap();
     let l60 = Layout::from_size_align(60, 8).unwrap();
 
-    // Uninitialized state: pure ZST succeeds; nonzero fails / no-ops.
     assert_eq!(h.allocate(zst).unwrap().len(), 0);
     // SAFETY: zst has size 0.
     unsafe { h.deallocate(zst.dangling_ptr(), zst) };
@@ -411,7 +409,6 @@ fn c8_c9_tls_slab_lifecycle_reinit_cache_limit_and_detailed_metrics() {
       Err(DestroyError::Busy { live_allocs: 1 })
     );
 
-    // Relocate 40 -> 60 (40 B slot -> 64 B slot), then in-place grow 60 -> 64.
     // SAFETY: p is live with l40.
     let p = unsafe { h.grow_zeroed(p.cast(), l40, l60) }.expect("grow_zeroed relocate");
     assert_eq!(p.len(), 64);
@@ -436,7 +433,6 @@ fn c8_c9_tls_slab_lifecycle_reinit_cache_limit_and_detailed_metrics() {
     assert_eq!(m.in_place_grow_hits(), 1);
     assert_eq!(st.slab().unwrap().empty_cached_pages(), 2);
 
-    // Trim cached pages live via set_slab_empty_page_cache_limit(0).
     TlsSlabFl::set_slab_empty_page_cache_limit(0).unwrap();
     assert_eq!(
       TlsSlabFl::stats()
@@ -452,14 +448,12 @@ fn c8_c9_tls_slab_lifecycle_reinit_cache_limit_and_detailed_metrics() {
     TlsSlabFl::try_destroy().expect("destroy cleanly");
     assert_eq!(TlsSlabFl::stats(), Err(TlsControlError::NotInitialized));
 
-    // Re-init on same live thread.
     TlsSlabFl::init(opts).expect("re-init slab");
     let q = h.allocate_zeroed(l64).expect("alloc after re-init");
     // SAFETY: q is live with l64.
     unsafe { h.deallocate(q.cast(), l64) };
     TlsSlabFl::try_destroy().expect("destroy final");
 
-    // Also verify BitmapTracker NoMetrics TLS slot.
     TlsSlabBm::init(opts).expect("init bitmap slab");
     let bh = TlsSlabBm::new();
     let b = bh.allocate_zeroed(l64).expect("bitmap alloc");

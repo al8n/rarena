@@ -144,7 +144,6 @@ fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
     let _ = tlsf_arena.take_diagnostics().unwrap();
     drop(tlsf_arena);
 
-    // Also exercise LocalSlabArena (Freelist + Bitmap) while subscriber panics on ANY trace call!
     let slab_fl = LocalSlabArena::<
       DefaultSlabClasses,
       IntrusiveFreelist,

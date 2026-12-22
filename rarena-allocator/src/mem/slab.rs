@@ -888,7 +888,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
       }
     };
 
-    // Peek `partial_head[cls]` WITHOUT unlinking it.
+    // Keep `partial_head[cls]` linked across the allocation unless this slot fills the page.
     let access = self.access();
     let (slot_ptr, slot_size, became_full, cls) = {
       // SAFETY: `meta_raw` is a Live `Partial` descriptor (`used < slot_cap`).
@@ -974,7 +974,6 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
         self.retire_page(pool, pid);
       }
     } else {
-      // Transition from `Full` (`used == slot_cap`) to `Partial` (`used == slot_cap - 1`).
       Self::unlink(&mut self.full_head, &mut self.descriptors, cls, pid);
       Self::push_front(
         &mut self.partial_head,
@@ -1325,7 +1324,6 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
         }
       };
 
-      // Partial list: 0 < used < slot_cap
       let mut prev = DESC_NONE;
       let mut cur = self.partial_head[cls];
       while cur != DESC_NONE {
@@ -1345,7 +1343,6 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
         cur = meta.next;
       }
 
-      // Full list: used == slot_cap
       let mut prev = DESC_NONE;
       let mut cur = self.full_head[cls];
       while cur != DESC_NONE {
@@ -1365,7 +1362,6 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
         cur = meta.next;
       }
 
-      // EmptyCached list: used == 0, len == empty_count[cls] <= empty_page_cache_limit
       let mut prev = DESC_NONE;
       let mut cur = self.empty_head[cls];
       let mut empty_seen = 0u32;
@@ -1403,7 +1399,6 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
 
     assert_eq!(total_live, self.slab_region_live_allocs());
 
-    // Every SmallSlab granule in PageMap must match a visited descriptor.
     let mut map_slabs = BTreeSet::new();
     let meta_bytes = pool.metadata_reserved_bytes();
     for g in 0..pool.num_data_granules() {

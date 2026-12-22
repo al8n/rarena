@@ -620,7 +620,7 @@ fn c10_w4_w5_zero_harness_allocations_rarena_and_rlsf() {
 }
 
 #[test]
-fn c3_c9_slab_reentry_during_pinned_external_and_zero_harness_allocs() {
+fn slab_reentry_during_pinned_external_and_zero_harness_allocs() {
   use rarena_allocator::mem::{NoMetrics, ReturnError};
 
   type SlabHandle = LocalSlabArenaHandle<
@@ -677,9 +677,7 @@ fn c3_c9_slab_reentry_during_pinned_external_and_zero_harness_allocs() {
       let zst = Layout::from_size_align(0, 8).unwrap();
       let l64 = Layout::from_size_align(64, 8).unwrap();
 
-      // Pure ZST succeeds during PinnedExternal.
       assert_eq!(h.allocate(zst).unwrap().len(), 0);
-      // Nonzero operations and control methods are rejected with InFlight / AllocError.
       assert!(h.allocate(l64).is_err());
       assert_eq!(h.stats(), Err(ControlError::InFlight));
       assert_eq!(h.purge(PurgeMode::ToPool), Err(ControlError::InFlight));
@@ -707,7 +705,6 @@ fn c3_c9_slab_reentry_during_pinned_external_and_zero_harness_allocs() {
   }
   assert_eq!(handle.stats().unwrap().total_live_allocs(), 0);
 
-  // Zero harness Global allocations during W1/W2 hot loops on LocalSlabArena (Freelist & Bitmap).
   for is_bitmap in [false, true] {
     let mut stack: Vec<(NonNull<u8>, Layout)> = Vec::with_capacity(64);
     let l128 = Layout::from_size_align(128, 8).unwrap();

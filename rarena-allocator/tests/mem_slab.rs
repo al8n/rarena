@@ -51,7 +51,7 @@ impl SizeClassTable for SparseCustomClasses {
   const SLOTS: &'static [usize] = &[64, 512, 2048];
 }
 
-fn check_14_row_slab_matrix<T: FreeTracker, M: MetricsPolicy>(zero_on_free: bool) {
+fn check_allocator_contract_matrix<T: FreeTracker, M: MetricsPolicy>(zero_on_free: bool) {
   let mut backing = AlignedBacking::new(64 * 1024, 0xCC);
   let opts = Options::new()
     .with_memory(MemoryOptions::new().with_zero_on_free(zero_on_free))
@@ -63,38 +63,42 @@ fn check_14_row_slab_matrix<T: FreeTracker, M: MetricsPolicy>(zero_on_free: bool
   .expect("try_from_slice");
 
   let zst_l = Layout::from_size_align(0, 16).unwrap();
-  // Rows 1, 2, 5, 6, 8, 10: pure ZST operations succeed with zero state mutation.
-  let z1 = arena.allocate(zst_l).expect("row 1");
+  let z1 = arena.allocate(zst_l).expect("zst allocate");
   assert_eq!(z1.len(), 0);
   assert!(z1.cast::<u8>().addr().get().is_multiple_of(16));
-  let z2 = arena.allocate_zeroed(zst_l).expect("row 2");
+  let z2 = arena.allocate_zeroed(zst_l).expect("zst allocate_zeroed");
   assert_eq!(z2.len(), 0);
   // SAFETY: zst_l has size 0.
   unsafe {
     arena.deallocate(z1.cast(), zst_l);
-    assert_eq!(arena.grow(z2.cast(), zst_l, zst_l).expect("row 6").len(), 0);
+    assert_eq!(
+      arena.grow(z2.cast(), zst_l, zst_l).expect("zst grow").len(),
+      0
+    );
     assert_eq!(
       arena
         .grow_zeroed(z2.cast(), zst_l, zst_l)
-        .expect("row 8")
+        .expect("zst grow_zeroed")
         .len(),
       0
     );
     assert_eq!(
-      arena.shrink(z2.cast(), zst_l, zst_l).expect("row 10").len(),
+      arena
+        .shrink(z2.cast(), zst_l, zst_l)
+        .expect("zst shrink")
+        .len(),
       0
     );
   }
   assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
 
-  // Row 3 & Row 4: nonzero allocate and allocate_zeroed over dirty 0xCC backing.
   let l17 = Layout::from_size_align(17, 8).unwrap();
-  let b1 = arena.allocate(l17).expect("row 3");
+  let b1 = arena.allocate(l17).expect("nonzero allocate");
   assert_eq!(b1.len(), 24);
   // SAFETY: b1 is live over 0..24.
   unsafe { b1.cast::<u8>().as_ptr().write_bytes(0x55, b1.len()) };
 
-  let b2 = arena.allocate_zeroed(l17).expect("row 4");
+  let b2 = arena.allocate_zeroed(l17).expect("nonzero allocate_zeroed");
   assert_eq!(b2.len(), 24);
   // SAFETY: b2 is live and zeroed over 0..24.
   unsafe {
@@ -106,10 +110,9 @@ fn check_14_row_slab_matrix<T: FreeTracker, M: MetricsPolicy>(zero_on_free: bool
     arena.deallocate(b2.cast(), l17);
   }
 
-  // Row 7 & Row 9: 0 -> nonzero grow / grow_zeroed delegate to allocate / allocate_zeroed.
   let l40 = Layout::from_size_align(40, 8).unwrap();
   // SAFETY: zst_l has size 0.
-  let g7 = unsafe { arena.grow(z1.cast(), zst_l, l40) }.expect("row 7");
+  let g7 = unsafe { arena.grow(z1.cast(), zst_l, l40) }.expect("zero-to-nonzero grow");
   assert_eq!(g7.len(), 64);
   // SAFETY: g7 is live over 0..64.
   unsafe {
@@ -118,7 +121,8 @@ fn check_14_row_slab_matrix<T: FreeTracker, M: MetricsPolicy>(zero_on_free: bool
   }
 
   // SAFETY: zst_l has size 0.
-  let g9 = unsafe { arena.grow_zeroed(z1.cast(), zst_l, l40) }.expect("row 9");
+  let g9 =
+    unsafe { arena.grow_zeroed(z1.cast(), zst_l, l40) }.expect("zero-to-nonzero grow_zeroed");
   assert_eq!(g9.len(), 64);
   // SAFETY: g9 is live and explicitly zeroed over 0..64.
   unsafe {
@@ -130,10 +134,9 @@ fn check_14_row_slab_matrix<T: FreeTracker, M: MetricsPolicy>(zero_on_free: bool
     g9.cast::<u8>().as_ptr().write_bytes(0x33, 40);
   }
 
-  // Row 12 & Row 13 in-place same-slot grow_zeroed (40 -> 60 inside 64 B slot).
   let l60 = Layout::from_size_align(60, 8).unwrap();
   // SAFETY: g9 is live with l40 and fits in the 64 B slot.
-  let g13_ip = unsafe { arena.grow_zeroed(g9.cast(), l40, l60) }.expect("row 13 in-place");
+  let g13_ip = unsafe { arena.grow_zeroed(g9.cast(), l40, l60) }.expect("in-place grow_zeroed");
   assert_eq!(g13_ip.cast::<u8>(), g9.cast::<u8>());
   assert_eq!(g13_ip.len(), 64);
   // SAFETY: preserves 0..40 (0x33) and zeroes 40..64.
@@ -143,10 +146,10 @@ fn check_14_row_slab_matrix<T: FreeTracker, M: MetricsPolicy>(zero_on_free: bool
     assert!(s[40..].iter().all(|&b| b == 0));
   }
 
-  // Row 13 cross-class relocate grow_zeroed (60 -> 200 inside 256 B slot).
   let l200 = Layout::from_size_align(200, 16).unwrap();
   // SAFETY: g13_ip is live with l60.
-  let g13_rel = unsafe { arena.grow_zeroed(g13_ip.cast(), l60, l200) }.expect("row 13 relocate");
+  let g13_rel =
+    unsafe { arena.grow_zeroed(g13_ip.cast(), l60, l200) }.expect("relocating grow_zeroed");
   assert_ne!(g13_rel.cast::<u8>(), g13_ip.cast::<u8>());
   assert_eq!(g13_rel.len(), 256);
   assert!(g13_rel.cast::<u8>().addr().get().is_multiple_of(16));
@@ -157,17 +160,15 @@ fn check_14_row_slab_matrix<T: FreeTracker, M: MetricsPolicy>(zero_on_free: bool
     assert!(s[40..256].iter().all(|&b| b == 0));
   }
 
-  // Row 14 in-place shrink (200 -> 100 inside 256 B slot, alignment compatible).
   let l100 = Layout::from_size_align(100, 16).unwrap();
   // SAFETY: g13_rel is live with l200.
-  let g14_ip = unsafe { arena.shrink(g13_rel.cast(), l200, l100) }.expect("row 14 in-place");
+  let g14_ip = unsafe { arena.shrink(g13_rel.cast(), l200, l100) }.expect("in-place shrink");
   assert_eq!(g14_ip.cast::<u8>(), g13_rel.cast::<u8>());
   assert_eq!(g14_ip.len(), 256);
 
-  // Row 14 shrink with stricter alignment (24 B slot at align 8 -> 16 B align 64 -> relocate!).
   let l16_a64 = Layout::from_size_align(16, 64).unwrap();
   // SAFETY: b1 is live with l17 (24 B slot).
-  let b1_s = unsafe { arena.shrink(b1.cast(), l17, l16_a64) }.expect("row 14 align shrink");
+  let b1_s = unsafe { arena.shrink(b1.cast(), l17, l16_a64) }.expect("relocating alignment shrink");
   assert!(b1_s.cast::<u8>().addr().get().is_multiple_of(64));
   // SAFETY: preserves 0..16 (0x55).
   unsafe {
@@ -178,15 +179,13 @@ fn check_14_row_slab_matrix<T: FreeTracker, M: MetricsPolicy>(zero_on_free: bool
     );
   }
 
-  // Whole-block failure preservation: grow past SMALL_MAX_SHIFT (4096 > 2048) fails and leaves
-  // the ENTIRE 0..returned_len of b1_s untouched!
   let full_len = b1_s.len();
   // SAFETY: b1_s is live over 0..full_len.
   unsafe { b1_s.cast::<u8>().as_ptr().write_bytes(0x7A, full_len) };
   let too_big = Layout::from_size_align(4096, 64).unwrap();
   // SAFETY: b1_s is live with l16_a64.
   assert!(unsafe { arena.grow(b1_s.cast(), l16_a64, too_big) }.is_err());
-  // SAFETY: failed grow must leave ENTIRE 0..full_len untouched.
+  // SAFETY: failed grow must leave 0..full_len untouched.
   unsafe {
     assert!(
       core::slice::from_raw_parts(b1_s.cast::<u8>().as_ptr(), full_len)
@@ -195,10 +194,11 @@ fn check_14_row_slab_matrix<T: FreeTracker, M: MetricsPolicy>(zero_on_free: bool
     );
   }
 
-  // Row 11: shrink(nonzero -> 0) delegates to deallocate and ALWAYS returns Ok(dangling).
   // SAFETY: b1_s is live with l16_a64 and g14_ip is live with l100.
   unsafe {
-    let s11 = arena.shrink(b1_s.cast(), l16_a64, zst_l).expect("row 11");
+    let s11 = arena
+      .shrink(b1_s.cast(), l16_a64, zst_l)
+      .expect("shrink to zero");
     assert_eq!(s11.len(), 0);
     arena.deallocate(g14_ip.cast(), l100);
   }
@@ -216,17 +216,17 @@ fn check_14_row_slab_matrix<T: FreeTracker, M: MetricsPolicy>(zero_on_free: bool
 }
 
 #[test]
-fn c7_allocator_14_row_matrix_standalone_slab() {
+fn slab_allocator_contract_matrix() {
   for zero_on_free in [false, true] {
-    check_14_row_slab_matrix::<IntrusiveFreelist, NoMetrics>(zero_on_free);
-    check_14_row_slab_matrix::<IntrusiveFreelist, DetailedMetrics>(zero_on_free);
-    check_14_row_slab_matrix::<BitmapTracker, NoMetrics>(zero_on_free);
-    check_14_row_slab_matrix::<BitmapTracker, DetailedMetrics>(zero_on_free);
+    check_allocator_contract_matrix::<IntrusiveFreelist, NoMetrics>(zero_on_free);
+    check_allocator_contract_matrix::<IntrusiveFreelist, DetailedMetrics>(zero_on_free);
+    check_allocator_contract_matrix::<BitmapTracker, NoMetrics>(zero_on_free);
+    check_allocator_contract_matrix::<BitmapTracker, DetailedMetrics>(zero_on_free);
   }
 }
 
 #[test]
-fn c7_alignment_escalation_sparse_custom_table_and_fallback() {
+fn slab_alignment_escalation_sparse_table_and_fallback() {
   let mut backing = AlignedBacking::new(256 * 1024, 0x00);
   let arena = LocalSlabArena::<GeometricClasses, IntrusiveFreelist, 16, 13>::try_from_slice(
     backing.as_mut_slice(),
@@ -234,7 +234,6 @@ fn c7_alignment_escalation_sparse_custom_table_and_fallback() {
   )
   .unwrap();
 
-  // 9 B align 16 -> 16 B slot.
   let l9_a16 = Layout::from_size_align(9, 16).unwrap();
   let p = arena.allocate(l9_a16).unwrap();
   assert_eq!(p.len(), 16);
@@ -242,7 +241,6 @@ fn c7_alignment_escalation_sparse_custom_table_and_fallback() {
   // SAFETY: p is live with l9_a16.
   unsafe { arena.deallocate(p.cast(), l9_a16) };
 
-  // Sparse custom table [64, 512, 2048] on PAGE_SHIFT = 12, SMALL_MAX_SHIFT = 11.
   let mut sparse_buf = AlignedBacking::new(32 * 1024, 0x00);
   let sparse = LocalSlabArena::<SparseCustomClasses, BitmapTracker, 12, 11>::try_from_slice(
     sparse_buf.as_mut_slice(),
@@ -272,7 +270,6 @@ fn c7_alignment_escalation_sparse_custom_table_and_fallback() {
   }
   assert_eq!(sparse.stats().unwrap().region_live_allocs(), 0);
 
-  // FallbackGlobal handles oversized (> SMALL_MAX_SHIFT) and overaligned requests cleanly.
   #[cfg(any(feature = "std", feature = "alloc"))]
   {
     let opts = Options::new().with_memory(
@@ -309,9 +306,9 @@ fn c7_alignment_escalation_sparse_custom_table_and_fallback() {
 }
 
 #[test]
-fn c7_external_slice_multi_seed_slab_handles_moves_and_forgotten_box() {
+fn slab_external_slice_handles_moves_and_forgotten_allocation() {
   fn exercise_external_slice<T: FreeTracker>() {
-    // Intentionally unaligned slice prefix to exercise inward PAGE_SHIFT alignment under Miri.
+    // Unaligned slice prefix exercises inward PAGE_SHIFT alignment under Miri.
     let mut raw = vec![MaybeUninit::<u8>::new(0xDD); 36 * 1024 + 137];
     let slice = &mut raw[137..];
     let arena =
@@ -322,7 +319,6 @@ fn c7_external_slice_multi_seed_slab_handles_moves_and_forgotten_box() {
     // SAFETY: p1 is live over 0..32.
     unsafe { p1.cast::<u8>().as_ptr().write_bytes(0x42, 32) };
 
-    // Move arena by value with live allocation.
     let moved = arena;
     let p2 = moved.allocate(l32).unwrap();
     // SAFETY: p1 survived arena move; p2 is live.
@@ -341,7 +337,7 @@ fn c7_external_slice_multi_seed_slab_handles_moves_and_forgotten_box() {
       let handle = moved.into_handle();
       let clone = handle.clone();
       let p3 = clone.allocate_zeroed(l32).unwrap();
-      // C3: forgotten allocation on borrowed ExternalSlice<'a> is sound because slice is MaybeUninit.
+      // Forgotten allocation on borrowed MaybeUninit external slice remains valid after arena drop.
       let _ = p3;
       handle.set_slab_empty_page_cache_limit(0).unwrap();
       let _ = handle.purge(PurgeMode::ToPool).unwrap();
@@ -357,7 +353,7 @@ fn c7_external_slice_multi_seed_slab_handles_moves_and_forgotten_box() {
 }
 
 #[test]
-fn c7_c9_slab_options_stats_vitrina_const_and_serde() {
+fn slab_options_stats_accessors_and_serde() {
   const fn build_opts() -> Options {
     let slab = SlabOptions::new().with_empty_page_cache_limit(7);
     let mut opts = Options::new().with_slab(slab);
@@ -369,7 +365,6 @@ fn c7_c9_slab_options_stats_vitrina_const_and_serde() {
   assert_eq!(OPTS.slab().empty_page_cache_limit(), 5);
   assert_eq!(Options::new().slab().empty_page_cache_limit(), 2);
 
-  // Invalid PAGE_SHIFT / SMALL_MAX_SHIFT option validation.
   assert_eq!(
     OPTS.validate_slab_external_slice::<11, 10>(),
     Err(InitError::InvalidOptions)
@@ -566,7 +561,7 @@ const fn log_uniform(u: u64, min_exp: u32) -> usize {
 
 #[cfg(all(not(miri), any(feature = "std", feature = "alloc")))]
 #[test]
-fn c10_w1_w2_portable_checksums_and_index_2131_negative_control() {
+fn slab_w1_w2_portable_checksums_and_index_2131_negative_control() {
   fn check_w1_w2<T: FreeTracker>() {
     let opts = Options::new().with_memory(
       MemoryOptions::new()
@@ -577,7 +572,6 @@ fn c10_w1_w2_portable_checksums_and_index_2131_negative_control() {
       LocalSlabArena::<DefaultSlabClasses, T, 16, 13, ReturnError, NoMetrics>::try_new(opts)
         .unwrap();
 
-    // W1 exact reference checksum 0xDF29_BC3E_D126_0E49.
     let sizes = [16usize, 32, 64, 128, 256, 512];
     let mut rng = SplitMix64(0x5241_5245_4E41_0001);
     let mut acc = 0xCAFE_BABE_DEAD_BEEFu64;
@@ -602,7 +596,6 @@ fn c10_w1_w2_portable_checksums_and_index_2131_negative_control() {
     assert_eq!(acc, 0xDF29_BC3E_D126_0E49);
     assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
 
-    // W2 exact reference checksum 0x02E9_E5F6_B45D_B003.
     let mut rng = SplitMix64(0x5241_5245_4E41_0002);
     let mut acc = 0xCAFE_BABE_DEAD_BEEFu64;
     let mut table: Vec<(NonNull<u8>, Layout, u64)> = Vec::with_capacity(4_096);
@@ -666,8 +659,7 @@ fn c10_w1_w2_portable_checksums_and_index_2131_negative_control() {
     }
     assert_eq!(acc, 0x02E9_E5F6_B45D_B003);
 
-    // Mandatory W2 index-2131 prepopulation-tail corruption negative control:
-    // MUST be detected at step 0 BEFORE any victim deallocation!
+    // Verify W2 index-2131 prepopulation-tail corruption is rejected before any victim deallocation.
     let mut rng = SplitMix64(0x5241_5245_4E41_0002);
     for _ in 0..4_096 {
       let sz = log_uniform(rng.next(), 4);
@@ -688,7 +680,6 @@ fn c10_w1_w2_portable_checksums_and_index_2131_negative_control() {
     let (vptr, vlayout, vtag) = table[2_131];
     assert_eq!(vlayout.size(), 4_096);
     assert_eq!(vtag, 0x83E6_CEED_E9B5_811A);
-    // Flip bit 0 of tail at index 2131.
     // SAFETY: vptr is live over 0..4096.
     unsafe {
       vptr
@@ -730,9 +721,8 @@ fn c10_w1_w2_portable_checksums_and_index_2131_negative_control() {
 }
 
 #[test]
-fn c11_slab_mixed_lifetime_churn_and_cross_class_phase_shift_anti_hoarding() {
-  fn run_c11<T: FreeTracker>() {
-    // Constrained 1 MiB pool (16 x 64 KiB granules; 1 metadata + 15 data granules).
+fn slab_mixed_lifetime_churn_and_cross_class_phase_shift() {
+  fn run_phase_shift<T: FreeTracker>() {
     let mut backing = AlignedBacking::new(1024 * 1024, 0x00);
     let opts = Options::new().with_slab(SlabOptions::new().with_empty_page_cache_limit(2));
     let arena = LocalSlabArena::<DefaultSlabClasses, T, 16, 13, ReturnError, DetailedMetrics>::try_from_slice(
@@ -742,7 +732,6 @@ fn c11_slab_mixed_lifetime_churn_and_cross_class_phase_shift_anti_hoarding() {
     .unwrap();
     let initial_data_granules = arena.stats().unwrap().pool().total_data_granules();
 
-    // Part 1: Multi-wave mixed-lifetime churn (long-lived anchors + short-lived bursts).
     let l64 = Layout::from_size_align(64, 8).unwrap();
     let l256 = Layout::from_size_align(256, 8).unwrap();
     let l1024 = Layout::from_size_align(1024, 8).unwrap();
@@ -793,15 +782,12 @@ fn c11_slab_mixed_lifetime_churn_and_cross_class_phase_shift_anti_hoarding() {
     assert_eq!(st.metrics().unwrap().live_returned_bytes(), 0);
     let _ = arena.purge(PurgeMode::ToPool).unwrap();
 
-    // Part 2: Cross-size-class phase-shift anti-hoarding waves:
-    // Fill near full pool with 32 B -> drain -> purge(ToPool) -> fill near full pool with 4 KiB
-    // -> drain -> purge(ToPool) -> fill near full pool with 8 KiB -> drain -> purge(ToPool),
-    // repeated across cycles!
+    // Cycle 32 B, 4 KiB, and 8 KiB waves with purge(ToPool) to ensure prior classes do not hoard granules.
     let l32 = Layout::from_size_align(32, 8).unwrap();
     let l4k = Layout::from_size_align(4096, 8).unwrap();
     let l8k = Layout::from_size_align(8192, 8).unwrap();
     let phase_cycles = if cfg!(miri) { 2 } else { 4 };
-    // Reserve 1 granule for metadata prefix + 1 InternalMeta granule => >= 12 data pages usable.
+    // Two granules cover metadata prefix and InternalMeta, leaving at least 12 data pages.
     let target_pages = (initial_data_granules as usize).saturating_sub(2);
     assert!(target_pages >= 10);
 
@@ -819,8 +805,6 @@ fn c11_slab_mixed_lifetime_churn_and_cross_class_phase_shift_anti_hoarding() {
             Err(_) => break,
           }
         }
-        // Under native runs, each phase must claim at least target_pages / 2 full pages
-        // (proving previous phase did NOT hoard granules in stale class caches!).
         let st_peak = arena.stats().unwrap();
         let slab_peak = st_peak.slab().unwrap();
         if !cfg!(miri) {
@@ -856,11 +840,9 @@ fn c11_slab_mixed_lifetime_churn_and_cross_class_phase_shift_anti_hoarding() {
     }
   }
 
-  run_c11::<IntrusiveFreelist>();
-  run_c11::<BitmapTracker>();
+  run_phase_shift::<IntrusiveFreelist>();
+  run_phase_shift::<BitmapTracker>();
 
-  // Part 3 (std native): AnonymousMmap ReleasePhysical idempotency, conservation identities,
-  // and full-capacity reuse on the next wave!
   #[cfg(all(feature = "std", not(miri)))]
   {
     let opts = Options::new()
@@ -899,7 +881,6 @@ fn c11_slab_mixed_lifetime_churn_and_cross_class_phase_shift_anti_hoarding() {
       r1.advised_attempted_bytes() + r1.skipped_bytes()
     );
 
-    // Second ReleasePhysical is idempotent (0 newly returned to pool, conservation intact).
     let r2 = arena.purge(PurgeMode::ReleasePhysical).unwrap();
     assert_eq!(r2.returned_to_pool_bytes(), 0);
     assert_eq!(
@@ -911,7 +892,6 @@ fn c11_slab_mixed_lifetime_churn_and_cross_class_phase_shift_anti_hoarding() {
       r2.advised_attempted_bytes() + r2.skipped_bytes()
     );
 
-    // Full-capacity reuse after ReleasePhysical!
     for _ in 0..256 {
       let p = arena.allocate_zeroed(l4k).unwrap();
       // SAFETY: p is live and zeroed over 0..4096.
@@ -934,7 +914,7 @@ fn c11_slab_mixed_lifetime_churn_and_cross_class_phase_shift_anti_hoarding() {
 
 #[cfg(all(feature = "std", rarena_asan_poison, not(miri)))]
 #[test]
-fn c10_asan_slab_uaf_and_redzone_overrun_negative_controls() {
+fn asan_slab_uaf_and_redzone_overrun_negative_controls() {
   if let Ok(mode) = std::env::var("RARENA_SLAB_ASAN_NEG_CONTROL") {
     let opts = Options::new().with_memory(
       MemoryOptions::new()
@@ -1002,7 +982,7 @@ fn c10_asan_slab_uaf_and_redzone_overrun_negative_controls() {
     let out = std::process::Command::new(&exe)
       .args([
         "--exact",
-        "c10_asan_slab_uaf_and_redzone_overrun_negative_controls",
+        "asan_slab_uaf_and_redzone_overrun_negative_controls",
         "--nocapture",
       ])
       .env("RARENA_SLAB_ASAN_NEG_CONTROL", mode)

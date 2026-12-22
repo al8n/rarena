@@ -213,8 +213,7 @@ fn free_table<T: W2Target>(target: &mut T, table: &mut Vec<W2Entry>) {
   }
 }
 
-/// Executes one W2 iteration with timing strictly covering ONLY Phase 2 (the churn loop),
-/// returning `(checksum, phase2_nanos)`.
+/// Executes one W2 iteration, timing only the churn loop, and returns `(checksum, churn_nanos)`.
 fn run_w2_iter_timed<T: W2Target>(
   target: &mut T,
   table: &mut Vec<W2Entry>,
@@ -228,7 +227,7 @@ fn run_w2_iter_timed<T: W2Target>(
   let mut acc = W2_ACC_INIT;
   table.clear();
 
-  // Phase 1 (OUTSIDE timing): prepopulate table[0..table_len].
+  // Prepopulate table[0..table_len] before starting the timer.
   for idx in 0..table_len {
     let sz = log_uniform(rng.next(), 4);
     let layout = Layout::from_size_align(sz, 8).unwrap();
@@ -263,7 +262,7 @@ fn run_w2_iter_timed<T: W2Target>(
     }
   }
 
-  // Phase 2 (TIMED): `steps` random victim replacements.
+  // Timed churn loop.
   let t0 = Instant::now();
   for step in 0..steps {
     let i = (rng.next() as usize) & mask;
@@ -272,7 +271,7 @@ fn run_w2_iter_timed<T: W2Target>(
     // SAFETY: both endpoints were written above and entry.ptr is live.
     let (head, tail) = unsafe { (read_u64(entry.ptr, 0), read_u64(entry.ptr, old_sz - 8)) };
     if head != entry.tag || tail != entry.tag.rotate_left(13) {
-      // Reject IMMEDIATELY BEFORE calling dealloc on the victim!
+      // Reject corrupted victim before deallocating it.
       return Err(format!(
         "W2 corruption detected before victim deallocation at step {step} idx {i}"
       ));
@@ -310,7 +309,7 @@ fn run_w2_iter_timed<T: W2Target>(
   }
   let dt_ns = t0.elapsed().as_nanos();
 
-  // Phase 3 (OUTSIDE timing): verify BOTH endpoint tags of all survivors, fold head tag, free all.
+  // Verify remaining live entries after stopping the timer.
   for (idx, entry) in table.iter().enumerate() {
     let sz = entry.layout.size();
     // SAFETY: both endpoints were written above and entry.ptr is live.
@@ -350,8 +349,7 @@ fn verify_slab_variant<T: FreeTracker>(name: &str, table: &mut Vec<W2Entry>) {
   assert_eq!(diag.oom_events(), 0);
   assert_eq!(diag.fallback_events(), 0);
 
-  // Mandatory R6.5/C10 negative control: W2 index-2131 prepopulation-tail corruption MUST be
-  // rejected BEFORE the first victim deallocation (deallocs == 0 at detection time!).
+  // Verify W2 index-2131 prepopulation-tail corruption is rejected before any victim deallocation.
   let mut counted = DeallocCountingTarget {
     inner: &mut arena,
     deallocs: 0,
@@ -359,13 +357,12 @@ fn verify_slab_variant<T: FreeTracker>(name: &str, table: &mut Vec<W2Entry>) {
   let neg = run_w2_iter_timed(&mut counted, table, W2_TABLE_LEN, W2_STEPS, true);
   assert!(
     neg.is_err(),
-    "{name} index-2131 prepopulation-tail corruption MUST be rejected"
+    "{name} index-2131 prepopulation-tail corruption must be rejected"
   );
   assert_eq!(
     counted.deallocs, 0,
-    "{name} index-2131 corruption MUST be rejected BEFORE first victim deallocation"
+    "{name} index-2131 corruption must be rejected before first victim deallocation"
   );
-  // Clean up the 4,096 prepopulated entries after verifying zero victim deallocations occurred.
   free_table(&mut arena, table);
   assert_eq!(arena.stats().expect("stats").region_live_allocs(), 0);
 }

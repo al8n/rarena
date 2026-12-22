@@ -100,29 +100,26 @@ impl SizeClassTable for TierB4K {
 }
 
 #[test]
-fn c7_exact_bitmap_geometry_spec_vectors_and_all_page_shifts() {
-  // Exact normative C7 vectors from Revision 8 §4.1 & §7.3.
-  // 1) 8 KiB / 64 B -> data_origin = align_up(16, 64) = 64, cap = 127 (Tier B).
+fn exact_bitmap_geometry_vectors_and_all_page_shifts() {
+  // Exact bitmap slot capacity vectors across Tier A, Tier B, and Tier C.
   let cap_8k_64 = max_bitmap_slots(8 * 1024, 64, slot_align(64, 8 * 1024));
   assert_eq!(cap_8k_64, 127);
   assert_eq!(bitmap_tier(cap_8k_64), BitmapTier::TierB);
   assert_eq!(bitmap_data_origin(cap_8k_64, 64), Some(64));
   assert_eq!(64 + cap_8k_64 * 64, 8 * 1024);
 
-  // 2) 32 KiB / 8 B -> cap = 4,032 (Tier B, W = 63, origin = 504).
   let cap_32k_8 = max_bitmap_slots(32 * 1024, 8, slot_align(8, 32 * 1024));
   assert_eq!(cap_32k_8, 4_032);
   assert_eq!(bitmap_tier(cap_32k_8), BitmapTier::TierB);
   assert_eq!(bitmap_words(cap_32k_8), 63);
   assert_eq!(bitmap_data_origin(cap_32k_8, 8), Some(504));
 
-  // 3) 32 KiB / 504 B -> cap = 64 (Tier A, origin = 0; 65 would require Tier B + 16 B > 32 KiB).
+  // 65 slots would require a 16 B Tier B header and exceed 32 KiB.
   let cap_32k_504 = max_bitmap_slots(32 * 1024, 504, slot_align(504, 32 * 1024));
   assert_eq!(cap_32k_504, 64);
   assert_eq!(bitmap_tier(cap_32k_504), BitmapTier::TierA);
   assert_eq!(bitmap_data_origin(cap_32k_504, 8), Some(0));
 
-  // 4) 1 MiB / 4 B -> cap = 254,078 (Tier C, W = 3,970, S = 63, origin = 32,264).
   let cap_1m_4 = max_bitmap_slots(1024 * 1024, 4, slot_align(4, 1024 * 1024));
   assert_eq!(cap_1m_4, 254_078);
   assert_eq!(bitmap_tier(cap_1m_4), BitmapTier::TierC);
@@ -131,7 +128,6 @@ fn c7_exact_bitmap_geometry_spec_vectors_and_all_page_shifts() {
   assert_eq!(bitmap_data_origin(cap_1m_4, 4), Some(32_264));
   assert_eq!(32_264 + cap_1m_4 * 4, 1024 * 1024);
 
-  // Exhaustive maximality and magic_mul checks across ALL PAGE_SHIFT in 12..=20 and 4B..half-page.
   let sample_slots: &[usize] = &[
     4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 256, 504, 512, 1024, 2048, 4096, 8192, 65_536, 524_288,
   ];
@@ -152,7 +148,7 @@ fn c7_exact_bitmap_geometry_spec_vectors_and_all_page_shifts() {
       assert_eq!(origin % align, 0);
       assert!(origin + cap * slot_size <= page_size);
 
-      // Maximality: cap + 1 must exceed page_size (or cap == 262_144 ceiling).
+      // Verify maximality up to the 262,144-slot Tier C ceiling.
       if cap < 262_144 {
         let next_origin = bitmap_data_origin(cap + 1, align).unwrap();
         assert!(
@@ -161,7 +157,6 @@ fn c7_exact_bitmap_geometry_spec_vectors_and_all_page_shifts() {
         );
       }
 
-      // Verify exact 40-bit fixed-point reciprocal slot_idx conversion on boundary & strided slots.
       let magic = slot_magic_mul(slot_size);
       let check_indices = [0usize, 1, 2, 63, 64, 65, cap / 2, cap - 2, cap - 1];
       for idx in check_indices {
@@ -175,12 +170,11 @@ fn c7_exact_bitmap_geometry_spec_vectors_and_all_page_shifts() {
 }
 
 #[test]
-fn c7_geometric_classes_waste_bounds_and_alignment_escalation() {
+fn geometric_classes_waste_bounds_and_alignment_escalation() {
   assert_eq!(GeometricClasses::SLOTS.len(), 36);
   assert_eq!(GeometricClasses::SLOTS[0], 8);
   assert_eq!(GeometricClasses::SLOTS[35], 8192);
 
-  // Check exact domain-scoped size-only waste bounds for GeometricClasses (align = 1).
   let mut max_waste_1_8 = 0.0f64;
   let mut max_waste_9_64 = 0.0f64;
   let mut max_waste_65_8192 = 0.0f64;
@@ -200,11 +194,10 @@ fn c7_geometric_classes_waste_bounds_and_alignment_escalation() {
   }
   assert!((max_waste_1_8 - 7.0).abs() < 1e-12);
   assert!((max_waste_9_64 - (7.0 / 9.0)).abs() < 1e-12);
-  // 4,097 -> 5,120: 1,023 / 4,097 = 24.96948987% <= 24.97%.
+  // Worst-case waste above 64 B occurs at 4,097 -> 5,120 (1,023 / 4,097 = 24.969%).
   assert!(max_waste_65_8192 <= 0.2497);
   assert!((max_waste_65_8192 - (1023.0 / 4097.0)).abs() < 1e-12);
 
-  // Alignment escalation: 9 B align 16 -> 16 B, 17 B align 16 -> 32 B, 80 B align 64 -> 128 B.
   let c9_a16 = SlabTable::<GeometricClasses, IntrusiveFreelist, 16, 13>::class_for(9, 16).unwrap();
   assert_eq!(GeometricClasses::SLOTS[c9_a16], 16);
   let c17_a16 =
@@ -221,7 +214,7 @@ fn c7_geometric_classes_waste_bounds_and_alignment_escalation() {
 }
 
 #[test]
-fn c7_custom_sparse_lut_and_validator_rejections() {
+fn custom_sparse_lut_and_validator_rejections() {
   let lut = build_lut_small::<SparseCustom4K>();
   assert_eq!(lut[0], u8::MAX);
   for (k, &actual) in lut.iter().enumerate().skip(1) {
@@ -259,7 +252,6 @@ fn c7_custom_sparse_lut_and_validator_rejections() {
     None
   );
 
-  // Validator rejection matrix.
   struct EmptyTable;
   impl SizeClassTable for EmptyTable {
     const SLOTS: &'static [usize] = &[];
@@ -341,11 +333,9 @@ fn run_4_slot_and_2_slot_bijection<T: FreeTracker>() {
   );
   slab.verify_invariants(&pool);
 
-  // 4-slot page bijection: 0 -> 1 -> 2 -> 3 -> 4 -> 3 -> 2 -> 1 -> 0.
   let l1024 = Layout::from_size_align(1024, 8).unwrap();
   let mut ptrs = Vec::new();
 
-  // 0 -> 1: fresh page into Partial.
   let p0 = slab.allocate(&mut pool, l1024, false).unwrap();
   assert_eq!(p0.len(), 1024);
   ptrs.push(p0);
@@ -361,7 +351,6 @@ fn run_4_slot_and_2_slot_bijection<T: FreeTracker>() {
     (1, 0, 0, 1)
   );
 
-  // 1 -> 2 -> 3: peek-not-pop keeps exact same page on Partial!
   for expected_used in 2usize..=3 {
     let p = slab.allocate(&mut pool, l1024, false).unwrap();
     ptrs.push(p);
@@ -378,7 +367,6 @@ fn run_4_slot_and_2_slot_bijection<T: FreeTracker>() {
     );
   }
 
-  // 3 -> 4: Partial -> Full.
   let p3 = slab.allocate(&mut pool, l1024, false).unwrap();
   ptrs.push(p3);
   slab.verify_invariants(&pool);
@@ -393,7 +381,6 @@ fn run_4_slot_and_2_slot_bijection<T: FreeTracker>() {
     (0, 1, 0, 4)
   );
 
-  // 4 -> 3: Full -> Partial.
   let last = ptrs.pop().unwrap();
   // SAFETY: last is live from slab.
   unsafe { slab.deallocate_addr(&mut pool, last.cast::<u8>().addr().get()) };
@@ -409,7 +396,6 @@ fn run_4_slot_and_2_slot_bijection<T: FreeTracker>() {
     (1, 0, 0, 3)
   );
 
-  // 3 -> 2 -> 1: stays Partial.
   for expected_used in [2usize, 1] {
     let p = ptrs.pop().unwrap();
     // SAFETY: p is live from slab.
@@ -427,7 +413,6 @@ fn run_4_slot_and_2_slot_bijection<T: FreeTracker>() {
     );
   }
 
-  // 1 -> 0: Partial -> EmptyCached.
   let p = ptrs.pop().unwrap();
   // SAFETY: p is live from slab.
   unsafe { slab.deallocate_addr(&mut pool, p.cast::<u8>().addr().get()) };
@@ -443,7 +428,7 @@ fn run_4_slot_and_2_slot_bijection<T: FreeTracker>() {
     (0, 0, 1, 0)
   );
 
-  // 2-slot minimum page bijection: 0 -> 1 -> 2 -> 1 -> 0 (checks mutual exclusion of cap-1 and 0!).
+  // Minimum 2-slot capacity exercises mutual exclusion between cap - 1 and 0 transitions.
   let l2048 = Layout::from_size_align(2048, 8).unwrap();
   let a = slab.allocate(&mut pool, l2048, false).unwrap();
   slab.verify_invariants(&pool);
@@ -479,15 +464,13 @@ fn run_4_slot_and_2_slot_bijection<T: FreeTracker>() {
 }
 
 #[test]
-fn c7_4_slot_and_2_slot_bijection_freelist_and_bitmap() {
+fn four_slot_and_two_slot_bijection_freelist_and_bitmap() {
   run_4_slot_and_2_slot_bijection::<IntrusiveFreelist>();
   run_4_slot_and_2_slot_bijection::<BitmapTracker>();
 }
 
 #[test]
-fn c7_bitmap_tier_b_and_tier_c_full_lifecycle() {
-  // Tier B: 4 KiB page, 32 B slot (align = 32): W = ceil(127/64) = 2 (16 B),
-  // data_origin = align_up(16, 32) = 32, 32 + 127 * 32 = 4096 -> cap = 127.
+fn bitmap_tier_b_and_tier_c_full_lifecycle() {
   let mut backing = AlignedBacking::new(64 * 1024, 0x5A);
   let (_region, mut pool, mut slab) = make_slab::<TierB4K, BitmapTracker, 12, 11>(
     backing.as_mut_slice(),
@@ -512,7 +495,6 @@ fn c7_bitmap_tier_b_and_tier_c_full_lifecycle() {
   assert_eq!(slab.stats().full_pages(), 1);
   assert_eq!(slab.stats().partial_pages(), 0);
 
-  // Free odd slots, reallocate them, then drain all.
   for i in (1..cap).step_by(2) {
     // SAFETY: ptrs[i] is live.
     unsafe { slab.deallocate_addr(&mut pool, ptrs[i].cast::<u8>().addr().get()) };
@@ -521,7 +503,6 @@ fn c7_bitmap_tier_b_and_tier_c_full_lifecycle() {
   assert_eq!(slab.stats().partial_pages(), 1);
   for i in (1..cap).step_by(2) {
     let p = slab.allocate(&mut pool, l32, false).unwrap();
-    // zero_on_free cleared the slot before returning it to the bitmap!
     // SAFETY: p was scrubbed on dealloc and BitmapTracker does not overwrite payload.
     unsafe {
       assert_eq!(p.cast::<u64>().as_ptr().read(), 0);
@@ -538,7 +519,6 @@ fn c7_bitmap_tier_b_and_tier_c_full_lifecycle() {
   slab.verify_invariants(&pool);
   assert_eq!(slab.stats().empty_cached_pages(), 1);
 
-  // Tier C: 64 KiB page, 8 B slot -> cap = 8,058 (Tier C: W = 126, S = 2, data_origin = 1,024).
   let mut backing64 = AlignedBacking::new(512 * 1024, 0xA5);
   let (_region64, mut pool64, mut slab64) = make_slab::<GeometricClasses, BitmapTracker, 16, 13>(
     backing64.as_mut_slice(),
@@ -548,8 +528,7 @@ fn c7_bitmap_tier_b_and_tier_c_full_lifecycle() {
   let cap_c = max_bitmap_slots(65_536, 8, 8);
   assert_eq!(bitmap_tier(cap_c), BitmapTier::TierC);
   let l8 = Layout::from_size_align(8, 8).unwrap();
-  // Under Miri, allocate across 3 leaf words (> 128 slots) to keep runtime fast;
-  // natively fill the ENTIRE Tier C page to Full and drain!
+  // Bound Tier C slot count under Miri to three leaf words while filling the full page natively.
   let target_slots = if cfg!(miri) { 140 } else { cap_c };
   let mut c_ptrs = Vec::with_capacity(target_slots);
   for i in 0..target_slots {
@@ -563,7 +542,6 @@ fn c7_bitmap_tier_b_and_tier_c_full_lifecycle() {
   if !cfg!(miri) {
     assert_eq!(slab64.stats().full_pages(), 1);
   }
-  // Verify every single slot's value survived intact (no magic_mul collision or aliasing!).
   for (i, p) in c_ptrs.iter().enumerate() {
     // SAFETY: p is still live with its written u64.
     assert_eq!(
@@ -582,7 +560,7 @@ fn c7_bitmap_tier_b_and_tier_c_full_lifecycle() {
 }
 
 #[test]
-fn r7_1_slab_descriptor_rollback_zero_live_constructions_and_lifo_reuse() {
+fn slab_descriptor_rollback_zero_live_constructions_and_lifo_reuse() {
   let mut backing = AlignedBacking::new(64 * 1024, 0xEE);
   let (_region, mut pool, mut slab) = make_slab::<FourAndTwoSlots4K, IntrusiveFreelist, 12, 11>(
     backing.as_mut_slice(),
@@ -592,8 +570,6 @@ fn r7_1_slab_descriptor_rollback_zero_live_constructions_and_lifo_reuse() {
   let l2048 = Layout::from_size_align(2048, 8).unwrap();
   let initial_free = pool.free_granule_count();
 
-  // 1) Fault at Reserved, Acquired, Validated on brand-new InternalMeta granule:
-  //    ZERO Live constructions, active_meta_granules unwound to 0, all granules restored!
   for point in [
     FaultPoint::Reserved,
     FaultPoint::Acquired,
@@ -607,7 +583,6 @@ fn r7_1_slab_descriptor_rollback_zero_live_constructions_and_lifo_reuse() {
     slab.verify_invariants(&pool);
   }
 
-  // 2) Commit 3 pages (IDs 0, 1, 2), then retire them (cache limit = 0 -> immediate FreeLink LIFO).
   let mut held = Vec::new();
   for _ in 0..3 {
     let a = slab.allocate(&mut pool, l2048, false).unwrap();
@@ -626,7 +601,6 @@ fn r7_1_slab_descriptor_rollback_zero_live_constructions_and_lifo_reuse() {
   let (_, _, free_head_before, _) = slab.descriptors.allocation_state();
   assert_eq!(free_head_before, 2);
 
-  // 3) Fault on recycled FreeLink pop -> ZERO new Live constructions and exact LIFO head restored!
   for point in [
     FaultPoint::Reserved,
     FaultPoint::Acquired,
@@ -639,7 +613,6 @@ fn r7_1_slab_descriptor_rollback_zero_live_constructions_and_lifo_reuse() {
     slab.verify_invariants(&pool);
   }
 
-  // 4) Next clean commit reuses ID 2 (LIFO) with exactly 1 new Live construction.
   let p = slab.allocate(&mut pool, l2048, false).unwrap();
   assert_eq!(slab.descriptors.live_constructions, 4);
   assert_eq!(slab.descriptors.allocation_state().2, 1);
@@ -649,7 +622,7 @@ fn r7_1_slab_descriptor_rollback_zero_live_constructions_and_lifo_reuse() {
 }
 
 #[test]
-fn c7_cache_drain_reuse_and_limit_reduction() {
+fn cache_drain_reuse_and_limit_reduction() {
   let mut backing = AlignedBacking::new(64 * 1024, 0x00);
   let (_region, mut pool, mut slab) = make_slab::<FourAndTwoSlots4K, BitmapTracker, 12, 11>(
     backing.as_mut_slice(),
@@ -658,7 +631,6 @@ fn c7_cache_drain_reuse_and_limit_reduction() {
   );
   let l2048 = Layout::from_size_align(2048, 8).unwrap();
 
-  // Fill 3 full pages (6 slots).
   let mut slots = Vec::new();
   for _ in 0..6 {
     slots.push(slab.allocate(&mut pool, l2048, false).unwrap());
@@ -666,7 +638,6 @@ fn c7_cache_drain_reuse_and_limit_reduction() {
   assert_eq!(slab.stats().full_pages(), 3);
   slab.verify_invariants(&pool);
 
-  // Drain all 6 -> all 3 pages land in EmptyCached.
   for s in slots.drain(..) {
     // SAFETY: s is live.
     unsafe { slab.deallocate_addr(&mut pool, s.cast::<u8>().addr().get()) };
@@ -674,14 +645,12 @@ fn c7_cache_drain_reuse_and_limit_reduction() {
   assert_eq!(slab.stats().empty_cached_pages(), 3);
   let free_before_trim = pool.free_granule_count();
 
-  // Reduce limit 3 -> 1: immediately returns 2 pages to GranuleSpanPool!
   slab.set_empty_page_cache_limit(&mut pool, 1);
   slab.verify_invariants(&pool);
   assert_eq!(slab.stats().empty_cached_pages(), 1);
   assert_eq!(slab.stats().empty_page_cache_limit(), 1);
   assert_eq!(pool.free_granule_count(), free_before_trim + 2);
 
-  // Next allocation reuses the 1 cached page (no new granule carved from pool!).
   let free_before_reuse = pool.free_granule_count();
   let reused = slab.allocate(&mut pool, l2048, false).unwrap();
   assert_eq!(pool.free_granule_count(), free_before_reuse);
@@ -691,16 +660,12 @@ fn c7_cache_drain_reuse_and_limit_reduction() {
   unsafe { slab.deallocate_addr(&mut pool, reused.cast::<u8>().addr().get()) };
   assert_eq!(slab.stats().empty_cached_pages(), 1);
 
-  // purge_to_pool returns the final cached page and is idempotent on repeat.
   assert_eq!(slab.purge_to_pool(&mut pool), 4096);
   assert_eq!(slab.purge_to_pool(&mut pool), 0);
   assert_eq!(slab.stats().empty_cached_pages(), 0);
   slab.verify_invariants(&pool);
-  assert_eq!(
-    slab.descriptors.live_constructions,
-    slab.descriptors.live_constructions
-  );
-  // Ensure MetadataLayout minimum capacity check (num_data_granules < 2 rejected).
+  assert_eq!(slab.descriptors.live_constructions, 3);
+
   let tiny = MetadataLayout::new::<12>(8192, 1).unwrap();
   assert_eq!(tiny.num_data_granules(), 1);
   assert!(SlabCore::<FourAndTwoSlots4K, IntrusiveFreelist, 12, 11>::layout(8192).is_err());
@@ -769,20 +734,17 @@ fn slab_owned_storage_slot_uaf_and_redzone_poisoned_until_clean_drop() {
     let ptr = blk.cast::<u8>();
     // SAFETY: shadow queries inspect shadow memory without dereferencing user memory.
     unsafe {
-      // Allocated slot [0..32) is accessible.
       assert_eq!(__asan_address_is_poisoned(ptr.as_ptr()), 0);
       assert_eq!(__asan_address_is_poisoned(ptr.byte_add(31).as_ptr()), 0);
-      // Adjacent unallocated slot (cross-slot overrun redzone) is poisoned.
+      // Adjacent unallocated slot acts as a cross-slot overrun redzone.
       assert_ne!(__asan_address_is_poisoned(ptr.byte_add(32).as_ptr()), 0);
       if expect_header_redzone {
-        // BitmapTracker Tier B has a 32-byte poisoned header before slot 0.
+        // Tier B bitmap header before slot 0 is poisoned.
         assert_ne!(__asan_address_is_poisoned(ptr.byte_sub(1).as_ptr()), 0);
       }
-      // After deallocate, freed slot [0..32) is poisoned (UAF invalidation).
       arena.deallocate(ptr, l32);
       assert_ne!(__asan_address_is_poisoned(ptr.as_ptr()), 0);
       assert_ne!(__asan_address_is_poisoned(ptr.byte_add(31).as_ptr()), 0);
-      // After purge(ToPool), retired granule returns unpoisoned to GranuleSpanPool.
       let rep = arena.purge(PurgeMode::ToPool).unwrap();
       assert_eq!(rep.returned_to_pool_bytes(), 4096);
       assert_eq!(__asan_address_is_poisoned(ptr.as_ptr()), 0);
@@ -808,43 +770,80 @@ fn slab_poison_fresh_page_respects_sub_8_byte_slot_granules() {
   let mut backing = AlignedBacking::new(4096, 0);
   let page_base = NonNull::new(backing.as_mut_slice().as_mut_ptr().cast::<u8>()).unwrap();
 
+  struct Case {
+    slot_size: u32,
+    slot_align: u32,
+    slot_cap: u32,
+    data_origin: u32,
+    tier: BitmapTier,
+    unpoisoned: core::ops::Range<usize>,
+  }
+
   let cases = [
-    // (slot_size, slot_align, slot_cap, data_origin, tier, expected_unpoisoned_range)
-    (
-      32u32,
-      32u32,
-      127u32,
-      32u32,
-      BitmapTier::TierB,
-      0usize..0usize,
-    ),
-    (12, 4, 337, 48, BitmapTier::TierB, 48..4096),
-    (12, 4, 335, 48, BitmapTier::TierB, 48..4072),
-    (12, 4, 341, 0, BitmapTier::TierA, 0..4096),
-    (28, 4, 146, 0, BitmapTier::TierA, 0..4088),
+    Case {
+      slot_size: 32,
+      slot_align: 32,
+      slot_cap: 127,
+      data_origin: 32,
+      tier: BitmapTier::TierB,
+      unpoisoned: 0..0,
+    },
+    Case {
+      slot_size: 12,
+      slot_align: 4,
+      slot_cap: 337,
+      data_origin: 48,
+      tier: BitmapTier::TierB,
+      unpoisoned: 48..4096,
+    },
+    Case {
+      slot_size: 12,
+      slot_align: 4,
+      slot_cap: 335,
+      data_origin: 48,
+      tier: BitmapTier::TierB,
+      unpoisoned: 48..4072,
+    },
+    Case {
+      slot_size: 12,
+      slot_align: 4,
+      slot_cap: 341,
+      data_origin: 0,
+      tier: BitmapTier::TierA,
+      unpoisoned: 0..4096,
+    },
+    Case {
+      slot_size: 28,
+      slot_align: 4,
+      slot_cap: 146,
+      data_origin: 0,
+      tier: BitmapTier::TierA,
+      unpoisoned: 0..4088,
+    },
   ];
 
-  for (slot_size, slot_align, slot_cap, data_origin, tier, unpoisoned) in cases {
+  for case in cases {
     let geom = ClassGeom {
-      slot_size,
-      slot_align,
-      slot_cap,
-      data_origin,
+      slot_size: case.slot_size,
+      slot_align: case.slot_align,
+      slot_cap: case.slot_cap,
+      data_origin: case.data_origin,
       magic_mul: 0,
       lut_start: 0,
       lut_end: 0,
       l1_words: 0,
-      tier,
+      tier: case.tier,
     };
     // SAFETY: `backing` is exclusively owned, 4096-byte aligned, and restored after each case.
     unsafe {
       poison_fresh_page(page_base, geom, 4096);
       for off in 0..4096 {
         let is_poisoned = __asan_address_is_poisoned(page_base.byte_add(off).as_ptr()) != 0;
-        let expect_poisoned = !unpoisoned.contains(&off);
+        let expect_poisoned = !case.unpoisoned.contains(&off);
         assert_eq!(
           is_poisoned, expect_poisoned,
-          "slot_size={slot_size} cap={slot_cap} origin={data_origin} off={off}"
+          "slot_size={} cap={} origin={} off={off}",
+          case.slot_size, case.slot_cap, case.data_origin
         );
       }
       restore(page_base, 4096);
@@ -884,7 +883,6 @@ fn slab_owned_32bit_odd_4b_classes_remain_accessible_under_asan() {
         slice.fill(0xA5);
         arena.deallocate(blk.cast(), layout);
       }
-      // Reactivate from EmptyCached and allocate again.
       let blk2 = arena.allocate_zeroed(layout).unwrap();
       // SAFETY: `blk2` is exclusively owned and accessible for `size` bytes.
       unsafe {
@@ -899,7 +897,7 @@ fn slab_owned_32bit_odd_4b_classes_remain_accessible_under_asan() {
 }
 
 #[test]
-fn c7_local_slab_arena_verify_invariants() {
+fn local_slab_arena_verify_invariants() {
   use super::super::{LocalSlabArena, Options, PurgeMode};
   use core::alloc::Allocator;
 
