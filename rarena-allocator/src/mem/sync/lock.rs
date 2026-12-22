@@ -2,6 +2,11 @@
 //!
 //! Avoids `std::sync::Mutex` in production so locking never performs hidden heap allocations,
 //! carries no poison state, and exposes zero panic paths under `panic = "unwind"`.
+//!
+//! Whatever runs under a lock is generic or `#[inline]`, cold paths included. An arena is compiled in
+//! the crate that names its type, and there a call to a function that this crate has compiled counts
+//! as one that may unwind. The caller then keeps a landing pad that unlocks, and the callers of that
+//! caller cannot be proven free of panics.
 
 use core::ops::{Deref, DerefMut};
 
@@ -128,7 +133,7 @@ mod imp {
       }
 
       #[cold]
-      #[inline(never)]
+      #[inline]
       fn lock_contended(&self) {
         let mut state = self.spin();
         if state == UNLOCKED {
@@ -157,7 +162,7 @@ mod imp {
       }
 
       #[cold]
-      #[inline(never)]
+      #[inline]
       fn wake_one(&self) {
         let _ = rustix::thread::futex::wake(&self.state, rustix::thread::futex::Flags::PRIVATE, 1);
       }
@@ -245,7 +250,7 @@ mod imp {
       }
 
       #[cold]
-      #[inline(never)]
+      #[inline]
       fn lock_contended(&self) {
         let mut spins = 0u32;
         loop {
