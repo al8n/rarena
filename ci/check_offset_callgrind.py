@@ -111,8 +111,12 @@ def build_offset_bench(repo_root: pathlib.Path) -> pathlib.Path:
         cwd=str(repo_root),
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
+    if proc.returncode != 0:
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+        proc.check_returncode()
     exes: list[pathlib.Path] = []
     for line in proc.stdout.splitlines():
         try:

@@ -17,6 +17,14 @@ pub struct PublishedSpan {
   pub(crate) memory_size: u32,
 }
 
+impl PublishedSpan {
+  /// Returns `true` if the published span contains zero initialized bytes.
+  #[inline]
+  pub const fn is_empty(&self) -> bool {
+    self.len == 0
+  }
+}
+
 pub(crate) enum ReservationTarget<'a, A: Allocator> {
   Arena(&'a A),
   SubBump {

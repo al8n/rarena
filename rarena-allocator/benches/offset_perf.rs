@@ -1363,7 +1363,8 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
     }
     "o2_vs_v07" => {
       let (specs, reads) = build_o2_workload();
-      let mut handles = Vec::with_capacity(O2_NODES);
+      let mut handles_a = Vec::with_capacity(O2_NODES);
+      let mut handles_b = Vec::with_capacity(O2_NODES);
       let a_arena = Options::new()
         .with_capacity(O2_ARENA_CAP)
         .with_freelist(Freelist::Discard)
@@ -1387,14 +1388,14 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
           let _ = a_sb.flush();
           // SAFETY: Exclusive untimed per-sample reset.
           unsafe { a_arena.clear().unwrap() };
-          handles.clear();
+          handles_a.clear();
           let t0 = Instant::now();
           let cks = run_o2_v08_contiguous(
             &a_arena,
             Some(&mut a_sb),
             &specs,
             &reads,
-            &mut handles,
+            &mut handles_a,
             false,
           )
           .unwrap();
@@ -1405,9 +1406,9 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
         || {
           // SAFETY: Exclusive untimed per-sample reset.
           unsafe { b_arena.clear().unwrap() };
-          handles.clear();
+          handles_b.clear();
           let t0 = Instant::now();
-          let cks = run_o2_v07_3way(&b_arena, &specs, &reads, &mut handles, false).unwrap();
+          let cks = run_o2_v07_3way(&b_arena, &specs, &reads, &mut handles_b, false).unwrap();
           let dt = t0.elapsed().as_nanos() as f64;
           assert_eq!(cks, O2_REF_CHECKSUM);
           dt
@@ -1416,7 +1417,8 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
     }
     "o2_direct_vs_v07" => {
       let (specs, reads) = build_o2_workload();
-      let mut handles = Vec::with_capacity(O2_NODES);
+      let mut handles_a = Vec::with_capacity(O2_NODES);
+      let mut handles_b = Vec::with_capacity(O2_NODES);
       let a_arena = Options::new()
         .with_capacity(O2_ARENA_CAP)
         .with_freelist(Freelist::Discard)
@@ -1436,10 +1438,10 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
         || {
           // SAFETY: Exclusive untimed per-sample reset.
           unsafe { a_arena.clear().unwrap() };
-          handles.clear();
+          handles_a.clear();
           let t0 = Instant::now();
           let cks =
-            run_o2_v08_contiguous(&a_arena, None, &specs, &reads, &mut handles, false).unwrap();
+            run_o2_v08_contiguous(&a_arena, None, &specs, &reads, &mut handles_a, false).unwrap();
           let dt = t0.elapsed().as_nanos() as f64;
           assert_eq!(cks, O2_REF_CHECKSUM);
           dt
@@ -1447,9 +1449,9 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
         || {
           // SAFETY: Exclusive untimed per-sample reset.
           unsafe { b_arena.clear().unwrap() };
-          handles.clear();
+          handles_b.clear();
           let t0 = Instant::now();
-          let cks = run_o2_v07_3way(&b_arena, &specs, &reads, &mut handles, false).unwrap();
+          let cks = run_o2_v07_3way(&b_arena, &specs, &reads, &mut handles_b, false).unwrap();
           let dt = t0.elapsed().as_nanos() as f64;
           assert_eq!(cks, O2_REF_CHECKSUM);
           dt
@@ -1485,8 +1487,10 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
         Freelist::Pessimistic
       };
       let wl = build_o4_workload();
-      let mut pre_spans = Vec::with_capacity(O4_PRE_FREE);
-      let mut ring = [O4Slot::default(); O4_RING_LEN];
+      let mut pre_spans_a = Vec::with_capacity(O4_PRE_FREE);
+      let mut ring_a = [O4Slot::default(); O4_RING_LEN];
+      let mut pre_spans_b = Vec::with_capacity(O4_PRE_FREE);
+      let mut ring_b = [O4Slot::default(); O4_RING_LEN];
       let a_arena = Options::new()
         .with_capacity(O4_ARENA_CAP)
         .with_format_version(FormatVersion::V1)
@@ -1506,20 +1510,20 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
         max_blocks,
         samples,
         || {
-          prepopulate_o4(&a_arena, &wl, &mut pre_spans, &mut ring, false);
+          prepopulate_o4(&a_arena, &wl, &mut pre_spans_a, &mut ring_a, false);
           let t0 = Instant::now();
-          let mid = run_o4_churn_timed(&a_arena, &wl.churn_reqs, &mut ring).unwrap();
+          let mid = run_o4_churn_timed(&a_arena, &wl.churn_reqs, &mut ring_a).unwrap();
           let dt = t0.elapsed().as_nanos() as f64;
-          let final_acc = drain_o4(&a_arena, &ring, mid).unwrap();
+          let final_acc = drain_o4(&a_arena, &ring_a, mid).unwrap();
           assert_eq!(final_acc, O4_REF_CHECKSUM);
           dt
         },
         || {
-          prepopulate_o4(&b_arena, &wl, &mut pre_spans, &mut ring, false);
+          prepopulate_o4(&b_arena, &wl, &mut pre_spans_b, &mut ring_b, false);
           let t0 = Instant::now();
-          let mid = run_o4_churn_timed(&b_arena, &wl.churn_reqs, &mut ring).unwrap();
+          let mid = run_o4_churn_timed(&b_arena, &wl.churn_reqs, &mut ring_b).unwrap();
           let dt = t0.elapsed().as_nanos() as f64;
-          let final_acc = drain_o4(&b_arena, &ring, mid).unwrap();
+          let final_acc = drain_o4(&b_arena, &ring_b, mid).unwrap();
           assert_eq!(final_acc, O4_REF_CHECKSUM);
           dt
         },

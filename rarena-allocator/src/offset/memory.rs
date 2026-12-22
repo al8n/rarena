@@ -246,19 +246,76 @@ pub(crate) fn validate_existing_bytes<H0, H1>(
         ));
       }
 
-      let hdr = &existing[header_offset..data_offset];
-      if hdr.len() < 48 {
-        return Err(invalid_input("file is not in a valid layout"));
-      }
-      let allocated = read_u32_ne(hdr, 0);
-      let all_free_head = read_u32_ne(hdr, 12);
-      let freelist_count = read_u32_ne(hdr, 16);
-      let freelist_bytes = read_u32_ne(hdr, 20);
-      let state_flags = read_u32_ne(hdr, 24);
-      let header_size = read_u32_ne(hdr, 28);
-      let stored_data_offset = read_u32_ne(hdr, 32);
-      let page_alignment_cap = read_u32_ne(hdr, 36);
-      let reserved_zero = &hdr[40..48];
+      #[cfg(not(all(loom, test)))]
+      let (
+        allocated,
+        all_free_head,
+        freelist_count,
+        freelist_bytes,
+        state_flags,
+        header_size,
+        stored_data_offset,
+        page_alignment_cap,
+        reserved_zero,
+      ) = {
+        let hdr = &existing[header_offset..data_offset];
+        if hdr.len() < 48 {
+          return Err(invalid_input("file is not in a valid layout"));
+        }
+        let mut rz = [0u8; 8];
+        rz.copy_from_slice(&hdr[40..48]);
+        (
+          read_u32_ne(hdr, 0),
+          read_u32_ne(hdr, 12),
+          read_u32_ne(hdr, 16),
+          read_u32_ne(hdr, 20),
+          read_u32_ne(hdr, 24),
+          read_u32_ne(hdr, 28),
+          read_u32_ne(hdr, 32),
+          read_u32_ne(hdr, 36),
+          rz,
+        )
+      };
+
+      #[cfg(all(loom, test))]
+      let (
+        allocated,
+        all_free_head,
+        freelist_count,
+        freelist_bytes,
+        state_flags,
+        header_size,
+        stored_data_offset,
+        page_alignment_cap,
+        reserved_zero,
+      ) = {
+        let hdr = &existing[header_offset..data_offset];
+        if hdr.len() < mem::size_of::<H1>() {
+          return Err(invalid_input("file is not in a valid layout"));
+        }
+        if mem::size_of::<H1>() == 48 {
+          let mut rz = [0u8; 8];
+          rz.copy_from_slice(&hdr[40..48]);
+          (
+            read_u32_ne(hdr, 0),
+            read_u32_ne(hdr, 12),
+            read_u32_ne(hdr, 16),
+            read_u32_ne(hdr, 20),
+            read_u32_ne(hdr, 24),
+            read_u32_ne(hdr, 28),
+            read_u32_ne(hdr, 32),
+            read_u32_ne(hdr, 36),
+            rz,
+          )
+        } else {
+          let hptr = hdr.as_ptr().cast::<H1>();
+          if !hptr.is_aligned() {
+            return Err(invalid_input("unaligned arena header"));
+          }
+          // SAFETY: Under Loom, `sync::HeaderV1` embeds Loom atomics initialized in-process.
+          unsafe { (&*hptr).loom_snapshot() }
+        }
+      };
 
       let expected_header_size = mem::size_of::<H1>() as u32;
       if header_size != expected_header_size {
@@ -375,9 +432,26 @@ pub(crate) fn validate_existing_bytes<H0, H1>(
         ));
       }
 
-      let hdr = &existing[header_offset..data_offset];
-      let sentinel = read_u64_ne(hdr, 0);
-      let allocated = read_u32_ne(hdr, 8) as usize;
+      #[cfg(not(all(loom, test)))]
+      let (sentinel, allocated) = {
+        let hdr = &existing[header_offset..data_offset];
+        (read_u64_ne(hdr, 0), read_u32_ne(hdr, 8) as usize)
+      };
+      #[cfg(all(loom, test))]
+      let (sentinel, allocated) = {
+        let hdr = &existing[header_offset..data_offset];
+        if mem::size_of::<H0>() == 24 {
+          (read_u64_ne(hdr, 0), read_u32_ne(hdr, 8) as usize)
+        } else {
+          let hptr = hdr.as_ptr().cast::<H0>();
+          if !hptr.is_aligned() {
+            return Err(invalid_input("unaligned arena header"));
+          }
+          // SAFETY: Under Loom, `sync::HeaderV0` embeds Loom atomics initialized in-process.
+          let (s, a) = unsafe { (&*hptr).loom_snapshot() };
+          (s, a as usize)
+        }
+      };
       if !(data_offset..=existing.len()).contains(&allocated) {
         return Err(IoError::new(
           ErrorKind::InvalidData,
@@ -668,11 +742,6 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   #[inline]
   pub(crate) const fn format_version(&self) -> FormatVersion {
     self.format_version
-  }
-
-  #[inline]
-  pub(crate) const fn version(&self) -> u16 {
-    self.format_version as u16
   }
 
   #[inline]
@@ -1119,9 +1188,6 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     let reserved = opts.reserved() as usize;
 
     // 1. Version-independent pre-open validation.
-    if !opts.offset.is_multiple_of(8) {
-      return Err(invalid_input("unaligned arena header"));
-    }
     if (opts.reserved() as u64)
       .checked_add(PREAMBLE_SIZE as u64)
       .is_none_or(|e| e > u32::MAX as u64)
@@ -1139,6 +1205,10 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
           .ok_or_else(|| invalid_input("arena file length overflow"))
       })
       .transpose()?;
+
+    if !opts.offset.is_multiple_of(8) {
+      return Err(invalid_input("unaligned arena header"));
+    }
 
     if opts.create_new() || opts.truncate() {
       let cap = opts
@@ -1709,24 +1779,16 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   pub(crate) unsafe fn mlock(&self, offset: usize, len: usize) -> std::io::Result<()> {
     #[cfg(not(windows))]
     {
-      let buf_len = match &self.backend {
-        MemoryBackend::MmapMut { buf, .. } => {
-          if buf.is_null() {
-            return Ok(());
-          }
-          // SAFETY: Live mapping owned by `self`.
-          unsafe { (**buf).len() }
-        }
-        MemoryBackend::Mmap { buf, .. } => {
-          if buf.is_null() {
-            return Ok(());
-          }
-          // SAFETY: Live mapping owned by `self`.
-          unsafe { (**buf).len() }
-        }
-        MemoryBackend::AnonymousMmap { buf, .. } => buf.len(),
-        MemoryBackend::Vec(_, _) => return Ok(()),
+      let is_mapped = match &self.backend {
+        MemoryBackend::MmapMut { buf, .. } => !buf.is_null(),
+        MemoryBackend::Mmap { buf, .. } => !buf.is_null(),
+        MemoryBackend::AnonymousMmap { .. } => true,
+        MemoryBackend::Vec(_, _) => false,
       };
+      if !is_mapped {
+        return Ok(());
+      }
+      let buf_len = self.cap as usize;
 
       if offset.checked_add(len).is_none_or(|end| end > buf_len) {
         return Err(range_out_of_bounds(offset, len, buf_len));
@@ -1752,24 +1814,16 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   pub(crate) unsafe fn munlock(&self, offset: usize, len: usize) -> std::io::Result<()> {
     #[cfg(not(windows))]
     {
-      let buf_len = match &self.backend {
-        MemoryBackend::MmapMut { buf, .. } => {
-          if buf.is_null() {
-            return Ok(());
-          }
-          // SAFETY: Live mapping owned by `self`.
-          unsafe { (**buf).len() }
-        }
-        MemoryBackend::Mmap { buf, .. } => {
-          if buf.is_null() {
-            return Ok(());
-          }
-          // SAFETY: Live mapping owned by `self`.
-          unsafe { (**buf).len() }
-        }
-        MemoryBackend::AnonymousMmap { buf, .. } => buf.len(),
-        MemoryBackend::Vec(_, _) => return Ok(()),
+      let is_mapped = match &self.backend {
+        MemoryBackend::MmapMut { buf, .. } => !buf.is_null(),
+        MemoryBackend::Mmap { buf, .. } => !buf.is_null(),
+        MemoryBackend::AnonymousMmap { .. } => true,
+        MemoryBackend::Vec(_, _) => false,
       };
+      if !is_mapped {
+        return Ok(());
+      }
+      let buf_len = self.cap as usize;
 
       if offset.checked_add(len).is_none_or(|end| end > buf_len) {
         return Err(range_out_of_bounds(offset, len, buf_len));
@@ -1796,7 +1850,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     match &self.backend {
       MemoryBackend::MmapMut { buf: mmap, .. } if !mmap.is_null() => {
         // SAFETY: Live `MmapMut` owned by `self`.
-        unsafe { (**mmap).flush() }
+        unsafe { (&**mmap).flush() }
       }
       _ => Ok(()),
     }
@@ -1807,7 +1861,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     match &self.backend {
       MemoryBackend::MmapMut { buf: mmap, .. } if !mmap.is_null() => {
         // SAFETY: Live `MmapMut` owned by `self`.
-        unsafe { (**mmap).flush_async() }
+        unsafe { (&**mmap).flush_async() }
       }
       _ => Ok(()),
     }

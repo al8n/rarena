@@ -2988,18 +2988,26 @@ pub(crate) fn small_capacity_map_anon<A: Allocator + Debug>(unify: bool) {
       .map_anon::<A>()
       .unwrap_err();
     assert!(matches!(e.kind(), std::io::ErrorKind::InvalidInput));
+    let v1_min = Options::new().data_offset_unify::<A>() as u32;
+    #[cfg(not(all(loom, test)))]
+    assert_eq!(v1_min, 56);
     assert!(
       Options::new()
         .with_unify(true)
-        .with_capacity(56)
+        .with_capacity(v1_min)
         .map_anon::<A>()
         .is_ok()
     );
+    let v0_min = Options::new()
+      .data_offset_for_version::<A>(FormatVersion::V0)
+      .unwrap() as u32;
+    #[cfg(not(all(loom, test)))]
+    assert_eq!(v0_min, 32);
     assert!(
       Options::new()
         .with_unify(true)
         .with_format_version(FormatVersion::V0)
-        .with_capacity(41)
+        .with_capacity(v0_min.max(41))
         .map_anon::<A>()
         .is_ok()
     );

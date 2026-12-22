@@ -125,6 +125,12 @@ mod sealed {
       self.min_segment_size.set(min_segment_size);
       self.discarded.set(0);
     }
+
+    #[cfg(all(loom, test))]
+    #[inline]
+    fn loom_snapshot(&self) -> (u64, u32) {
+      (self.sentinel.get(), self.allocated.get())
+    }
   }
 
   impl HeaderV1Ops for HeaderV1 {
@@ -173,6 +179,22 @@ mod sealed {
       self.freelist_count.set(0);
       self.freelist_bytes.set(0);
       self.state_flags.set(0);
+    }
+
+    #[cfg(all(loom, test))]
+    #[inline]
+    fn loom_snapshot(&self) -> (u32, u32, u32, u32, u32, u32, u32, u32, [u8; 8]) {
+      (
+        self.allocated.get(),
+        self.all_free_head.get(),
+        self.freelist_count.get(),
+        self.freelist_bytes.get(),
+        self.state_flags.get(),
+        self.header_size,
+        self.data_offset,
+        self.page_alignment_cap,
+        self.reserved_zero,
+      )
     }
   }
 
@@ -399,8 +421,7 @@ impl From<Memory> for Arena {
     let zeroed = memory.zeroed();
     let data_offset = memory.data_offset() as u32;
 
-    // SAFETY: `Box::into_raw` returns a non-null heap pointer.
-    let inner = unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(memory))) };
+    let inner = Box::into_non_null(Box::new(memory));
     let allocated_ptr = Self::project_allocated_ptr(inner);
 
     Self {

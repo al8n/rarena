@@ -72,7 +72,15 @@ pub(crate) const MAGIC_VERSION_OFFSET: usize = MAGIC_TEXT_OFFSET + MAGIC_TEXT_SI
 pub(crate) const MAGIC_VERSION_SIZE: usize = mem::size_of::<u16>();
 pub(crate) const VERSION_OFFSET: usize = MAGIC_VERSION_OFFSET + MAGIC_VERSION_SIZE;
 pub(crate) const VERSION_SIZE: usize = mem::size_of::<u16>();
+#[cfg(all(
+  feature = "std",
+  any(test, all(feature = "memmap", not(target_family = "wasm")))
+))]
 pub(crate) const V0_VERSION: u16 = FormatVersion::V0 as u16;
+#[cfg(all(
+  feature = "std",
+  any(test, all(feature = "memmap", not(target_family = "wasm")))
+))]
 pub(crate) const V1_VERSION: u16 = FormatVersion::V1 as u16;
 pub(crate) const SENTINEL_SEGMENT_NODE_OFFSET: u32 = u32::MAX;
 pub(crate) const SENTINEL_SEGMENT_NODE_SIZE: u32 = u32::MAX;
