@@ -55,9 +55,11 @@ use super::{
   stats::{ArenaStats, DiagnosticsSnapshot, PurgeReport},
 };
 
-// This key has no destructor. Once a registered slot destructor starts, even a
-// late TLS destructor that could otherwise create a fresh slot must see a terminal
-// thread. Dropping an unregistered standalone slot leaves the thread usable.
+// Set when the first slot that has held an arena is dropped at the end of its
+// thread. From then on `init` refuses: nothing promises that the destructor of a
+// slot born this late still runs. Every other operation asks its own slot, so an
+// arena stays usable until its own slot is dropped.
+// The key has no destructor, so it can be read until the thread is gone.
 std::thread_local! {
   static TEARDOWN_TERMINATED: Cell<bool> = const { Cell::new(false) };
 }
@@ -68,11 +70,8 @@ fn is_terminated() -> bool {
 }
 
 #[inline]
-fn mark_terminated() -> bool {
-  !matches!(
-    TEARDOWN_TERMINATED.try_with(|flag| flag.replace(true)),
-    Ok(false)
-  )
+fn mark_terminated() {
+  let _ = TEARDOWN_TERMINATED.try_with(|flag| flag.set(true));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -102,7 +101,6 @@ impl From<LocalBorrowState> for TlsState {
 #[doc(hidden)]
 pub struct TlsSlot<A: LocalArenaBackend + 'static> {
   state: Cell<TlsState>,
-  registered: Cell<bool>,
   region_root_addr: Cell<usize>,
   region_usable_len: Cell<usize>,
   retained_region_frees: Cell<usize>,
@@ -119,14 +117,13 @@ impl<A: LocalArenaBackend + 'static> TlsSlot<A> {
   /// Create an uninitialized slot without allocating or registering callbacks.
   ///
   /// This low-level macro helper is only for initializing a native TLS key.
-  /// Dropping a standalone slot that was never accessed through a `TlsKey` has
-  /// no effect on the thread. Dropping a registered slot permanently disables
-  /// all arena keys on that thread. Use the generated handle's `try_destroy()`
-  /// to release an arena and allow subsequent reinitialization.
+  /// Dropping a slot that never held an arena has no effect on the thread. After
+  /// one that did is dropped, no key can initialize a new arena on that thread.
+  /// Arenas in other slots stay usable. Use the generated handle's
+  /// `try_destroy()` to release an arena and allow subsequent reinitialization.
   pub const fn new() -> Self {
     Self {
       state: Cell::new(TlsState::Uninitialized),
-      registered: Cell::new(false),
       region_root_addr: Cell::new(0),
       region_usable_len: Cell::new(0),
       retained_region_frees: Cell::new(0),
@@ -149,7 +146,7 @@ impl<A: LocalArenaBackend + 'static> TlsSlot<A> {
   fn ready(&self, free: Option<NonNull<u8>>) -> Result<NonNull<A>, TlsControlError> {
     match self.state.get() {
       TlsState::Ready => self.arena.get().ok_or(TlsControlError::ThreadTeardown),
-      TlsState::Uninitialized | TlsState::Destroyed => Err(TlsControlError::NotInitialized),
+      TlsState::Uninitialized | TlsState::Destroyed => Err(Self::without_arena()),
       TlsState::Retained => Err(TlsControlError::ThreadTeardown),
       TlsState::Borrowed | TlsState::PinnedExternal => {
         self.observers().reject(
@@ -167,6 +164,16 @@ impl<A: LocalArenaBackend + 'static> TlsSlot<A> {
     }
   }
 
+  /// Why a slot without an arena refuses: the thread is ending, or `init` was not called.
+  #[cold]
+  fn without_arena() -> TlsControlError {
+    if is_terminated() {
+      TlsControlError::ThreadTeardown
+    } else {
+      TlsControlError::NotInitialized
+    }
+  }
+
   fn init(&self, opts: Options) -> Result<(), InitError> {
     match self.state.get() {
       TlsState::Uninitialized | TlsState::Destroyed => {}
@@ -176,6 +183,9 @@ impl<A: LocalArenaBackend + 'static> TlsSlot<A> {
         self.observers().reject(None, 0, 0);
         return Err(InitError::InFlight);
       }
+    }
+    if is_terminated() {
+      return Err(InitError::ThreadTeardown);
     }
     self.state.set(TlsState::Initializing);
     let result = self.install(opts);
@@ -240,17 +250,17 @@ impl<A: LocalArenaBackend + 'static> TlsSlot<A> {
 }
 
 impl<A: LocalArenaBackend + 'static> Drop for TlsSlot<A> {
+  /// The slots of a thread are dropped one after the other when it ends, and each
+  /// releases its own arena, unless one of its blocks is still alive. Like dropping
+  /// any `Box` in a thread-local, that may call the global allocator.
   fn drop(&mut self) {
-    if !self.registered.get() {
+    let state = self.state.get();
+    if state == TlsState::Uninitialized {
+      // A standalone slot, or a handle that was asked but never initialized.
       return;
     }
-    let already_terminated = mark_terminated();
-    if already_terminated {
-      // Retain this backend after termination has already begun (or the
-      // terminal flag is unavailable); dropping it could invoke external code.
-      return;
-    }
-    match self.state.get() {
+    mark_terminated();
+    match state {
       TlsState::Ready => {
         if let Some(ptr) = self.arena.get()
           // SAFETY: the Ready backend is attached and unborrowed during this read.
@@ -261,9 +271,8 @@ impl<A: LocalArenaBackend + 'static> Drop for TlsSlot<A> {
           self.retain();
         }
       }
-      TlsState::Uninitialized => self.state.set(TlsState::Destroyed),
       TlsState::Initializing | TlsState::Borrowed | TlsState::PinnedExternal => self.retain(),
-      TlsState::Closing | TlsState::Destroyed | TlsState::Retained => {}
+      TlsState::Uninitialized | TlsState::Closing | TlsState::Destroyed | TlsState::Retained => {}
     }
   }
 }
@@ -300,9 +309,6 @@ fn with_tls_slot<A: LocalArenaBackend + 'static, U>(
   key: &'static LocalKey<TlsSlot<A>>,
   f: impl FnOnce(&TlsSlot<A>) -> U,
 ) -> Result<U, TlsControlError> {
-  if is_terminated() {
-    return Err(TlsControlError::ThreadTeardown);
-  }
   // SAFETY: `key` is a static reference to the slot for this exact `A`.
   // The pointer casts preserve the provenance of the key and returned slot.
   let ptr = unsafe { lookup_slot::<A>(core::ptr::from_ref(key).cast()) }.cast::<TlsSlot<A>>();
@@ -314,7 +320,6 @@ fn with_tls_slot<A: LocalArenaBackend + 'static, U>(
   // admission to access the backend. The pointer is neither cached nor sent
   // across threads, and `f`'s result cannot borrow its short-lived argument.
   let slot = unsafe { ptr.as_ref() }.ok_or(TlsControlError::ThreadTeardown)?;
-  slot.registered.set(true);
   Ok(f(slot))
 }
 
@@ -685,7 +690,16 @@ pub use std::thread_local as __thread_local;
 ///
 /// Call the handle type's `init` before allocating on each thread. Clones share
 /// the same allocator on that thread. A successful explicit destruction permits
-/// reinitialization. Thread teardown permanently rejects subsequent allocations.
+/// reinitialization.
+///
+/// # When the thread ends
+///
+/// Each handle's arena is released with its thread, if none of its blocks is alive.
+/// **An arena with a live block is leaked,** because somebody may still read the
+/// block. Thread-locals are dropped in the reverse order of their first use, so a
+/// `thread_local!` that keeps such a block must be used for the first time after the
+/// handle's `init`. Once the first arena of a thread is gone, `init` returns
+/// `ThreadTeardown`, and handles whose slot is gone refuse to allocate.
 ///
 /// The declaration accepts only doc comments or `#[doc = ...]` on the handle and
 /// `#[cfg(...)]`, `#[allow(...)]`, and `#[expect(...)]` on the handle and all its

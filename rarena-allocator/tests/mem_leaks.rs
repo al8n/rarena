@@ -21,15 +21,17 @@ use rarena_allocator::mem::{
   LocalTlsfArenaHandle, MemoryOptions, Options, ReturnError, TlsfOptions,
 };
 
-const TWO_KEY_BACKING_BYTES: usize = 512 * 1024;
-static TWO_KEY_BACKING_DEALLOCS: AtomicUsize = AtomicUsize::new(0);
+/// The size of the arenas whose backing the thread-exit tests count. No other test uses it.
+const COUNTED_BACKING_BYTES: usize = 512 * 1024;
 
 struct LeakTestAllocator;
 
 thread_local! {
   static IN_HOOK: Cell<bool> = const { Cell::new(false) };
   static ON_ALLOC_HOOK: Cell<Option<fn()>> = const { Cell::new(None) };
-  static TRACK_TWO_KEY_BACKING_DEALLOCS: Cell<bool> = const { Cell::new(false) };
+  /// Where this thread counts the arena backings it frees. Without a destructor, so it can
+  /// still be read while the thread's other destructors run.
+  static BACKING_FREES: Cell<Option<&'static AtomicUsize>> = const { Cell::new(None) };
 }
 
 // SAFETY: delegates directly to System with a reentrancy-guarded test hook.
@@ -50,12 +52,10 @@ unsafe impl GlobalAlloc for LeakTestAllocator {
   }
 
   unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-    if layout.size() == TWO_KEY_BACKING_BYTES {
-      let _ = TRACK_TWO_KEY_BACKING_DEALLOCS.try_with(|track| {
-        if track.get() {
-          TWO_KEY_BACKING_DEALLOCS.fetch_add(1, Ordering::SeqCst);
-        }
-      });
+    if layout.size() == COUNTED_BACKING_BYTES
+      && let Ok(Some(frees)) = BACKING_FREES.try_with(Cell::get)
+    {
+      frees.fetch_add(1, Ordering::SeqCst);
     }
     // SAFETY: delegated to System.
     unsafe { System.dealloc(ptr, layout) }
@@ -544,50 +544,105 @@ fn c8_tls_retained_on_thread_teardown_with_live_alloc_and_late_free() {
     ),
   )
 ))]
-#[test]
-fn c8_tls_two_initialized_empty_keys_retain_second_on_teardown() {
-  use rarena_allocator::mem::{LocalEpochInner, NoMetrics, tls::define_tls_arena};
+mod tls_exit {
+  use super::*;
+  use rarena_allocator::mem::{
+    InitError, LocalEpochInner, NoMetrics, TlsControlError, tls::define_tls_arena,
+  };
 
-  define_tls_arena!(struct TlsTeardownFirst: LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>;);
-  define_tls_arena!(struct TlsTeardownSecond: LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>;);
-
-  TWO_KEY_BACKING_DEALLOCS.store(0, Ordering::SeqCst);
-
-  std::thread::spawn(|| {
-    let opts = Options::new()
+  fn counted_opts() -> Options {
+    Options::new()
       .with_memory(
         MemoryOptions::new()
           .with_backing(BackingKind::AlignedHeap)
-          .with_virtual_capacity(TWO_KEY_BACKING_BYTES),
+          .with_virtual_capacity(COUNTED_BACKING_BYTES),
       )
-      .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024));
+      .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024))
+  }
 
-    TlsTeardownFirst::init(opts).expect("init first");
-    TlsTeardownSecond::init(opts).expect("init second");
+  /// Runs `body` on a thread of its own and returns how many counted backings that thread
+  /// freed while it ended.
+  fn freed_at_exit(frees: &'static AtomicUsize, body: fn()) -> usize {
+    std::thread::spawn(move || {
+      body();
+      BACKING_FREES.with(|counter| counter.set(Some(frees)));
+    })
+    .join()
+    .expect("the thread ends without a panic");
+    frees.load(Ordering::SeqCst)
+  }
 
-    let l64 = Layout::from_size_align(64, 8).unwrap();
-    let h1 = TlsTeardownFirst::new();
-    let p1 = h1.allocate(l64).expect("alloc first");
-    // SAFETY: p1 is live with l64.
-    unsafe { h1.deallocate(p1.cast(), l64) };
+  #[test]
+  fn c8_every_empty_arena_of_a_thread_is_released() {
+    define_tls_arena!(struct First: LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>;);
+    define_tls_arena!(struct Second: LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>;);
+    static FREES: AtomicUsize = AtomicUsize::new(0);
 
-    let h2 = TlsTeardownSecond::new();
-    let p2 = h2.allocate(l64).expect("alloc second");
-    // SAFETY: p2 is live with l64.
-    unsafe { h2.deallocate(p2.cast(), l64) };
+    let freed = freed_at_exit(&FREES, || {
+      let layout = Layout::from_size_align(64, 8).unwrap();
+      First::init(counted_opts()).expect("init first");
+      Second::init(counted_opts()).expect("init second");
+      let block = First::new().allocate(layout).expect("alloc first");
+      // SAFETY: block is live with layout.
+      unsafe { First::new().deallocate(block.cast(), layout) };
+      let block = Second::new().allocate(layout).expect("alloc second");
+      // SAFETY: block is live with layout.
+      unsafe { Second::new().deallocate(block.cast(), layout) };
+    });
+    assert_eq!(freed, 2);
+  }
 
-    // Both keys are Ready with 0 live allocs. On thread exit, only the first slot
-    // destructor may close its backend; the second observes termination and retains.
-    TRACK_TWO_KEY_BACKING_DEALLOCS.with(|track| track.set(true));
-  })
-  .join()
-  .expect("two-key teardown thread panicked");
+  #[test]
+  fn c8_asking_another_handle_does_not_leak_an_arena() {
+    define_tls_arena!(struct Held: LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>;);
+    define_tls_arena!(struct Asked: LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>;);
+    static FREES: AtomicUsize = AtomicUsize::new(0);
 
-  assert_eq!(
-    TWO_KEY_BACKING_DEALLOCS.load(Ordering::SeqCst),
-    1,
-    "only the first TLS slot destructor may release its backing; subsequent destructors must retain"
-  );
+    let freed = freed_at_exit(&FREES, || {
+      Held::init(counted_opts()).expect("init");
+      // This slot is used last, so it is dropped first. It never held an arena.
+      assert_eq!(Asked::stats(), Err(TlsControlError::NotInitialized));
+      assert!(Asked::new().allocate(Layout::new::<u64>()).is_err());
+    });
+    assert_eq!(freed, 1);
+  }
+
+  #[test]
+  fn c8_a_late_free_reaches_an_arena_that_is_still_alive() {
+    define_tls_arena!(struct Early: LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>;);
+    define_tls_arena!(struct Late: LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>;);
+    static FREES: AtomicUsize = AtomicUsize::new(0);
+
+    struct Kept(NonNull<u8>, Layout);
+
+    impl Drop for Kept {
+      fn drop(&mut self) {
+        assert_eq!(Early::stats().unwrap().region_live_allocs(), 1);
+        assert_eq!(
+          Early::init(counted_opts()),
+          Err(InitError::AlreadyInitialized)
+        );
+        // SAFETY: the block is live with this layout, and its arena has not been dropped yet.
+        unsafe { Early::new().deallocate(self.0, self.1) };
+        assert_eq!(Early::stats().unwrap().region_live_allocs(), 0);
+        assert_eq!(Late::stats(), Err(TlsControlError::ThreadTeardown));
+      }
+    }
+
+    std::thread_local! {
+      static KEPT: RefCell<Option<Kept>> = const { RefCell::new(None) };
+    }
+
+    // Dropped in reverse: the late arena, then the kept block, then the early arena.
+    let freed = freed_at_exit(&FREES, || {
+      let layout = Layout::from_size_align(64, 8).unwrap();
+      Early::init(counted_opts()).expect("init early");
+      let block = Early::new().allocate(layout).expect("alloc");
+      KEPT.with(|kept| *kept.borrow_mut() = Some(Kept(block.cast(), layout)));
+      Late::init(counted_opts()).expect("init late");
+    });
+    assert_eq!(freed, 2);
+  }
 }
 
 #[test]
