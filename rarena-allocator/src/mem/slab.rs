@@ -916,7 +916,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
 
   /// Acquires or reactivates a page for `cls` when `partial_head[cls]` is empty, links it at
   /// `partial_head[cls]`, and returns its root-derived `SlabMeta` pointer.
-  #[inline]
+  #[inline(never)]
   fn acquire_partial_page(
     &mut self,
     pool: &mut GranuleSpanPool<PAGE_SHIFT>,
@@ -927,6 +927,22 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
       return Ok(self.reactivate_empty_page(cls, empty_id));
     }
     self.acquire_fresh_page(pool, cls)
+  }
+
+  /// Cold miss path for direct-mapped small allocations (`size <= 256 * MIN_GUARANTEED_ALIGN`).
+  #[cold]
+  #[inline(never)]
+  fn acquire_partial_page_for_small_idx(
+    &mut self,
+    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    idx: usize,
+  ) -> Result<NonNull<u8>, AllocError> {
+    let cls = SlabTable::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>::LUT_SMALL
+      .get(idx)
+      .copied()
+      .filter(|&c| c != LUT_NONE)
+      .ok_or(AllocError)? as usize;
+    self.acquire_partial_page(pool, cls)
   }
 
   /// Allocates a slot fitting `layout` using direct-mapped peek-not-pop `Partial` lookup.
@@ -943,14 +959,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
       let idx = (size + (MIN_GUARANTEED_ALIGN - 1)) >> MIN_GUARANTEED_ALIGN.trailing_zeros();
       match self.direct_meta.get(idx).copied().flatten() {
         Some(ptr) => ptr,
-        None => {
-          let cls = SlabTable::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>::LUT_SMALL
-            .get(idx)
-            .copied()
-            .filter(|&c| c != LUT_NONE)
-            .ok_or(AllocError)? as usize;
-          self.acquire_partial_page(pool, cls)?
-        }
+        None => self.acquire_partial_page_for_small_idx(pool, idx)?,
       }
     } else {
       let cls = SlabTable::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>::class_for_general(size, align)
@@ -1023,6 +1032,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     unsafe { self.live_slot_size_by_id(pid) }
   }
 
+  #[cold]
   #[inline(never)]
   fn transition_on_dealloc(
     &mut self,

@@ -1372,7 +1372,7 @@ fn hybrid_cross_engine_shadow_fuzzer() {
     let mut failed_count = 0u64;
     let mut bytes_requested = 0u64;
 
-    let steps = if cfg!(miri) { 48 } else { 1_000 };
+    let steps: usize = if cfg!(miri) { 48 } else { 1_000 };
     for step in 0..steps {
       let use_epoch = (rng.next() & 1) != 0;
       let op = rng.next() % 10;
