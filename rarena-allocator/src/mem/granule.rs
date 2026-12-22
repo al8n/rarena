@@ -402,6 +402,7 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
     unsafe { self.root.byte_add(off) }
   }
 
+  #[cfg(test)]
   #[inline(always)]
   pub(crate) fn slab_id(&self, off: usize) -> Option<u32> {
     let g = off.checked_sub(self.metadata_reserved_bytes())? >> PAGE_SHIFT;

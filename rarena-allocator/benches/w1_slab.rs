@@ -178,17 +178,15 @@ fn free_remaining<T: W1Target>(target: &mut T, stack: &mut Vec<W1Entry>) {
   }
 }
 
-fn run_w1_iter<T: W1Target>(
+fn run_w1_iter<T: W1Target, const DEPTH: usize, const CORRUPT_FIRST: bool>(
   target: &mut T,
   stack: &mut Vec<W1Entry>,
-  depth: usize,
-  corrupt_first_tag: bool,
 ) -> Result<u64, String> {
   let mut rng = SplitMix64::new(W1_SEED);
   let mut acc = W1_ACC_INIT;
   stack.clear();
 
-  for seq in 1u64..=(depth as u64) {
+  for seq in 1u64..=(DEPTH as u64) {
     let sz = W1_SIZES[(rng.next() % 6) as usize];
     let layout = Layout::from_size_align(sz, 8).unwrap();
     let tag = seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_5A5A_A5A5;
@@ -196,7 +194,7 @@ fn run_w1_iter<T: W1Target>(
       free_remaining(target, stack);
       format!("W1 alloc failed at seq {seq} (size={sz})")
     })?;
-    let written = if corrupt_first_tag && seq == 1 {
+    let written = if CORRUPT_FIRST && seq == 1 {
       tag ^ 1
     } else {
       tag
@@ -240,7 +238,7 @@ fn verify_slab_variant<T: FreeTracker>(name: &str, stack: &mut Vec<W1Entry>) {
     make_rarena_opts(),
   )
   .expect("rarena slab init");
-  let cks = run_w1_iter(&mut arena, stack, W1_DEPTH, false).expect("rarena W1 run");
+  let cks = run_w1_iter::<_, W1_DEPTH, false>(&mut arena, stack).expect("rarena W1 run");
   assert_eq!(cks, W1_REF_CHECKSUM, "{name} W1 checksum mismatch");
   let st = arena.stats().expect("stats");
   assert_eq!(st.region_live_allocs(), 0);
@@ -250,7 +248,7 @@ fn verify_slab_variant<T: FreeTracker>(name: &str, stack: &mut Vec<W1Entry>) {
   assert_eq!(diag.fallback_events(), 0);
 
   // Corrupted-trace negative control must reject and leak 0 allocations.
-  let neg = run_w1_iter(&mut arena, stack, W1_DEPTH, true);
+  let neg = run_w1_iter::<_, W1_DEPTH, true>(&mut arena, stack);
   assert!(neg.is_err(), "{name} corrupted W1 trace MUST be rejected");
   assert_eq!(arena.stats().expect("stats").region_live_allocs(), 0);
 
@@ -275,7 +273,7 @@ fn run_verify() {
   #[cfg(all(not(miri), not(target_family = "wasm"), any(unix, windows)))]
   {
     let mut mi = MimallocTarget;
-    let cks = run_w1_iter(&mut mi, &mut stack, W1_DEPTH, false).expect("mimalloc3 W1 run");
+    let cks = run_w1_iter::<_, W1_DEPTH, false>(&mut mi, &mut stack).expect("mimalloc3 W1 run");
     assert_eq!(cks, W1_REF_CHECKSUM, "mimalloc3 W1 checksum mismatch");
   }
 
@@ -287,7 +285,7 @@ fn run_verify() {
   ))]
   {
     let mut je = JemallocTarget;
-    let cks = run_w1_iter(&mut je, &mut stack, W1_DEPTH, false).expect("jemalloc W1 run");
+    let cks = run_w1_iter::<_, W1_DEPTH, false>(&mut je, &mut stack).expect("jemalloc W1 run");
     assert_eq!(cks, W1_REF_CHECKSUM, "jemalloc W1 checksum mismatch");
   }
 
@@ -296,13 +294,13 @@ fn run_verify() {
     let mut pool = RlsfPool::new();
     pool.insert_free_block(&mut rlsf_backing);
     let mut target = RlsfTarget(pool);
-    let cks = run_w1_iter(&mut target, &mut stack, W1_DEPTH, false).expect("rlsf W1 run");
+    let cks = run_w1_iter::<_, W1_DEPTH, false>(&mut target, &mut stack).expect("rlsf W1 run");
     assert_eq!(cks, W1_REF_CHECKSUM, "rlsf W1 checksum mismatch");
   }
   drop(rlsf_backing);
 
   let mut sys = SystemTarget;
-  let cks = run_w1_iter(&mut sys, &mut stack, W1_DEPTH, false).expect("system W1 run");
+  let cks = run_w1_iter::<_, W1_DEPTH, false>(&mut sys, &mut stack).expect("system W1 run");
   assert_eq!(cks, W1_REF_CHECKSUM, "system W1 checksum mismatch");
 
   let sz_fl = size_of::<
@@ -324,7 +322,7 @@ fn time_half_block<T: W1Target>(
   let mut out = Vec::with_capacity(samples);
   for _ in 0..samples {
     let t0 = Instant::now();
-    let cks = run_w1_iter(target, stack, W1_DEPTH, false).expect("W1 timed iter");
+    let cks = run_w1_iter::<_, W1_DEPTH, false>(target, stack).expect("W1 timed iter");
     let dt = t0.elapsed();
     let cks = black_box(cks);
     assert_eq!(cks, W1_REF_CHECKSUM);
@@ -366,13 +364,13 @@ fn run_abba_for_tracker<T: FreeTracker>(contender: &str, max_blocks: usize, samp
 
   for _ in 0..5 {
     assert_eq!(
-      run_w1_iter(&mut rarena, &mut stack, W1_DEPTH, false).unwrap(),
+      run_w1_iter::<_, W1_DEPTH, false>(&mut rarena, &mut stack).unwrap(),
       W1_REF_CHECKSUM
     );
     match contender {
       #[cfg(all(not(miri), not(target_family = "wasm"), any(unix, windows)))]
       "mimalloc3" => assert_eq!(
-        run_w1_iter(&mut mimalloc, &mut stack, W1_DEPTH, false).unwrap(),
+        run_w1_iter::<_, W1_DEPTH, false>(&mut mimalloc, &mut stack).unwrap(),
         W1_REF_CHECKSUM
       ),
       #[cfg(all(
@@ -382,15 +380,15 @@ fn run_abba_for_tracker<T: FreeTracker>(contender: &str, max_blocks: usize, samp
         not(target_os = "android")
       ))]
       "jemalloc" => assert_eq!(
-        run_w1_iter(&mut jemalloc, &mut stack, W1_DEPTH, false).unwrap(),
+        run_w1_iter::<_, W1_DEPTH, false>(&mut jemalloc, &mut stack).unwrap(),
         W1_REF_CHECKSUM
       ),
       "rlsf" => assert_eq!(
-        run_w1_iter(rlsf_target.as_mut().unwrap(), &mut stack, W1_DEPTH, false).unwrap(),
+        run_w1_iter::<_, W1_DEPTH, false>(rlsf_target.as_mut().unwrap(), &mut stack).unwrap(),
         W1_REF_CHECKSUM
       ),
       "system" => assert_eq!(
-        run_w1_iter(&mut system, &mut stack, W1_DEPTH, false).unwrap(),
+        run_w1_iter::<_, W1_DEPTH, false>(&mut system, &mut stack).unwrap(),
         W1_REF_CHECKSUM
       ),
       other => panic!("unsupported contender: {other}"),
@@ -486,7 +484,7 @@ pub fn rarena_w1_freelist_hot_nometrics(
   >,
   stack: &mut Vec<W1Entry>,
 ) -> u64 {
-  run_w1_iter(arena, stack, 1_000, false).expect("callgrind nometrics W1 freelist")
+  run_w1_iter::<_, 1_000, false>(arena, stack).expect("callgrind nometrics W1 freelist")
 }
 
 #[unsafe(no_mangle)]
@@ -503,7 +501,7 @@ pub fn rarena_w1_freelist_hot_detailed(
   >,
   stack: &mut Vec<W1Entry>,
 ) -> u64 {
-  run_w1_iter(arena, stack, 1_000, false).expect("callgrind detailed W1 freelist")
+  run_w1_iter::<_, 1_000, false>(arena, stack).expect("callgrind detailed W1 freelist")
 }
 
 #[unsafe(no_mangle)]
@@ -512,7 +510,7 @@ pub fn rarena_w1_bitmap_hot_nometrics(
   arena: &mut LocalSlabArena<'_, DefaultSlabClasses, BitmapTracker, 16, 13, ReturnError, NoMetrics>,
   stack: &mut Vec<W1Entry>,
 ) -> u64 {
-  run_w1_iter(arena, stack, 1_000, false).expect("callgrind nometrics W1 bitmap")
+  run_w1_iter::<_, 1_000, false>(arena, stack).expect("callgrind nometrics W1 bitmap")
 }
 
 #[unsafe(no_mangle)]
@@ -529,7 +527,7 @@ pub fn rarena_w1_bitmap_hot_detailed(
   >,
   stack: &mut Vec<W1Entry>,
 ) -> u64 {
-  run_w1_iter(arena, stack, 1_000, false).expect("callgrind detailed W1 bitmap")
+  run_w1_iter::<_, 1_000, false>(arena, stack).expect("callgrind detailed W1 bitmap")
 }
 
 fn run_callgrind_freelist(detailed: bool) {
