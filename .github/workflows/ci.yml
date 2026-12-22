@@ -182,14 +182,14 @@ jobs:
               RUSTFLAGS="-D warnings" cargo check -p rarena-allocator --lib --target "$target" --no-default-features --features "$feat"
             done
           done
-      - name: Source-parity verification of mem::tls target_thread_local gate
+      - name: Source-parity verification of mem::tls and mem::sync target_thread_local gates
         shell: bash
         run: |
           set -euo pipefail
           python3 -m py_compile ci/check_tls_targets.py
           python3 ci/check_tls_targets.py --selftest
           NIGHTLY_RUSTC="$(rustup which --toolchain nightly rustc)"
-          python3 ci/check_tls_targets.py --tls-rs rarena-allocator/src/mem/tls.rs --rustc "$NIGHTLY_RUSTC"
+          python3 ci/check_tls_targets.py --tls-rs rarena-allocator/src/mem/tls.rs --sync-rs rarena-allocator/src/mem/sync.rs --rustc "$NIGHTLY_RUSTC"
 
   test:
     name: test (${{ matrix.label }})
@@ -303,17 +303,26 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          plain_list="$(cargo test -p rarena-allocator --features std,offset --lib -- --list)"
+          plain_list="$(cargo test -p rarena-allocator --features std,mem,offset --lib -- --list)"
           if grep -Fq 'offset::tests::loom_cfg_witness_active' <<< "$plain_list"; then
-            echo "::error::loom_cfg_witness_active must NOT be listed without --cfg loom"
+            echo "::error::offset::tests::loom_cfg_witness_active must NOT be listed without --cfg loom"
             exit 1
           fi
-          loom_list="$(RUSTFLAGS="--cfg loom" cargo test -p rarena-allocator --features std,offset --lib -- --list)"
+          if grep -Fq 'mem::sync::tests::loom_sync_cfg_witness_active' <<< "$plain_list"; then
+            echo "::error::mem::sync::tests::loom_sync_cfg_witness_active must NOT be listed without --cfg loom"
+            exit 1
+          fi
+          loom_list="$(RUSTFLAGS="--cfg loom" cargo test -p rarena-allocator --features std,mem,offset --lib -- --list)"
           if ! grep -Fq 'offset::tests::loom_cfg_witness_active' <<< "$loom_list"; then
-            echo "::error::loom_cfg_witness_active MUST be listed under --cfg loom"
+            echo "::error::offset::tests::loom_cfg_witness_active MUST be listed under --cfg loom"
             exit 1
           fi
-          RUSTFLAGS="--cfg loom" cargo test -p rarena-allocator --features std,offset,memmap --lib
+          if ! grep -Fq 'mem::sync::tests::loom_sync_cfg_witness_active' <<< "$loom_list"; then
+            echo "::error::mem::sync::tests::loom_sync_cfg_witness_active MUST be listed under --cfg loom"
+            exit 1
+          fi
+          RUSTFLAGS="--cfg loom" cargo test -p rarena-allocator --no-default-features --features std,offset,memmap --lib
+          RUSTFLAGS="--cfg loom" cargo test -p rarena-allocator --features std,mem --lib --release -- mem::sync::tests::
 
   sanitizer:
     name: sanitizer
