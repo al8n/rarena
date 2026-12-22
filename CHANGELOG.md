@@ -17,6 +17,8 @@
 `offset`, FEATURES
 
 - `Allocator::close` writes the arena to its file and reports the error that dropping it cannot.
+- `RecoveryMode::DiscardFreelist` ignores the free list that a file stores, valid or not. Use it for
+  a file that is not trusted: a valid list can name bytes that are still in use.
 - `SubBump::arena` and `SubBumpOwned::arena`.
 
 `offset`, FIXES

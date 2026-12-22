@@ -4628,6 +4628,49 @@ mod persisted_freelist {
   }
 
   #[test]
+  fn the_stored_list_of_a_v0_file_is_ignored_on_request() {
+    fn check<A: Allocator>(path: &Path, policy: Freelist) {
+      // The one live block of the image is `[32..124)`.
+      let mut hostile = image(OPTIONS.with_freelist(policy));
+      link(&mut hostile, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
+      link(&mut hostile, 32, 84, END);
+      let mut damaged = hostile.clone();
+      link(&mut damaged, 32, 84, 32);
+
+      let handed_out = |file: &[u8], mode: RecoveryMode| {
+        fs::write(path, file).unwrap();
+        let opts = OPTIONS.with_freelist(policy).with_recovery_mode(mode);
+        // SAFETY: This private file is not accessed concurrently.
+        let arena = unsafe { opts.map_mut::<A, _>(path) }.unwrap();
+        let _fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+        let block = arena.alloc_bytes(48).ok()?;
+        Some(block.offset())
+      };
+      assert_eq!(handed_out(&hostile, RecoveryMode::Strict), Some(40));
+      for file in [&hostile, &damaged] {
+        assert_eq!(handed_out(file, RecoveryMode::DiscardFreelist), None);
+
+        fs::write(path, file).unwrap();
+        let ignore = Options::new()
+          .with_read(true)
+          .with_recovery_mode(RecoveryMode::DiscardFreelist);
+        // SAFETY: This private file is not accessed concurrently.
+        let reader = unsafe { ignore.map::<A, _>(path) }.unwrap();
+        let stats = reader.stats();
+        assert_eq!((stats.freelist_nodes(), stats.freelist_bytes()), (0, 0));
+      }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v0_ignored_list");
+    for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
+      check::<unsync::Arena>(&path, policy);
+      #[cfg(target_has_atomic = "64")]
+      check::<sync::Arena>(&path, policy);
+    }
+  }
+
+  #[test]
   fn rejects_invalid_links_and_cycles_before_clearing_tail() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("links");
@@ -9207,7 +9250,7 @@ fn in_memory_validate_existing_bytes_v1_and_v0_faults() {
   assert_eq!(v.header_offset, 8);
   assert_eq!(v.data_offset, 56);
   assert_eq!(v.allocated, 256);
-  assert!(!v.freelist_corrupt);
+  assert!(!v.freelist_discarded);
 
   // Preamble faults: flipped endian bit, reserved preamble bit, unknown version.
   let mut bad_endian = clean.clone();
@@ -9351,8 +9394,45 @@ fn in_memory_validate_existing_bytes_v1_and_v0_faults() {
       false,
     )
     .unwrap();
-    assert!(recovered.freelist_corrupt);
+    assert!(recovered.freelist_discarded);
     assert_eq!(recovered.all_free_head, SENTINEL_SEGMENT_NODE_OFFSET);
     assert_eq!(recovered.allocated, 256);
+  }
+
+  // Whether a valid list is kept depends on the mode alone.
+  let mut listed = clean.clone();
+  write_u32(&mut listed, 8 + 12, 64);
+  write_u32(&mut listed, 8 + 16, 1);
+  write_u32(&mut listed, 8 + 20, 32);
+  write_node_v1(
+    &mut listed,
+    64,
+    32,
+    SENTINEL_SEGMENT_NODE_OFFSET,
+    SENTINEL_SEGMENT_NODE_OFFSET,
+  );
+  for (mode, discarded, head) in [
+    (RecoveryMode::Strict, false, 64),
+    (RecoveryMode::DiscardCorruptFreelist, false, 64),
+    (
+      RecoveryMode::DiscardFreelist,
+      true,
+      SENTINEL_SEGMENT_NODE_OFFSET,
+    ),
+  ] {
+    let image = validate_existing_bytes::<H0, H1>(
+      &listed,
+      0,
+      Some(Freelist::Optimistic),
+      0,
+      LegacyV0Policy::ReadOnlyOnly,
+      mode,
+      false,
+    )
+    .unwrap();
+    assert_eq!(
+      (image.freelist_discarded, image.all_free_head),
+      (discarded, head)
+    );
   }
 }

@@ -63,7 +63,7 @@ pub(crate) struct Memory<R, P: PathRefCounter, H0, H1, G> {
   pub(crate) segregated_index: Option<Box<UnsafeCell<SegregatedIndex>>>,
   format_version: FormatVersion,
   effective_page_align_cap: u32,
-  freelist_corrupt_discarded: bool,
+  freelist_discarded: bool,
   unify: bool,
   magic_version: u16,
   freelist: Freelist,
@@ -158,7 +158,7 @@ pub(crate) struct ValidatedImage {
   pub(crate) allocated: usize,
   pub(crate) all_free_head: u32,
   pub(crate) page_alignment_cap: u32,
-  pub(crate) freelist_corrupt: bool,
+  pub(crate) freelist_discarded: bool,
 }
 
 #[cfg(all(
@@ -378,7 +378,7 @@ pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
         ));
       }
 
-      let freelist_corrupt = match stored_freelist {
+      let freelist_discarded = match stored_freelist {
         Freelist::None | Freelist::Discard => {
           if all_free_head != SENTINEL_SEGMENT_NODE_OFFSET
             || freelist_count != 0
@@ -393,19 +393,23 @@ pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
           false
         }
         Freelist::Optimistic | Freelist::Pessimistic => {
-          match validate_freelist_v1(
-            &existing[..allocated_usize],
-            data_offset,
-            all_free_head,
-            freelist_count,
-            freelist_bytes,
-            state_flags,
-          ) {
-            Ok(()) => false,
-            Err(err) => match recovery_mode {
-              RecoveryMode::Strict => return Err(err),
-              RecoveryMode::DiscardCorruptFreelist => true,
-            },
+          let validate = || {
+            validate_freelist_v1(
+              &existing[..allocated_usize],
+              data_offset,
+              all_free_head,
+              freelist_count,
+              freelist_bytes,
+              state_flags,
+            )
+          };
+          match recovery_mode {
+            RecoveryMode::Strict => {
+              validate()?;
+              false
+            }
+            RecoveryMode::DiscardCorruptFreelist => validate().is_err(),
+            RecoveryMode::DiscardFreelist => true,
           }
         }
       };
@@ -417,13 +421,13 @@ pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
         header_align: mem::align_of::<H1>(),
         data_offset,
         allocated: allocated_usize,
-        all_free_head: if freelist_corrupt {
+        all_free_head: if freelist_discarded {
           SENTINEL_SEGMENT_NODE_OFFSET
         } else {
           all_free_head
         },
         page_alignment_cap,
-        freelist_corrupt,
+        freelist_discarded,
       })
     }
     V0_VERSION => {
@@ -479,10 +483,9 @@ pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
         ));
       }
 
-      if matches!(
-        stored_freelist,
-        Freelist::Optimistic | Freelist::Pessimistic
-      ) {
+      let freelist_discarded =
+        stored_freelist.has_list() && recovery_mode == RecoveryMode::DiscardFreelist;
+      if stored_freelist.has_list() && !freelist_discarded {
         validate_freelist_v0(
           &existing[..allocated],
           data_offset,
@@ -500,7 +503,7 @@ pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
         allocated,
         all_free_head: SENTINEL_SEGMENT_NODE_OFFSET,
         page_alignment_cap: *PAGE_SIZE,
-        freelist_corrupt: false,
+        freelist_discarded,
       })
     }
     other => Err(invalid_data(VersionMismatch::new(V1_VERSION, other))),
@@ -805,8 +808,8 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   }
 
   #[inline]
-  pub(crate) const fn freelist_corrupt_discarded(&self) -> bool {
-    self.freelist_corrupt_discarded
+  pub(crate) const fn freelist_discarded(&self) -> bool {
+    self.freelist_discarded
   }
 
   #[inline]
@@ -1209,7 +1212,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       segregated_index,
       format_version: version,
       effective_page_align_cap: u32::MAX,
-      freelist_corrupt_discarded: false,
+      freelist_discarded: false,
       unify,
       magic_version: opts.magic_version(),
       freelist: opts.freelist(),
@@ -1375,7 +1378,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       allocated,
       all_free_head,
       page_alignment_cap,
-      freelist_corrupt,
+      freelist_discarded,
     ) = if is_new {
       let ver = opts.format_version();
       let Some((hdr_off, data_off)) = header_meta_for_version::<H0, H1>(reserved, true, ver) else {
@@ -1434,7 +1437,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
         v.allocated,
         v.all_free_head,
         v.page_alignment_cap,
-        v.freelist_corrupt,
+        v.freelist_discarded,
       )
     };
 
@@ -1486,11 +1489,17 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
           ptr::write_bytes(ptr.add(allocated), 0, existing_len - allocated);
         }
         match version {
-          FormatVersion::V0 => HeaderStorage::UnifiedV0(header_offset as u32),
+          FormatVersion::V0 => {
+            let hdr_ref = &*ptr.add(header_offset).cast::<H0>();
+            if freelist_discarded {
+              hdr_ref.discard_freelist_in_place();
+            }
+            HeaderStorage::UnifiedV0(header_offset as u32)
+          }
           FormatVersion::V1 => {
             let hdr_ref = &*ptr.add(header_offset).cast::<H1>();
-            if freelist_corrupt {
-              hdr_ref.discard_corrupt_freelist_in_place();
+            if freelist_discarded {
+              hdr_ref.discard_freelist_in_place();
             } else if let Some(ref mut idx_cell) = segregated_index {
               with_cell_mut(idx_cell, |idx| {
                 freelist::rebuild_index_from_all_free_v1(
@@ -1541,7 +1550,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       segregated_index,
       format_version: version,
       effective_page_align_cap,
-      freelist_corrupt_discarded: false,
+      freelist_discarded: false,
       unify: true,
       magic_version,
       freelist,
@@ -1665,7 +1674,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       segregated_index: None,
       format_version: v.version,
       effective_page_align_cap,
-      freelist_corrupt_discarded: v.freelist_corrupt,
+      freelist_discarded: v.freelist_discarded,
       unify: true,
       magic_version,
       freelist: v.freelist,
@@ -1760,7 +1769,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       segregated_index,
       format_version: version,
       effective_page_align_cap: u32::MAX,
-      freelist_corrupt_discarded: false,
+      freelist_discarded: false,
       unify,
       magic_version,
       freelist,

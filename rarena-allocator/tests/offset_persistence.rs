@@ -189,7 +189,7 @@ fn preamble_and_header_v1_fault_matrix() {
   .unwrap_err();
   assert_eq!(err.kind(), ErrorKind::InvalidData);
 
-  // Disabled freelist mode with non-empty all_free metadata must fail even under DiscardCorruptFreelist.
+  // Disabled freelist mode with non-empty all_free metadata must fail in every recovery mode.
   for fl in [Freelist::None, Freelist::Discard] {
     let (mut disabled, _) = make_v1_image(fl, 512, b"DISABLED");
     write_u32(&mut disabled, 8 + 12, 128);
@@ -197,17 +197,22 @@ fn preamble_and_header_v1_fault_matrix() {
     write_u32(&mut disabled, 8 + 20, 32);
     write_node_v1(&mut disabled, 128, 32, SENTINEL, SENTINEL);
     fs::write(&path, &disabled).unwrap();
-    // SAFETY: Private file with no concurrent writers.
-    let err = unsafe {
-      Options::new()
-        .with_freelist(fl)
-        .with_recovery_mode(RecoveryMode::DiscardCorruptFreelist)
-        .with_read(true)
-        .with_write(true)
-        .map_mut::<unsync::Arena, _>(&path)
+    for mode in [
+      RecoveryMode::DiscardCorruptFreelist,
+      RecoveryMode::DiscardFreelist,
+    ] {
+      // SAFETY: Private file with no concurrent writers.
+      let err = unsafe {
+        Options::new()
+          .with_freelist(fl)
+          .with_recovery_mode(mode)
+          .with_read(true)
+          .with_write(true)
+          .map_mut::<unsync::Arena, _>(&path)
+      }
+      .unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::InvalidData);
     }
-    .unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::InvalidData);
   }
 }
 
@@ -442,6 +447,63 @@ fn simulated_mid_freelist_crash_fault_matrix() {
     #[cfg(target_has_atomic = "64")]
     check_freelist_fault_dual::<sync::Arena>(&path, label, &bytes, payload_off, payload);
   }
+}
+
+/// Opens files whose valid free list names a block that the application still refers to.
+fn ignores_the_stored_list<A: Allocator + core::fmt::Debug>(name: &str) {
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join(name);
+  let opts = Options::new().with_read(true).with_write(true);
+
+  let (mut hostile, live) = make_v1_image(Freelist::Pessimistic, 512, &[0x11; 64]);
+  write_u32(&mut hostile, 8 + 12, live as u32);
+  write_u32(&mut hostile, 8 + 16, 1);
+  write_u32(&mut hostile, 8 + 20, 64);
+  write_node_v1(&mut hostile, live, 64, SENTINEL, SENTINEL);
+  let mut damaged = hostile.clone();
+  write_u32(&mut damaged, 8 + 16, 2);
+
+  // Where a block lies that is allocated when the bump region is full.
+  let handed_out = |file: &[u8], mode: RecoveryMode| {
+    fs::write(&path, file).unwrap();
+    // SAFETY: Private file with no concurrent writers.
+    let arena = unsafe { opts.with_recovery_mode(mode).map_mut::<A, _>(&path) }.unwrap();
+    let _ = arena
+      .alloc_uninit(arena.remaining() as u32)
+      .unwrap()
+      .commit();
+    let block = arena.alloc_uninit(48).ok()?;
+    Some(block.offset() as usize)
+  };
+  for mode in [RecoveryMode::Strict, RecoveryMode::DiscardCorruptFreelist] {
+    assert_eq!(handed_out(&hostile, mode), Some(live), "{mode:?}");
+  }
+  for file in [&hostile, &damaged] {
+    assert_eq!(handed_out(file, RecoveryMode::DiscardFreelist), None);
+    // The file has no list any more.
+    // SAFETY: The arena of `handed_out` was dropped.
+    let arena = unsafe { opts.map_mut::<A, _>(&path) }.unwrap();
+    assert_eq!(arena.stats().freelist_nodes(), 0);
+    assert_eq!(arena.allocated(), arena.capacity());
+    drop(arena);
+
+    // A read-only arena reports none, and leaves the file as it is.
+    fs::write(&path, file).unwrap();
+    let ignore = opts.with_recovery_mode(RecoveryMode::DiscardFreelist);
+    // SAFETY: Private file with no concurrent writers.
+    let reader = unsafe { ignore.map::<A, _>(&path) }.unwrap();
+    let stats = reader.stats();
+    assert_eq!((stats.freelist_nodes(), stats.freelist_bytes()), (0, 0));
+    drop(reader);
+    assert_eq!(&fs::read(&path).unwrap(), file);
+  }
+}
+
+#[test]
+fn a_stored_free_list_is_ignored_on_request() {
+  ignores_the_stored_list::<unsync::Arena>("ignore_unsync.bin");
+  #[cfg(target_has_atomic = "64")]
+  ignores_the_stored_list::<sync::Arena>("ignore_sync.bin");
 }
 
 #[test]

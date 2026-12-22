@@ -310,8 +310,11 @@ impl Options {
   /// Opens a read-only allocator backed by a file memory map.
   ///
   /// ## Safety
-  /// All file-backed memory map constructors are `unsafe` because external modification of the
-  /// underlying file while mapped causes undefined behavior.
+  /// - Nothing may change the file from outside while it is mapped. The arena hands out references
+  ///   to its bytes.
+  /// - The content of the file must be trusted, or checked by the caller. Opening checks the header
+  ///   of the arena, and nothing that the application has stored. In a file that is not trusted,
+  ///   check every offset against [`allocated`](Allocator::allocated) before it is used.
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
@@ -325,7 +328,7 @@ impl Options {
   /// Opens a writable copy-on-write allocator backed by a file memory map.
   ///
   /// ## Safety
-  /// See [`Options::map`].
+  /// See [`Options::map_mut`].
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -361,7 +364,12 @@ impl Options {
   /// The header of a new arena is on disk when this returns.
   ///
   /// ## Safety
-  /// See [`Options::map`].
+  /// As for [`Options::map`]. This arena also hands out the bytes that the freelist in the file
+  /// names. The list is checked for being a list, not for being free: a hostile file can name bytes
+  /// that the application still refers to, and they are then handed out twice. Open a file that is
+  /// not trusted with
+  /// [`RecoveryMode::DiscardFreelist`](crate::offset::RecoveryMode::DiscardFreelist), which ignores
+  /// the list.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
