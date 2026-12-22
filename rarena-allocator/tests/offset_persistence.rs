@@ -843,6 +843,111 @@ fn ondisk_freelist_mutations_and_create_truncate_leave_clean_state() {
   }
 }
 
+fn starts_in_a_blank_file<A: Allocator + core::fmt::Debug>(name: &str) {
+  const CAP: usize = 96 * 1024;
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join(name);
+  let opts = Options::new()
+    .with_capacity(CAP as u32)
+    .with_read(true)
+    .with_write(true);
+  let zeros_but_one = |len: usize, at: usize| {
+    let mut file = vec![0u8; len];
+    file[at] = 0xA5;
+    file
+  };
+
+  // No byte, too few of them, the right number, and one that lies behind the arena.
+  for file in [
+    Vec::new(),
+    vec![0; 100],
+    vec![0; CAP],
+    zeros_but_one(CAP + 1, CAP),
+  ] {
+    fs::write(&path, &file).unwrap();
+    // SAFETY: Private file with no concurrent writers.
+    let err = unsafe { opts.map_mut::<A, _>(&path) }.unwrap_err();
+    assert!(matches!(
+      err.kind(),
+      ErrorKind::InvalidInput | ErrorKind::InvalidData
+    ));
+    assert_eq!(fs::read(&path).unwrap(), file);
+
+    {
+      // SAFETY: Private file with no concurrent writers.
+      let arena = unsafe { opts.with_create(true).map_mut::<A, _>(&path) }.unwrap();
+      assert_eq!(arena.capacity(), CAP);
+      assert_eq!(arena.allocated(), arena.data_offset());
+      let mut record = arena.alloc_uninit(4).unwrap();
+      record.put_slice(b"KEPT").unwrap();
+      let _ = record.commit();
+    }
+    if let Some(behind) = file.get(CAP) {
+      assert_eq!(fs::read(&path).unwrap()[CAP], *behind);
+    }
+
+    // It has an arena now, which is not started again.
+    // SAFETY: The arena above was dropped.
+    let arena = unsafe { opts.with_create(true).map_mut::<A, _>(&path) }.unwrap();
+    // SAFETY: Written above.
+    assert_eq!(unsafe { arena.get_bytes(arena.data_offset(), 4) }, b"KEPT");
+  }
+
+  // One byte in the place of the arena can be data: in the header, behind it, and far behind it.
+  for file in [
+    zeros_but_one(CAP, 20),
+    zeros_but_one(100, 99),
+    zeros_but_one(CAP, 56),
+    zeros_but_one(CAP, 64 * 1024),
+    zeros_but_one(CAP, CAP - 1),
+  ] {
+    for create in [false, true] {
+      fs::write(&path, &file).unwrap();
+      // SAFETY: Private file with no concurrent writers.
+      let err = unsafe { opts.with_create(create).map_mut::<A, _>(&path) }.unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::InvalidData);
+      assert_eq!(fs::read(&path).unwrap(), file);
+    }
+  }
+
+  // The bytes in front of `offset` are not the arena's.
+  let file = zeros_but_one(64 * 1024, 7);
+  fs::write(&path, &file).unwrap();
+  let shifted = opts.with_offset(file.len() as u64).with_create(true);
+  // SAFETY: Private file with no concurrent writers.
+  drop(unsafe { shifted.map_mut::<A, _>(&path) }.unwrap());
+  let written = fs::read(&path).unwrap();
+  assert_eq!(written.len(), file.len() + CAP);
+  assert_eq!(&written[..file.len()], file);
+
+  // A reserved prefix that the application does not use is zero, and the arena is behind it.
+  fs::remove_file(&path).unwrap();
+  let reserved = opts.with_reserved(80 * 1024).with_create(true);
+  // SAFETY: Fresh exclusive temporary file.
+  let arena = unsafe { reserved.map_mut::<A, _>(&path) }.unwrap();
+  let _ = arena.alloc_uninit(100).unwrap().commit();
+  let allocated = arena.allocated();
+  drop(arena);
+  // SAFETY: The arena above was dropped.
+  let arena = unsafe { reserved.map_mut::<A, _>(&path) }.unwrap();
+  assert_eq!(arena.allocated(), allocated);
+  drop(arena);
+
+  // Opened with the wrong options, it is refused and not started again.
+  let file = fs::read(&path).unwrap();
+  // SAFETY: The arena above was dropped.
+  let err = unsafe { opts.with_create(true).map_mut::<A, _>(&path) }.unwrap_err();
+  assert_eq!(err.kind(), ErrorKind::InvalidData);
+  assert_eq!(fs::read(&path).unwrap(), file);
+}
+
+#[test]
+fn a_file_that_holds_nothing_yet_gets_an_arena_only_with_create() {
+  starts_in_a_blank_file::<unsync::Arena>("blank_unsync.bin");
+  #[cfg(target_has_atomic = "64")]
+  starts_in_a_blank_file::<sync::Arena>("blank_sync.bin");
+}
+
 fn closes<A: Allocator + core::fmt::Debug>(name: &str) {
   let dir = tempfile::tempdir().unwrap();
   let path = dir.path().join(name);

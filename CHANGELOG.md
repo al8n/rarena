@@ -26,6 +26,9 @@
   its bytes.
 - A v1 file opens under either list policy, whichever it was made with.
 - The order of writes that `Allocator` documents survives a loss of power.
+- A loss of power while a file is created no longer leaves one that is refused for ever. The header
+  of a new arena is on disk when the constructor returns. With `with_create(true)` and a capacity, a
+  file that has nothing but zeros where the arena goes is treated as a new one.
 
 # 0.1.2 (January 6th, 2022)
 

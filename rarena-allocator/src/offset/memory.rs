@@ -1297,7 +1297,8 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     }
 
     // 2. Atomic open / create / truncate.
-    let (is_new, file) = opts.open::<H0, H1, _>(path.as_path())?;
+    let (created, file) = opts.open::<H0, H1, _>(path.as_path())?;
+    let is_new = created || opts.is_blank::<H0, H1>(&file)?;
     let file_size = file.metadata()?.len();
     let original_available = file_size.saturating_sub(opts.offset);
 
@@ -1506,6 +1507,11 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
         }
       }
     };
+
+    if is_new {
+      // From here on, a loss of power leaves an arena and not a file without a header.
+      mmap.flush_range(reserved, data_offset - reserved)?;
+    }
 
     let effective_page_align_cap = match version {
       FormatVersion::V0 => *PAGE_SIZE,
