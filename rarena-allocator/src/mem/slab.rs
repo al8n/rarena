@@ -822,7 +822,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
   }
 
   /// Reactivates the cached empty head `pid` for `cls` into `partial_head[cls]`.
-  #[inline(never)]
+  #[inline(always)]
   fn reactivate_empty_page(&mut self, cls: usize, pid: u32) -> NonNull<u8> {
     // SAFETY: `pid` is the Live head of `empty_head[cls]`.
     let meta_ptr = unsafe { self.meta_ptr_fast(pid) };
@@ -914,14 +914,19 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     Ok(meta_ptr)
   }
 
-  /// Acquires or reactivates a page for `cls` when `partial_head[cls]` is empty, links it at
-  /// `partial_head[cls]`, and returns its root-derived `SlabMeta` pointer.
+  /// Resolves a `Partial` page for requests outside the direct-mapped small-size fast path.
   #[inline(never)]
-  fn acquire_partial_page(
+  fn allocate_general_meta(
     &mut self,
     pool: &mut GranuleSpanPool<PAGE_SHIFT>,
-    cls: usize,
+    size: usize,
+    align: usize,
   ) -> Result<NonNull<u8>, AllocError> {
+    let cls = SlabTable::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>::class_for_general(size, align)
+      .ok_or(AllocError)?;
+    if let Some(ptr) = self.partial_meta.get(cls).copied().flatten() {
+      return Ok(ptr);
+    }
     let empty_id = self.empty_head.get(cls).copied().unwrap_or(DESC_NONE);
     if empty_id != DESC_NONE {
       return Ok(self.reactivate_empty_page(cls, empty_id));
@@ -942,7 +947,11 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
       .copied()
       .filter(|&c| c != LUT_NONE)
       .ok_or(AllocError)? as usize;
-    self.acquire_partial_page(pool, cls)
+    let empty_id = self.empty_head.get(cls).copied().unwrap_or(DESC_NONE);
+    if empty_id != DESC_NONE {
+      return Ok(self.reactivate_empty_page(cls, empty_id));
+    }
+    self.acquire_fresh_page(pool, cls)
   }
 
   /// Allocates a slot fitting `layout` using direct-mapped peek-not-pop `Partial` lookup.
@@ -962,12 +971,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
         None => self.acquire_partial_page_for_small_idx(pool, idx)?,
       }
     } else {
-      let cls = SlabTable::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>::class_for_general(size, align)
-        .ok_or(AllocError)?;
-      match self.partial_meta.get(cls).copied().flatten() {
-        Some(ptr) => ptr,
-        None => self.acquire_partial_page(pool, cls)?,
-      }
+      self.allocate_general_meta(pool, size, align)?
     };
 
     // Keep `partial_head[cls]` linked across the allocation unless this slot fills the page.
@@ -1032,16 +1036,16 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     unsafe { self.live_slot_size_by_id(pid) }
   }
 
-  #[cold]
   #[inline(never)]
   fn transition_on_dealloc(
     &mut self,
     pool: &mut GranuleSpanPool<PAGE_SHIFT>,
     cls: usize,
     pid: u32,
-    meta_ptr: NonNull<u8>,
     used: u32,
   ) {
+    // SAFETY: `pid` is the Live descriptor undergoing occupancy transition.
+    let meta_ptr = unsafe { self.meta_ptr_fast(pid) };
     if used == 0 {
       // SAFETY: `meta_ptr` uniquely refers to the Live `Partial` descriptor `pid`.
       let (prev, next) = unsafe {
@@ -1146,11 +1150,9 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     let ptr_off_in_page = addr & (granule_size(PAGE_SHIFT) - 1);
     let access = self.access();
     let zero_on_free = self.zero_on_free;
-    // SAFETY: `pid` came from `PageMapEntry::SmallSlab(pid)` for this live slot.
-    let meta_ptr = unsafe { self.meta_ptr_fast(pid) };
     let (used, cap, cls) = {
-      // SAFETY: `meta_ptr` uniquely refers to the Live descriptor `pid`.
-      let meta = unsafe { meta_ptr.cast::<SlabMeta>().as_mut() };
+      // SAFETY: `pid` came from `PageMapEntry::SmallSlab(pid)` for this live slot.
+      let meta = unsafe { self.meta_ptr_fast(pid).cast::<SlabMeta>().as_mut() };
       let slot_size = meta.slot_size as usize;
       // SAFETY: `ptr_off_in_page` lies inside `meta`'s live page.
       let slot_ptr = unsafe { meta.page_base.byte_add(ptr_off_in_page) };
@@ -1171,7 +1173,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     };
     // Since `cap >= 2`, `used == 0 || used == cap - 1` iff `used.wrapping_sub(1) >= cap - 2`.
     if used.wrapping_sub(1) >= cap.wrapping_sub(2) {
-      self.transition_on_dealloc(pool, cls, pid, meta_ptr, used);
+      self.transition_on_dealloc(pool, cls, pid, used);
     }
   }
 

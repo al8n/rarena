@@ -1260,18 +1260,15 @@ fn hybrid_cross_engine_shadow_fuzzer() {
   fn check_bytes(ptr: core::ptr::NonNull<u8>, len: usize, seed: u8) {
     // SAFETY: ptr is live over 0..len and initialized by write_pattern.
     let s = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), len) };
-    if cfg!(miri) && len > 256 {
+    if cfg!(miri) {
+      // Monotonic sample set: for every keep <= len, S(keep) is a subset of S(len).
       for (i, &b) in s.iter().enumerate().take(64) {
         assert_eq!(b, seed.wrapping_add(i as u8));
       }
       let mut i = 64usize;
-      while i < len - 64 {
+      while i < len {
         assert_eq!(s[i], seed.wrapping_add(i as u8));
         i += 64;
-      }
-      for (off, &b) in s[len - 64..].iter().enumerate() {
-        let idx = len - 64 + off;
-        assert_eq!(b, seed.wrapping_add(idx as u8));
       }
     } else {
       for (i, &b) in s.iter().enumerate() {
@@ -1283,18 +1280,14 @@ fn hybrid_cross_engine_shadow_fuzzer() {
   fn write_pattern(ptr: core::ptr::NonNull<u8>, len: usize, seed: u8) {
     // SAFETY: ptr is exclusively owned and writable over 0..len.
     let s = unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), len) };
-    if cfg!(miri) && len > 256 {
+    if cfg!(miri) {
       for (i, b) in s.iter_mut().enumerate().take(64) {
         *b = seed.wrapping_add(i as u8);
       }
       let mut i = 64usize;
-      while i < len - 64 {
+      while i < len {
         s[i] = seed.wrapping_add(i as u8);
         i += 64;
-      }
-      for (off, b) in s[len - 64..].iter_mut().enumerate() {
-        let idx = len - 64 + off;
-        *b = seed.wrapping_add(idx as u8);
       }
     } else {
       for (i, b) in s.iter_mut().enumerate() {
