@@ -1,0 +1,5 @@
+error[E0277]: the trait bound `BadSyncBackend: rarena_allocator::mem::sealed::Sealed` is not satisfied
+ --> tests/ui/sync_sealed_traits.rs:6:27
+  |
+6 | impl SyncArenaBackend for BadSyncBackend {}
+  |                           ^^^^^^^^^^^^^^ unsatisfied trait bound

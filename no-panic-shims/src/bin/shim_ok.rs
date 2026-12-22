@@ -12,7 +12,7 @@ use rarena_allocator::mem::{
   EpochOptions, FallbackGlobal, IntrusiveFreelist, LocalEpochArena, LocalHybridArena,
   LocalSlabArena, LocalSlabEpochArena, LocalSlabTlsfArena, LocalTlsfArena, LocalTlsfEpochArena,
   MemoryOptions, NoMetrics, Options, PurgeMode, ReturnError, SizeClassTable, SlabOptions,
-  TlsfOptions,
+  SyncEpochArena, SyncHybridArena, SyncOptions, SyncSlabArena, SyncTlsfArena, TlsfOptions,
 };
 
 struct Small4KClasses;
@@ -1327,4 +1327,204 @@ fn main() {
       black_box(64),
     ));
   }
+
+  #[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
+  {
+    let _ = black_box(exercise_sync_external_no_metrics(
+      black_box(&mut storage),
+      black_box(64),
+      black_box(256),
+      black_box(16),
+    ));
+    let _ = black_box(exercise_sync_hybrid_owned_fallback_detailed(
+      black_box(64),
+      black_box(8192),
+      black_box(16),
+    ));
+  }
+}
+
+#[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
+#[cfg_attr(not(debug_assertions), no_panic)]
+#[inline(never)]
+fn exercise_sync_external_no_metrics(
+  buf: &mut [MaybeUninit<u8>],
+  sz1: usize,
+  sz2: usize,
+  align: usize,
+) -> usize {
+  let Ok(l1) = Layout::from_size_align(sz1, align) else {
+    return 0;
+  };
+  let Ok(l2) = Layout::from_size_align(sz2, align) else {
+    return 0;
+  };
+  let opts = Options::new()
+    .with_epoch(EpochOptions::new().with_chunk_size(4096))
+    .with_tlsf(
+      TlsfOptions::new()
+        .with_span_size(4096)
+        .with_huge_direct_threshold(8192),
+    )
+    .with_sync(SyncOptions::new().with_max_shards(2));
+
+  let mut acc = 0usize;
+  if let Ok(arena) = SyncHybridArena::<
+    12,
+    11,
+    Small4KClasses,
+    IntrusiveFreelist,
+    DefaultTlsfProfile,
+    true,
+    true,
+    ReturnError,
+    NoMetrics,
+  >::try_from_slice(buf, opts)
+  {
+    if let Ok(p) = arena.allocate(l1) {
+      acc = acc.wrapping_add(p.len());
+      let (p, cur) = if l2.size() >= l1.size() {
+        // SAFETY: `p` is live and fits `l1`.
+        match unsafe { arena.grow(p.cast(), l1, l2) } {
+          Ok(next) => (next, l2),
+          Err(_) => (p, l1),
+        }
+      } else {
+        // SAFETY: `p` is live and fits `l1`.
+        match unsafe { arena.shrink(p.cast(), l1, l2) } {
+          Ok(next) => (next, l2),
+          Err(_) => (p, l1),
+        }
+      };
+      // SAFETY: `p` is live and fits `cur`.
+      unsafe { arena.deallocate(p.cast(), cur) };
+    }
+    let view = arena.epoch();
+    if let Ok(p) = view.allocate_zeroed(l1) {
+      acc = acc.wrapping_add(p.len());
+      // SAFETY: `p` is live and fits `l1`.
+      unsafe { view.deallocate(p.cast(), l1) };
+    }
+    acc = acc.wrapping_add(arena.set_slab_empty_page_cache_limit(1));
+    acc = acc.wrapping_add(arena.set_tlsf_empty_span_cache_limit(1));
+    arena.advance_epoch();
+    arena.reset_idle();
+    let _ = arena.try_reset_all();
+    acc = acc.wrapping_add(arena.stats().pool().usable_window_bytes());
+    acc = acc.wrapping_add(arena.take_diagnostics().scavenge_calls() as usize);
+    acc = acc.wrapping_add(arena.purge(PurgeMode::ToPool).returned_to_pool_bytes());
+    let _ = arena.try_destroy();
+  }
+  acc
+}
+
+#[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
+#[cfg_attr(not(debug_assertions), no_panic)]
+#[inline(never)]
+fn exercise_sync_hybrid_owned_fallback_detailed(sz1: usize, sz2: usize, align: usize) -> usize {
+  let Ok(l1) = Layout::from_size_align(sz1, align) else {
+    return 0;
+  };
+  let Ok(l2) = Layout::from_size_align(sz2, align) else {
+    return 0;
+  };
+  let opts = Options::new()
+    .with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AlignedHeap)
+        .with_virtual_capacity(256 * 1024)
+        .with_zero_on_free(true),
+    )
+    .with_epoch(EpochOptions::new().with_chunk_size(4096))
+    .with_tlsf(
+      TlsfOptions::new()
+        .with_span_size(8192)
+        .with_huge_direct_threshold(16 * 1024),
+    )
+    .with_sync(SyncOptions::new().with_max_shards(4));
+
+  let mut acc = 0usize;
+  if let Ok(arena) = SyncSlabArena::<
+    12,
+    11,
+    Small4KClasses,
+    BitmapTracker,
+    FallbackGlobal,
+    DetailedMetrics,
+  >::try_new(opts)
+  {
+    if let Ok(p) = arena.allocate(l1) {
+      acc = acc.wrapping_add(p.len());
+      // SAFETY: `p` is live with `l1`.
+      unsafe { arena.deallocate(p.cast(), l1) };
+    }
+    acc = acc.wrapping_add(arena.stats().total_live_allocs());
+    let _ = arena.try_destroy();
+  }
+
+  if let Ok(arena) =
+    SyncTlsfArena::<12, DefaultTlsfProfile, FallbackGlobal, DetailedMetrics>::try_new(opts)
+  {
+    if let Ok(p) = arena.allocate_zeroed(l1) {
+      acc = acc.wrapping_add(p.len());
+      // SAFETY: `p` is live with `l1`.
+      unsafe { arena.deallocate(p.cast(), l1) };
+    }
+    acc = acc.wrapping_add(arena.purge(PurgeMode::ReleasePhysical).scanned_free_bytes());
+    let _ = arena.try_destroy();
+  }
+
+  if let Ok(arena) =
+    SyncEpochArena::<12, true, true, FallbackGlobal, DetailedMetrics>::try_new(opts)
+  {
+    if let Ok(p) = arena.allocate(l1) {
+      acc = acc.wrapping_add(p.len());
+      // SAFETY: `p` is live with `l1`.
+      unsafe { arena.deallocate(p.cast(), l1) };
+    }
+    arena.advance_epoch();
+    arena.reset_idle();
+    let _ = arena.try_reset_all();
+    let _ = arena.try_destroy();
+  }
+
+  if let Ok(arena) = SyncHybridArena::<
+    12,
+    11,
+    Small4KClasses,
+    IntrusiveFreelist,
+    DefaultTlsfProfile,
+    true,
+    true,
+    FallbackGlobal,
+    DetailedMetrics,
+  >::try_new(opts)
+  {
+    if let Ok(p) = arena.allocate(l1) {
+      let (p, cur) = if l2.size() >= l1.size() {
+        // SAFETY: `p` is live with `l1`.
+        match unsafe { arena.grow_zeroed(p.cast(), l1, l2) } {
+          Ok(next) => (next, l2),
+          Err(_) => (p, l1),
+        }
+      } else {
+        // SAFETY: `p` is live with `l1`.
+        match unsafe { arena.shrink(p.cast(), l1, l2) } {
+          Ok(next) => (next, l2),
+          Err(_) => (p, l1),
+        }
+      };
+      acc = acc.wrapping_add(p.len());
+      // SAFETY: `p` is live with `cur`.
+      unsafe { arena.deallocate(p.cast(), cur) };
+    }
+    let st = arena.stats();
+    acc = acc.wrapping_add(st.total_live_allocs());
+    if let Some(m) = st.metrics() {
+      acc = acc.wrapping_add(m.alloc_count() as usize);
+    }
+    let _ = arena.purge(PurgeMode::ReleasePhysical);
+    let _ = arena.try_destroy();
+  }
+  acc
 }

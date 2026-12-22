@@ -1,0 +1,916 @@
+//! Unit tests and Loom concurrency models for sharded concurrent arenas.
+
+#[cfg(not(all(loom, test)))]
+mod unit {
+  use super::super::{
+    AtomicU64, InitError, Ordering, PresenceRef, SHARD_STATE_ACTIVE, SHARD_STATE_EXHAUSTED,
+    SHARD_STATE_FREE, SyncMetadataLayout, alloc_arena_id_from, pack_presence_word,
+    unpack_presence_gen, unpack_presence_state, unpack_presence_wrap_epoch,
+  };
+  use crate::mem::{
+    math::{MAX_GRANULES, granule_size},
+    options::{Options, SyncOptions},
+    stats::SyncStats,
+  };
+  #[cfg(feature = "std")]
+  use crate::mem::{
+    options::{BackingKind, MemoryOptions, PurgeMode, TlsfOptions},
+    sync::SyncTlsfArena,
+  };
+  #[cfg(feature = "std")]
+  use core::alloc::{Allocator, Layout};
+
+  #[test]
+  fn sync_metadata_layout_width_boundaries_and_padding() {
+    // 4 GiB 3-directory hybrid on 64-bit (`PAGE_SHIFT = 16`).
+    let hyb64 = SyncMetadataLayout::with_atomics(16, 65_536usize << 16, 3, 8, 8, 8).unwrap();
+    let (dir_len, _, _, pagemap_off, reserved) = hyb64.table_offsets();
+    assert_eq!(dir_len, 64);
+    assert_eq!(pagemap_off, 525_824);
+    assert_eq!(reserved, 17 * granule_size(16));
+    assert_eq!(hyb64.num_data_granules(), 65_519);
+
+    // 32-bit odd-directory padding (`T = 64`, `PS = 12`, `E = 1`, `P = 4`, `PM_ALIGN = 8`).
+    let pad64 = SyncMetadataLayout::with_atomics(12, 64 << 12, 1, 4, 8, 8).unwrap();
+    let (dir_len, _, links_off, pagemap_off, reserved) = pad64.table_offsets();
+    assert_eq!(dir_len, 1);
+    assert_eq!(links_off, 4);
+    assert_eq!(pagemap_off, 520); // 4 + 64 * 8 = 516, +4 bytes alignment padding -> 520.
+    assert_eq!(reserved, granule_size(12));
+    assert_eq!(pad64.num_data_granules(), 63);
+
+    // 32-bit odd-directory padding (`T = 257`, `PS = 12`, `E = 1`, `P = 4`, `PM_ALIGN = 8`).
+    let pad257 = SyncMetadataLayout::with_atomics(12, 257 << 12, 1, 4, 8, 8).unwrap();
+    let (dir_len, _, links_off, pagemap_off, reserved) = pad257.table_offsets();
+    assert_eq!(dir_len, 5);
+    assert_eq!(links_off, 20);
+    assert_eq!(pagemap_off, 2_080); // 20 + 257 * 8 = 2076, +4 bytes alignment padding -> 2080.
+    assert_eq!(reserved, 2 * granule_size(12));
+    assert_eq!(pad257.num_data_granules(), 255);
+
+    // 64-bit same total (`T = 257`, `PS = 12`, `E = 1`, `P = 8`, `PM_ALIGN = 8`).
+    let no_pad257 = SyncMetadataLayout::with_atomics(12, 257 << 12, 1, 8, 8, 8).unwrap();
+    let (_, _, _, pagemap_off, reserved) = no_pad257.table_offsets();
+    assert_eq!(pagemap_off, 2_096);
+    assert_eq!(reserved, 2 * granule_size(12));
+    assert_eq!(no_pad257.num_data_granules(), 255);
+
+    // Width-dependent Epoch boundary (`chunk_g = 253`, minimum data granules = 254).
+    let e32_rej = SyncMetadataLayout::with_atomics(12, 254 << 12, 1, 4, 8, 8).unwrap();
+    assert_eq!(e32_rej.num_data_granules(), 253);
+    let e32_ok = SyncMetadataLayout::with_atomics(12, 255 << 12, 1, 4, 8, 8).unwrap();
+    assert_eq!(e32_ok.num_data_granules(), 254);
+
+    let e64_rej = SyncMetadataLayout::with_atomics(12, 255 << 12, 1, 8, 8, 8).unwrap();
+    assert_eq!(e64_rej.num_data_granules(), 253);
+    let e64_ok = SyncMetadataLayout::with_atomics(12, 256 << 12, 1, 8, 8, 8).unwrap();
+    assert_eq!(e64_ok.num_data_granules(), 254);
+
+    // Invalid parameters and MAX_GRANULES boundary.
+    assert_eq!(
+      SyncMetadataLayout::with_atomics(11, 16 << 12, 1, 8, 8, 8).unwrap_err(),
+      InitError::InvalidOptions
+    );
+    assert_eq!(
+      SyncMetadataLayout::with_atomics(12, 16 << 12, 0, 8, 8, 8).unwrap_err(),
+      InitError::InvalidOptions
+    );
+    assert_eq!(
+      SyncMetadataLayout::with_atomics(12, 16 << 12, 4, 8, 8, 8).unwrap_err(),
+      InitError::InvalidOptions
+    );
+    assert_eq!(
+      SyncMetadataLayout::with_atomics(12, 0, 1, 8, 8, 8).unwrap_err(),
+      InitError::CapacityTooSmall
+    );
+
+    #[cfg(target_pointer_width = "64")]
+    {
+      let ok =
+        SyncMetadataLayout::with_atomics(12, (MAX_GRANULES as usize) << 12, 1, 8, 8, 8).unwrap();
+      assert!(ok.num_data_granules() > 0);
+      assert_eq!(
+        SyncMetadataLayout::with_atomics(12, ((MAX_GRANULES as usize) + 1) << 12, 1, 8, 8, 8)
+          .unwrap_err(),
+        InitError::ExceedsMaxGranules
+      );
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+      let _ = MAX_GRANULES;
+    }
+  }
+
+  #[test]
+  fn sync_options_validation_and_const_accessors() {
+    const DEF: SyncOptions = SyncOptions::new();
+    assert_eq!(DEF.max_shards(), 32);
+    assert_eq!(DEF.remote_drain_batch(), 64);
+    assert!(DEF.scavenge_on_oom());
+
+    const CUSTOM: SyncOptions = SyncOptions::new()
+      .with_max_shards(8)
+      .with_remote_drain_batch(0)
+      .with_scavenge_on_oom(false);
+    assert_eq!(CUSTOM.max_shards(), 8);
+    assert_eq!(CUSTOM.remote_drain_batch(), 0);
+    assert!(!CUSTOM.scavenge_on_oom());
+
+    let mut mut_opts = CUSTOM;
+    mut_opts.set_max_shards(16);
+    mut_opts.set_remote_drain_batch(128);
+    mut_opts.set_scavenge_on_oom(true);
+    assert_eq!(mut_opts.max_shards(), 16);
+    assert_eq!(mut_opts.remote_drain_batch(), 128);
+    assert!(mut_opts.scavenge_on_oom());
+
+    const ZERO_STATS: SyncStats = SyncStats {
+      max_shards: 4,
+      active_shards: 1,
+      abandoned_shards: 1,
+      free_shards: 1,
+      reaping_shards: 0,
+      exhausted_shards: 1,
+      overflow_live_allocs: 2,
+      huge_live_allocs: 3,
+      stalled_queues_observed: 0,
+    };
+    assert_eq!(ZERO_STATS.max_shards(), 4);
+    assert_eq!(ZERO_STATS.active_shards(), 1);
+    assert_eq!(ZERO_STATS.abandoned_shards(), 1);
+    assert_eq!(ZERO_STATS.free_shards(), 1);
+    assert_eq!(ZERO_STATS.reaping_shards(), 0);
+    assert_eq!(ZERO_STATS.exhausted_shards(), 1);
+    assert_eq!(ZERO_STATS.overflow_live_allocs(), 2);
+    assert_eq!(ZERO_STATS.huge_live_allocs(), 3);
+    assert_eq!(ZERO_STATS.stalled_queues_observed(), 0);
+
+    assert_eq!(
+      Options::new()
+        .with_sync(SyncOptions::new().with_max_shards(0))
+        .validate_sync(),
+      Err(InitError::InvalidOptions)
+    );
+    assert_eq!(
+      Options::new()
+        .with_sync(SyncOptions::new().with_max_shards(SyncOptions::MAX_DYNAMIC_SHARDS + 1))
+        .validate_sync(),
+      Err(InitError::InvalidOptions)
+    );
+    assert!(
+      Options::new()
+        .with_sync(SyncOptions::new().with_max_shards(1))
+        .validate_sync()
+        .is_ok()
+    );
+    assert!(
+      Options::new()
+        .with_sync(SyncOptions::new().with_max_shards(SyncOptions::MAX_DYNAMIC_SHARDS))
+        .validate_sync()
+        .is_ok()
+    );
+  }
+
+  #[test]
+  fn arena_id_saturation_fails_without_wrapping() {
+    let counter = AtomicU64::new(u64::MAX - 1);
+    assert_eq!(alloc_arena_id_from(&counter), Ok(u64::MAX - 1));
+    assert_eq!(
+      alloc_arena_id_from(&counter),
+      Err(InitError::AllocationFailed)
+    );
+    assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+  }
+
+  #[test]
+  fn presence_block_generation_wraparound_and_exhaustion() {
+    let pref = PresenceRef::try_new(1).unwrap();
+    pref.set_wrap_limits_for_test(3, 3);
+    let slot = pref.state(0).unwrap();
+
+    // Initial state is Free(gen = 1, wrap_epoch = 0).
+    let w0 = slot.load(Ordering::Acquire);
+    assert_eq!(unpack_presence_state(w0), SHARD_STATE_FREE);
+    assert_eq!(unpack_presence_gen(w0), 1);
+    assert_eq!(unpack_presence_wrap_epoch(w0), 0);
+
+    // Cycle through all (gen, wrap_epoch) pairs up to Exhausted(3, 3).
+    for expected_wrap in 0u64..=3 {
+      for expected_gen in 1u32..=3 {
+        let cur = slot.load(Ordering::Acquire);
+        assert_eq!(unpack_presence_state(cur), SHARD_STATE_FREE);
+        assert_eq!(unpack_presence_gen(cur), expected_gen);
+        assert_eq!(unpack_presence_wrap_epoch(cur), expected_wrap);
+
+        // Once wrap_epoch > 0 and gen == 1, a stale pre-wrap CAS expecting (1, 0) must fail.
+        if expected_wrap > 0 && expected_gen == 1 {
+          let stale = pack_presence_word(SHARD_STATE_FREE, 1, 0);
+          let target = pack_presence_word(SHARD_STATE_ACTIVE, 1, 0);
+          assert!(
+            slot
+              .compare_exchange(stale, target, Ordering::AcqRel, Ordering::Acquire)
+              .is_err()
+          );
+        }
+
+        let next = pref.next_free_or_exhausted(expected_gen, expected_wrap);
+        slot.store(next, Ordering::Release);
+      }
+    }
+
+    let final_word = slot.load(Ordering::Acquire);
+    assert_eq!(unpack_presence_state(final_word), SHARD_STATE_EXHAUSTED);
+    assert_eq!(unpack_presence_gen(final_word), 3);
+    assert_eq!(unpack_presence_wrap_epoch(final_word), 3);
+  }
+
+  #[cfg(feature = "std")]
+  #[test]
+  fn purge_with_advisor_skips_live_granules_and_conserves_bytes() {
+    let opts = Options::new()
+      .with_memory(
+        MemoryOptions::new()
+          .with_backing(BackingKind::AlignedHeap)
+          .with_virtual_capacity(16 * 4096),
+      )
+      .with_tlsf(
+        TlsfOptions::new()
+          .with_span_size(4096)
+          .with_huge_direct_threshold(4096),
+      )
+      .with_sync(SyncOptions::new().with_max_shards(2));
+
+    let arena = SyncTlsfArena::<12>::try_new(opts).unwrap();
+    let l_huge = Layout::from_size_align(4096, 4096).unwrap();
+    let l_small = Layout::from_size_align(128, 16).unwrap();
+
+    let live_huge = arena.allocate(l_huge).unwrap();
+    let live_small = arena.allocate(l_small).unwrap();
+    let live_huge_start = live_huge.cast::<u8>().addr().get();
+    let live_huge_end = live_huge_start + live_huge.len();
+
+    let report = arena
+      .cell
+      .purge_with_advisor(PurgeMode::ReleasePhysical, |addr, len| {
+        let end = addr + len;
+        assert!(
+          end <= live_huge_start || addr >= live_huge_end,
+          "advisor touched live HugeSpan [{live_huge_start:#x}..{live_huge_end:#x}] via [{addr:#x}..{end:#x}]"
+        );
+        Ok(())
+      });
+    assert_eq!(
+      report.advised_attempted_bytes(),
+      report.advised_succeeded_bytes() + report.failed_bytes()
+    );
+    assert_eq!(
+      report.scanned_free_bytes(),
+      report.advised_attempted_bytes() + report.skipped_bytes()
+    );
+    assert!(report.advised_succeeded_bytes() > 0);
+
+    // SAFETY: Both allocations are live with their original layouts.
+    unsafe {
+      arena.deallocate(live_huge.cast(), l_huge);
+      arena.deallocate(live_small.cast(), l_small);
+    }
+    assert!(arena.try_destroy().is_ok());
+  }
+}
+
+#[cfg(all(loom, test, feature = "std"))]
+#[test]
+fn loom_sync_cfg_witness_active() {
+  loom::model(|| {
+    let pref = super::PresenceRef::try_new(1).unwrap();
+    assert_eq!(
+      super::unpack_presence_state(pref.state(0).unwrap().load(super::Ordering::Acquire)),
+      super::SHARD_STATE_FREE
+    );
+  });
+}
+
+#[cfg(all(loom, test, feature = "std"))]
+mod loom_models {
+  use core::{
+    alloc::{Allocator, Layout},
+    ptr::{self, NonNull},
+  };
+
+  use super::super::{
+    Ordering, PopResult, PresenceRef, REMOTE_NONE, REMOTE_STUB, SHARD_STATE_ABANDONED,
+    SHARD_STATE_ACTIVE, SHARD_STATE_FREE, ShardSlot, SyncEpochArena, SyncSlabArena, SyncTlsfArena,
+    mpsc_pop, mpsc_push_user, pack_presence_word,
+    pool::{AtomicBool, AtomicPtr, AtomicUsize},
+    unpack_presence_state,
+  };
+  use crate::mem::{
+    config::SizeClassTable,
+    error::DestroyError,
+    options::{
+      BackingKind, DetailedMetrics, EpochOptions, MemoryOptions, Options, PurgeMode, ReturnError,
+      SlabOptions, SyncOptions, TlsfOptions,
+    },
+  };
+  use loom::sync::Arc;
+  use loom::thread;
+
+  struct Small4KClasses;
+  impl SizeClassTable for Small4KClasses {
+    const SLOTS: &'static [usize] = &[8, 16, 32, 64, 128, 256, 512, 1024, 2048];
+  }
+
+  #[derive(Clone, Copy)]
+  struct SendPtr(NonNull<u8>);
+
+  // SAFETY: Used in Loom tests to transfer region-derived pointers across simulated threads.
+  unsafe impl Send for SendPtr {}
+
+  fn builder() -> loom::model::Builder {
+    let mut b = loom::model::Builder::new();
+    b.preemption_bound = Some(2);
+    b
+  }
+
+  #[test]
+  fn loom_l1_vyukov_mpsc_stalled_producer_and_stub_repush() {
+    #[repr(C, align(64))]
+    struct Buf([u8; 256]);
+
+    builder().check(|| {
+      let mut buf = Box::new(Buf([0u8; 256]));
+      let root = NonNull::new(buf.0.as_mut_ptr()).unwrap();
+      let send_root = SendPtr(root);
+      let slot: Arc<ShardSlot<(), ()>> = Arc::new(ShardSlot::new(()));
+
+      let s1 = Arc::clone(&slot);
+      let t1 = thread::spawn(move || {
+        mpsc_push_user(&s1, send_root.0, 64);
+      });
+
+      let s2 = Arc::clone(&slot);
+      let t2 = thread::spawn(move || {
+        mpsc_push_user(&s2, send_root.0, 128);
+      });
+
+      let mut popped = Vec::new();
+      let mut saw_empty_or_drained = false;
+      for _ in 0..16 {
+        let mut inner = slot.lock.lock();
+        match mpsc_pop(&slot, &mut inner, root) {
+          PopResult::Node(off) => popped.push(off),
+          PopResult::Stalled => {
+            drop(inner);
+            thread::yield_now();
+          }
+          PopResult::Empty => {
+            if popped.len() == 2 {
+              saw_empty_or_drained = true;
+              break;
+            }
+            drop(inner);
+            thread::yield_now();
+          }
+        }
+      }
+
+      t1.join().unwrap();
+      t2.join().unwrap();
+
+      while popped.len() < 2 {
+        let mut inner = slot.lock.lock();
+        match mpsc_pop(&slot, &mut inner, root) {
+          PopResult::Node(off) => popped.push(off),
+          PopResult::Stalled | PopResult::Empty => break,
+        }
+      }
+      popped.sort_unstable();
+      assert_eq!(popped, vec![64, 128]);
+
+      let mut inner = slot.lock.lock();
+      assert_eq!(mpsc_pop(&slot, &mut inner, root), PopResult::Empty);
+      assert_eq!(inner.remote_head, REMOTE_STUB);
+      assert_eq!(slot.stub_next.0.load(Ordering::Acquire), REMOTE_NONE);
+      let _ = saw_empty_or_drained;
+      drop(inner);
+      drop(slot);
+      drop(buf);
+    });
+  }
+
+  #[test]
+  fn loom_l2_shard_abandon_adopt_reap_and_peek_only_free() {
+    builder().check(|| {
+      let opts = Options::new()
+        .with_memory(
+          MemoryOptions::new()
+            .with_backing(BackingKind::AlignedHeap)
+            .with_virtual_capacity(4 * 4096),
+        )
+        .with_slab(SlabOptions::new().with_empty_page_cache_limit(1))
+        .with_sync(SyncOptions::new().with_max_shards(1));
+
+      let handle = SyncSlabArena::<12, 11, Small4KClasses>::try_new(opts)
+        .unwrap()
+        .into_handle();
+      let handoff = Arc::new(AtomicPtr::new(ptr::null_mut()));
+      let layout = Layout::from_size_align(64, 8).unwrap();
+
+      let h_a = handle.clone();
+      let p_a = Arc::clone(&handoff);
+      let t_a = thread::spawn(move || {
+        let blk = h_a.allocate(layout).unwrap();
+        // SAFETY: Exclusive write to freshly allocated 64-byte slot.
+        unsafe { blk.cast::<u8>().as_ptr().write(0x5A) };
+        p_a.store(blk.cast::<u8>().as_ptr(), Ordering::Release);
+        // Thread A exits immediately, transitioning shard 0 Active -> Abandoned.
+      });
+
+      let h_b = handle.clone();
+      let p_b = Arc::clone(&handoff);
+      let t_b = thread::spawn(move || {
+        let mut raw = p_b.load(Ordering::Acquire);
+        while raw.is_null() {
+          thread::yield_now();
+          raw = p_b.load(Ordering::Acquire);
+        }
+        // SAFETY: `raw` is live with `layout` and handed off via Release/Acquire.
+        unsafe {
+          assert_eq!(raw.read(), 0x5A);
+          h_b.deallocate(NonNull::new_unchecked(raw), layout);
+        }
+      });
+
+      let h_c = handle.clone();
+      let t_c = thread::spawn(move || {
+        let _ = h_c.purge(PurgeMode::ToPool);
+        let blk = h_c.allocate(layout).unwrap();
+        // SAFETY: `blk` was just allocated with `layout`.
+        unsafe { h_c.deallocate(blk.cast(), layout) };
+      });
+
+      t_a.join().unwrap();
+      t_b.join().unwrap();
+      t_c.join().unwrap();
+
+      let _ = handle.purge(PurgeMode::ToPool);
+      let st = handle.stats();
+      assert_eq!(st.region_live_allocs(), 0);
+      let sync = st.sync().unwrap();
+      assert_eq!(sync.active_shards(), 0);
+      assert_eq!(sync.abandoned_shards(), 0);
+      assert_eq!(sync.free_shards(), 1);
+      assert!(handle.try_destroy().is_ok());
+    });
+  }
+
+  #[test]
+  fn loom_l2b_idle_producer_purge_reclaims_remote_free() {
+    builder().check(|| {
+      let opts = Options::new()
+        .with_memory(
+          MemoryOptions::new()
+            .with_backing(BackingKind::AlignedHeap)
+            .with_virtual_capacity(4 * 4096),
+        )
+        .with_slab(SlabOptions::new().with_empty_page_cache_limit(1))
+        .with_sync(SyncOptions::new().with_max_shards(1));
+
+      let handle = SyncSlabArena::<12, 11, Small4KClasses>::try_new(opts)
+        .unwrap()
+        .into_handle();
+      let handoff = Arc::new(AtomicPtr::new(ptr::null_mut()));
+      let release_producer = Arc::new(AtomicBool::new(false));
+      let layout = Layout::from_size_align(64, 8).unwrap();
+
+      let h_a = handle.clone();
+      let p_a = Arc::clone(&handoff);
+      let r_a = Arc::clone(&release_producer);
+      let t_a = thread::spawn(move || {
+        let blk = h_a.allocate(layout).unwrap();
+        p_a.store(blk.cast::<u8>().as_ptr(), Ordering::Release);
+        while !r_a.load(Ordering::Acquire) {
+          thread::yield_now();
+        }
+      });
+
+      let h_b = handle.clone();
+      let p_b = Arc::clone(&handoff);
+      let t_b = thread::spawn(move || {
+        let mut raw = p_b.load(Ordering::Acquire);
+        while raw.is_null() {
+          thread::yield_now();
+          raw = p_b.load(Ordering::Acquire);
+        }
+        // SAFETY: `raw` is live with `layout`.
+        unsafe { h_b.deallocate(NonNull::new_unchecked(raw), layout) };
+      });
+
+      t_b.join().unwrap();
+      // Producer thread A is still alive and idle; purge must reclaim the freed slab page anyway.
+      let _ = handle.purge(PurgeMode::ToPool);
+      let st = handle.stats();
+      assert_eq!(st.region_live_allocs(), 0);
+      assert_eq!(st.pool().free_granules(), 2);
+
+      release_producer.store(true, Ordering::Release);
+      t_a.join().unwrap();
+      assert!(handle.try_destroy().is_ok());
+    });
+  }
+
+  #[test]
+  fn loom_l3_pagemap_publication_and_gen_wraparound() {
+    // Part A: wraparound `gen = 2 -> 1`, `wrap_epoch = 0 -> 1` rejects stale pre-wrap CAS.
+    builder().check(|| {
+      let opts = Options::new()
+        .with_memory(
+          MemoryOptions::new()
+            .with_backing(BackingKind::AlignedHeap)
+            .with_virtual_capacity(4 * 4096),
+        )
+        .with_sync(SyncOptions::new().with_max_shards(1));
+
+      let arena = SyncSlabArena::<12, 11, Small4KClasses>::try_new(opts).unwrap();
+      arena.cell.presence.set_wrap_limits_for_test(2, 1);
+      arena.cell.presence.state(0).unwrap().store(
+        pack_presence_word(SHARD_STATE_ABANDONED, 2, 0),
+        Ordering::Release,
+      );
+      let handle = arena.into_handle();
+
+      let h1 = handle.clone();
+      let t1 = thread::spawn(move || {
+        let _ = h1.purge(PurgeMode::ToPool);
+      });
+
+      let h2 = handle.clone();
+      let t2 = thread::spawn(move || {
+        let stale = pack_presence_word(SHARD_STATE_ABANDONED, 1, 0);
+        let active = pack_presence_word(SHARD_STATE_ACTIVE, 1, 0);
+        assert!(
+          h2.cell
+            .presence
+            .state(0)
+            .unwrap()
+            .compare_exchange(stale, active, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        );
+        let layout = Layout::from_size_align(64, 8).unwrap();
+        let blk = h2.allocate(layout).unwrap();
+        // SAFETY: `blk` was just allocated with `layout`.
+        unsafe { h2.deallocate(blk.cast(), layout) };
+      });
+
+      t1.join().unwrap();
+      t2.join().unwrap();
+      let _ = handle.purge(PurgeMode::ToPool);
+      assert_eq!(handle.stats().region_live_allocs(), 0);
+      assert!(handle.try_destroy().is_ok());
+    });
+
+    // Part B: terminal Exhausted transition falls back cleanly to OVERFLOW_SHARD without deadlock.
+    builder().check(|| {
+      let opts = Options::new()
+        .with_memory(
+          MemoryOptions::new()
+            .with_backing(BackingKind::AlignedHeap)
+            .with_virtual_capacity(4 * 4096),
+        )
+        .with_sync(SyncOptions::new().with_max_shards(1));
+
+      let arena = SyncSlabArena::<12, 11, Small4KClasses>::try_new(opts).unwrap();
+      arena.cell.presence.set_wrap_limits_for_test(1, 0);
+      let handle = arena.into_handle();
+      let handoff = Arc::new(AtomicPtr::new(ptr::null_mut()));
+      let layout = Layout::from_size_align(64, 8).unwrap();
+
+      let h1 = handle.clone();
+      let p1 = Arc::clone(&handoff);
+      let t1 = thread::spawn(move || {
+        let blk = h1.allocate(layout).unwrap();
+        p1.store(blk.cast::<u8>().as_ptr(), Ordering::Release);
+      });
+
+      let h2 = handle.clone();
+      let p2 = Arc::clone(&handoff);
+      let t2 = thread::spawn(move || {
+        let mut raw = p2.load(Ordering::Acquire);
+        while raw.is_null() {
+          thread::yield_now();
+          raw = p2.load(Ordering::Acquire);
+        }
+        // SAFETY: `raw` is live with `layout`.
+        unsafe { h2.deallocate(NonNull::new_unchecked(raw), layout) };
+      });
+
+      t1.join().unwrap();
+      t2.join().unwrap();
+      let _ = handle.purge(PurgeMode::ToPool);
+      assert_eq!(handle.stats().sync().unwrap().exhausted_shards(), 1);
+
+      let blk = handle.allocate(layout).unwrap();
+      assert_eq!(handle.stats().sync().unwrap().overflow_live_allocs(), 1);
+      // SAFETY: `blk` was just allocated with `layout`.
+      unsafe { handle.deallocate(blk.cast(), layout) };
+      assert!(handle.try_destroy().is_ok());
+    });
+  }
+
+  #[test]
+  fn loom_l4_epoch_counter_remote_free_and_auto_reset() {
+    builder().check(|| {
+      let opts = Options::new()
+        .with_memory(
+          MemoryOptions::new()
+            .with_backing(BackingKind::AlignedHeap)
+            .with_virtual_capacity(6 * 4096)
+            .with_zero_on_free(true),
+        )
+        .with_epoch(EpochOptions::new().with_chunk_size(4096))
+        .with_sync(SyncOptions::new().with_max_shards(2));
+
+      let handle = SyncEpochArena::<12, true, true, ReturnError, DetailedMetrics>::try_new(opts)
+        .unwrap()
+        .into_handle();
+      let handoff_small = Arc::new(AtomicPtr::new(ptr::null_mut()));
+      let handoff_over = Arc::new(AtomicPtr::new(ptr::null_mut()));
+      let l1 = Layout::from_size_align(1, 1).unwrap();
+      let l_over = Layout::from_size_align(5000, 8).unwrap();
+
+      let h1 = handle.clone();
+      let ps1 = Arc::clone(&handoff_small);
+      let po1 = Arc::clone(&handoff_over);
+      let t1 = thread::spawn(move || {
+        let b1 = h1.allocate(l1).unwrap();
+        let b2 = h1.allocate(l1).unwrap();
+        let ov = h1.allocate(l_over).unwrap();
+        // SAFETY: Exclusive writes to freshly allocated epoch blocks.
+        unsafe {
+          b1.cast::<u8>().as_ptr().write(0xAB);
+          b2.cast::<u8>().as_ptr().write(0xCD);
+          ov.cast::<u8>().as_ptr().write(0xEF);
+        }
+        ps1.store(b1.cast::<u8>().as_ptr(), Ordering::Release);
+        po1.store(ov.cast::<u8>().as_ptr(), Ordering::Release);
+        // SAFETY: `b2` is live with `l1`.
+        unsafe { h1.deallocate(b2.cast(), l1) };
+        h1.advance_epoch();
+      });
+
+      let h2 = handle.clone();
+      let ps2 = Arc::clone(&handoff_small);
+      let po2 = Arc::clone(&handoff_over);
+      let t2 = thread::spawn(move || {
+        let mut r1 = ps2.load(Ordering::Acquire);
+        while r1.is_null() {
+          thread::yield_now();
+          r1 = ps2.load(Ordering::Acquire);
+        }
+        // SAFETY: `r1` is a live 1-byte align-1 epoch allocation.
+        unsafe {
+          assert_eq!(r1.read(), 0xAB);
+          h2.deallocate(NonNull::new_unchecked(r1), l1);
+        }
+        let mut r2 = po2.load(Ordering::Acquire);
+        while r2.is_null() {
+          thread::yield_now();
+          r2 = po2.load(Ordering::Acquire);
+        }
+        // SAFETY: `r2` is a live oversize epoch allocation.
+        unsafe {
+          assert_eq!(r2.read(), 0xEF);
+          h2.deallocate(NonNull::new_unchecked(r2), l_over);
+        }
+      });
+
+      t1.join().unwrap();
+      t2.join().unwrap();
+
+      handle.try_reset_all().unwrap();
+      let st = handle.stats();
+      assert_eq!(st.region_live_allocs(), 0);
+      assert_eq!(st.epoch().unwrap().epoch_region_live_allocs(), 0);
+      let m = st.metrics().unwrap();
+      assert_eq!(m.live_returned_bytes(), 0);
+      assert_eq!(m.alloc_count(), 3);
+      assert_eq!(m.dealloc_count(), 3);
+      assert!(handle.try_destroy().is_ok());
+    });
+  }
+
+  #[test]
+  fn loom_l5a_purge_release_physical_vs_foreign_free_and_huge_resize() {
+    builder().check(|| {
+      let opts = Options::new()
+        .with_memory(
+          MemoryOptions::new()
+            .with_backing(BackingKind::AlignedHeap)
+            .with_virtual_capacity(8 * 4096),
+        )
+        .with_tlsf(
+          TlsfOptions::new()
+            .with_span_size(4096)
+            .with_huge_direct_threshold(4096),
+        )
+        .with_sync(SyncOptions::new().with_max_shards(2));
+
+      let handle = SyncTlsfArena::<12>::try_new(opts).unwrap().into_handle();
+      let l4k = Layout::from_size_align(4096, 4096).unwrap();
+      let l8k = Layout::from_size_align(8192, 4096).unwrap();
+      let l64 = Layout::from_size_align(64, 16).unwrap();
+
+      let pinned = handle.allocate(l4k).unwrap();
+      let pin_start = pinned.cast::<u8>().addr().get();
+      let pin_end = pin_start + pinned.len();
+
+      let resizable = SendPtr(handle.allocate(l4k).unwrap().cast());
+      let small = SendPtr(handle.allocate(l64).unwrap().cast());
+
+      let h1 = handle.clone();
+      let t1 = thread::spawn(move || {
+        let _ = h1
+          .cell
+          .purge_with_advisor(PurgeMode::ReleasePhysical, |addr, len| {
+            let end = addr + len;
+            assert!(end <= pin_start || addr >= pin_end);
+            Ok(())
+          });
+      });
+
+      let h2 = handle.clone();
+      let t2 = thread::spawn(move || {
+        // SAFETY: `small` is a live TLSF allocation handed off before spawn.
+        unsafe { h2.deallocate(small.0, l64) };
+        // SAFETY: `resizable` is a live HugeSpan handed off before spawn.
+        let grown = unsafe { h2.grow_zeroed(resizable.0, l4k, l8k) };
+        match grown {
+          Ok(g) => {
+            // SAFETY: `g` is live with `l8k`.
+            let shrunk = unsafe { h2.shrink(g.cast(), l8k, l4k) }.unwrap();
+            // SAFETY: `shrunk` is live with `l4k`.
+            unsafe { h2.deallocate(shrunk.cast(), l4k) };
+          }
+          Err(_) => {
+            // SAFETY: Whole-block preservation guarantees `resizable` remains live with `l4k`.
+            unsafe { h2.deallocate(resizable.0, l4k) };
+          }
+        }
+      });
+
+      t1.join().unwrap();
+      t2.join().unwrap();
+      // SAFETY: `pinned` remained live with `l4k`.
+      unsafe { handle.deallocate(pinned.cast(), l4k) };
+      assert!(handle.try_destroy().is_ok());
+    });
+  }
+
+  #[test]
+  fn loom_l5b_coalesced_scavenge_prevents_spurious_oom() {
+    builder().check(|| {
+      let opts = Options::new()
+        .with_memory(
+          MemoryOptions::new()
+            .with_backing(BackingKind::AlignedHeap)
+            .with_virtual_capacity(5 * 4096),
+        )
+        .with_slab(SlabOptions::new().with_empty_page_cache_limit(2))
+        .with_sync(
+          SyncOptions::new()
+            .with_max_shards(2)
+            .with_scavenge_on_oom(true),
+        );
+
+      let handle = SyncSlabArena::<12, 11, Small4KClasses>::try_new(opts)
+        .unwrap()
+        .into_handle();
+      let l64 = Layout::from_size_align(64, 8).unwrap();
+      let l256 = Layout::from_size_align(256, 8).unwrap();
+      let l512 = Layout::from_size_align(512, 8).unwrap();
+
+      // Main thread occupies 1 meta + 2 empty cached pages + 1 live page -> 0 free granules.
+      let p1 = handle.allocate(l64).unwrap();
+      // SAFETY: `p1` is live with `l64`.
+      unsafe { handle.deallocate(p1.cast(), l64) };
+      let p2 = handle.allocate(l256).unwrap();
+      // SAFETY: `p2` is live with `l256`.
+      unsafe { handle.deallocate(p2.cast(), l256) };
+      let live = handle.allocate(l512).unwrap();
+      assert_eq!(handle.stats().pool().free_granules(), 0);
+
+      let h1 = handle.clone();
+      let t1 = thread::spawn(move || {
+        let blk = h1
+          .allocate(l64)
+          .expect("scavenge must prevent spurious OOM");
+        // SAFETY: `blk` is live with `l64`.
+        unsafe { h1.deallocate(blk.cast(), l64) };
+      });
+
+      let h2 = handle.clone();
+      let t2 = thread::spawn(move || {
+        let blk = h2
+          .allocate(l64)
+          .expect("scavenge must prevent spurious OOM");
+        // SAFETY: `blk` is live with `l64`.
+        unsafe { h2.deallocate(blk.cast(), l64) };
+      });
+
+      t1.join().unwrap();
+      t2.join().unwrap();
+
+      // SAFETY: `live` is live with `l512`.
+      unsafe { handle.deallocate(live.cast(), l512) };
+      assert!(handle.take_diagnostics().scavenge_calls() >= 1);
+      assert!(handle.try_destroy().is_ok());
+    });
+  }
+
+  #[test]
+  fn loom_l6a_try_reset_all_ascending_barrier() {
+    builder().check(|| {
+      let opts = Options::new()
+        .with_memory(
+          MemoryOptions::new()
+            .with_backing(BackingKind::AlignedHeap)
+            .with_virtual_capacity(4 * 4096),
+        )
+        .with_epoch(EpochOptions::new().with_chunk_size(4096))
+        .with_sync(SyncOptions::new().with_max_shards(2));
+
+      let handle = SyncEpochArena::<12, true, false>::try_new(opts)
+        .unwrap()
+        .into_handle();
+      let phase = Arc::new(AtomicUsize::new(0)); // 0 = before alloc, 1 = live, 2 = freed.
+      let layout = Layout::from_size_align(16, 8).unwrap();
+
+      let h1 = handle.clone();
+      let p1 = Arc::clone(&phase);
+      let t1 = thread::spawn(move || {
+        let blk = h1.allocate(layout).unwrap();
+        // SAFETY: Exclusive write to live allocation.
+        unsafe { blk.cast::<u64>().as_ptr().write(0x1122_3344_5566_7788) };
+        p1.store(1, Ordering::Release);
+        thread::yield_now();
+        // SAFETY: Allocation must remain intact until freed.
+        assert_eq!(
+          unsafe { blk.cast::<u64>().as_ptr().read() },
+          0x1122_3344_5566_7788
+        );
+        p1.store(2, Ordering::Release);
+        // SAFETY: `blk` is live with `layout`.
+        unsafe { h1.deallocate(blk.cast(), layout) };
+      });
+
+      let h2 = handle.clone();
+      let p2 = Arc::clone(&phase);
+      let t2 = thread::spawn(move || {
+        let before = p2.load(Ordering::Acquire);
+        let res = h2.try_reset_all();
+        let after = p2.load(Ordering::Acquire);
+        if before == 1 && after == 1 {
+          assert!(res.is_err(), "try_reset_all must never succeed while live");
+        }
+      });
+
+      t1.join().unwrap();
+      t2.join().unwrap();
+      handle.try_reset_all().unwrap();
+      assert!(handle.try_destroy().is_ok());
+    });
+  }
+
+  #[test]
+  fn loom_l6b_handle_try_destroy_races_sibling_drop() {
+    builder().check(|| {
+      let opts = Options::new()
+        .with_memory(
+          MemoryOptions::new()
+            .with_backing(BackingKind::AlignedHeap)
+            .with_virtual_capacity(4 * 4096),
+        )
+        .with_sync(SyncOptions::new().with_max_shards(1));
+
+      let h1 = SyncSlabArena::<12, 11, Small4KClasses>::try_new(opts)
+        .unwrap()
+        .into_handle();
+      let h2 = h1.clone();
+
+      let t_drop = thread::spawn(move || {
+        drop(h2);
+      });
+
+      let res = h1.try_destroy();
+      t_drop.join().unwrap();
+      match res {
+        Ok(()) => {}
+        Err((h, DestroyError::SharedHandles { strong_count })) => {
+          assert!(strong_count >= 2);
+          assert!(h.try_destroy().is_ok());
+        }
+        Err((_, other)) => panic!("unexpected destroy error: {other:?}"),
+      }
+    });
+  }
+}

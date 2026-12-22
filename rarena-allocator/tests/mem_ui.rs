@@ -18,6 +18,14 @@ fn c3_n1_compile_fail_ui_tests() {
   t.compile_fail("tests/ui/hybrid_handle_escape.rs");
   t.compile_fail("tests/ui/hybrid_not_send_sync.rs");
 
+  #[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
+  {
+    t.compile_fail("tests/ui/sync_static_from_slice.rs");
+    t.compile_fail("tests/ui/sync_spawn_non_static.rs");
+    t.compile_fail("tests/ui/sync_lifetime_invariance.rs");
+    t.compile_fail("tests/ui/sync_sealed_traits.rs");
+  }
+
   #[cfg(all(
     not(target_family = "wasm"),
     any(

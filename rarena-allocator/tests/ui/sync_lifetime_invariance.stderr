@@ -1,0 +1,23 @@
+error: lifetime may not live long enough
+ --> tests/ui/sync_lifetime_invariance.rs:4:3
+  |
+3 | fn shorten_arena<'short>(a: SyncHybridArena<'static>) -> SyncHybridArena<'short> {
+  |                  ------ lifetime `'short` defined here
+4 |   a
+  |   ^ returning this value requires that `'short` must outlive `'static`
+  |
+  = note: requirement occurs because of the type `SyncHybridArena<'_>`, which makes the generic argument `'_` invariant
+  = note: the struct `SyncHybridArena<'a, PAGE_SHIFT, SMALL_MAX_SHIFT, C, T, P, TAIL_LIFO, AUTO_RESET, O, M>` is invariant over the parameter `'a`
+  = help: see <https://doc.rust-lang.org/nomicon/subtyping.html> for more information about variance
+
+error: lifetime may not live long enough
+ --> tests/ui/sync_lifetime_invariance.rs:8:3
+  |
+7 | fn shorten_handle<'short>(h: SyncHybridArenaHandle<'static>) -> SyncHybridArenaHandle<'short> {
+  |                   ------ lifetime `'short` defined here
+8 |   h
+  |   ^ returning this value requires that `'short` must outlive `'static`
+  |
+  = note: requirement occurs because of the type `SyncHybridInner<'_>`, which makes the generic argument `'_` invariant
+  = note: the struct `SyncHybridInner<'a, PAGE_SHIFT, SMALL_MAX_SHIFT, C, T, P, TAIL_LIFO, AUTO_RESET, O, M>` is invariant over the parameter `'a`
+  = help: see <https://doc.rust-lang.org/nomicon/subtyping.html> for more information about variance

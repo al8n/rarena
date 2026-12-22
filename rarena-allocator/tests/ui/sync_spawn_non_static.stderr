@@ -1,0 +1,14 @@
+error[E0597]: `buf` does not live long enough
+  --> tests/ui/sync_spawn_non_static.rs:6:53
+   |
+ 5 |   let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
+   |       ------- binding `buf` declared here
+ 6 |   let arena = SyncHybridArena::<12>::try_from_slice(&mut buf, Options::new()).unwrap();
+   |                                                     ^^^^^^^^ borrowed value does not live long enough
+ 7 |   let handle = arena.into_handle();
+ 8 |   let _ = std::thread::spawn(move || {
+   |           ------------------ argument requires that `buf` is borrowed for `'static`
+ 9 |     let _ = handle.stats();
+10 |   });
+11 | }
+   | - `buf` dropped here while still borrowed
