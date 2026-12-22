@@ -126,6 +126,15 @@ mod sealed {
       self.discarded.set(0);
     }
 
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+    #[inline]
+    fn discard_freelist_in_place(&self) {
+      self.sentinel.set(encode_segment_node(
+        SENTINEL_SEGMENT_NODE_SIZE,
+        SENTINEL_SEGMENT_NODE_OFFSET,
+      ));
+    }
+
     #[cfg(all(loom, test))]
     #[inline]
     fn loom_snapshot(&self) -> (u64, u32) {
@@ -174,7 +183,7 @@ mod sealed {
 
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     #[inline]
-    fn discard_corrupt_freelist_in_place(&self) {
+    fn discard_freelist_in_place(&self) {
       self.all_free_head.set(SENTINEL_SEGMENT_NODE_OFFSET);
       self.freelist_count.set(0);
       self.freelist_bytes.set(0);
@@ -732,7 +741,7 @@ impl Allocator for Arena {
       match self.format_version {
         FormatVersion::V1 => {
           let h = self.header_v1();
-          let (nodes, bytes) = if self.as_ref().freelist_corrupt_discarded() {
+          let (nodes, bytes) = if self.as_ref().freelist_discarded() {
             (0, 0)
           } else {
             (h.freelist_count.get(), h.freelist_bytes.get())
@@ -741,12 +750,11 @@ impl Allocator for Arena {
         }
         FormatVersion::V0 => {
           let h = self.header_v0();
-          let (nodes, bytes) =
-            if matches!(self.freelist, Freelist::Optimistic | Freelist::Pessimistic) {
-              self.v0_freelist_stats()
-            } else {
-              (0, 0)
-            };
+          let (nodes, bytes) = if self.freelist.has_list() && !self.as_ref().freelist_discarded() {
+            self.v0_freelist_stats()
+          } else {
+            (0, 0)
+          };
           (h.discarded.get(), nodes, bytes, h.min_segment_size.get())
         }
       };
@@ -1794,6 +1802,8 @@ unsafe impl allocator_api2::alloc::Allocator for Arena {
   impl_core_allocator!(Arena, allocator_api2::alloc);
 }
 
+/// The last handle lets go of the memory. An arena that is kept in a file is written to it, but an
+/// error of that is lost: `Allocator::close` reports it.
 impl Drop for Arena {
   fn drop(&mut self) {
     // SAFETY: Reference-counted teardown of the shared `Memory` allocation.

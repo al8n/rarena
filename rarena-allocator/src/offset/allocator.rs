@@ -93,7 +93,8 @@ macro_rules! impl_leb128_utils_for_allocator {
     };
 
     paste::paste! {
-      varing::[< decode_ $ty _varint >](buf).map_err(Into::into)
+      varing::[< decode_ $ty _varint >](buf)
+        .map_err(|err| Error::DecodeVarint(DecodeVarintError::from_varing(err)))
     }
   }};
 }
@@ -131,6 +132,10 @@ macro_rules! define_leb128_utils {
 ///   overwrites it.
 /// - **To free an object:** remove the last reference to it and flush that. Only then free it. A
 ///   freed range is written to at once, by the free list or by its next owner.
+///
+/// On macOS, a flush ends in the cache of the drive, and a loss of power can keep a later write
+/// and lose an earlier one. To keep the order there, follow each flush with
+/// `std::fs::File::sync_all` on the same file.
 pub trait Allocator: sealed::Sealed {
   /// The path handle type of the allocator.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -388,6 +393,30 @@ pub trait Allocator: sealed::Sealed {
   #[inline]
   fn flush(&self) -> std::io::Result<()> {
     self.as_ref().flush()
+  }
+
+  /// Writes the whole arena to its file, waits until the file has it, and lets go of this handle.
+  ///
+  /// Dropping the last handle writes the file as well, but an error of that is lost. `close`
+  /// reports it.
+  ///
+  /// Other handles go on: clones, owned buffers and owned sub-bumps. The file then has what the
+  /// arena held when `close` was called. What is written later has to be flushed again.
+  ///
+  /// There is nothing to write for an arena that no file keeps, and `close` returns `Ok`: one on the
+  /// heap or in an anonymous memory map, a read-only or a copy-on-write one, and one that removes
+  /// its file ([`remove_on_drop`](Self::remove_on_drop)).
+  ///
+  /// # Errors
+  /// Returns the error of the system. The file may lack any of the bytes that were not flushed
+  /// before. This handle is gone in this case too.
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
+  fn close(self) -> std::io::Result<()> {
+    self.as_ref().persist()
   }
 
   /// Asynchronously flushes the memory-mapped file to disk.
@@ -811,7 +840,12 @@ pub trait Allocator: sealed::Sealed {
   )]
   fn path(&self) -> Option<&Self::Path>;
 
-  /// Locks `[offset..offset + len)` into RAM (`mlock` on Unix; no-op on Windows).
+  /// Locks the pages of `[offset..offset + len)` in RAM, so that the system does not swap them out.
+  ///
+  /// # Errors
+  /// - `ErrorKind::Unsupported` on Windows, and for an arena on the heap.
+  /// - `ErrorKind::InvalidInput` for a range that is out of bounds.
+  /// - The error of the system, for example if the process may not lock that much memory.
   ///
   /// # Safety
   /// Caller owns the mapped memory region.
@@ -825,7 +859,10 @@ pub trait Allocator: sealed::Sealed {
     unsafe { self.as_ref().mlock(offset, len) }
   }
 
-  /// Unlocks `[offset..offset + len)` from RAM (`munlock` on Unix; no-op on Windows).
+  /// Unlocks the pages of `[offset..offset + len)` that [`mlock`](Self::mlock) locked.
+  ///
+  /// # Errors
+  /// As for [`mlock`](Self::mlock).
   ///
   /// # Safety
   /// Caller owns the mapped memory region.

@@ -78,8 +78,12 @@ let arena = unsafe {
         .unwrap()
 };
 
-let mut bytes = arena.alloc_bytes(100).unwrap();
-bytes.fill(1);
+let mut record = arena.alloc_uninit(5).unwrap();
+record.put_slice(b"hello").unwrap();
+let offset = record.commit().offset() as usize;
+
+// Write everything to the file. Dropping the arena does that too, but cannot report an error.
+arena.close().unwrap();
 
 // Reopen later to recover the data
 let arena = unsafe {
@@ -89,6 +93,7 @@ let arena = unsafe {
         .map_mut::<rarena_allocator::offset::sync::Arena, _>("my_arena.db")
         .unwrap()
 };
+assert_eq!(unsafe { arena.get_bytes(offset, 5) }, b"hello");
 ```
 
 ## Freelist Strategies

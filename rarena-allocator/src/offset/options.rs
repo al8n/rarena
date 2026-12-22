@@ -89,7 +89,10 @@ pub enum LegacyV0Policy {
   Reject,
 }
 
-/// Freelist validation and crash-recovery policy when opening an existing v1 file.
+/// What to do with the freelist that an existing file stores.
+///
+/// The bytes of a discarded list are lost to the arena until it is cleared, and
+/// [`discarded`](Allocator::discarded) does not count them.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
@@ -99,7 +102,14 @@ pub enum RecoveryMode {
   Strict,
   /// Validate the preamble and header strictly; if the freelist is dirty or damaged, discard the
   /// freelist while preserving `allocated` and all committed data in `[data_offset .. allocated)`.
+  ///
+  /// A v0 file with a damaged freelist is rejected.
   DiscardCorruptFreelist,
+  /// Validate the preamble and header strictly, and discard the freelist without looking at it.
+  ///
+  /// This is the mode for a file that is not trusted. A freelist can be in perfect order and list
+  /// bytes that the application still refers to, and the arena would hand them out again.
+  DiscardFreelist,
 }
 
 /// Configuration options for creating or opening an `offset` arena.
@@ -296,7 +306,7 @@ impl Options {
     self.legacy_v0_policy
   }
 
-  /// Sets the crash-recovery policy when opening an existing v1 file.
+  /// Sets what to do with the freelist that an existing file stores.
   ///
   /// Defaults to [`RecoveryMode::Strict`].
   #[inline]
@@ -305,7 +315,7 @@ impl Options {
     self
   }
 
-  /// Returns the configured v1 crash-recovery policy.
+  /// Returns what to do with the freelist that an existing file stores.
   #[inline]
   pub const fn recovery_mode(&self) -> RecoveryMode {
     self.recovery_mode

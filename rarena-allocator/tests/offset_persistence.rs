@@ -189,7 +189,7 @@ fn preamble_and_header_v1_fault_matrix() {
   .unwrap_err();
   assert_eq!(err.kind(), ErrorKind::InvalidData);
 
-  // Disabled freelist mode with non-empty all_free metadata must fail even under DiscardCorruptFreelist.
+  // Disabled freelist mode with non-empty all_free metadata must fail in every recovery mode.
   for fl in [Freelist::None, Freelist::Discard] {
     let (mut disabled, _) = make_v1_image(fl, 512, b"DISABLED");
     write_u32(&mut disabled, 8 + 12, 128);
@@ -197,17 +197,22 @@ fn preamble_and_header_v1_fault_matrix() {
     write_u32(&mut disabled, 8 + 20, 32);
     write_node_v1(&mut disabled, 128, 32, SENTINEL, SENTINEL);
     fs::write(&path, &disabled).unwrap();
-    // SAFETY: Private file with no concurrent writers.
-    let err = unsafe {
-      Options::new()
-        .with_freelist(fl)
-        .with_recovery_mode(RecoveryMode::DiscardCorruptFreelist)
-        .with_read(true)
-        .with_write(true)
-        .map_mut::<unsync::Arena, _>(&path)
+    for mode in [
+      RecoveryMode::DiscardCorruptFreelist,
+      RecoveryMode::DiscardFreelist,
+    ] {
+      // SAFETY: Private file with no concurrent writers.
+      let err = unsafe {
+        Options::new()
+          .with_freelist(fl)
+          .with_recovery_mode(mode)
+          .with_read(true)
+          .with_write(true)
+          .map_mut::<unsync::Arena, _>(&path)
+      }
+      .unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::InvalidData);
     }
-    .unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::InvalidData);
   }
 }
 
@@ -444,6 +449,63 @@ fn simulated_mid_freelist_crash_fault_matrix() {
   }
 }
 
+/// Opens files whose valid free list names a block that the application still refers to.
+fn ignores_the_stored_list<A: Allocator + core::fmt::Debug>(name: &str) {
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join(name);
+  let opts = Options::new().with_read(true).with_write(true);
+
+  let (mut hostile, live) = make_v1_image(Freelist::Pessimistic, 512, &[0x11; 64]);
+  write_u32(&mut hostile, 8 + 12, live as u32);
+  write_u32(&mut hostile, 8 + 16, 1);
+  write_u32(&mut hostile, 8 + 20, 64);
+  write_node_v1(&mut hostile, live, 64, SENTINEL, SENTINEL);
+  let mut damaged = hostile.clone();
+  write_u32(&mut damaged, 8 + 16, 2);
+
+  // Where a block lies that is allocated when the bump region is full.
+  let handed_out = |file: &[u8], mode: RecoveryMode| {
+    fs::write(&path, file).unwrap();
+    // SAFETY: Private file with no concurrent writers.
+    let arena = unsafe { opts.with_recovery_mode(mode).map_mut::<A, _>(&path) }.unwrap();
+    let _ = arena
+      .alloc_uninit(arena.remaining() as u32)
+      .unwrap()
+      .commit();
+    let block = arena.alloc_uninit(48).ok()?;
+    Some(block.offset() as usize)
+  };
+  for mode in [RecoveryMode::Strict, RecoveryMode::DiscardCorruptFreelist] {
+    assert_eq!(handed_out(&hostile, mode), Some(live), "{mode:?}");
+  }
+  for file in [&hostile, &damaged] {
+    assert_eq!(handed_out(file, RecoveryMode::DiscardFreelist), None);
+    // The file has no list any more.
+    // SAFETY: The arena of `handed_out` was dropped.
+    let arena = unsafe { opts.map_mut::<A, _>(&path) }.unwrap();
+    assert_eq!(arena.stats().freelist_nodes(), 0);
+    assert_eq!(arena.allocated(), arena.capacity());
+    drop(arena);
+
+    // A read-only arena reports none, and leaves the file as it is.
+    fs::write(&path, file).unwrap();
+    let ignore = opts.with_recovery_mode(RecoveryMode::DiscardFreelist);
+    // SAFETY: Private file with no concurrent writers.
+    let reader = unsafe { ignore.map::<A, _>(&path) }.unwrap();
+    let stats = reader.stats();
+    assert_eq!((stats.freelist_nodes(), stats.freelist_bytes()), (0, 0));
+    drop(reader);
+    assert_eq!(&fs::read(&path).unwrap(), file);
+  }
+}
+
+#[test]
+fn a_stored_free_list_is_ignored_on_request() {
+  ignores_the_stored_list::<unsync::Arena>("ignore_unsync.bin");
+  #[cfg(target_has_atomic = "64")]
+  ignores_the_stored_list::<sync::Arena>("ignore_sync.bin");
+}
+
 #[test]
 fn pre_open_truncate_create_orphan_lock_meta_and_alignment_traps() {
   let dir = tempfile::tempdir().unwrap();
@@ -542,7 +604,7 @@ fn pre_open_truncate_create_orphan_lock_meta_and_alignment_traps() {
       Options::new()
         .with_reserved(4088)
         .with_capacity(8192)
-        .with_lock_meta(true)
+        .with_lock_meta(cfg!(not(windows)))
         .with_create_new(true)
         .with_read(true)
         .with_write(true)
@@ -841,6 +903,175 @@ fn ondisk_freelist_mutations_and_create_truncate_leave_clean_state() {
     assert_eq!(discarded, 64);
     arena.flush().unwrap();
   }
+}
+
+fn starts_in_a_blank_file<A: Allocator + core::fmt::Debug>(name: &str) {
+  const CAP: usize = 96 * 1024;
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join(name);
+  let opts = Options::new()
+    .with_capacity(CAP as u32)
+    .with_read(true)
+    .with_write(true);
+  let zeros_but_one = |len: usize, at: usize| {
+    let mut file = vec![0u8; len];
+    file[at] = 0xA5;
+    file
+  };
+
+  // No byte, too few of them, the right number, and one that lies behind the arena.
+  for file in [
+    Vec::new(),
+    vec![0; 100],
+    vec![0; CAP],
+    zeros_but_one(CAP + 1, CAP),
+  ] {
+    fs::write(&path, &file).unwrap();
+    // SAFETY: Private file with no concurrent writers.
+    let err = unsafe { opts.map_mut::<A, _>(&path) }.unwrap_err();
+    assert!(matches!(
+      err.kind(),
+      ErrorKind::InvalidInput | ErrorKind::InvalidData
+    ));
+    assert_eq!(fs::read(&path).unwrap(), file);
+
+    {
+      // SAFETY: Private file with no concurrent writers.
+      let arena = unsafe { opts.with_create(true).map_mut::<A, _>(&path) }.unwrap();
+      assert_eq!(arena.capacity(), CAP);
+      assert_eq!(arena.allocated(), arena.data_offset());
+      let mut record = arena.alloc_uninit(4).unwrap();
+      record.put_slice(b"KEPT").unwrap();
+      let _ = record.commit();
+    }
+    if let Some(behind) = file.get(CAP) {
+      assert_eq!(fs::read(&path).unwrap()[CAP], *behind);
+    }
+
+    // It has an arena now, which is not started again.
+    // SAFETY: The arena above was dropped.
+    let arena = unsafe { opts.with_create(true).map_mut::<A, _>(&path) }.unwrap();
+    // SAFETY: Written above.
+    assert_eq!(unsafe { arena.get_bytes(arena.data_offset(), 4) }, b"KEPT");
+  }
+
+  // One byte in the place of the arena can be data: in the header, behind it, and far behind it.
+  for file in [
+    zeros_but_one(CAP, 20),
+    zeros_but_one(100, 99),
+    zeros_but_one(CAP, 56),
+    zeros_but_one(CAP, 64 * 1024),
+    zeros_but_one(CAP, CAP - 1),
+  ] {
+    for create in [false, true] {
+      fs::write(&path, &file).unwrap();
+      // SAFETY: Private file with no concurrent writers.
+      let err = unsafe { opts.with_create(create).map_mut::<A, _>(&path) }.unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::InvalidData);
+      assert_eq!(fs::read(&path).unwrap(), file);
+    }
+  }
+
+  // The bytes in front of `offset` are not the arena's.
+  let file = zeros_but_one(64 * 1024, 7);
+  fs::write(&path, &file).unwrap();
+  let shifted = opts.with_offset(file.len() as u64).with_create(true);
+  // SAFETY: Private file with no concurrent writers.
+  drop(unsafe { shifted.map_mut::<A, _>(&path) }.unwrap());
+  let written = fs::read(&path).unwrap();
+  assert_eq!(written.len(), file.len() + CAP);
+  assert_eq!(&written[..file.len()], file);
+
+  // A reserved prefix that the application does not use is zero, and the arena is behind it.
+  fs::remove_file(&path).unwrap();
+  let reserved = opts.with_reserved(80 * 1024).with_create(true);
+  // SAFETY: Fresh exclusive temporary file.
+  let arena = unsafe { reserved.map_mut::<A, _>(&path) }.unwrap();
+  let _ = arena.alloc_uninit(100).unwrap().commit();
+  let allocated = arena.allocated();
+  drop(arena);
+  // SAFETY: The arena above was dropped.
+  let arena = unsafe { reserved.map_mut::<A, _>(&path) }.unwrap();
+  assert_eq!(arena.allocated(), allocated);
+  drop(arena);
+
+  // Opened with the wrong options, it is refused and not started again.
+  let file = fs::read(&path).unwrap();
+  // SAFETY: The arena above was dropped.
+  let err = unsafe { opts.with_create(true).map_mut::<A, _>(&path) }.unwrap_err();
+  assert_eq!(err.kind(), ErrorKind::InvalidData);
+  assert_eq!(fs::read(&path).unwrap(), file);
+}
+
+#[test]
+fn a_file_that_holds_nothing_yet_gets_an_arena_only_with_create() {
+  starts_in_a_blank_file::<unsync::Arena>("blank_unsync.bin");
+  #[cfg(target_has_atomic = "64")]
+  starts_in_a_blank_file::<sync::Arena>("blank_sync.bin");
+}
+
+fn closes<A: Allocator + core::fmt::Debug>(name: &str) {
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join(name);
+  let opts = Options::new().with_read(true).with_write(true);
+
+  let offset;
+  {
+    // SAFETY: Fresh exclusive temporary file.
+    let arena = unsafe {
+      opts
+        .with_capacity(4096)
+        .with_create_new(true)
+        .map_mut::<A, _>(&path)
+    }
+    .unwrap();
+    let mut record = arena.alloc_uninit(6).unwrap();
+    record.put_slice(b"CLOSED").unwrap();
+    offset = record.commit().offset() as usize;
+
+    // Another handle goes on.
+    let other = arena.clone();
+    arena.close().unwrap();
+    assert_eq!(other.refs(), 1);
+    assert_eq!(&fs::read(&path).unwrap()[offset..offset + 6], b"CLOSED");
+    let _ = other.alloc_uninit(6).unwrap().commit();
+    other.close().unwrap();
+  }
+
+  // There is nothing to write for an arena that no file keeps.
+  // SAFETY: The writer is closed.
+  let reader = unsafe { opts.map::<A, _>(&path) }.unwrap();
+  assert_eq!(
+    reader.as_read_only().unwrap().get_bytes(offset, 6).unwrap(),
+    b"CLOSED"
+  );
+  reader.close().unwrap();
+
+  let before = fs::read(&path).unwrap();
+  // SAFETY: The reader is closed.
+  let copy = unsafe { opts.map_copy::<A, _>(&path) }.unwrap();
+  let mut private = copy.alloc_uninit(4).unwrap();
+  private.put_slice(b"MINE").unwrap();
+  let _ = private.commit();
+  copy.close().unwrap();
+  assert_eq!(fs::read(&path).unwrap(), before);
+
+  let opts = opts.with_capacity(4096);
+  opts.alloc::<A>().unwrap().close().unwrap();
+  opts.map_anon::<A>().unwrap().close().unwrap();
+
+  // SAFETY: The copy is closed.
+  let last = unsafe { opts.map_mut::<A, _>(&path) }.unwrap();
+  last.remove_on_drop(true);
+  last.close().unwrap();
+  assert!(!path.exists());
+}
+
+#[test]
+fn close_writes_the_file_and_lets_other_handles_go_on() {
+  closes::<unsync::Arena>("close_unsync.bin");
+  #[cfg(target_has_atomic = "64")]
+  closes::<sync::Arena>("close_sync.bin");
 }
 
 /// Three parts of a file, whole pages on every system: the header, a reference to an object, and
