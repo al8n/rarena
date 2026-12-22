@@ -331,7 +331,7 @@ impl<'a, A: Allocator> BytesRefMut<'a, A> {
   #[inline]
   pub(super) unsafe fn new(arena: &'a A, allocated: Meta, detach: bool) -> Self {
     Self {
-      arena: ReservationTarget::Arena(arena),
+      arena: ReservationTarget::arena_only(arena),
       len: 0,
       allocated,
       detach,
@@ -361,7 +361,7 @@ impl<'a, A: Allocator> BytesRefMut<'a, A> {
   pub(super) fn null(arena: &'a A) -> Self {
     Self {
       allocated: Meta::null(arena.raw_ptr()),
-      arena: ReservationTarget::Arena(arena),
+      arena: ReservationTarget::arena_only(arena),
       len: 0,
       detach: false,
     }

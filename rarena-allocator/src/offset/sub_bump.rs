@@ -23,22 +23,22 @@ pub struct SubBumpStats {
 
 #[derive(Debug)]
 pub(crate) struct SubBumpState {
-  pub(crate) chunk_start: u32,
+  pub(crate) chunk_gen: u64,
   pub(crate) cursor: u32,
+  pub(crate) chunk_start: u32,
   pub(crate) end: u32,
   pub(crate) chunk_size: NonZeroU32,
-  pub(crate) chunk_gen: u64,
 }
 
 impl SubBumpState {
   #[inline]
   pub(crate) fn new(chunk_size: NonZeroU32, generation: u64) -> Self {
     Self {
-      chunk_start: 0,
+      chunk_gen: generation,
       cursor: 0,
+      chunk_start: 0,
       end: 0,
       chunk_size,
-      chunk_gen: generation,
     }
   }
 
@@ -105,51 +105,41 @@ impl SubBumpState {
     }
   }
 
-  /// Carves `(size, align)` from the local chunk, bypassing oversized requests and falling back
-  /// to `arena`'s freelist when the bump tail is exhausted.
+  /// Refills the local chunk from `arena`'s bump tail so `(size, align)` fits.
   ///
-  /// Returns `(Meta, from_sub_bump)`.
-  #[inline(always)]
-  fn carve_aligned<A: Allocator>(
-    &mut self,
-    arena: &A,
-    size: u32,
-    align: u32,
-    absorb_into_ptr_size: bool,
-  ) -> Result<(Meta, bool), Error> {
-    if !arena.read_only()
-      && align.is_power_of_two()
-      && (!arena.is_ondisk() || (align as usize) <= arena.effective_page_align_cap())
-      && size != 0
-      && arena.generation() == self.chunk_gen
+  /// Returns `true` if `self` now holds an active chunk under `arena.generation()` where
+  /// `(size, align)` is guaranteed to fit; returns `false` on oversized requests or tail
+  /// exhaustion so the caller falls back directly to `arena`.
+  #[cold]
+  #[inline(never)]
+  fn refill_chunk<A: Allocator>(&mut self, arena: &A, size: u32, align: u32) -> bool {
+    let cur_gen = self.sync_generation(arena);
+    if size
+      .checked_add(align - 1)
+      .is_none_or(|worst| worst > self.chunk_size.get())
     {
-      let base = arena.raw_mut_ptr();
-      if let Some(aligned_start) = align_offset_for_base_align(base, self.cursor, align)
-        && let Some(aligned_end) = aligned_start.checked_add(size)
-        && aligned_end <= self.end
-      {
-        let mem_off = self.cursor;
-        let mem_sz = aligned_end - mem_off;
-        self.cursor = aligned_end;
-        let mut meta = Meta::new(base, mem_off, mem_sz);
-        meta.ptr_offset = aligned_start;
-        meta.ptr_size = size;
-        return Ok((meta, true));
-      }
+      return false;
     }
-
-    self.carve_aligned_slow(arena, size, align, absorb_into_ptr_size)
+    let _ = self.flush_with(arena);
+    if let Some((start, end)) = arena.try_bump_chunk(size, align, self.chunk_size.get()) {
+      self.chunk_start = start;
+      self.cursor = start;
+      self.end = end;
+      self.chunk_gen = cur_gen;
+      true
+    } else {
+      false
+    }
   }
 
   #[cold]
   #[inline(never)]
-  fn carve_aligned_slow<A: Allocator>(
-    &mut self,
+  fn alloc_fallback_raw<A: Allocator>(
     arena: &A,
     size: u32,
     align: u32,
     absorb_into_ptr_size: bool,
-  ) -> Result<(Meta, bool), Error> {
+  ) -> Result<Meta, Error> {
     if arena.read_only() {
       return Err(Error::ReadOnly);
     }
@@ -163,49 +153,94 @@ impl SubBumpState {
       });
     }
     if size == 0 {
-      return Ok((Meta::null(arena.raw_ptr()), false));
+      return Ok(Meta::null(arena.raw_ptr()));
     }
-
-    let cur_gen = self.sync_generation(arena);
-    let base = arena.raw_mut_ptr();
-
-    // Oversized bypass: keep the current local chunk intact and allocate directly from `arena`.
-    if size
-      .checked_add(align - 1)
-      .is_none_or(|worst| worst > self.chunk_size.get())
-    {
-      let meta = arena
+    Ok(
+      arena
         .alloc_aligned_raw(size, align, absorb_into_ptr_size, false)?
-        .expect("non-zero allocation returned None");
-      return Ok((meta, false));
+        .expect("non-zero allocation returned None"),
+    )
+  }
+
+  /// Carves `(size, align)` from the local chunk, bypassing oversized requests and falling back
+  /// to `arena`'s freelist when the bump tail is exhausted.
+  #[inline]
+  fn carve_aligned<A: Allocator>(
+    &mut self,
+    arena: &A,
+    size: u32,
+    align: u32,
+    absorb_into_ptr_size: bool,
+  ) -> Result<(Meta, bool), Error> {
+    if size != 0
+      && align.is_power_of_two()
+      && (!arena.is_ondisk() || (align as usize) <= arena.effective_page_align_cap())
+    {
+      let base = arena.raw_ptr();
+      if arena.generation() == self.chunk_gen
+        && let Some(aligned_start) = align_offset_for_base_align(base, self.cursor, align)
+        && let Some(aligned_end) = aligned_start.checked_add(size)
+        && aligned_end <= self.end
+      {
+        let mem_off = self.cursor;
+        let mem_sz = aligned_end - mem_off;
+        self.cursor = aligned_end;
+        let mut meta = Meta::new(base, mem_off, mem_sz);
+        meta.ptr_offset = aligned_start;
+        meta.ptr_size = size;
+        return Ok((meta, true));
+      }
+      if self.refill_chunk(arena, size, align) {
+        let aligned_start = align_offset_for_base_align(base, self.cursor, align)
+          .expect("try_bump_chunk validated alignment");
+        let aligned_end = aligned_start + size;
+        debug_assert!(aligned_end <= self.end);
+        let mem_off = self.cursor;
+        let mem_sz = aligned_end - mem_off;
+        self.cursor = aligned_end;
+        let mut meta = Meta::new(base, mem_off, mem_sz);
+        meta.ptr_offset = aligned_start;
+        meta.ptr_size = size;
+        return Ok((meta, true));
+      }
     }
-
-    // Refill path: return unused remainder, then attempt a single-CAS chunk reservation.
-    let _ = self.flush_with(arena);
-    if let Some((start, end)) = arena.try_bump_chunk(size, align, self.chunk_size.get()) {
-      self.chunk_start = start;
-      self.cursor = start;
-      self.end = end;
-      self.chunk_gen = cur_gen;
-
-      let aligned_start = align_offset_for_base_align(base, self.cursor, align)
-        .expect("try_bump_chunk validated alignment");
-      let aligned_end = aligned_start + size;
-      debug_assert!(aligned_end <= self.end);
-      let mem_off = self.cursor;
-      let mem_sz = aligned_end - mem_off;
-      self.cursor = aligned_end;
-      let mut meta = Meta::new(base, mem_off, mem_sz);
-      meta.ptr_offset = aligned_start;
-      meta.ptr_size = size;
-      return Ok((meta, true));
-    }
-
-    // Bump tail exhausted: fall back directly to `arena`'s freelist without hoarding chunks.
-    let meta = arena
-      .alloc_aligned_raw(size, align, absorb_into_ptr_size, false)?
-      .expect("non-zero allocation returned None");
+    let meta = Self::alloc_fallback_raw(arena, size, align, absorb_into_ptr_size)?;
     Ok((meta, false))
+  }
+
+  #[inline(always)]
+  fn alloc_uninit<'b, A: Allocator>(
+    &'b mut self,
+    arena: &'b A,
+    size: u32,
+  ) -> Result<VacantBuffer<'b, A>, Error> {
+    if size != 0 {
+      if arena.generation() == self.chunk_gen
+        && let Some(next) = self.cursor.checked_add(size)
+        && next <= self.end
+      {
+        let cur = self.cursor;
+        self.cursor = next;
+        let meta = Meta::new(arena.raw_ptr(), cur, size);
+        return Ok(VacantBuffer::new(
+          ReservationTarget::sub_bump(arena, self),
+          meta,
+        ));
+      } else if self.refill_chunk(arena, size, 1) {
+        let cur = self.cursor;
+        self.cursor = cur + size;
+        let meta = Meta::new(arena.raw_ptr(), cur, size);
+        return Ok(VacantBuffer::new(
+          ReservationTarget::sub_bump(arena, self),
+          meta,
+        ));
+      }
+    }
+    let meta = Self::alloc_fallback_raw(arena, size, 1, false)?;
+    Ok(VacantBuffer::new(
+      ReservationTarget::arena_only(arena),
+      meta,
+    ))
   }
 
   #[inline(always)]
@@ -215,13 +250,50 @@ impl SubBumpState {
     size: u32,
     align: u32,
   ) -> Result<VacantBuffer<'b, A>, Error> {
-    let (meta, from_sub) = self.carve_aligned(arena, size, align, false)?;
-    let target = if from_sub {
-      ReservationTarget::SubBump { arena, state: self }
-    } else {
-      ReservationTarget::Arena(arena)
-    };
-    Ok(VacantBuffer::new(target, meta))
+    if align == 1 {
+      return self.alloc_uninit(arena, size);
+    }
+    if size != 0
+      && align.is_power_of_two()
+      && (!arena.is_ondisk() || (align as usize) <= arena.effective_page_align_cap())
+    {
+      let base = arena.raw_ptr();
+      if arena.generation() == self.chunk_gen
+        && let Some(aligned_start) = align_offset_for_base_align(base, self.cursor, align)
+        && let Some(aligned_end) = aligned_start.checked_add(size)
+        && aligned_end <= self.end
+      {
+        let mem_off = self.cursor;
+        let mem_sz = aligned_end - mem_off;
+        self.cursor = aligned_end;
+        let mut meta = Meta::new(base, mem_off, mem_sz);
+        meta.ptr_offset = aligned_start;
+        meta.ptr_size = size;
+        return Ok(VacantBuffer::new(
+          ReservationTarget::sub_bump(arena, self),
+          meta,
+        ));
+      } else if self.refill_chunk(arena, size, align) {
+        let aligned_start = align_offset_for_base_align(base, self.cursor, align)
+          .expect("try_bump_chunk validated alignment");
+        let aligned_end = aligned_start + size;
+        let mem_off = self.cursor;
+        let mem_sz = aligned_end - mem_off;
+        self.cursor = aligned_end;
+        let mut meta = Meta::new(base, mem_off, mem_sz);
+        meta.ptr_offset = aligned_start;
+        meta.ptr_size = size;
+        return Ok(VacantBuffer::new(
+          ReservationTarget::sub_bump(arena, self),
+          meta,
+        ));
+      }
+    }
+    let meta = Self::alloc_fallback_raw(arena, size, align, false)?;
+    Ok(VacantBuffer::new(
+      ReservationTarget::arena_only(arena),
+      meta,
+    ))
   }
 
   #[inline(always)]
@@ -230,14 +302,49 @@ impl SubBumpState {
     arena: &'b A,
     layout: &ContiguousLayout,
   ) -> Result<ContiguousReservation<'b, A>, Error> {
-    let (meta, from_sub) =
-      self.carve_aligned(arena, layout.total_size(), layout.max_align(), false)?;
-    let target = if from_sub {
-      ReservationTarget::SubBump { arena, state: self }
-    } else {
-      ReservationTarget::Arena(arena)
-    };
-    Ok(ContiguousReservation::new(target, meta, *layout))
+    let size = layout.total_size();
+    let align = layout.max_align();
+    if size != 0 && (!arena.is_ondisk() || (align as usize) <= arena.effective_page_align_cap()) {
+      let base = arena.raw_ptr();
+      if arena.generation() == self.chunk_gen
+        && let Some(aligned_start) = align_offset_for_base_align(base, self.cursor, align)
+        && let Some(aligned_end) = aligned_start.checked_add(size)
+        && aligned_end <= self.end
+      {
+        let mem_off = self.cursor;
+        let mem_sz = aligned_end - mem_off;
+        self.cursor = aligned_end;
+        let mut meta = Meta::new(base, mem_off, mem_sz);
+        meta.ptr_offset = aligned_start;
+        meta.ptr_size = size;
+        return Ok(ContiguousReservation::new(
+          ReservationTarget::sub_bump(arena, self),
+          meta,
+          *layout,
+        ));
+      } else if self.refill_chunk(arena, size, align) {
+        let aligned_start = align_offset_for_base_align(base, self.cursor, align)
+          .expect("try_bump_chunk validated alignment");
+        let aligned_end = aligned_start + size;
+        let mem_off = self.cursor;
+        let mem_sz = aligned_end - mem_off;
+        self.cursor = aligned_end;
+        let mut meta = Meta::new(base, mem_off, mem_sz);
+        meta.ptr_offset = aligned_start;
+        meta.ptr_size = size;
+        return Ok(ContiguousReservation::new(
+          ReservationTarget::sub_bump(arena, self),
+          meta,
+          *layout,
+        ));
+      }
+    }
+    let meta = Self::alloc_fallback_raw(arena, size, align, false)?;
+    Ok(ContiguousReservation::new(
+      ReservationTarget::arena_only(arena),
+      meta,
+      *layout,
+    ))
   }
 
   #[inline]
@@ -255,9 +362,9 @@ impl SubBumpState {
       unsafe { meta.clear(arena) };
     }
     let target = if from_sub {
-      ReservationTarget::SubBump { arena, state: self }
+      ReservationTarget::sub_bump(arena, self)
     } else {
-      ReservationTarget::Arena(arena)
+      ReservationTarget::arena_only(arena)
     };
     // SAFETY: `meta` describes an exclusively owned span inside `arena`.
     Ok(unsafe {
@@ -278,9 +385,9 @@ impl SubBumpState {
     // SAFETY: `meta` is exclusively owned by this reservation.
     unsafe { meta.clear(arena) };
     let target = if from_sub {
-      ReservationTarget::SubBump { arena, state: self }
+      ReservationTarget::sub_bump(arena, self)
     } else {
-      ReservationTarget::Arena(arena)
+      ReservationTarget::arena_only(arena)
     };
     // SAFETY: All `meta.ptr_size` bytes at `meta.ptr_offset` were just zeroed above.
     Ok(unsafe {
@@ -326,9 +433,9 @@ impl SubBumpState {
       unsafe { meta.clear(arena) };
     }
     let target = if from_sub {
-      ReservationTarget::SubBump { arena, state: self }
+      ReservationTarget::sub_bump(arena, self)
     } else {
-      ReservationTarget::Arena(arena)
+      ReservationTarget::arena_only(arena)
     };
     // SAFETY: `meta` describes an exclusively owned span inside `arena`.
     Ok(unsafe {
@@ -363,7 +470,7 @@ impl<'a, A: Allocator> SubBump<'a, A> {
   /// Reserves `size` uninitialized bytes from the local chunk (or parent arena on refill/bypass).
   #[inline(always)]
   pub fn alloc_uninit(&mut self, size: u32) -> Result<VacantBuffer<'_, A>, Error> {
-    self.state.alloc_uninit_aligned(self.arena, size, 1)
+    self.state.alloc_uninit(self.arena, size)
   }
 
   /// Reserves `size` uninitialized bytes aligned to power-of-two `align`.
@@ -464,7 +571,7 @@ impl<A: Allocator> SubBumpOwned<A> {
   /// Reserves `size` uninitialized bytes from the local chunk (or parent arena on refill/bypass).
   #[inline(always)]
   pub fn alloc_uninit(&mut self, size: u32) -> Result<VacantBuffer<'_, A>, Error> {
-    self.state.alloc_uninit_aligned(&self.arena, size, 1)
+    self.state.alloc_uninit(&self.arena, size)
   }
 
   /// Reserves `size` uninitialized bytes aligned to power-of-two `align`.

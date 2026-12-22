@@ -69,7 +69,7 @@ impl GenerationCounter for crossbeam_utils::CachePadded<AtomicU64> {
     crossbeam_utils::CachePadded::new(AtomicU64::new(val))
   }
 
-  #[inline]
+  #[inline(always)]
   fn load(&self) -> u64 {
     (**self).load(Ordering::Acquire)
   }
@@ -86,7 +86,7 @@ impl GenerationCounter for Cell<u64> {
     Cell::new(val)
   }
 
-  #[inline]
+  #[inline(always)]
   fn load(&self) -> u64 {
     self.get()
   }

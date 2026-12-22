@@ -25,21 +25,28 @@ impl PublishedSpan {
   }
 }
 
-pub(crate) enum ReservationTarget<'a, A: Allocator> {
-  Arena(&'a A),
-  SubBump {
-    arena: &'a A,
-    state: &'a mut SubBumpState,
-  },
+pub(crate) struct ReservationTarget<'a, A: Allocator> {
+  arena: &'a A,
+  state: Option<&'a mut SubBumpState>,
 }
 
 impl<'a, A: Allocator> ReservationTarget<'a, A> {
-  #[inline]
-  pub(crate) fn arena(&self) -> &'a A {
-    match self {
-      Self::Arena(a) => a,
-      Self::SubBump { arena, .. } => arena,
+  #[inline(always)]
+  pub(crate) fn arena_only(arena: &'a A) -> Self {
+    Self { arena, state: None }
+  }
+
+  #[inline(always)]
+  pub(crate) fn sub_bump(arena: &'a A, state: &'a mut SubBumpState) -> Self {
+    Self {
+      arena,
+      state: Some(state),
     }
+  }
+
+  #[inline(always)]
+  pub(crate) fn arena(&self) -> &'a A {
+    self.arena
   }
 
   /// Attempts non-shrinking tail reclaim of `[used_end .. used_end + tail_rem)`.
@@ -51,16 +58,14 @@ impl<'a, A: Allocator> ReservationTarget<'a, A> {
     let Some(memory_end) = used_end.checked_add(tail_rem) else {
       return false;
     };
-    match self {
-      Self::SubBump { arena, state } => {
-        if state.chunk_gen == arena.generation() && state.cursor == memory_end {
-          state.cursor = used_end;
-          return true;
-        }
-        arena.try_reclaim_tail(used_end, tail_rem)
-      }
-      Self::Arena(arena) => arena.try_reclaim_tail(used_end, tail_rem),
+    if let Some(state) = &mut self.state
+      && state.chunk_gen == self.arena.generation()
+      && state.cursor == memory_end
+    {
+      state.cursor = used_end;
+      return true;
     }
+    self.arena.try_reclaim_tail(used_end, tail_rem)
   }
 
   /// Returns an uncommitted reservation back to the owning `SubBump` or parent `Arena`.
@@ -69,27 +74,18 @@ impl<'a, A: Allocator> ReservationTarget<'a, A> {
     if memory_size == 0 {
       return;
     }
-    match self {
-      Self::SubBump { arena, state } => {
-        if state.chunk_gen == arena.generation()
-          && memory_offset
-            .checked_add(memory_size)
-            .is_some_and(|end| end == state.cursor)
-        {
-          state.cursor = memory_offset;
-          return;
-        }
-        // SAFETY: `memory_offset..memory_offset + memory_size` was exclusively owned by this guard.
-        unsafe {
-          let _ = arena.dealloc(memory_offset, memory_size);
-        }
-      }
-      Self::Arena(arena) => {
-        // SAFETY: `memory_offset..memory_offset + memory_size` was exclusively owned by this guard.
-        unsafe {
-          let _ = arena.dealloc(memory_offset, memory_size);
-        }
-      }
+    if let Some(state) = &mut self.state
+      && state.chunk_gen == self.arena.generation()
+      && memory_offset
+        .checked_add(memory_size)
+        .is_some_and(|end| end == state.cursor)
+    {
+      state.cursor = memory_offset;
+      return;
+    }
+    // SAFETY: `memory_offset..memory_offset + memory_size` was exclusively owned by this guard.
+    unsafe {
+      let _ = self.arena.dealloc(memory_offset, memory_size);
     }
   }
 }

@@ -487,12 +487,12 @@ impl Sealed for Arena {
   type HeaderV1 = sealed::HeaderV1;
   type Generation = crossbeam_utils::CachePadded<AtomicU64>;
 
-  #[inline]
+  #[inline(always)]
   fn generation(&self) -> u64 {
     self.as_ref().generation.load()
   }
 
-  #[inline]
+  #[inline(always)]
   fn effective_page_align_cap(&self) -> usize {
     self.effective_page_align_cap as usize
   }
@@ -809,14 +809,19 @@ impl Allocator for Arena {
     self.allocated_atomic().load(Ordering::Acquire) as usize
   }
 
-  #[inline]
+  #[inline(always)]
   fn raw_mut_ptr(&self) -> *mut u8 {
     self.ptr
   }
 
-  #[inline]
+  #[inline(always)]
   fn raw_ptr(&self) -> *const u8 {
     self.ptr
+  }
+
+  #[inline(always)]
+  fn is_ondisk(&self) -> bool {
+    self.flag.contains(MemoryFlags::ON_DISK)
   }
 
   unsafe fn clear(&self) -> Result<(), Error> {

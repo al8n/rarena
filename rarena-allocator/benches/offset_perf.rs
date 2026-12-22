@@ -128,24 +128,37 @@ fn build_o1_reqs() -> Vec<O1Req> {
   reqs
 }
 
-fn run_o1_v08_sub_bump(
+#[cold]
+#[inline(never)]
+fn err_alloc(label: &str, e: rarena_allocator::offset::Error) -> String {
+  format!("{label} alloc failed: {e}")
+}
+
+#[cold]
+#[inline(never)]
+fn err_mismatch(label: &str, idx: usize) -> String {
+  format!("{label} mismatch at {idx}")
+}
+
+#[cold]
+#[inline(never)]
+fn err_o3_mismatch(label: &str, tid: usize, idx: usize) -> String {
+  format!("{label} mismatch tid={tid} item={idx}")
+}
+
+fn run_o1_v08_sub_bump<const CORRUPT: bool>(
   arena: &sync::Arena,
   sb: &mut rarena_allocator::offset::SubBump<'_, sync::Arena>,
   reqs: &[O1Req],
-  corrupt_item0: bool,
 ) -> Result<u64, String> {
   let base = arena.raw_mut_ptr();
   let mut acc = ACC_INIT;
   for (i, &req) in reqs.iter().enumerate() {
     let vb = sb
       .alloc_uninit(req.sz)
-      .map_err(|e| format!("O1 v0.8 alloc failed: {e}"))?;
+      .map_err(|e| err_alloc("O1 v0.8", e))?;
     let tail = req.tag ^ O1_TAIL_XOR;
-    let tail_written = if corrupt_item0 && i == 0 {
-      tail ^ 1
-    } else {
-      tail
-    };
+    let tail_written = if CORRUPT && i == 0 { tail ^ 1 } else { tail };
     let off = vb.offset();
     // SAFETY: `vb` exclusively owns `[off..off + req.sz)` with `req.sz >= 32`.
     unsafe {
@@ -161,7 +174,7 @@ fn run_o1_v08_sub_bump(
       )
     };
     if h != req.tag || t != tail {
-      return Err(format!("O1 tag mismatch at item {i}"));
+      return Err(err_mismatch("O1 tag", i));
     }
     acc = fold(acc, h);
     acc = fold(acc, t);
@@ -169,23 +182,18 @@ fn run_o1_v08_sub_bump(
   Ok(acc)
 }
 
-fn run_o1_v08_unsync(
+fn run_o1_v08_unsync<const CORRUPT: bool>(
   arena: &unsync::Arena,
   reqs: &[O1Req],
-  corrupt_item0: bool,
 ) -> Result<u64, String> {
   let base = arena.raw_mut_ptr();
   let mut acc = ACC_INIT;
   for (i, &req) in reqs.iter().enumerate() {
     let vb = arena
       .alloc_uninit(req.sz)
-      .map_err(|e| format!("O1 unsync alloc failed: {e}"))?;
+      .map_err(|e| err_alloc("O1 unsync", e))?;
     let tail = req.tag ^ O1_TAIL_XOR;
-    let tail_written = if corrupt_item0 && i == 0 {
-      tail ^ 1
-    } else {
-      tail
-    };
+    let tail_written = if CORRUPT && i == 0 { tail ^ 1 } else { tail };
     let off = vb.offset();
     // SAFETY: `vb` exclusively owns `[off..off + req.sz)` with `req.sz >= 32`.
     unsafe {
@@ -201,7 +209,7 @@ fn run_o1_v08_unsync(
       )
     };
     if h != req.tag || t != tail {
-      return Err(format!("O1 unsync tag mismatch at item {i}"));
+      return Err(err_mismatch("O1 unsync tag", i));
     }
     acc = fold(acc, h);
     acc = fold(acc, t);
@@ -209,23 +217,18 @@ fn run_o1_v08_unsync(
   Ok(acc)
 }
 
-fn run_o1_v07_zeroed(
+fn run_o1_v07_zeroed<const CORRUPT: bool>(
   arena: &sync::Arena,
   reqs: &[O1Req],
-  corrupt_item0: bool,
 ) -> Result<u64, String> {
   let base = arena.raw_mut_ptr();
   let mut acc = ACC_INIT;
   for (i, &req) in reqs.iter().enumerate() {
     let b = arena
       .alloc_bytes(req.sz)
-      .map_err(|e| format!("O1 v0.7 alloc failed: {e}"))?;
+      .map_err(|e| err_alloc("O1 v0.7", e))?;
     let tail = req.tag ^ O1_TAIL_XOR;
-    let tail_written = if corrupt_item0 && i == 0 {
-      tail ^ 1
-    } else {
-      tail
-    };
+    let tail_written = if CORRUPT && i == 0 { tail ^ 1 } else { tail };
     let off = b.offset() as u32;
     // SAFETY: `b` exclusively owns `[off..off + req.sz)` (auto-detached under `Freelist::Discard`).
     unsafe {
@@ -241,7 +244,7 @@ fn run_o1_v07_zeroed(
       )
     };
     if h != req.tag || t != tail {
-      return Err(format!("O1 v0.7 tag mismatch at item {i}"));
+      return Err(err_mismatch("O1 v0.7 tag", i));
     }
     acc = fold(acc, h);
     acc = fold(acc, t);
@@ -298,28 +301,32 @@ fn build_o2_workload() -> (Vec<O2Spec>, Vec<usize>) {
 }
 
 #[inline]
-fn verify_o2_reads(base: *const u8, handles: &[u32], reads: &[usize]) -> Result<u64, String> {
+fn verify_o2_reads(
+  base: *const u8,
+  handles: &[u32; O2_NODES],
+  reads: &[usize],
+) -> Result<u64, String> {
   let mut acc = ACC_INIT;
   for &idx in reads {
-    let node_off = handles[idx];
-    // SAFETY: `node_off` points to an initialized `SklNode` followed by `TowerSlot[0]`,
-    // and `node.key_off` / `node.val_off` point to initialized key and value tags.
-    let (node, tower0_tag, key_tag, val_tag) = unsafe {
-      let node = ptr::read_unaligned(base.add(node_off as usize).cast::<SklNode>());
+    let node_off = handles[idx & (O2_NODES - 1)];
+    // SAFETY: `node_off` is 8-byte aligned and points to an initialized `SklNode` followed by
+    // `TowerSlot[0]`, and `node.key_off` / `node.val_off` point to initialized key and value tags.
+    let (node_tag, height, tower0_tag, key_tag, val_tag) = unsafe {
+      let node = &*base.add(node_off as usize).cast::<SklNode>();
       let tower_off = node_off + core::mem::size_of::<SklNode>() as u32;
       (
-        node,
+        node.tag,
+        node.height,
         read_u64_unaligned(base, tower_off),
         read_u64_unaligned(base, node.key_off),
         read_u64_unaligned(base, node.val_off),
       )
     };
-    let node_tag = node.tag;
-    let exp_tower = node_tag ^ ((node.height as u64) << 32) ^ O2_TOWER_XOR;
+    let exp_tower = node_tag ^ ((height as u64) << 32) ^ O2_TOWER_XOR;
     let exp_key = node_tag ^ O2_KEY_XOR;
     let exp_val = node_tag ^ O2_VAL_XOR;
     if tower0_tag != exp_tower || key_tag != exp_key || val_tag != exp_val {
-      return Err(format!("O2 tag mismatch on read idx {idx}"));
+      return Err(err_mismatch("O2 read", idx));
     }
     acc = fold(acc, node_tag);
     acc = fold(acc, tower0_tag);
@@ -329,13 +336,12 @@ fn verify_o2_reads(base: *const u8, handles: &[u32], reads: &[usize]) -> Result<
   Ok(acc)
 }
 
-fn run_o2_v08_contiguous(
+fn run_o2_v08_sub_bump<const CORRUPT: bool>(
   arena: &sync::Arena,
-  mut sb: Option<&mut rarena_allocator::offset::SubBump<'_, sync::Arena>>,
+  sb: &mut rarena_allocator::offset::SubBump<'_, sync::Arena>,
   specs: &[O2Spec],
   reads: &[usize],
-  handles: &mut Vec<u32>,
-  corrupt_node0: bool,
+  handles: &mut [u32; O2_NODES],
 ) -> Result<u64, String> {
   let base = arena.raw_mut_ptr();
   for (i, &spec) in specs.iter().enumerate() {
@@ -344,11 +350,9 @@ fn run_o2_v08_contiguous(
     let (layout, p_key) = layout.push_bytes(spec.key_len).unwrap();
     let (layout, p_val) = layout.push_bytes(spec.val_len).unwrap();
 
-    let mut res = match sb.as_deref_mut() {
-      Some(local) => local.alloc_contiguous(&layout),
-      None => arena.alloc_contiguous(&layout),
-    }
-    .map_err(|e| format!("O2 v0.8 alloc_contiguous failed: {e}"))?;
+    let mut res = sb
+      .alloc_contiguous(&layout)
+      .map_err(|e| err_alloc("O2 v0.8", e))?;
 
     let node_off = res.part_offset(p_node).unwrap();
     let key_off = res.part_offset(p_key).unwrap();
@@ -357,7 +361,7 @@ fn run_o2_v08_contiguous(
     let tower0_tag = spec.tag ^ ((spec.height as u64) << 32) ^ O2_TOWER_XOR;
     let key_tag = spec.tag ^ O2_KEY_XOR;
     let mut val_tag = spec.tag ^ O2_VAL_XOR;
-    if corrupt_node0 && i == 0 {
+    if CORRUPT && i == 0 {
       val_tag ^= 1;
     }
 
@@ -373,24 +377,87 @@ fn run_o2_v08_contiguous(
         height: spec.height,
         _pad: 0,
       });
-    res.part_as_uninit_slice_mut::<TowerSlot>(p_tower).unwrap()[0].write(TowerSlot(tower0_tag));
+    if let Some(slot0) = res
+      .part_as_uninit_slice_mut::<TowerSlot>(p_tower)
+      .unwrap()
+      .first_mut()
+    {
+      slot0.write(TowerSlot(tower0_tag));
+    }
     // SAFETY: `key_off..key_off + key_len` (`>= 16`) and `val_off..val_off + val_len` (`>= 32`) are exclusively owned.
     unsafe {
       write_u64_unaligned(base, key_off, key_tag);
       write_u64_unaligned(base, val_off, val_tag);
     }
     let _ = res.commit();
-    handles.push(node_off);
+    handles[i] = node_off;
   }
   verify_o2_reads(base, handles, reads)
 }
 
-fn run_o2_v07_3way(
+fn run_o2_v08_direct<const CORRUPT: bool>(
   arena: &sync::Arena,
   specs: &[O2Spec],
   reads: &[usize],
-  handles: &mut Vec<u32>,
-  corrupt_node0: bool,
+  handles: &mut [u32; O2_NODES],
+) -> Result<u64, String> {
+  let base = arena.raw_mut_ptr();
+  for (i, &spec) in specs.iter().enumerate() {
+    let (layout, p_node) = ContiguousLayout::new().push_typed::<SklNode>().unwrap();
+    let (layout, p_tower) = layout.push_slice::<TowerSlot>(spec.height).unwrap();
+    let (layout, p_key) = layout.push_bytes(spec.key_len).unwrap();
+    let (layout, p_val) = layout.push_bytes(spec.val_len).unwrap();
+
+    let mut res = arena
+      .alloc_contiguous(&layout)
+      .map_err(|e| err_alloc("O2 direct", e))?;
+
+    let node_off = res.part_offset(p_node).unwrap();
+    let key_off = res.part_offset(p_key).unwrap();
+    let val_off = res.part_offset(p_val).unwrap();
+
+    let tower0_tag = spec.tag ^ ((spec.height as u64) << 32) ^ O2_TOWER_XOR;
+    let key_tag = spec.tag ^ O2_KEY_XOR;
+    let mut val_tag = spec.tag ^ O2_VAL_XOR;
+    if CORRUPT && i == 0 {
+      val_tag ^= 1;
+    }
+
+    res
+      .part_as_uninit_mut::<SklNode>(p_node)
+      .unwrap()
+      .write(SklNode {
+        tag: spec.tag,
+        key_off,
+        key_len: spec.key_len,
+        val_off,
+        val_len: spec.val_len,
+        height: spec.height,
+        _pad: 0,
+      });
+    if let Some(slot0) = res
+      .part_as_uninit_slice_mut::<TowerSlot>(p_tower)
+      .unwrap()
+      .first_mut()
+    {
+      slot0.write(TowerSlot(tower0_tag));
+    }
+    // SAFETY: `key_off..key_off + key_len` (`>= 16`) and `val_off..val_off + val_len` (`>= 32`) are exclusively owned.
+    unsafe {
+      write_u64_unaligned(base, key_off, key_tag);
+      write_u64_unaligned(base, val_off, val_tag);
+    }
+    let _ = res.commit();
+    handles[i] = node_off;
+  }
+  verify_o2_reads(base, handles, reads)
+}
+
+fn run_o2_v07_3way<const CORRUPT: bool>(
+  arena: &sync::Arena,
+  specs: &[O2Spec],
+  reads: &[usize],
+  handles: &mut [u32; O2_NODES],
 ) -> Result<u64, String> {
   const BATCH: usize = 64;
   let base = arena.raw_mut_ptr();
@@ -404,7 +471,7 @@ fn run_o2_v07_3way(
     for (j, &spec) in chunk.iter().enumerate() {
       let kb = arena
         .alloc_bytes(spec.key_len)
-        .map_err(|e| format!("O2 v0.7 key alloc failed: {e}"))?;
+        .map_err(|e| err_alloc("O2 v0.7 key", e))?;
       let koff = kb.offset() as u32;
       // SAFETY: Exclusive key span (`key_len >= 16`, auto-detached under `Freelist::Discard`).
       unsafe { write_u64_unaligned(base, koff, spec.tag ^ O2_KEY_XOR) };
@@ -413,10 +480,10 @@ fn run_o2_v07_3way(
     for (j, &spec) in chunk.iter().enumerate() {
       let vb = arena
         .alloc_bytes(spec.val_len)
-        .map_err(|e| format!("O2 v0.7 val alloc failed: {e}"))?;
+        .map_err(|e| err_alloc("O2 v0.7 val", e))?;
       let voff = vb.offset() as u32;
       let mut val_tag = spec.tag ^ O2_VAL_XOR;
-      if corrupt_node0 && base_idx + j == 0 {
+      if CORRUPT && base_idx + j == 0 {
         val_tag ^= 1;
       }
       // SAFETY: Exclusive value span (`val_len >= 32`, auto-detached under `Freelist::Discard`).
@@ -426,7 +493,7 @@ fn run_o2_v07_3way(
     for (j, &spec) in chunk.iter().enumerate() {
       let nb = arena
         .alloc_aligned_bytes::<SklNode>(spec.height * 8)
-        .map_err(|e| format!("O2 v0.7 node alloc failed: {e}"))?;
+        .map_err(|e| err_alloc("O2 v0.7 node", e))?;
       let node_off = nb.offset() as u32;
       let tower_off = node_off + core::mem::size_of::<SklNode>() as u32;
       let tower0_tag = spec.tag ^ ((spec.height as u64) << 32) ^ O2_TOWER_XOR;
@@ -446,7 +513,7 @@ fn run_o2_v07_3way(
           });
         write_u64_unaligned(base, tower_off, tower0_tag);
       }
-      handles.push(node_off);
+      handles[base_idx + j] = node_off;
     }
   }
   verify_o2_reads(base, handles, reads)
@@ -480,12 +547,11 @@ fn build_o3_thread_specs(tid: usize) -> Vec<O2Spec> {
   specs
 }
 
-fn run_o3_worker_once(
+fn run_o3_worker_once<const CORRUPT: bool>(
   arena: &sync::Arena,
   mode: O3Mode,
   tid: usize,
   specs: &[O2Spec],
-  corrupt_t0_item0: bool,
 ) -> Result<u64, String> {
   let base = arena.raw_mut_ptr();
   let mut acc = ACC_INIT ^ (tid as u64);
@@ -494,7 +560,7 @@ fn run_o3_worker_once(
     O3Mode::SubBump16k => {
       let mut sb = arena
         .sub_bump(NonZeroU32::new(16 * 1024).unwrap())
-        .map_err(|e| format!("O3 sub_bump failed: {e}"))?;
+        .map_err(|e| err_alloc("O3 sub_bump", e))?;
       for (i, &spec) in specs.iter().enumerate() {
         let (layout, p_node) = ContiguousLayout::new().push_typed::<SklNode>().unwrap();
         let (layout, p_tower) = layout.push_slice::<TowerSlot>(spec.height).unwrap();
@@ -502,13 +568,13 @@ fn run_o3_worker_once(
         let (layout, p_val) = layout.push_bytes(spec.val_len).unwrap();
         let mut res = sb
           .alloc_contiguous(&layout)
-          .map_err(|e| format!("O3 sb alloc failed: {e}"))?;
+          .map_err(|e| err_alloc("O3 sb", e))?;
         let node_off = res.part_offset(p_node).unwrap();
         let key_off = res.part_offset(p_key).unwrap();
         let val_off = res.part_offset(p_val).unwrap();
         let exp_key = spec.tag ^ O2_KEY_XOR;
         let exp_val = spec.tag ^ O2_VAL_XOR;
-        let key_written = if corrupt_t0_item0 && tid == 0 && i == 0 {
+        let key_written = if CORRUPT && tid == 0 && i == 0 {
           exp_key ^ 1
         } else {
           exp_key
@@ -541,7 +607,7 @@ fn run_o3_worker_once(
           )
         };
         if nt != spec.tag || kt != exp_key || vt != exp_val {
-          return Err(format!("O3 mismatch tid={tid} item={i}"));
+          return Err(err_o3_mismatch("O3", tid, i));
         }
         acc = fold(acc, nt);
         acc = fold(acc, kt);
@@ -557,13 +623,13 @@ fn run_o3_worker_once(
         let (layout, p_val) = layout.push_bytes(spec.val_len).unwrap();
         let mut res = arena
           .alloc_contiguous(&layout)
-          .map_err(|e| format!("O3 direct alloc failed: {e}"))?;
+          .map_err(|e| err_alloc("O3 direct", e))?;
         let node_off = res.part_offset(p_node).unwrap();
         let key_off = res.part_offset(p_key).unwrap();
         let val_off = res.part_offset(p_val).unwrap();
         let exp_key = spec.tag ^ O2_KEY_XOR;
         let exp_val = spec.tag ^ O2_VAL_XOR;
-        let key_written = if corrupt_t0_item0 && tid == 0 && i == 0 {
+        let key_written = if CORRUPT && tid == 0 && i == 0 {
           exp_key ^ 1
         } else {
           exp_key
@@ -595,7 +661,7 @@ fn run_o3_worker_once(
           )
         };
         if nt != spec.tag || kt != exp_key || vt != exp_val {
-          return Err(format!("O3 direct mismatch tid={tid} item={i}"));
+          return Err(err_o3_mismatch("O3 direct", tid, i));
         }
         acc = fold(acc, nt);
         acc = fold(acc, kt);
@@ -606,19 +672,19 @@ fn run_o3_worker_once(
       for (i, &spec) in specs.iter().enumerate() {
         let kb = arena
           .alloc_bytes(spec.key_len)
-          .map_err(|e| format!("O3 v0.7 key alloc failed: {e}"))?;
+          .map_err(|e| err_alloc("O3 v0.7 key", e))?;
         let vb = arena
           .alloc_bytes(spec.val_len)
-          .map_err(|e| format!("O3 v0.7 val alloc failed: {e}"))?;
+          .map_err(|e| err_alloc("O3 v0.7 val", e))?;
         let nb = arena
           .alloc_aligned_bytes::<SklNode>(spec.height * 8)
-          .map_err(|e| format!("O3 v0.7 node alloc failed: {e}"))?;
+          .map_err(|e| err_alloc("O3 v0.7 node", e))?;
         let node_off = nb.offset() as u32;
         let key_off = kb.offset() as u32;
         let val_off = vb.offset() as u32;
         let exp_key = spec.tag ^ O2_KEY_XOR;
         let exp_val = spec.tag ^ O2_VAL_XOR;
-        let key_written = if corrupt_t0_item0 && tid == 0 && i == 0 {
+        let key_written = if CORRUPT && tid == 0 && i == 0 {
           exp_key ^ 1
         } else {
           exp_key
@@ -650,7 +716,7 @@ fn run_o3_worker_once(
           )
         };
         if nt != spec.tag || kt != exp_key || vt != exp_val {
-          return Err(format!("O3 v0.7 mismatch tid={tid} item={i}"));
+          return Err(err_o3_mismatch("O3 v0.7", tid, i));
         }
         acc = fold(acc, nt);
         acc = fold(acc, kt);
@@ -685,23 +751,26 @@ struct PadAtomU64(AtomicU64);
 #[repr(align(64))]
 struct PadAtomUsize(AtomicUsize);
 
-struct O3SpinState {
-  epoch: PadAtomU64,
+struct O3SyncState {
+  prep_epoch: PadAtomU64,
+  ready: PadAtomUsize,
+  start_epoch: PadAtomU64,
   done: PadAtomUsize,
   use_b: AtomicBool,
   stop: AtomicBool,
   results: [AtomicU64; O3_THREADS],
 }
 
-/// Shared 4-thread pool (`tid = 0` on main thread + 3 persistent workers) synchronized by a
-/// low-jitter atomic spin barrier so 4-vCPU runners experience zero thread oversubscription.
+/// Shared 4-thread pool (`tid = 0` on main thread + 3 persistent workers) using two-phase
+/// park/ready/start/done synchronization: workers park with zero CPU during untimed 16 MiB
+/// arena clears, wake before the timer starts, and back off cleanly on preemption.
 struct O3AbbaPool {
   arena_a: sync::Arena,
   mode_a: O3Mode,
   arena_b: sync::Arena,
   mode_b: O3Mode,
   specs0: Vec<O2Spec>,
-  state: Arc<O3SpinState>,
+  state: Arc<O3SyncState>,
   handles: Vec<thread::JoinHandle<()>>,
 }
 
@@ -710,8 +779,10 @@ impl O3AbbaPool {
     let arena_a = make_o3_arena(mode_a);
     let arena_b = make_o3_arena(mode_b);
     let specs0 = build_o3_thread_specs(0);
-    let state = Arc::new(O3SpinState {
-      epoch: PadAtomU64(AtomicU64::new(0)),
+    let state = Arc::new(O3SyncState {
+      prep_epoch: PadAtomU64(AtomicU64::new(0)),
+      ready: PadAtomUsize(AtomicUsize::new(0)),
+      start_epoch: PadAtomU64(AtomicU64::new(0)),
       done: PadAtomUsize(AtomicUsize::new(0)),
       use_b: AtomicBool::new(false),
       stop: AtomicBool::new(false),
@@ -725,22 +796,38 @@ impl O3AbbaPool {
       let st = Arc::clone(&state);
       let specs = build_o3_thread_specs(tid);
       handles.push(thread::spawn(move || {
-        let mut seen = 0u64;
+        let mut seen_prep = 0u64;
+        let mut seen_start = 0u64;
         loop {
-          let cur = loop {
-            let e = st.epoch.0.load(Ordering::Acquire);
-            if e != seen {
-              break e;
+          let cur_prep = loop {
+            let p = st.prep_epoch.0.load(Ordering::Acquire);
+            if p != seen_prep {
+              break p;
             }
-            core::hint::spin_loop();
+            thread::park();
           };
+          seen_prep = cur_prep;
           if st.stop.load(Ordering::Acquire) {
             break;
           }
-          seen = cur;
+
+          st.ready.0.fetch_add(1, Ordering::Release);
+          let backoff = crossbeam_utils::Backoff::new();
+          let cur_start = loop {
+            let s = st.start_epoch.0.load(Ordering::Acquire);
+            if s != seen_start {
+              break s;
+            }
+            backoff.snooze();
+          };
+          seen_start = cur_start;
+          if st.stop.load(Ordering::Acquire) {
+            break;
+          }
+
           let use_b = st.use_b.load(Ordering::Relaxed);
           let (arena, mode) = if use_b { (&ab, mode_b) } else { (&aa, mode_a) };
-          let acc = run_o3_worker_once(arena, mode, tid, &specs, false).unwrap();
+          let acc = run_o3_worker_once::<false>(arena, mode, tid, &specs).unwrap();
           st.results[tid].store(acc, Ordering::Relaxed);
           st.done.0.fetch_add(1, Ordering::Release);
         }
@@ -764,16 +851,27 @@ impl O3AbbaPool {
     } else {
       (&self.arena_a, self.mode_a)
     };
-    // SAFETY: Prior round completed (`done == O3_THREADS - 1` Acquire); workers are spinning on `epoch`.
+    // SAFETY: Prior round completed (`done == O3_THREADS - 1` Acquire); workers are parked on `prep_epoch`.
     unsafe { arena.clear().unwrap() };
     self.state.use_b.store(use_b, Ordering::Relaxed);
+    self.state.ready.0.store(0, Ordering::Relaxed);
     self.state.done.0.store(0, Ordering::Relaxed);
 
+    self.state.prep_epoch.0.fetch_add(1, Ordering::Release);
+    for h in &self.handles {
+      h.thread().unpark();
+    }
+    let ready_backoff = crossbeam_utils::Backoff::new();
+    while self.state.ready.0.load(Ordering::Acquire) < O3_THREADS - 1 {
+      ready_backoff.snooze();
+    }
+
     let t0 = Instant::now();
-    self.state.epoch.0.fetch_add(1, Ordering::Release);
-    let acc0 = run_o3_worker_once(arena, mode, 0, &self.specs0, false).unwrap();
+    self.state.start_epoch.0.fetch_add(1, Ordering::Release);
+    let acc0 = run_o3_worker_once::<false>(arena, mode, 0, &self.specs0).unwrap();
+    let done_backoff = crossbeam_utils::Backoff::new();
     while self.state.done.0.load(Ordering::Acquire) < O3_THREADS - 1 {
-      core::hint::spin_loop();
+      done_backoff.snooze();
     }
     let elapsed = t0.elapsed().as_nanos() as f64;
 
@@ -789,7 +887,11 @@ impl O3AbbaPool {
 impl Drop for O3AbbaPool {
   fn drop(&mut self) {
     self.state.stop.store(true, Ordering::Release);
-    self.state.epoch.0.fetch_add(1, Ordering::Release);
+    self.state.prep_epoch.0.fetch_add(1, Ordering::Release);
+    self.state.start_epoch.0.fetch_add(1, Ordering::Release);
+    for h in &self.handles {
+      h.thread().unpark();
+    }
     for h in self.handles.drain(..) {
       h.join().unwrap();
     }
@@ -992,13 +1094,13 @@ pub fn callgrind_o1_v08(
   sb: &mut rarena_allocator::offset::SubBump<'_, sync::Arena>,
   reqs: &[O1Req],
 ) -> u64 {
-  black_box(run_o1_v08_sub_bump(arena, sb, reqs, false).unwrap())
+  black_box(run_o1_v08_sub_bump::<false>(arena, sb, reqs).unwrap())
 }
 
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn callgrind_o1_v07(arena: &sync::Arena, reqs: &[O1Req]) -> u64 {
-  black_box(run_o1_v07_zeroed(arena, reqs, false).unwrap())
+  black_box(run_o1_v07_zeroed::<false>(arena, reqs).unwrap())
 }
 
 #[unsafe(no_mangle)]
@@ -1008,9 +1110,9 @@ pub fn callgrind_o2_v08(
   sb: &mut rarena_allocator::offset::SubBump<'_, sync::Arena>,
   specs: &[O2Spec],
   reads: &[usize],
-  handles: &mut Vec<u32>,
+  handles: &mut [u32; O2_NODES],
 ) -> u64 {
-  black_box(run_o2_v08_contiguous(arena, Some(sb), specs, reads, handles, false).unwrap())
+  black_box(run_o2_v08_sub_bump::<false>(arena, sb, specs, reads, handles).unwrap())
 }
 
 #[unsafe(no_mangle)]
@@ -1019,9 +1121,9 @@ pub fn callgrind_o2_v07(
   arena: &sync::Arena,
   specs: &[O2Spec],
   reads: &[usize],
-  handles: &mut Vec<u32>,
+  handles: &mut [u32; O2_NODES],
 ) -> u64 {
-  black_box(run_o2_v07_3way(arena, specs, reads, handles, false).unwrap())
+  black_box(run_o2_v07_3way::<false>(arena, specs, reads, handles).unwrap())
 }
 
 #[unsafe(no_mangle)]
@@ -1076,14 +1178,14 @@ fn run_verify() {
     .unwrap();
   let mut o1_sb = o1_a.sub_bump(NonZeroU32::new(16 * 1024).unwrap()).unwrap();
   assert_eq!(
-    run_o1_v08_sub_bump(&o1_a, &mut o1_sb, &o1_reqs, false).unwrap(),
+    run_o1_v08_sub_bump::<false>(&o1_a, &mut o1_sb, &o1_reqs).unwrap(),
     O1_REF_CHECKSUM
   );
   let _ = o1_sb.flush();
   // SAFETY: Exclusive verify reset.
   unsafe { o1_a.clear().unwrap() };
   assert!(
-    run_o1_v08_sub_bump(&o1_a, &mut o1_sb, &o1_reqs, true).is_err(),
+    run_o1_v08_sub_bump::<true>(&o1_a, &mut o1_sb, &o1_reqs).is_err(),
     "O1 negative control MUST fail"
   );
   let _ = o1_sb.flush();
@@ -1094,7 +1196,7 @@ fn run_verify() {
     .alloc::<unsync::Arena>()
     .unwrap();
   assert_eq!(
-    run_o1_v08_unsync(&o1_u, &o1_reqs, false).unwrap(),
+    run_o1_v08_unsync::<false>(&o1_u, &o1_reqs).unwrap(),
     O1_REF_CHECKSUM
   );
 
@@ -1106,13 +1208,13 @@ fn run_verify() {
     .alloc::<sync::Arena>()
     .unwrap();
   assert_eq!(
-    run_o1_v07_zeroed(&o1_v07, &o1_reqs, false).unwrap(),
+    run_o1_v07_zeroed::<false>(&o1_v07, &o1_reqs).unwrap(),
     O1_REF_CHECKSUM
   );
 
   // O2
   let (o2_specs, o2_reads) = build_o2_workload();
-  let mut handles = Vec::with_capacity(O2_NODES);
+  let mut handles = Box::new([0u32; O2_NODES]);
   let o2_a = Options::new()
     .with_capacity(O2_ARENA_CAP)
     .with_freelist(Freelist::Discard)
@@ -1120,43 +1222,24 @@ fn run_verify() {
     .unwrap();
   let mut o2_sb = o2_a.sub_bump(NonZeroU32::new(16 * 1024).unwrap()).unwrap();
   assert_eq!(
-    run_o2_v08_contiguous(
-      &o2_a,
-      Some(&mut o2_sb),
-      &o2_specs,
-      &o2_reads,
-      &mut handles,
-      false
-    )
-    .unwrap(),
+    run_o2_v08_sub_bump::<false>(&o2_a, &mut o2_sb, &o2_specs, &o2_reads, &mut handles).unwrap(),
     O2_REF_CHECKSUM
   );
   let _ = o2_sb.flush();
-  handles.clear();
   // SAFETY: Exclusive verify reset.
   unsafe { o2_a.clear().unwrap() };
   assert!(
-    run_o2_v08_contiguous(
-      &o2_a,
-      Some(&mut o2_sb),
-      &o2_specs,
-      &o2_reads,
-      &mut handles,
-      true
-    )
-    .is_err(),
+    run_o2_v08_sub_bump::<true>(&o2_a, &mut o2_sb, &o2_specs, &o2_reads, &mut handles).is_err(),
     "O2 negative control MUST fail"
   );
   let _ = o2_sb.flush();
-  handles.clear();
   // SAFETY: Exclusive verify reset.
   unsafe { o2_a.clear().unwrap() };
   assert_eq!(
-    run_o2_v08_contiguous(&o2_a, None, &o2_specs, &o2_reads, &mut handles, false).unwrap(),
+    run_o2_v08_direct::<false>(&o2_a, &o2_specs, &o2_reads, &mut handles).unwrap(),
     O2_REF_CHECKSUM
   );
 
-  handles.clear();
   let o2_v07 = Options::new()
     .with_capacity(O2_ARENA_CAP)
     .with_format_version(FormatVersion::V0)
@@ -1165,7 +1248,7 @@ fn run_verify() {
     .alloc::<sync::Arena>()
     .unwrap();
   assert_eq!(
-    run_o2_v07_3way(&o2_v07, &o2_specs, &o2_reads, &mut handles, false).unwrap(),
+    run_o2_v07_3way::<false>(&o2_v07, &o2_specs, &o2_reads, &mut handles).unwrap(),
     O2_REF_CHECKSUM
   );
 
@@ -1187,7 +1270,7 @@ fn run_verify() {
       .unwrap();
     let t0_specs = build_o3_thread_specs(0);
     assert!(
-      run_o3_worker_once(&a, O3Mode::SubBump16k, 0, &t0_specs, true).is_err(),
+      run_o3_worker_once::<true>(&a, O3Mode::SubBump16k, 0, &t0_specs).is_err(),
       "O3 negative control MUST fail"
     );
   }
@@ -1345,7 +1428,7 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
             // SAFETY: Exclusive untimed per-sample reset.
             unsafe { a_arena.clear().unwrap() };
             let t0 = Instant::now();
-            let cks = run_o1_v08_sub_bump(&a_arena, &mut a_sb, &reqs, false).unwrap();
+            let cks = run_o1_v08_sub_bump::<false>(&a_arena, &mut a_sb, &reqs).unwrap();
             dt += t0.elapsed().as_nanos() as f64;
             assert_eq!(cks, O1_REF_CHECKSUM);
           }
@@ -1357,7 +1440,7 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
             // SAFETY: Exclusive untimed per-sample reset.
             unsafe { b_arena.clear().unwrap() };
             let t0 = Instant::now();
-            let cks = run_o1_v07_zeroed(&b_arena, &reqs, false).unwrap();
+            let cks = run_o1_v07_zeroed::<false>(&b_arena, &reqs).unwrap();
             dt += t0.elapsed().as_nanos() as f64;
             assert_eq!(cks, O1_REF_CHECKSUM);
           }
@@ -1389,7 +1472,7 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
             // SAFETY: Exclusive untimed per-sample reset.
             unsafe { a_arena.clear().unwrap() };
             let t0 = Instant::now();
-            let cks = run_o1_v08_unsync(&a_arena, &reqs, false).unwrap();
+            let cks = run_o1_v08_unsync::<false>(&a_arena, &reqs).unwrap();
             dt += t0.elapsed().as_nanos() as f64;
             assert_eq!(cks, O1_REF_CHECKSUM);
           }
@@ -1401,7 +1484,7 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
             // SAFETY: Exclusive untimed per-sample reset.
             unsafe { b_arena.clear().unwrap() };
             let t0 = Instant::now();
-            let cks = run_o1_v07_zeroed(&b_arena, &reqs, false).unwrap();
+            let cks = run_o1_v07_zeroed::<false>(&b_arena, &reqs).unwrap();
             dt += t0.elapsed().as_nanos() as f64;
             assert_eq!(cks, O1_REF_CHECKSUM);
           }
@@ -1411,8 +1494,8 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
     }
     "o2_vs_v07" => {
       let (specs, reads) = build_o2_workload();
-      let mut handles_a = Vec::with_capacity(O2_NODES);
-      let mut handles_b = Vec::with_capacity(O2_NODES);
+      let mut handles_a = Box::new([0u32; O2_NODES]);
+      let mut handles_b = Box::new([0u32; O2_NODES]);
       let a_arena = Options::new()
         .with_capacity(O2_ARENA_CAP)
         .with_freelist(Freelist::Discard)
@@ -1436,17 +1519,10 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
           let _ = a_sb.flush();
           // SAFETY: Exclusive untimed per-sample reset.
           unsafe { a_arena.clear().unwrap() };
-          handles_a.clear();
           let t0 = Instant::now();
-          let cks = run_o2_v08_contiguous(
-            &a_arena,
-            Some(&mut a_sb),
-            &specs,
-            &reads,
-            &mut handles_a,
-            false,
-          )
-          .unwrap();
+          let cks =
+            run_o2_v08_sub_bump::<false>(&a_arena, &mut a_sb, &specs, &reads, &mut handles_a)
+              .unwrap();
           let dt = t0.elapsed().as_nanos() as f64;
           assert_eq!(cks, O2_REF_CHECKSUM);
           dt
@@ -1454,9 +1530,8 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
         || {
           // SAFETY: Exclusive untimed per-sample reset.
           unsafe { b_arena.clear().unwrap() };
-          handles_b.clear();
           let t0 = Instant::now();
-          let cks = run_o2_v07_3way(&b_arena, &specs, &reads, &mut handles_b, false).unwrap();
+          let cks = run_o2_v07_3way::<false>(&b_arena, &specs, &reads, &mut handles_b).unwrap();
           let dt = t0.elapsed().as_nanos() as f64;
           assert_eq!(cks, O2_REF_CHECKSUM);
           dt
@@ -1465,8 +1540,8 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
     }
     "o2_direct_vs_v07" => {
       let (specs, reads) = build_o2_workload();
-      let mut handles_a = Vec::with_capacity(O2_NODES);
-      let mut handles_b = Vec::with_capacity(O2_NODES);
+      let mut handles_a = Box::new([0u32; O2_NODES]);
+      let mut handles_b = Box::new([0u32; O2_NODES]);
       let a_arena = Options::new()
         .with_capacity(O2_ARENA_CAP)
         .with_freelist(Freelist::Discard)
@@ -1486,10 +1561,8 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
         || {
           // SAFETY: Exclusive untimed per-sample reset.
           unsafe { a_arena.clear().unwrap() };
-          handles_a.clear();
           let t0 = Instant::now();
-          let cks =
-            run_o2_v08_contiguous(&a_arena, None, &specs, &reads, &mut handles_a, false).unwrap();
+          let cks = run_o2_v08_direct::<false>(&a_arena, &specs, &reads, &mut handles_a).unwrap();
           let dt = t0.elapsed().as_nanos() as f64;
           assert_eq!(cks, O2_REF_CHECKSUM);
           dt
@@ -1497,9 +1570,8 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
         || {
           // SAFETY: Exclusive untimed per-sample reset.
           unsafe { b_arena.clear().unwrap() };
-          handles_b.clear();
           let t0 = Instant::now();
-          let cks = run_o2_v07_3way(&b_arena, &specs, &reads, &mut handles_b, false).unwrap();
+          let cks = run_o2_v07_3way::<false>(&b_arena, &specs, &reads, &mut handles_b).unwrap();
           let dt = t0.elapsed().as_nanos() as f64;
           assert_eq!(cks, O2_REF_CHECKSUM);
           dt
@@ -1628,7 +1700,7 @@ fn run_callgrind_case(case: &str) {
     }
     "o2_v08" => {
       let (specs, reads) = build_o2_workload();
-      let mut handles = Vec::with_capacity(O2_NODES);
+      let mut handles = Box::new([0u32; O2_NODES]);
       let arena = Options::new()
         .with_capacity(O2_ARENA_CAP)
         .with_freelist(Freelist::Discard)
@@ -1642,7 +1714,7 @@ fn run_callgrind_case(case: &str) {
     }
     "o2_v07" => {
       let (specs, reads) = build_o2_workload();
-      let mut handles = Vec::with_capacity(O2_NODES);
+      let mut handles = Box::new([0u32; O2_NODES]);
       let arena = Options::new()
         .with_capacity(O2_ARENA_CAP)
         .with_format_version(FormatVersion::V0)

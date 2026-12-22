@@ -959,7 +959,7 @@ impl Meta {
     }
   }
 
-  #[inline]
+  #[inline(always)]
   pub(crate) const fn new(parent_ptr: *const u8, memory_offset: u32, memory_size: u32) -> Self {
     Self {
       parent_ptr,

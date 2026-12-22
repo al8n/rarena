@@ -177,7 +177,7 @@ pub trait Allocator: sealed::Sealed {
         // SAFETY: `alloc_aligned_raw(..., zero_payload = true)` initialized `ptr_size` bytes.
         Ok(unsafe {
           BytesRefMut::from_target_with_len(
-            ReservationTarget::Arena(self),
+            ReservationTarget::arena_only(self),
             allocated,
             allocated.ptr_size as usize,
             self.freelist_mode() == Freelist::Discard,
@@ -194,7 +194,7 @@ pub trait Allocator: sealed::Sealed {
   }
 
   /// Reserves `size` uninitialized bytes as a [`VacantBuffer`] without eager zero-filling.
-  #[inline]
+  #[inline(always)]
   fn alloc_uninit(&self, size: u32) -> Result<VacantBuffer<'_, Self>, Error> {
     self.alloc_uninit_aligned(size, 1)
   }
@@ -206,12 +206,12 @@ pub trait Allocator: sealed::Sealed {
   }
 
   /// Reserves `size` uninitialized bytes aligned to power-of-two `align` without eager zero-filling.
-  #[inline]
+  #[inline(always)]
   fn alloc_uninit_aligned(&self, size: u32, align: u32) -> Result<VacantBuffer<'_, Self>, Error> {
     let meta = self
       .alloc_aligned_raw(size, align, false, false)?
       .unwrap_or_else(|| Meta::null(self.raw_ptr()));
-    Ok(VacantBuffer::new(ReservationTarget::Arena(self), meta))
+    Ok(VacantBuffer::new(ReservationTarget::arena_only(self), meta))
   }
 
   /// Reserves `size` uninitialized bytes aligned to power-of-two `align` as an owned
@@ -229,7 +229,7 @@ pub trait Allocator: sealed::Sealed {
   }
 
   /// Reserves one contiguous multi-part allocation described by `layout` without eager zero-filling.
-  #[inline]
+  #[inline(always)]
   fn alloc_contiguous(
     &self,
     layout: &ContiguousLayout,
@@ -238,7 +238,7 @@ pub trait Allocator: sealed::Sealed {
       .alloc_aligned_raw(layout.total_size(), layout.max_align(), false, false)?
       .unwrap_or_else(|| Meta::null(self.raw_ptr()));
     Ok(ContiguousReservation::new(
-      ReservationTarget::Arena(self),
+      ReservationTarget::arena_only(self),
       meta,
       *layout,
     ))
