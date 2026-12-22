@@ -10,8 +10,9 @@ use std::alloc::System;
 use rarena_allocator::mem::{
   BackingKind, BitmapTracker, ControlError, DefaultSlabClasses, DefaultTlsfProfile,
   DetailedMetrics, EpochOptions, FallbackGlobal, IntrusiveFreelist, LocalEpochArena,
-  LocalEpochArenaHandle, LocalSlabArena, LocalSlabArenaHandle, LocalTlsfArena,
-  LocalTlsfArenaHandle, MemoryOptions, Options, PurgeMode, ResetError,
+  LocalEpochArenaHandle, LocalHybridArena, LocalHybridEpochHandle, LocalHybridHandle,
+  LocalSlabArena, LocalSlabArenaHandle, LocalTlsfArena, LocalTlsfArenaHandle, MemoryOptions,
+  Options, PurgeMode, ResetError, TlsfOptions,
 };
 
 struct HookAllocator;
@@ -764,4 +765,188 @@ fn slab_reentry_during_pinned_external_and_zero_harness_allocs() {
       );
     }
   }
+}
+
+#[test]
+fn hybrid_cross_view_reentry_and_zero_harness_allocs() {
+  use rarena_allocator::mem::{NoMetrics, ReturnError, SizeClassTable};
+
+  struct Small4K;
+  impl SizeClassTable for Small4K {
+    const SLOTS: &'static [usize] = &[16, 32, 64, 128, 256, 512, 1024, 2048];
+  }
+
+  type HybridHandle = LocalHybridHandle<
+    'static,
+    Small4K,
+    IntrusiveFreelist,
+    DefaultTlsfProfile,
+    12,
+    11,
+    true,
+    true,
+    FallbackGlobal,
+    DetailedMetrics,
+  >;
+  type HybridEpoch = LocalHybridEpochHandle<
+    'static,
+    Small4K,
+    IntrusiveFreelist,
+    DefaultTlsfProfile,
+    12,
+    11,
+    true,
+    true,
+    FallbackGlobal,
+    DetailedMetrics,
+  >;
+
+  struct HybridReentry {
+    primary: Option<HybridHandle>,
+    epoch: Option<HybridEpoch>,
+    ran: bool,
+  }
+
+  thread_local! {
+    static HYBRID_REENTRY: RefCell<Option<HybridReentry>> = const { RefCell::new(None) };
+  }
+
+  let opts = Options::new()
+    .with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AlignedHeap)
+        .with_virtual_capacity(12 * 4096),
+    )
+    .with_epoch(
+      EpochOptions::new()
+        .with_chunk_size(4096)
+        .with_initial_chunks(1),
+    )
+    .with_tlsf(
+      TlsfOptions::new()
+        .with_span_size(4096)
+        .with_huge_direct_threshold(8192),
+    );
+  let handle = LocalHybridArena::<
+    Small4K,
+    IntrusiveFreelist,
+    DefaultTlsfProfile,
+    12,
+    11,
+    true,
+    true,
+    FallbackGlobal,
+    DetailedMetrics,
+  >::try_new(opts)
+  .unwrap()
+  .into_handle();
+  let epoch_handle = handle.epoch();
+
+  let l64 = Layout::from_size_align(64, 8).unwrap();
+  let l64k = Layout::from_size_align(64 * 1024, 64).unwrap();
+  let reg = handle.allocate(l64).unwrap();
+
+  HYBRID_REENTRY.with(|c| {
+    *c.borrow_mut() = Some(HybridReentry {
+      primary: Some(handle.clone()),
+      epoch: Some(epoch_handle.clone()),
+      ran: false,
+    });
+  });
+
+  fn hybrid_reentry_hook() {
+    HYBRID_REENTRY.with(|c| {
+      let mut guard = c.borrow_mut();
+      let st = guard.as_mut().unwrap();
+      let p = st.primary.take().unwrap();
+      let e = st.epoch.take().unwrap();
+      let zst = Layout::from_size_align(0, 8).unwrap();
+      let l64 = Layout::from_size_align(64, 8).unwrap();
+
+      assert_eq!(p.allocate(zst).unwrap().len(), 0);
+      assert_eq!(e.allocate(zst).unwrap().len(), 0);
+      assert!(p.allocate(l64).is_err());
+      assert!(e.allocate(l64).is_err());
+      assert_eq!(p.stats(), Err(ControlError::InFlight));
+      assert_eq!(e.advance_epoch(), Err(ControlError::InFlight));
+      assert_eq!(e.try_reset_all(), Err(ResetError::InFlight));
+      assert_eq!(
+        p.set_tlsf_empty_span_cache_limit(0),
+        Err(ControlError::InFlight)
+      );
+      drop(e);
+      drop(p);
+      st.ran = true;
+    });
+  }
+
+  ON_ALLOC_HOOK.with(|h| h.set(Some(hybrid_reentry_hook)));
+  let fb = handle.allocate(l64k).expect("fallback to Global");
+  assert!(HYBRID_REENTRY.with(|c| c.borrow().as_ref().unwrap().ran));
+  assert_eq!(
+    handle.take_diagnostics().unwrap().reentry_rejected_events(),
+    6
+  );
+
+  // SAFETY: fb and reg are live with l64k and l64.
+  unsafe {
+    epoch_handle.deallocate(fb.cast(), l64k);
+    epoch_handle.deallocate(reg.cast(), l64);
+  }
+  assert_eq!(handle.stats().unwrap().total_live_allocs(), 0);
+
+  // Verify zero Global allocations across Slab, TLSF, HugeSpan, and Epoch in LocalHybridArena.
+  let hot_opts = Options::new()
+    .with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AlignedHeap)
+        .with_virtual_capacity(2 * 1024 * 1024),
+    )
+    .with_epoch(
+      EpochOptions::new()
+        .with_chunk_size(64 * 1024)
+        .with_initial_chunks(2),
+    )
+    .with_tlsf(
+      TlsfOptions::new()
+        .with_span_size(256 * 1024)
+        .with_huge_direct_threshold(256 * 1024),
+    );
+  let arena = LocalHybridArena::<
+    DefaultSlabClasses,
+    IntrusiveFreelist,
+    DefaultTlsfProfile,
+    16,
+    13,
+    true,
+    true,
+    ReturnError,
+    NoMetrics,
+  >::try_new(hot_opts)
+  .unwrap();
+  let l_slab = Layout::from_size_align(128, 8).unwrap();
+  let l_tlsf = Layout::from_size_align(16 * 1024, 64).unwrap();
+  let l_huge = Layout::from_size_align(256 * 1024, 64 * 1024).unwrap();
+
+  let before = THREAD_ALLOC_CALLS.with(Cell::get);
+  for _ in 0..8 {
+    let s = arena.allocate(l_slab).unwrap();
+    let t = arena.allocate(l_tlsf).unwrap();
+    let h = arena.allocate(l_huge).unwrap();
+    let e = arena.epoch().allocate(l_slab).unwrap();
+    // SAFETY: All four blocks are live with their layouts.
+    unsafe {
+      arena.deallocate(s.cast(), l_slab);
+      arena.deallocate(t.cast(), l_tlsf);
+      arena.deallocate(h.cast(), l_huge);
+      arena.epoch().deallocate(e.cast(), l_slab);
+    }
+  }
+  let after = THREAD_ALLOC_CALLS.with(Cell::get);
+  assert_eq!(
+    after - before,
+    0,
+    "LocalHybridArena hot loop must perform 0 Global allocations"
+  );
+  assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
 }

@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex};
 
 use rarena_allocator::mem::{
   BackingKind, BitmapTracker, DefaultSlabClasses, DefaultTlsfProfile, DetailedMetrics,
-  EpochOptions, FallbackGlobal, IntrusiveFreelist, LocalEpochArena, LocalSlabArena, LocalTlsfArena,
-  MemoryOptions, NoMetrics, Options, PurgeMode, ReturnError,
+  EpochOptions, FallbackGlobal, IntrusiveFreelist, LocalEpochArena, LocalHybridArena,
+  LocalSlabArena, LocalTlsfArena, MemoryOptions, NoMetrics, Options, PurgeMode, ReturnError,
+  TlsfOptions,
 };
 use tracing::{Event, Id, Metadata, Subscriber, span};
 
@@ -177,6 +178,53 @@ fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
     let _ = slab_bm.purge(PurgeMode::ToPool).unwrap();
     drop(slab_bm);
 
+    let hyb_opts = Options::new()
+      .with_memory(
+        MemoryOptions::new()
+          .with_backing(BackingKind::AlignedHeap)
+          .with_virtual_capacity(2 * 1024 * 1024),
+      )
+      .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024))
+      .with_tlsf(
+        TlsfOptions::new()
+          .with_span_size(256 * 1024)
+          .with_huge_direct_threshold(256 * 1024),
+      );
+    let hybrid = LocalHybridArena::<
+      DefaultSlabClasses,
+      IntrusiveFreelist,
+      DefaultTlsfProfile,
+      16,
+      13,
+      true,
+      true,
+      ReturnError,
+      DetailedMetrics,
+    >::try_new(hyb_opts)
+    .unwrap();
+    let l16k = Layout::from_size_align(16 * 1024, 64).unwrap();
+    let l256k = Layout::from_size_align(256 * 1024, 64 * 1024).unwrap();
+    let hs = hybrid.allocate(l64).unwrap();
+    let ht = hybrid.allocate(l16k).unwrap();
+    let hh = hybrid.allocate(l256k).unwrap();
+    let he = hybrid.epoch().allocate(l64).unwrap();
+    let hybrid_stats = hybrid.stats().unwrap();
+    // SAFETY: All four allocations are live with their layouts.
+    unsafe {
+      hybrid.deallocate(hs.cast(), l64);
+      hybrid.deallocate(ht.cast(), l16k);
+      hybrid.deallocate(hh.cast(), l256k);
+      hybrid.epoch().deallocate(he.cast(), l64);
+    }
+    hybrid.set_slab_empty_page_cache_limit(1).unwrap();
+    hybrid.set_tlsf_empty_span_cache_limit(1).unwrap();
+    hybrid.advance_epoch().unwrap();
+    hybrid.reset_idle().unwrap();
+    hybrid.try_reset_all().unwrap();
+    let _ = hybrid.purge(PurgeMode::ToPool).unwrap();
+    let _ = hybrid.take_diagnostics().unwrap();
+    drop(hybrid);
+
     // Zero events emitted during all library-controlled mem calls!
     assert!(targets.lock().unwrap().is_empty());
 
@@ -185,6 +233,7 @@ fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
     rarena_allocator::tracing::emit_stats(&stats);
     rarena_allocator::tracing::emit_stats(&tlsf_stats);
     rarena_allocator::tracing::emit_stats(&slab_stats);
+    rarena_allocator::tracing::emit_stats(&hybrid_stats);
     rarena_allocator::tracing::emit_purge(&report);
     rarena_allocator::tracing::emit_diagnostics(&diag);
 
@@ -192,6 +241,7 @@ fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
     assert_eq!(
       recorded,
       vec![
+        "rarena::stats".to_string(),
         "rarena::stats".to_string(),
         "rarena::stats".to_string(),
         "rarena::stats".to_string(),

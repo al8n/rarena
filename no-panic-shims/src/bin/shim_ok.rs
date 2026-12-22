@@ -9,7 +9,8 @@ use no_panic::no_panic;
 
 use rarena_allocator::mem::{
   BackingKind, BitmapTracker, DefaultSlabClasses, DefaultTlsfProfile, DetailedMetrics,
-  EpochOptions, FallbackGlobal, IntrusiveFreelist, LocalEpochArena, LocalSlabArena, LocalTlsfArena,
+  EpochOptions, FallbackGlobal, IntrusiveFreelist, LocalEpochArena, LocalHybridArena,
+  LocalSlabArena, LocalSlabEpochArena, LocalSlabTlsfArena, LocalTlsfArena, LocalTlsfEpochArena,
   MemoryOptions, NoMetrics, Options, PurgeMode, ReturnError, SizeClassTable, SlabOptions,
   TlsfOptions,
 };
@@ -597,6 +598,215 @@ fn exercise_slab_mmap(sz1: usize, align: usize) -> usize {
   acc
 }
 
+#[cfg_attr(not(debug_assertions), no_panic)]
+#[inline(never)]
+fn exercise_composite_external(
+  buf: &mut [MaybeUninit<u8>],
+  sz1: usize,
+  sz2: usize,
+  align: usize,
+) -> usize {
+  let Ok(l1) = Layout::from_size_align(sz1, align) else {
+    return 0;
+  };
+  let Ok(l2) = Layout::from_size_align(sz2, align) else {
+    return 0;
+  };
+  let opts = Options::new()
+    .with_memory(MemoryOptions::new().with_zero_on_free(true))
+    .with_epoch(EpochOptions::new().with_chunk_size(4096))
+    .with_tlsf(
+      TlsfOptions::new()
+        .with_span_size(4096)
+        .with_huge_direct_threshold(8192),
+    );
+  let mut acc = 0usize;
+
+  if let Ok(arena) = LocalSlabTlsfArena::<
+    Small4KClasses,
+    IntrusiveFreelist,
+    DefaultTlsfProfile,
+    12,
+    11,
+    ReturnError,
+    NoMetrics,
+  >::try_from_slice(buf, opts)
+  {
+    if let Ok(p) = arena.allocate(l1) {
+      acc = acc.wrapping_add(p.len());
+      let (p, cur) = if l2.size() >= l1.size() {
+        // SAFETY: p is live and fits l1.
+        match unsafe { arena.grow_zeroed(p.cast(), l1, l2) } {
+          Ok(next) => (next, l2),
+          Err(_) => (p, l1),
+        }
+      } else {
+        // SAFETY: p is live and fits l1.
+        match unsafe { arena.shrink(p.cast(), l1, l2) } {
+          Ok(next) => (next, l2),
+          Err(_) => (p, l1),
+        }
+      };
+      // SAFETY: p is live and fits cur.
+      unsafe { arena.deallocate(p.cast(), cur) };
+    }
+    let _ = arena.set_slab_empty_page_cache_limit(1);
+    let _ = arena.set_tlsf_empty_span_cache_limit(1);
+    let _ = arena.purge(PurgeMode::ToPool);
+  }
+
+  if let Ok(arena) = LocalTlsfEpochArena::<
+    DefaultTlsfProfile,
+    12,
+    true,
+    true,
+    ReturnError,
+    DetailedMetrics,
+  >::try_from_slice(buf, opts)
+  {
+    if let Ok(p) = arena.allocate(l1) {
+      acc = acc.wrapping_add(p.len());
+      // SAFETY: p is live with l1.
+      unsafe { arena.epoch().deallocate(p.cast(), l1) };
+    }
+    if let Ok(p) = arena.epoch().allocate_zeroed(l2) {
+      acc = acc.wrapping_add(p.len());
+      // SAFETY: p is live with l2.
+      unsafe { arena.deallocate(p.cast(), l2) };
+    }
+    let _ = arena.set_tlsf_empty_span_cache_limit(0);
+    let _ = arena.advance_epoch();
+    let _ = arena.try_reset_all();
+    let _ = arena.purge(PurgeMode::ToPool);
+  }
+
+  if let Ok(arena) = LocalSlabEpochArena::<
+    Small4KClasses,
+    BitmapTracker,
+    12,
+    11,
+    true,
+    true,
+    ReturnError,
+    NoMetrics,
+  >::try_from_slice(buf, opts)
+  {
+    if let Ok(p) = arena.allocate(l1) {
+      acc = acc.wrapping_add(p.len());
+      // SAFETY: p is live with l1.
+      unsafe { arena.epoch().deallocate(p.cast(), l1) };
+    }
+    if let Ok(p) = arena.epoch().allocate(l2) {
+      acc = acc.wrapping_add(p.len());
+      // SAFETY: p is live with l2.
+      unsafe { arena.deallocate(p.cast(), l2) };
+    }
+    let _ = arena.purge(PurgeMode::ToPool);
+  }
+
+  if let Ok(arena) = LocalHybridArena::<
+    Small4KClasses,
+    IntrusiveFreelist,
+    DefaultTlsfProfile,
+    12,
+    11,
+    true,
+    true,
+    ReturnError,
+    DetailedMetrics,
+  >::try_from_slice(buf, opts)
+  {
+    if let Ok(p) = arena.allocate(l1) {
+      acc = acc.wrapping_add(p.len());
+      let (p, cur) = if l2.size() >= l1.size() {
+        // SAFETY: p is live and fits l1.
+        match unsafe { arena.epoch().grow_zeroed(p.cast(), l1, l2) } {
+          Ok(next) => (next, l2),
+          Err(_) => (p, l1),
+        }
+      } else {
+        // SAFETY: p is live and fits l1.
+        match unsafe { arena.epoch().shrink(p.cast(), l1, l2) } {
+          Ok(next) => (next, l2),
+          Err(_) => (p, l1),
+        }
+      };
+      // SAFETY: p is live and fits cur.
+      unsafe { arena.deallocate(p.cast(), cur) };
+    }
+    let _ = arena.set_slab_empty_page_cache_limit(1);
+    let _ = arena.set_tlsf_empty_span_cache_limit(1);
+    let _ = arena.advance_epoch();
+    let _ = arena.reset_idle();
+    let _ = arena.try_reset_all();
+    let _ = arena.stats();
+    let _ = arena.take_diagnostics();
+    let _ = arena.purge(PurgeMode::ReleasePhysical);
+  }
+
+  acc
+}
+
+#[cfg_attr(not(debug_assertions), no_panic)]
+#[inline(never)]
+fn exercise_hybrid_owned_fallback(sz1: usize, sz2: usize, align: usize) -> usize {
+  let Ok(l1) = Layout::from_size_align(sz1, align) else {
+    return 0;
+  };
+  let Ok(l2) = Layout::from_size_align(sz2, align) else {
+    return 0;
+  };
+  let opts = Options::new()
+    .with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AlignedHeap)
+        .with_virtual_capacity(256 * 1024),
+    )
+    .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024))
+    .with_tlsf(
+      TlsfOptions::new()
+        .with_span_size(64 * 1024)
+        .with_huge_direct_threshold(64 * 1024),
+    );
+  let Ok(arena) = LocalHybridArena::<
+    DefaultSlabClasses,
+    IntrusiveFreelist,
+    DefaultTlsfProfile,
+    16,
+    13,
+    true,
+    true,
+    FallbackGlobal,
+    DetailedMetrics,
+  >::try_new(opts) else {
+    return 0;
+  };
+  let mut acc = 0usize;
+  if let Ok(p) = arena.allocate(l1) {
+    acc = acc.wrapping_add(p.len());
+    let (p, cur) = if l2.size() >= l1.size() {
+      // SAFETY: p is live and fits l1.
+      match unsafe { arena.grow_zeroed(p.cast(), l1, l2) } {
+        Ok(next) => (next, l2),
+        Err(_) => (p, l1),
+      }
+    } else {
+      // SAFETY: p is live and fits l1.
+      match unsafe { arena.shrink(p.cast(), l1, l2) } {
+        Ok(next) => (next, l2),
+        Err(_) => (p, l1),
+      }
+    };
+    // SAFETY: p is live and fits cur.
+    unsafe { arena.epoch().deallocate(p.cast(), cur) };
+  }
+  let _ = arena.purge(PurgeMode::ReleasePhysical);
+  if let Ok(s) = arena.stats() {
+    acc = acc.wrapping_add(s.pool().free_granules() as usize);
+  }
+  acc
+}
+
 #[cfg(all(
   not(target_family = "wasm"),
   any(
@@ -635,7 +845,7 @@ fn exercise_slab_mmap(sz1: usize, align: usize) -> usize {
 mod tls_shims {
   use super::*;
   use rarena_allocator::mem::{
-    LocalEpochInner, LocalSlabInner, LocalTlsfInner, tls::define_tls_arena,
+    LocalEpochInner, LocalHybridInner, LocalSlabInner, LocalTlsfInner, tls::define_tls_arena,
   };
 
   define_tls_arena!(struct TlsNoMetrics: LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>;);
@@ -644,6 +854,8 @@ mod tls_shims {
   define_tls_arena!(struct TlsTlsfDetailed: LocalTlsfInner<'static, DefaultTlsfProfile, FallbackGlobal, DetailedMetrics>;);
   define_tls_arena!(struct TlsSlabNoMetrics: LocalSlabInner<'static, DefaultSlabClasses, IntrusiveFreelist, 16, 13, ReturnError, NoMetrics>;);
   define_tls_arena!(struct TlsSlabDetailed: LocalSlabInner<'static, DefaultSlabClasses, BitmapTracker, 16, 13, FallbackGlobal, DetailedMetrics>;);
+  define_tls_arena!(struct TlsHybridNoMetrics: LocalHybridInner<'static, DefaultSlabClasses, IntrusiveFreelist, DefaultTlsfProfile, 16, 13, true, true, ReturnError, NoMetrics>;);
+  define_tls_arena!(struct TlsHybridDetailed: LocalHybridInner<'static, DefaultSlabClasses, BitmapTracker, DefaultTlsfProfile, 16, 13, true, true, FallbackGlobal, DetailedMetrics>;);
 
   #[cfg_attr(not(debug_assertions), no_panic)]
   #[inline(never)]
@@ -901,6 +1113,78 @@ mod tls_shims {
     }
     acc
   }
+
+  #[cfg_attr(not(debug_assertions), no_panic)]
+  #[inline(never)]
+  pub(super) fn exercise_tls_hybrid_dual_view(sz1: usize, sz2: usize, align: usize) -> usize {
+    let Ok(l1) = Layout::from_size_align(sz1, align) else {
+      return 0;
+    };
+    let Ok(l2) = Layout::from_size_align(sz2, align) else {
+      return 0;
+    };
+    let opts = Options::new()
+      .with_memory(
+        MemoryOptions::new()
+          .with_backing(BackingKind::AlignedHeap)
+          .with_virtual_capacity(512 * 1024),
+      )
+      .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024))
+      .with_tlsf(
+        TlsfOptions::new()
+          .with_span_size(64 * 1024)
+          .with_huge_direct_threshold(64 * 1024),
+      );
+    let mut acc = 0usize;
+    if TlsHybridNoMetrics::init(opts).is_ok() {
+      let handle = TlsHybridNoMetrics::new();
+      let epoch = handle.epoch();
+      if let Ok(p) = handle.allocate(l1) {
+        acc = acc.wrapping_add(p.len());
+        // SAFETY: p is live with l1.
+        unsafe { epoch.deallocate(p.cast(), l1) };
+      }
+      if let Ok(p) = epoch.allocate_zeroed(l2) {
+        acc = acc.wrapping_add(p.len());
+        // SAFETY: p is live with l2.
+        unsafe { handle.deallocate(p.cast(), l2) };
+      }
+      let _ = TlsHybridNoMetrics::set_slab_empty_page_cache_limit(1);
+      let _ = TlsHybridNoMetrics::set_tlsf_empty_span_cache_limit(1);
+      let _ = epoch.advance_epoch();
+      let _ = epoch.reset_idle();
+      let _ = epoch.try_reset_all();
+      let _ = epoch.stats();
+      let _ = epoch.take_diagnostics();
+      let _ = epoch.purge(PurgeMode::ToPool);
+      let _ = TlsHybridNoMetrics::try_destroy();
+    }
+    if TlsHybridDetailed::init(opts).is_ok() {
+      let handle = TlsHybridDetailed::new();
+      let epoch = handle.epoch();
+      if let Ok(p) = handle.allocate_zeroed(l1) {
+        acc = acc.wrapping_add(p.len());
+        let (p, cur) = if l2.size() >= l1.size() {
+          // SAFETY: p is live and fits l1.
+          match unsafe { epoch.grow_zeroed(p.cast(), l1, l2) } {
+            Ok(next) => (next, l2),
+            Err(_) => (p, l1),
+          }
+        } else {
+          // SAFETY: p is live and fits l1.
+          match unsafe { epoch.shrink(p.cast(), l1, l2) } {
+            Ok(next) => (next, l2),
+            Err(_) => (p, l1),
+          }
+        };
+        // SAFETY: p is live and fits cur.
+        unsafe { handle.deallocate(p.cast(), cur) };
+      }
+      let _ = TlsHybridDetailed::purge(PurgeMode::ReleasePhysical);
+      let _ = TlsHybridDetailed::try_destroy();
+    }
+    acc
+  }
 }
 
 fn main() {
@@ -959,6 +1243,17 @@ fn main() {
     black_box(16),
   ));
   let _ = black_box(exercise_slab_mmap(black_box(128), black_box(16)));
+  let _ = black_box(exercise_composite_external(
+    black_box(&mut storage),
+    black_box(64),
+    black_box(8192),
+    black_box(16),
+  ));
+  let _ = black_box(exercise_hybrid_owned_fallback(
+    black_box(64),
+    black_box(65_536),
+    black_box(64),
+  ));
 
   #[cfg(all(
     not(target_family = "wasm"),
@@ -1025,6 +1320,11 @@ fn main() {
       black_box(64),
       black_box(256),
       black_box(16),
+    ));
+    let _ = black_box(tls_shims::exercise_tls_hybrid_dual_view(
+      black_box(64),
+      black_box(65_536),
+      black_box(64),
     ));
   }
 }

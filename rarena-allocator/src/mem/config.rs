@@ -263,6 +263,30 @@ pub(crate) const fn build_lut_small<T: SizeClassTable>() -> [u8; 257] {
   lut
 }
 
+/// Builds a 33-entry compile-time lower-bound lookup table for requests up to `8192` bytes.
+///
+/// For `k` in `0..=32`, `LUT_MID_FLOOR[k]` is the smallest class index `c` with
+/// `T::SLOTS[c] >= k * 256`, or `T::SLOTS.len() as u8` if none fits.
+pub(crate) const fn build_lut_mid_floor<T: SizeClassTable>() -> [u8; 33] {
+  let slots = T::SLOTS;
+  let len = slots.len();
+  let mut lut = [len as u8; 33];
+  let mut k = 0usize;
+  while k <= 32 {
+    let floor_req = k * 256;
+    let mut c = 0usize;
+    while c < len {
+      if slots[c] >= floor_req {
+        lut[k] = c as u8;
+        break;
+      }
+      c += 1;
+    }
+    k += 1;
+  }
+  lut
+}
+
 /// Failure reason reported by compile-time slab configuration validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SlabConfigError {
@@ -466,10 +490,13 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     build_lut_small::<C>()
   };
 
+  pub(crate) const LUT_MID_FLOOR: [u8; 33] = build_lut_mid_floor::<C>();
+
   pub(crate) const CLASS_GEOM: [ClassGeom; MAX_SLAB_CLASSES] =
     build_class_geom::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>();
 
   /// Selects the smallest class index in `0..C::SLOTS.len()` satisfying both `size` and `align`.
+  #[cfg(test)]
   #[inline(always)]
   pub(crate) fn class_for(size: usize, align: usize) -> Option<usize> {
     let lut = &Self::LUT_SMALL;
@@ -481,11 +508,54 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     Self::class_for_general(size, align)
   }
 
-  #[inline]
-  fn class_for_general(size: usize, align: usize) -> Option<usize> {
-    if size == 0 || size > (1usize << SMALL_MAX_SHIFT) || align > granule_size(PAGE_SHIFT) {
+  /// Selects the smallest class index satisfying `(size, align)` outside the default-align LUT.
+  #[inline(always)]
+  pub(crate) fn class_for_general(size: usize, align: usize) -> Option<usize> {
+    let req = size.max(align);
+    if size == 0 || req > (1usize << SMALL_MAX_SHIFT) {
       return None;
     }
+    let len = C::SLOTS.len();
+    let geom = &Self::CLASS_GEOM;
+    if req <= 256 * MIN_GUARANTEED_ALIGN {
+      let idx = (req + (MIN_GUARANTEED_ALIGN - 1)) >> MIN_GUARANTEED_ALIGN.trailing_zeros();
+      let cls = Self::LUT_SMALL.get(idx).copied()?;
+      if cls == LUT_NONE {
+        return None;
+      }
+      let start = cls as usize;
+      if geom.get(start)?.slot_align as usize >= align {
+        return Some(start);
+      }
+      for c in (start + 1)..len {
+        if geom.get(c)?.slot_align as usize >= align {
+          return Some(c);
+        }
+      }
+      return None;
+    }
+    if req <= 8192 {
+      let start = Self::LUT_MID_FLOOR.get(req >> 8).copied()? as usize;
+      if let Some(g) = geom.get(start)
+        && g.slot_size as usize >= req
+        && g.slot_align as usize >= align
+      {
+        return Some(start);
+      }
+      for c in (start + 1)..len {
+        let g = geom.get(c)?;
+        if g.slot_size as usize >= req && g.slot_align as usize >= align {
+          return Some(c);
+        }
+      }
+      return None;
+    }
+    Self::class_for_large(req, align)
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn class_for_large(req: usize, align: usize) -> Option<usize> {
     let slots = C::SLOTS;
     let len = slots.len();
     let mut lo = 0usize;
@@ -493,7 +563,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     while lo < hi {
       let mid = lo + ((hi - lo) >> 1);
       let s = slots.get(mid).copied()?;
-      if s < size {
+      if s < req {
         lo = mid + 1;
       } else {
         hi = mid;

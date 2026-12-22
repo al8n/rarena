@@ -69,7 +69,14 @@ fn make_slab<
     )
     .expect("init");
   // SAFETY: region's prefix is zeroed and aligned to granule_size(PAGE_SHIFT).
-  let pool = unsafe { GranuleSpanPool::<PAGE_SHIFT>::new(region.usable_base, layout) };
+  let pool = unsafe {
+    GranuleSpanPool::<PAGE_SHIFT>::new(
+      region.usable_base,
+      layout,
+      #[cfg(rarena_asan_poison)]
+      false,
+    )
+  };
   // SAFETY: pool is fresh and exclusively paired with this SlabCore for its lifetime.
   let slab = unsafe {
     SlabCore::new(
@@ -747,7 +754,13 @@ fn slab_owned_storage_slot_uaf_and_redzone_poisoned_until_clean_drop() {
       assert_ne!(__asan_address_is_poisoned(ptr.byte_add(31).as_ptr()), 0);
       let rep = arena.purge(PurgeMode::ToPool).unwrap();
       assert_eq!(rep.returned_to_pool_bytes(), 4096);
-      assert_eq!(__asan_address_is_poisoned(ptr.as_ptr()), 0);
+      // Free granules stay poisoned inside GranuleSpanPool until reallocated or dropped cleanly.
+      assert_ne!(__asan_address_is_poisoned(ptr.as_ptr()), 0);
+      let blk2 = arena.allocate(l32).unwrap();
+      let ptr2 = blk2.cast::<u8>();
+      assert_eq!(__asan_address_is_poisoned(ptr2.as_ptr()), 0);
+      arena.deallocate(ptr2, l32);
+      assert_ne!(__asan_address_is_poisoned(ptr2.as_ptr()), 0);
     }
     drop(arena);
   }

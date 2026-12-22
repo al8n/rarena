@@ -1,0 +1,24 @@
+error[E0200]: the trait `rarena_allocator::mem::tls::TlsSlotOwner` requires an `unsafe impl` declaration
+ --> tests/ui/tls_slot_owner_unsafe.rs:9:1
+  |
+9 | impl TlsSlotOwner for FakeOwner {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: the trait `rarena_allocator::mem::tls::TlsSlotOwner` enforces invariants that the compiler can't check. Review the trait documentation and make sure this implementation upholds those invariants before adding the `unsafe` keyword
+help: add `unsafe` to this trait implementation
+  |
+9 | unsafe impl TlsSlotOwner for FakeOwner {
+  | ++++++
+
+error[E0423]: cannot initialize a tuple struct which contains private fields
+  --> tests/ui/tls_slot_owner_unsafe.rs:18:11
+   |
+18 |   let _ = TlsKeyToken(());
+   |           ^^^^^^^^^^^
+   |
+   = note: a struct named `TlsKeyToken` exists in another namespace
+note: constructor is not visible here due to private fields
+  --> src/mem/tls.rs
+   |
+   | pub struct TlsKeyToken(());
+   |                        ^^ private field

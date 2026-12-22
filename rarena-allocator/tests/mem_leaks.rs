@@ -17,8 +17,8 @@ use std::{
 use rarena_allocator::mem::{
   BackingKind, BitmapTracker, DefaultSlabClasses, DefaultTlsfProfile, DetailedMetrics,
   EpochOptions, FallbackGlobal, IntrusiveFreelist, LocalEpochArena, LocalEpochArenaHandle,
-  LocalSlabArena, LocalSlabArenaHandle, LocalTlsfArena, LocalTlsfArenaHandle, MemoryOptions,
-  Options, ReturnError,
+  LocalHybridArena, LocalHybridEpochHandle, LocalSlabArena, LocalSlabArenaHandle, LocalTlsfArena,
+  LocalTlsfArenaHandle, MemoryOptions, Options, ReturnError, TlsfOptions,
 };
 
 const TWO_KEY_BACKING_BYTES: usize = 512 * 1024;
@@ -588,4 +588,155 @@ fn c8_tls_two_initialized_empty_keys_retain_second_on_teardown() {
     1,
     "only the first TLS slot destructor may release its backing; subsequent destructors must retain"
   );
+}
+
+#[test]
+fn hybrid_forgotten_alloc_and_cross_view_retained_frees() {
+  use rarena_allocator::mem::SizeClassTable;
+
+  struct Small4K;
+  impl SizeClassTable for Small4K {
+    const SLOTS: &'static [usize] = &[16, 32, 64, 128, 256, 512, 1024, 2048];
+  }
+
+  let opts = Options::new()
+    .with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AlignedHeap)
+        .with_virtual_capacity(16 * 4096),
+    )
+    .with_epoch(
+      EpochOptions::new()
+        .with_chunk_size(4096)
+        .with_initial_chunks(1),
+    )
+    .with_tlsf(
+      TlsfOptions::new()
+        .with_span_size(4096)
+        .with_huge_direct_threshold(8192),
+    );
+
+  // Forgotten allocations across Slab, TLSF, HugeSpan, and Epoch safely leak owned backing.
+  let arena = LocalHybridArena::<
+    Small4K,
+    IntrusiveFreelist,
+    DefaultTlsfProfile,
+    12,
+    11,
+    true,
+    true,
+    ReturnError,
+    DetailedMetrics,
+  >::try_new(opts)
+  .unwrap();
+  let l64 = Layout::from_size_align(64, 8).unwrap();
+  let l3000 = Layout::from_size_align(3000, 16).unwrap();
+  let l8192 = Layout::from_size_align(8192, 4096).unwrap();
+  let ps = arena.allocate(l64).unwrap();
+  let pt = arena.allocate(l3000).unwrap();
+  let ph = arena.allocate(l8192).unwrap();
+  let pe = arena.epoch().allocate(l64).unwrap();
+  // SAFETY: All four blocks are live with their layouts.
+  unsafe {
+    ps.cast::<u8>().as_ptr().write_bytes(0xD1, 64);
+    pt.cast::<u8>().as_ptr().write_bytes(0xD2, 3000);
+    ph.cast::<u8>().as_ptr().write_bytes(0xD3, 8192);
+    pe.cast::<u8>().as_ptr().write_bytes(0xD4, 64);
+  }
+  drop(arena);
+  // SAFETY: LocalCell::drop leaked owned heap backing when !can_destroy().
+  unsafe {
+    assert!(
+      core::slice::from_raw_parts(ps.cast::<u8>().as_ptr(), 64)
+        .iter()
+        .all(|&b| b == 0xD1)
+    );
+    assert!(
+      core::slice::from_raw_parts(pt.cast::<u8>().as_ptr(), 3000)
+        .iter()
+        .all(|&b| b == 0xD2)
+    );
+    assert!(
+      core::slice::from_raw_parts(ph.cast::<u8>().as_ptr(), 8192)
+        .iter()
+        .all(|&b| b == 0xD3)
+    );
+    assert!(
+      core::slice::from_raw_parts(pe.cast::<u8>().as_ptr(), 64)
+        .iter()
+        .all(|&b| b == 0xD4)
+    );
+  }
+
+  // Cross-view retained frees through LocalHybridEpochHandle during PinnedExternal.
+  type EpochHandle = LocalHybridEpochHandle<
+    'static,
+    Small4K,
+    IntrusiveFreelist,
+    DefaultTlsfProfile,
+    12,
+    11,
+    true,
+    true,
+    FallbackGlobal,
+    DetailedMetrics,
+  >;
+
+  struct Ctx {
+    epoch: EpochHandle,
+    reg: NonNull<u8>,
+    fb: NonNull<u8>,
+  }
+
+  thread_local! {
+    static HYB_CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
+  }
+
+  let handle = LocalHybridArena::<
+    Small4K,
+    IntrusiveFreelist,
+    DefaultTlsfProfile,
+    12,
+    11,
+    true,
+    true,
+    FallbackGlobal,
+    DetailedMetrics,
+  >::try_new(opts)
+  .unwrap()
+  .into_handle();
+  let l64k = Layout::from_size_align(64 * 1024, 64).unwrap();
+  let reg = handle.allocate(l64).unwrap();
+  let fb1 = handle.allocate(l64k).unwrap();
+
+  HYB_CTX.with(|c| {
+    *c.borrow_mut() = Some(Ctx {
+      epoch: handle.epoch(),
+      reg: reg.cast(),
+      fb: fb1.cast(),
+    });
+  });
+
+  fn hybrid_retain_hook() {
+    HYB_CTX.with(|c| {
+      let ctx = c.borrow_mut().take().unwrap();
+      let l64 = Layout::from_size_align(64, 8).unwrap();
+      let l64k = Layout::from_size_align(64 * 1024, 64).unwrap();
+      // SAFETY: reg and fb are live; reentrant frees are retained safely without touching metrics.
+      unsafe {
+        ctx.epoch.deallocate(ctx.reg, l64);
+        ctx.epoch.deallocate(ctx.fb, l64k);
+      }
+    });
+  }
+
+  ON_ALLOC_HOOK.with(|h| h.set(Some(hybrid_retain_hook)));
+  let fb2 = handle.allocate(l64k).expect("trigger PinnedExternal");
+  let st = handle.stats().unwrap();
+  assert_eq!(st.retained_region_frees(), 1);
+  assert_eq!(st.retained_fallback_frees(), 1);
+  assert_eq!(st.metrics().unwrap().dealloc_count(), 0);
+  // SAFETY: fb2 is live on Global with l64k.
+  unsafe { handle.deallocate(fb2.cast(), l64k) };
+  drop(handle);
 }
