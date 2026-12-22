@@ -1581,6 +1581,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
   }
 
   /// The outer allocator handles empty layouts and admission.
+  #[inline]
   pub(crate) fn allocate(
     &mut self,
     pool: &mut GranuleSpanPool<PAGE_SHIFT>,
@@ -1683,6 +1684,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
   /// # Safety
   /// addr identifies an exclusively owned TLSF block in this region.
   /// The nonempty layouts satisfy the allocator contract for kind.
+  #[inline]
   pub(crate) unsafe fn resize_in_place(
     &mut self,
     addr: usize,
@@ -1708,6 +1710,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
 
   /// # Safety
   /// `id` came from `PageMapEntry::TlsfSpan(id)` for the complete, live TLSF allocation at `addr`.
+  #[inline]
   pub(crate) unsafe fn deallocate_with_id(
     &mut self,
     pool: &mut GranuleSpanPool<PAGE_SHIFT>,

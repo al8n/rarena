@@ -536,7 +536,13 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     }
     if req <= 8192 {
       let start = Self::LUT_MID_FLOOR.get(req >> 8).copied()? as usize;
-      for c in start..len {
+      if let Some(g) = geom.get(start)
+        && g.slot_size as usize >= req
+        && g.slot_align as usize >= align
+      {
+        return Some(start);
+      }
+      for c in (start + 1)..len {
         let g = geom.get(c)?;
         if g.slot_size as usize >= req && g.slot_align as usize >= align {
           return Some(c);

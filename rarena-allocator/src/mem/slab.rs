@@ -481,7 +481,7 @@ impl SlabAccess {
         let l2 = unsafe { self.read_bitmap_u64(meta.page_base, l2_off) };
         // SAFETY: `l2_off` is the exact leaf word read above.
         unsafe { self.write_bitmap_u64(meta.page_base, l2_off, l2 | (1u64 << b)) };
-        if w < 64 {
+        if l2 == 0 && w < 64 {
           meta.inline_bits |= 1u64 << w;
         }
       }
@@ -971,6 +971,9 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
         None => self.acquire_partial_page_for_small_idx(pool, idx)?,
       }
     } else {
+      if size.max(align) > (1usize << SMALL_MAX_SHIFT) {
+        return Err(AllocError);
+      }
       self.allocate_general_meta(pool, size, align)?
     };
 
