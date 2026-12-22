@@ -22,15 +22,28 @@ pub enum Freelist {
   /// Disable freelist; once bump memory is exhausted, no further allocations succeed.
   None = 0,
 
-  /// Largest-fit freelist (`O(1)` segregated highest-bin lookup in v1; descending list in v0).
-  #[default]
+  /// Takes the largest free span (`O(1)` segregated highest-bin lookup in v1; descending list in
+  /// v0).
+  ///
+  /// It splits the largest span for every request, so under steady replacement no large span is
+  /// left and allocations fail early. Use it for arenas that free little.
   Optimistic = 1,
 
-  /// Best-fit freelist (`O(1)` segregated lowest-fitting-bin lookup in v1; ascending list in v0).
+  /// Takes the smallest free span that fits (`O(1)` segregated lowest-fitting-bin lookup in v1;
+  /// ascending list in v0).
+  #[default]
   Pessimistic = 2,
 
   /// Disable freelist and auto-detach legacy byte buffers on drop (pure bump allocation).
   Discard = 3,
+}
+
+impl Freelist {
+  /// Whether freed spans are kept in a list and handed out again.
+  #[inline]
+  pub(crate) const fn has_list(self) -> bool {
+    matches!(self, Self::Optimistic | Self::Pessimistic)
+  }
 }
 
 impl TryFrom<u8> for Freelist {
@@ -137,7 +150,7 @@ impl Default for Options {
 }
 
 impl Options {
-  /// Creates options with default values (`FormatVersion::V1`, `Freelist::Optimistic`,
+  /// Creates options with default values (`FormatVersion::V1`, `Freelist::Pessimistic`,
   /// `LegacyV0Policy::ReadOnlyOnly`, `RecoveryMode::Strict`).
   #[inline]
   pub const fn new() -> Self {
@@ -148,7 +161,7 @@ impl Options {
       maximum_retries: 5,
       unify: false,
       magic_version: 0,
-      freelist: Freelist::Optimistic,
+      freelist: Freelist::Pessimistic,
       reserved: 0,
       zeroed: false,
       format_version: FormatVersion::V1,
@@ -363,7 +376,10 @@ impl Options {
     self
   }
 
-  /// Sets the freelist mode. Defaults to [`Freelist::Optimistic`].
+  /// Sets the freelist mode. Defaults to [`Freelist::Pessimistic`].
+  ///
+  /// An existing v1 file that was created with either of the two list policies can be opened with
+  /// either. A v0 file goes on with its own list policy, whichever of the two is given here.
   #[inline]
   pub const fn with_freelist(mut self, freelist: Freelist) -> Self {
     self.freelist = freelist;

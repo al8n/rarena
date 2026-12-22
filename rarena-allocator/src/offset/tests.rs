@@ -8657,7 +8657,7 @@ pub(crate) fn mmap_corrupt_magic_text<A: Allocator + Debug>(prefix: &str) {
   assert!(result.is_err());
 }
 
-/// Opens a previously-written arena file with a mismatched freelist setting.
+/// Opens an arena file that has a free list with a setting that has none.
 #[cfg(all(
   feature = "memmap",
   feature = "std",
@@ -8684,15 +8684,24 @@ pub(crate) fn mmap_corrupt_freelist<A: Allocator + Debug>(prefix: &str) {
     drop(arena);
   }
 
-  // Try to reopen with Pessimistic freelist - should get bad_freelist error
-  let result = unsafe {
-    Options::new()
-      .with_freelist(crate::offset::Freelist::Pessimistic)
-      .with_read(true)
-      .with_write(true)
-      .map_mut::<A, _>(&p)
-  };
-  assert!(result.is_err());
+  // A file that has a free list cannot be opened without one.
+  for freelist in [
+    crate::offset::Freelist::None,
+    crate::offset::Freelist::Discard,
+  ] {
+    let result = unsafe {
+      Options::new()
+        .with_freelist(freelist)
+        .with_read(true)
+        .with_write(true)
+        .map_mut::<A, _>(&p)
+    };
+    assert_eq!(
+      result.unwrap_err().kind(),
+      std::io::ErrorKind::InvalidData,
+      "{freelist:?}"
+    );
+  }
 }
 
 /// Exercises the range_out_of_bounds error path in memory.rs flush_range.
@@ -9186,7 +9195,8 @@ fn in_memory_validate_existing_bytes_v1_and_v0_faults() {
 
   fn write_node_v1(buf: &mut [u8], off: usize, total_size: u32, prev_all: u32, next_all: u32) {
     write_u32(buf, off, total_size);
-    write_u32(buf, off + 4, prev_all);
+    // The low three bits count the bytes of the span in front of the node: none here.
+    write_u32(buf, off + 4, prev_all & !7);
     write_u32(buf, off + 8, next_all);
     write_u32(buf, off + 12, SENTINEL_SEGMENT_NODE_OFFSET);
   }
