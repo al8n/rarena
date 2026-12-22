@@ -202,20 +202,26 @@ def run_selftest() -> int:
     return 0
 
 
-def invoke_bench(bench_bin: str, contender: str, max_blocks: int, samples: int) -> Dict[str, object]:
-    out = subprocess.check_output(
-        [
-            bench_bin,
-            "--abba-json",
-            "--contender",
-            contender,
-            "--max-blocks",
-            str(max_blocks),
-            "--samples",
-            str(samples),
-        ],
-        text=True,
-    )
+def invoke_bench(
+    bench_bin: str,
+    contender: str,
+    max_blocks: int,
+    samples: int,
+    variant: str | None = None,
+) -> Dict[str, object]:
+    cmd = [
+        bench_bin,
+        "--abba-json",
+        "--contender",
+        contender,
+        "--max-blocks",
+        str(max_blocks),
+        "--samples",
+        str(samples),
+    ]
+    if variant is not None:
+        cmd.extend(["--variant", variant])
+    out = subprocess.check_output(cmd, text=True)
     return json.loads(out)
 
 
@@ -225,7 +231,8 @@ def main(argv: Sequence[str]) -> int:
     ap.add_argument("--bench-bin", help="Path to compiled benchmark binary")
     ap.add_argument("--workload", default="W3_json_packvec_frame", help="Workload ID for report")
     ap.add_argument("--label", default="W3", help="Short workload label for summary table")
-    ap.add_argument("--contender", help="Contender name (system, bumpalo, rlsf, mimalloc)")
+    ap.add_argument("--contender", help="Contender name (system, bumpalo, rlsf, mimalloc3, jemalloc)")
+    ap.add_argument("--variant", default=None, help="Optional rarena variant flag (e.g. freelist, bitmap)")
     ap.add_argument("--threshold", type=float, default=None, help="Gate CI_hi threshold (omit for Informational)")
     ap.add_argument("--blocks", type=int, default=10, help="Required accepted ABBA blocks (default: 10)")
     ap.add_argument("--samples", type=int, default=100, help="Samples per half-block (default: 100)")
@@ -241,7 +248,7 @@ def main(argv: Sequence[str]) -> int:
 
     max_blocks = args.blocks + MAX_REJECTED_BLOCKS + 1
     runs: List[Dict[str, object]] = []
-    raw0 = invoke_bench(args.bench_bin, args.contender, max_blocks, args.samples)
+    raw0 = invoke_bench(args.bench_bin, args.contender, max_blocks, args.samples, args.variant)
     eval0 = eval_single_run(raw0["blocks"], args.threshold, required_blocks=args.blocks)
     eval0["checksum"] = raw0["checksum"]
     runs.append(eval0)
@@ -249,7 +256,7 @@ def main(argv: Sequence[str]) -> int:
     rerun_verdicts: List[str] = []
     if eval0["verdict"] == "INCONCLUSIVE":
         for _ in range(2):
-            raw = invoke_bench(args.bench_bin, args.contender, max_blocks, args.samples)
+            raw = invoke_bench(args.bench_bin, args.contender, max_blocks, args.samples, args.variant)
             ev = eval_single_run(raw["blocks"], args.threshold, required_blocks=args.blocks)
             ev["checksum"] = raw["checksum"]
             runs.append(ev)
@@ -260,6 +267,7 @@ def main(argv: Sequence[str]) -> int:
     final_verdict = resolve_rerun_verdicts(str(eval0["verdict"]), rerun_verdicts)
     report = {
         "workload": args.workload,
+        "variant": args.variant,
         "contender": args.contender,
         "threshold": args.threshold,
         "final_verdict": final_verdict,
