@@ -188,7 +188,7 @@ impl SpinBarrier {
     }
     let mut spins = 0u32;
     while self.epoch.0.load(Ordering::Acquire) == g && !self.aborted.load(Ordering::Acquire) {
-      if spins < 256 {
+      if spins < 8192 {
         core::hint::spin_loop();
         spins += 1;
       } else {
@@ -707,7 +707,7 @@ impl<T: W6Target + 'static> W6Runner<T> {
                 go_park = true;
                 break;
               }
-              if spins < 256 {
+              if spins < 8192 {
                 core::hint::spin_loop();
                 spins += 1;
               } else {
@@ -775,7 +775,7 @@ impl<T: W6Target + 'static> W6Runner<T> {
       }
       let mut spins = 0u32;
       while self.shared.ready_workers.0.load(Ordering::Acquire) < bg {
-        if spins < 256 {
+        if spins < 8192 {
           core::hint::spin_loop();
           spins += 1;
         } else {
@@ -863,7 +863,7 @@ impl<T: W6Target + 'static> W6Runner<T> {
     if bg > 0 {
       let mut spins = 0u32;
       while self.shared.done_workers.0.load(Ordering::Acquire) < bg {
-        if spins < 256 {
+        if spins < 8192 {
           core::hint::spin_loop();
           spins += 1;
         } else {

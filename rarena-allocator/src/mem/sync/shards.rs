@@ -320,6 +320,7 @@ pub(crate) struct SyncSlabShard<
 > {
   direct_meta: [Option<NonNull<u8>>; 257],
   partial_meta: [Option<NonNull<u8>>; MAX_SLAB_CLASSES],
+  first_meta_granule: Option<NonNull<u8>>,
   partial_head: [u32; MAX_SLAB_CLASSES],
   full_head: [u32; MAX_SLAB_CLASSES],
   empty_head: [u32; MAX_SLAB_CLASSES],
@@ -355,6 +356,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     Self {
       direct_meta: [None; 257],
       partial_meta: [None; MAX_SLAB_CLASSES],
+      first_meta_granule: None,
       partial_head: [DESC_NONE; MAX_SLAB_CLASSES],
       full_head: [DESC_NONE; MAX_SLAB_CLASSES],
       empty_head: [DESC_NONE; MAX_SLAB_CLASSES],
@@ -392,8 +394,15 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
   /// `pid` must be a Live slab descriptor owned by this shard.
   #[inline(always)]
   unsafe fn meta_ptr(&self, pid: u32) -> NonNull<u8> {
-    // SAFETY: `pid` was published to `slab_dir` with `Release` before entering this shard's lists.
-    unsafe { lookup_dir_slot::<u8>(PAGE_SHIFT, self.slab_dir, pid) }
+    if (pid as usize) < (1usize << (PAGE_SHIFT - 6))
+      && let Some(base) = self.first_meta_granule
+    {
+      // SAFETY: Directory slot 0 is write-once immutable after publication and `pid` fits in it.
+      unsafe { base.byte_add((pid as usize) * core::mem::size_of::<SlabMeta>()) }
+    } else {
+      // SAFETY: `pid` was published to `slab_dir` with `Release` before entering this shard's lists.
+      unsafe { lookup_dir_slot::<u8>(PAGE_SHIFT, self.slab_dir, pid) }
+    }
   }
 
   #[inline(always)]
@@ -671,6 +680,12 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
       pid
     };
     self.owned_pages += 1;
+
+    if self.first_meta_granule.is_none() && (pid as usize) < (1usize << (PAGE_SHIFT - 6)) {
+      // SAFETY: `pid` lies in directory slot 0, which was just published with `Release`.
+      let base = unsafe { (&*self.slab_dir.as_ptr()).load(Ordering::Acquire) };
+      self.first_meta_granule = NonNull::new(base);
+    }
 
     // SAFETY: `pid` was just committed and belongs exclusively to this shard.
     let meta_ptr = unsafe { self.meta_ptr(pid) };

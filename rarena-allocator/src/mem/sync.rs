@@ -407,8 +407,27 @@ mod tls_binding {
     drop(pref);
   }
 
+  #[cfg(not(all(loom, test)))]
+  #[derive(Clone, Copy)]
+  struct FastTlsHint {
+    arena_id: u64,
+    shard_idx: u16,
+    pagemap_gen: u32,
+  }
+
+  #[cfg(not(all(loom, test)))]
+  impl FastTlsHint {
+    const EMPTY: Self = Self {
+      arena_id: 0,
+      shard_idx: 0,
+      pagemap_gen: 0,
+    };
+  }
+
   impl Drop for TlsShardCache {
     fn drop(&mut self) {
+      #[cfg(not(all(loom, test)))]
+      let _ = SYNC_FAST_HINT.try_with(|hint| hint.set(FastTlsHint::EMPTY));
       let _ = SYNC_TEARDOWN_TERMINATED.try_with(|flag| flag.set(true));
       for slot in &self.slots {
         // Move evicted metadata onto the stack before releasing the `PresenceRef` so reentrant
@@ -428,6 +447,7 @@ mod tls_binding {
   #[cfg(not(all(loom, test)))]
   std::thread_local! {
     static SYNC_TEARDOWN_TERMINATED: Cell<bool> = const { Cell::new(false) };
+    static SYNC_FAST_HINT: Cell<FastTlsHint> = const { Cell::new(FastTlsHint::EMPTY) };
     static SYNC_TLS_CACHE: TlsShardCache = const { TlsShardCache::new() };
   }
 
@@ -435,6 +455,27 @@ mod tls_binding {
   loom::thread_local! {
     static SYNC_TEARDOWN_TERMINATED: Cell<bool> = Cell::new(false);
     static SYNC_TLS_CACHE: TlsShardCache = TlsShardCache::new();
+  }
+
+  /// Explicitly runs TLS cache teardown on the current Loom thread before `thread::join`.
+  ///
+  /// Loom runs `loom::thread_local!` destructors at model end rather than on individual thread
+  /// exit, so models testing thread-exit abandonment invoke this right before returning.
+  #[cfg(all(loom, test))]
+  pub(super) fn flush_current_thread_for_loom() {
+    let _ = SYNC_TEARDOWN_TERMINATED.try_with(|flag| flag.set(true));
+    let _ = SYNC_TLS_CACHE.try_with(|cache| {
+      for slot in &cache.slots {
+        let old_ptr = slot.presence.replace(None);
+        let old_shard = slot.shard_idx.get();
+        let old_gen = slot.pagemap_gen.get();
+        let old_wrap = slot.wrap_epoch.get();
+        slot.arena_id.set(0);
+        if let Some(ptr) = old_ptr {
+          abandon_slot(ptr, old_shard, old_gen, old_wrap);
+        }
+      }
+    });
   }
 
   #[inline]
@@ -495,10 +536,18 @@ mod tls_binding {
     pagemap_gen: u32,
     _max_shards: u16,
   ) -> bool {
+    #[cfg(not(all(loom, test)))]
+    if let Ok(hint) = SYNC_FAST_HINT.try_with(Cell::get)
+      && hint.arena_id == arena_id
+    {
+      return hint.shard_idx == owner_shard && hint.pagemap_gen == pagemap_gen;
+    }
     with_cache(|cache| {
       for slot in &cache.slots {
         if slot.arena_id.get() == arena_id {
-          return slot.shard_idx.get() == owner_shard && slot.pagemap_gen.get() == pagemap_gen;
+          let shard = slot.shard_idx.get();
+          let pm_gen = slot.pagemap_gen.get();
+          return shard == owner_shard && pm_gen == pagemap_gen;
         }
       }
       false
@@ -515,6 +564,13 @@ mod tls_binding {
     max_shards: u16,
     overflow_counter: &AtomicU64,
   ) -> (u16, u32) {
+    #[cfg(not(all(loom, test)))]
+    if let Ok(hint) = SYNC_FAST_HINT.try_with(Cell::get)
+      && hint.arena_id == arena_id
+    {
+      return (hint.shard_idx, hint.pagemap_gen);
+    }
+
     // Fast hit check without retaining or touching any atomic state word.
     let fast_hit = with_cache(|cache| {
       for slot in &cache.slots {
@@ -525,7 +581,17 @@ mod tls_binding {
             cache.clock.set(tick);
             slot.last_use.set(tick);
           }
-          return Some((slot.shard_idx.get(), slot.pagemap_gen.get()));
+          let shard_idx = slot.shard_idx.get();
+          let pagemap_gen = slot.pagemap_gen.get();
+          #[cfg(not(all(loom, test)))]
+          let _ = SYNC_FAST_HINT.try_with(|h| {
+            h.set(FastTlsHint {
+              arena_id,
+              shard_idx,
+              pagemap_gen,
+            });
+          });
+          return Some((shard_idx, pagemap_gen));
         }
       }
       None
@@ -632,12 +698,22 @@ mod tls_binding {
       let old_wrap = slot.wrap_epoch.replace(wrap_epoch);
       slot.arena_id.set(arena_id);
       slot.last_use.set(tick);
+      #[cfg(not(all(loom, test)))]
+      let _ = SYNC_FAST_HINT.try_with(|h| {
+        h.set(FastTlsHint {
+          arena_id,
+          shard_idx,
+          pagemap_gen,
+        });
+      });
       old_ptr.map(|p| (p, old_shard, old_gen, old_wrap))
     });
 
     match evicted {
       None => {
         // Thread entered teardown before installing into TLS; abandon the newly claimed shard.
+        #[cfg(not(all(loom, test)))]
+        let _ = SYNC_FAST_HINT.try_with(|h| h.set(FastTlsHint::EMPTY));
         abandon_slot(new_ptr, shard_idx, pagemap_gen, wrap_epoch);
         (max_shards, 1)
       }
@@ -714,11 +790,15 @@ mod tls_binding {
   ) -> (u16, u32) {
     (max_shards, 1)
   }
+
+  #[cfg(all(loom, test))]
+  pub(super) fn flush_current_thread_for_loom() {}
 }
 
 /// Owner-exclusive shard payload guarded by `ShardSlot::lock`.
 struct ShardInner<S, M> {
   remote_head: usize,
+  drain_countdown: u16,
   engine: S,
   metrics: M,
 }
@@ -743,6 +823,7 @@ impl<S, M: Default> ShardSlot<S, M> {
       stub_next: CachePad128::new(AtomicUsize::new(REMOTE_NONE)),
       lock: SyncLock::new(ShardInner {
         remote_head: REMOTE_STUB,
+        drain_countdown: 0,
         engine,
         metrics: M::default(),
       }),
@@ -967,6 +1048,44 @@ fn mpsc_push_stub<S, M>(slot: &ShardSlot<S, M>, root: NonNull<u8>) {
   slot.stub_next.0.store(REMOTE_NONE, Ordering::Relaxed);
   let prev = slot.remote_tail.0.swap(REMOTE_STUB, Ordering::AcqRel);
   mpsc_node_next(slot, root, prev).store(REMOTE_STUB, Ordering::Release);
+}
+
+/// Fast consumer pop that never touches `slot.remote_tail` and never re-pushes `REMOTE_STUB`.
+///
+/// Leaves at most one trailing sentinel node parked in `inner.remote_head` until another producer
+/// links a successor or a full [`mpsc_pop`] runs on cache miss or maintenance.
+#[inline]
+fn mpsc_pop_fast<S, M>(
+  slot: &ShardSlot<S, M>,
+  inner: &mut ShardInner<S, M>,
+  root: NonNull<u8>,
+) -> Option<usize> {
+  let mut head = inner.remote_head;
+  let mut next = mpsc_node_next(slot, root, head).load(Ordering::Acquire);
+  if head == REMOTE_STUB {
+    if next == REMOTE_NONE {
+      return None;
+    }
+    inner.remote_head = next;
+    head = next;
+    next = mpsc_node_next(slot, root, head).load(Ordering::Acquire);
+  }
+  if next != REMOTE_NONE {
+    inner.remote_head = next;
+    #[cfg(all(loom, test))]
+    // SAFETY: `head` is detached from the queue and no producer may access it again.
+    unsafe {
+      ptr::drop_in_place(
+        root
+          .byte_add(head & !REMOTE_REALLOC_FLAG)
+          .cast::<AtomicUsize>()
+          .as_ptr(),
+      );
+    }
+    Some(head)
+  } else {
+    None
+  }
 }
 
 #[inline]
@@ -1856,6 +1975,77 @@ impl<A: SyncArenaBackend> SyncCell<A> {
     tls_binding::peek_matches(self.arena_id, owner_shard, pagemap_gen, self.max_shards)
   }
 
+  #[inline]
+  fn recycle_remote_node(
+    &self,
+    inner: &mut ShardInner<A::Shard, <A::Metrics as MetricsPolicy>::Storage>,
+    raw_off: usize,
+  ) {
+    let is_realloc = Self::METRICS_ENABLED && (raw_off & REMOTE_REALLOC_FLAG) != 0;
+    let off = if Self::METRICS_ENABLED {
+      raw_off & !REMOTE_REALLOC_FLAG
+    } else {
+      raw_off
+    };
+    let Some((g, entry)) = self.load_pagemap_for_off(off) else {
+      return;
+    };
+    let addr = self.region_root_addr.wrapping_add(off);
+    let prev_phys = match entry.decode(g) {
+      Some(SyncPageOwner::SmallSlab { desc_id, .. }) if A::HAS_SLAB => {
+        // SAFETY: `desc_id` came from `PageMap` for this live allocation owned by this shard.
+        unsafe {
+          inner.engine.dealloc_slab(
+            &self.pool.0,
+            &self.slab_empty_page_cache_limit,
+            desc_id,
+            addr,
+          )
+        }
+      }
+      Some(SyncPageOwner::TlsfSpan { desc_id, .. }) if A::HAS_TLSF => {
+        // SAFETY: `desc_id` came from `PageMap` for this live allocation owned by this shard.
+        unsafe {
+          inner.engine.dealloc_tlsf(
+            &self.pool.0,
+            &self.tlsf_empty_span_cache_limit,
+            desc_id,
+            addr,
+          )
+        }
+      }
+      _ => 0,
+    };
+    if Self::METRICS_ENABLED {
+      self.global_metrics.sub_live(prev_phys);
+      if !is_realloc {
+        inner.metrics.record_region_dealloc(prev_phys);
+      }
+    }
+  }
+
+  /// Opportunistically drains up to `limit` linked nodes without touching `remote_tail` or
+  /// re-pushing `REMOTE_STUB`.
+  #[inline(never)]
+  fn drain_remote_fast(
+    &self,
+    slot: &ShardSlot<A::Shard, <A::Metrics as MetricsPolicy>::Storage>,
+    inner: &mut ShardInner<A::Shard, <A::Metrics as MetricsPolicy>::Storage>,
+    limit: usize,
+  ) {
+    if !(A::HAS_SLAB || A::HAS_TLSF) {
+      return;
+    }
+    let mut drained = 0usize;
+    while drained < limit {
+      let Some(raw_off) = mpsc_pop_fast(slot, inner, self.usable_base) else {
+        break;
+      };
+      drained += 1;
+      self.recycle_remote_node(inner, raw_off);
+    }
+  }
+
   /// Drains up to `limit` nodes (`usize::MAX` for full drain) from `slot`'s MPSC remote-free queue.
   fn drain_remote(
     &self,
@@ -1866,6 +2056,7 @@ impl<A: SyncArenaBackend> SyncCell<A> {
     if !(A::HAS_SLAB || A::HAS_TLSF) {
       return DrainOutcome::Empty;
     }
+    inner.drain_countdown = self.remote_drain_batch.saturating_sub(1);
     let mut drained = 0usize;
     while drained < limit {
       match mpsc_pop(slot, inner, self.usable_base) {
@@ -1873,47 +2064,7 @@ impl<A: SyncArenaBackend> SyncCell<A> {
         PopResult::Stalled => return DrainOutcome::Stalled,
         PopResult::Node(raw_off) => {
           drained += 1;
-          let is_realloc = Self::METRICS_ENABLED && (raw_off & REMOTE_REALLOC_FLAG) != 0;
-          let off = if Self::METRICS_ENABLED {
-            raw_off & !REMOTE_REALLOC_FLAG
-          } else {
-            raw_off
-          };
-          let Some((g, entry)) = self.load_pagemap_for_off(off) else {
-            continue;
-          };
-          let addr = self.region_root_addr.wrapping_add(off);
-          let prev_phys = match entry.decode(g) {
-            Some(SyncPageOwner::SmallSlab { desc_id, .. }) if A::HAS_SLAB => {
-              // SAFETY: `desc_id` came from `PageMap` for this live allocation owned by this shard.
-              unsafe {
-                inner.engine.dealloc_slab(
-                  &self.pool.0,
-                  &self.slab_empty_page_cache_limit,
-                  desc_id,
-                  addr,
-                )
-              }
-            }
-            Some(SyncPageOwner::TlsfSpan { desc_id, .. }) if A::HAS_TLSF => {
-              // SAFETY: `desc_id` came from `PageMap` for this live allocation owned by this shard.
-              unsafe {
-                inner.engine.dealloc_tlsf(
-                  &self.pool.0,
-                  &self.tlsf_empty_span_cache_limit,
-                  desc_id,
-                  addr,
-                )
-              }
-            }
-            _ => 0,
-          };
-          if Self::METRICS_ENABLED {
-            self.global_metrics.sub_live(prev_phys);
-            if !is_realloc {
-              inner.metrics.record_region_dealloc(prev_phys);
-            }
-          }
+          self.recycle_remote_node(inner, raw_off);
         }
       }
     }
@@ -1993,6 +2144,16 @@ impl<A: SyncArenaBackend> SyncCell<A> {
     layout: Layout,
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, AllocError> {
+    self.allocate_raw_region_with_shard::<EPOCH_VIEW, RECORD_ALLOC>(layout, zeroed, None)
+  }
+
+  #[inline]
+  fn allocate_raw_region_with_shard<const EPOCH_VIEW: bool, const RECORD_ALLOC: bool>(
+    &self,
+    layout: Layout,
+    zeroed: bool,
+    bound_shard: Option<(u16, u32)>,
+  ) -> Result<NonNull<[u8]>, AllocError> {
     let mut scavenged = false;
 
     if !EPOCH_VIEW && A::HAS_HUGE && layout.size() >= self.huge_direct_threshold {
@@ -2029,7 +2190,10 @@ impl<A: SyncArenaBackend> SyncCell<A> {
       }
     }
 
-    let (shard_idx, pagemap_gen) = self.bind_shard();
+    let (shard_idx, pagemap_gen) = match bound_shard {
+      Some(s) => s,
+      None => self.bind_shard(),
+    };
     let shards = self.shards.as_slice();
     let Some(slot) = shards.get(shard_idx as usize) else {
       return Err(AllocError);
@@ -2037,12 +2201,13 @@ impl<A: SyncArenaBackend> SyncCell<A> {
 
     loop {
       let mut inner = slot.lock.lock();
-      if (A::HAS_SLAB || A::HAS_TLSF)
-        && self.remote_drain_batch != 0
-        && (inner.remote_head != REMOTE_STUB
-          || slot.stub_next.0.load(Ordering::Relaxed) != REMOTE_NONE)
-      {
-        let _ = self.drain_remote(slot, &mut inner, self.remote_drain_batch as usize);
+      if (A::HAS_SLAB || A::HAS_TLSF) && self.remote_drain_batch != 0 {
+        if inner.drain_countdown == 0 {
+          inner.drain_countdown = self.remote_drain_batch - 1;
+          self.drain_remote_fast(slot, &mut inner, self.remote_drain_batch as usize);
+        } else {
+          inner.drain_countdown -= 1;
+        }
       }
 
       if EPOCH_VIEW || (!A::HAS_SLAB && !A::HAS_TLSF && A::HAS_EPOCH) {
@@ -2211,7 +2376,19 @@ impl<A: SyncArenaBackend> SyncCell<A> {
     layout: Layout,
     zeroed: bool,
   ) -> Result<(NonNull<[u8]>, bool), AllocError> {
-    if let Ok(block) = self.allocate_raw_region::<EPOCH_VIEW, false>(layout, zeroed) {
+    self.allocate_raw_view_with_shard::<EPOCH_VIEW>(layout, zeroed, None)
+  }
+
+  #[inline]
+  fn allocate_raw_view_with_shard<const EPOCH_VIEW: bool>(
+    &self,
+    layout: Layout,
+    zeroed: bool,
+    bound_shard: Option<(u16, u32)>,
+  ) -> Result<(NonNull<[u8]>, bool), AllocError> {
+    if let Ok(block) =
+      self.allocate_raw_region_with_shard::<EPOCH_VIEW, false>(layout, zeroed, bound_shard)
+    {
       return Ok((block, false));
     }
     if Self::FALLBACK_GLOBAL {
@@ -2592,16 +2769,18 @@ impl<A: SyncArenaBackend> SyncCell<A> {
 
       // Local relocation: release `shard.lock` BEFORE allocating destination so `scavenge` and
       // `Global` run with zero locks held, then re-acquire `owner_shard` to free old locally.
-      let (new_block, fallback) = match self.allocate_raw_view::<EPOCH_VIEW>(new, false) {
-        Ok(v) => v,
-        Err(err) => {
-          self.diagnostics.record_oom();
-          if Self::METRICS_ENABLED {
-            self.global_metrics.record_global_failed_alloc();
+      let (new_block, fallback) =
+        match self.allocate_raw_view_with_shard::<EPOCH_VIEW>(new, false, Some((my_shard, my_gen)))
+        {
+          Ok(v) => v,
+          Err(err) => {
+            self.diagnostics.record_oom();
+            if Self::METRICS_ENABLED {
+              self.global_metrics.record_global_failed_alloc();
+            }
+            return Err(err);
           }
-          return Err(err);
-        }
-      };
+        };
       // SAFETY: Source and destination are live disjoint allocations; source uses root provenance.
       unsafe {
         let src = self.usable_base.byte_add(off);
@@ -2686,16 +2865,17 @@ impl<A: SyncArenaBackend> SyncCell<A> {
     }
 
     // Foreign shard resize: never inspect or mutate `owner_shard`'s metadata!
-    let (new_block, fallback) = match self.allocate_raw_view::<EPOCH_VIEW>(new, false) {
-      Ok(v) => v,
-      Err(err) => {
-        self.diagnostics.record_oom();
-        if Self::METRICS_ENABLED {
-          self.global_metrics.record_global_failed_alloc();
+    let (new_block, fallback) =
+      match self.allocate_raw_view_with_shard::<EPOCH_VIEW>(new, false, Some((my_shard, my_gen))) {
+        Ok(v) => v,
+        Err(err) => {
+          self.diagnostics.record_oom();
+          if Self::METRICS_ENABLED {
+            self.global_metrics.record_global_failed_alloc();
+          }
+          return Err(err);
         }
-        return Err(err);
-      }
-    };
+      };
     // SAFETY: Source and destination are live disjoint allocations; source uses root provenance.
     unsafe {
       let src = self.usable_base.byte_add(off);

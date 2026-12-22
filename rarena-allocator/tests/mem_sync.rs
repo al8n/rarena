@@ -62,13 +62,15 @@ struct Page4K([MaybeUninit<u8>; 4096]);
 
 struct SyncHookAllocator;
 
+type HookCell = Cell<Option<fn()>>;
+
 thread_local! {
   static IN_HOOK: Cell<bool> = const { Cell::new(false) };
-  static ON_ALLOC_HOOK: Cell<Option<fn()>> = const { Cell::new(None) };
-  static ON_DEALLOC_HOOK: Cell<Option<fn()>> = const { Cell::new(None) };
+  static ON_ALLOC_HOOK: HookCell = const { Cell::new(None) };
+  static ON_DEALLOC_HOOK: HookCell = const { Cell::new(None) };
 }
 
-fn run_hook(slot: &'static std::thread::LocalKey<Cell<Option<fn()>>>) {
+fn run_hook(slot: &'static std::thread::LocalKey<HookCell>) {
   let _ = IN_HOOK.try_with(|in_hook| {
     if in_hook.get() {
       return;
@@ -1471,6 +1473,7 @@ fn handle_try_destroy_reports_shared_handles_and_busy() {
         .with_backing(BackingKind::AlignedHeap)
         .with_virtual_capacity(16 * 4096),
     )
+    .with_epoch(EpochOptions::new().with_chunk_size(4096))
     .with_sync(SyncOptions::new().with_max_shards(2));
 
   let h1 = SyncEpochArena::<12>::try_new(opts).unwrap().into_handle();

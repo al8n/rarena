@@ -156,11 +156,16 @@ mod imp {
         }
       }
 
+      #[cold]
+      #[inline(never)]
+      fn wake_one(&self) {
+        let _ = rustix::thread::futex::wake(&self.state, rustix::thread::futex::Flags::PRIVATE, 1);
+      }
+
       #[inline]
       pub(super) fn unlock(&self) {
         if self.state.swap(UNLOCKED, Ordering::Release) == CONTENDED {
-          let _ =
-            rustix::thread::futex::wake(&self.state, rustix::thread::futex::Flags::PRIVATE, 1);
+          self.wake_one();
         }
       }
     }

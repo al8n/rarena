@@ -305,6 +305,7 @@ mod loom_models {
     ShardSlot, SyncEpochArena, SyncSlabArena, SyncTlsfArena, mpsc_pop, mpsc_push_user,
     pack_presence_word,
     pool::{AtomicBool, AtomicPtr, AtomicUsize},
+    tls_binding,
   };
   use crate::mem::{
     config::SizeClassTable,
@@ -433,6 +434,7 @@ mod loom_models {
         unsafe { blk.cast::<u8>().as_ptr().write(0x5A) };
         p_a.store(blk.cast::<u8>().as_ptr(), Ordering::Release);
         // Thread A exits immediately, transitioning shard 0 Active -> Abandoned.
+        tls_binding::flush_current_thread_for_loom();
       });
 
       let h_b = handle.clone();
@@ -456,6 +458,7 @@ mod loom_models {
         let blk = h_c.allocate(layout).unwrap();
         // SAFETY: `blk` was just allocated with `layout`.
         unsafe { h_c.deallocate(blk.cast(), layout) };
+        tls_binding::flush_current_thread_for_loom();
       });
 
       t_a.join().unwrap();
@@ -599,6 +602,7 @@ mod loom_models {
       let t1 = thread::spawn(move || {
         let blk = h1.allocate(layout).unwrap();
         p1.store(blk.cast::<u8>().as_ptr(), Ordering::Release);
+        tls_binding::flush_current_thread_for_loom();
       });
 
       let h2 = handle.clone();

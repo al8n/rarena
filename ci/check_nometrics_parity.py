@@ -197,18 +197,18 @@ def strip_metrics_from_sync_rs(source: str) -> str:
             1,
         ),
         (
-            "          let is_realloc = Self::METRICS_ENABLED && (raw_off & REMOTE_REALLOC_FLAG) != 0;\n"
-            "          let off = if Self::METRICS_ENABLED {\n"
-            "            raw_off & !REMOTE_REALLOC_FLAG\n"
-            "          } else {\n"
-            "            raw_off\n"
-            "          };\n",
-            "          let off = raw_off;\n",
+            "    let is_realloc = Self::METRICS_ENABLED && (raw_off & REMOTE_REALLOC_FLAG) != 0;\n"
+            "    let off = if Self::METRICS_ENABLED {\n"
+            "      raw_off & !REMOTE_REALLOC_FLAG\n"
+            "    } else {\n"
+            "      raw_off\n"
+            "    };\n",
+            "    let off = raw_off;\n",
             1,
         ),
         (
-            "          let prev_phys = match entry.decode(g) {\n",
-            "          let _ = match entry.decode(g) {\n",
+            "    let prev_phys = match entry.decode(g) {\n",
+            "    let _ = match entry.decode(g) {\n",
             1,
         ),
         (
