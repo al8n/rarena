@@ -67,21 +67,23 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-bench-check-
       - name: Compile all benchmarks
         run: cargo bench -p rarena-allocator --all-features --benches --no-run
-      - name: Verify W3, W4, and W5 portable checksums, op-counters, and negative controls
+      - name: Verify W3, W4, W5, and O1-O4 portable checksums, op-counters, and negative controls
         shell: bash
         run: |
           set -euo pipefail
           cargo bench -p rarena-allocator --bench w3_epoch -- --verify
           cargo bench -p rarena-allocator --bench w4_tlsf -- --verify
           cargo bench -p rarena-allocator --bench w5_overaligned -- --verify
+          cargo bench -p rarena-allocator --no-default-features --features offset,std --bench offset_perf -- --verify
       - name: Selftest benchmark Python evaluators
         if: matrix.label == 'ubuntu-x86_64'
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m py_compile ci/abba_w3.py ci/check_nometrics_parity.py
+          python3 -m py_compile ci/abba_w3.py ci/check_nometrics_parity.py ci/check_offset_callgrind.py
           python3 ci/abba_w3.py --selftest
           python3 ci/check_nometrics_parity.py --selftest
+          python3 ci/check_offset_callgrind.py --selftest
 
   w3-abba:
     name: w3-abba (${{ matrix.label }})
@@ -251,3 +253,107 @@ jobs:
           if [ -n "${{ github.event.pull_request.base.sha }}" ]; then
             git worktree remove --force "$RUNNER_TEMP/merge-base"
           fi
+
+  offset-abba:
+    name: offset-abba (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: ubuntu-x86_64
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            label: ubuntu-aarch64
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C llvm-args=-align-all-functions=6 -C target-cpu=native
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C llvm-args=-align-all-functions=6 -C target-cpu=native
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust MSRV
+        run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
+      - name: Cache cargo registry
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-offset-abba-reg-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-offset-abba-reg-
+      - name: Build offset_perf benchmark binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin_path="$(cargo bench -p rarena-allocator --no-default-features --features offset,std --bench offset_perf --target "${{ matrix.target }}" --no-run --message-format=json \
+            | python3 -c 'import json,sys; exes=[m["executable"] for line in sys.stdin if (m:=json.loads(line)).get("reason")=="compiler-artifact" and m.get("executable") and m.get("target",{}).get("name")=="offset_perf"]; assert exes, "offset_perf binary not found"; print(exes[-1])')"
+          echo "OFFSET_BIN=$bin_path" >> "$GITHUB_ENV"
+      - name: Run O1-O4 ABBA contender gates
+        shell: bash
+        env:
+          BLOCKS: ${{ inputs.blocks || '10' }}
+          SAMPLES: ${{ inputs.samples || '100' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/offset-abba"
+          {
+            echo "## Offset O1-O4 ABBA Results (${{ matrix.label }})"
+            echo ""
+            echo "| Comparison | Geom Mean | 95% CI | Gate | Verdict |"
+            echo "| :--- | :---: | :---: | :---: | :---: |"
+          } > "$RUNNER_TEMP/offset-abba/summary.md"
+          rc=0
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O1_single_bump_uninit --label O1 --contender o1_vs_v07 --threshold 0.45 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o1_vs_v07.json" --enforce | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O1_single_bump_uninit --label O1-unsync --contender o1_unsync_vs_v07 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o1_unsync_vs_v07.json" | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O2_skl_contiguous_vs_3way --label O2 --contender o2_vs_v07 --threshold 0.40 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o2_vs_v07.json" --enforce | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O2_skl_contiguous_vs_3way --label O2-direct --contender o2_direct_vs_v07 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o2_direct_vs_v07.json" | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O3_mt_sub_bump_throughput --label O3-vs-v07 --contender o3_vs_v07 --threshold 0.25 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o3_vs_v07.json" --enforce | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O3_mt_sub_bump_throughput --label O3-vs-direct --contender o3_vs_direct --threshold 0.65 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o3_vs_direct.json" --enforce | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O4_freelist_churn_o1 --label O4-opt --contender o4_opt --threshold 0.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o4_opt.json" --enforce | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O4_freelist_churn_o1 --label O4-pess --contender o4_pess --threshold 0.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o4_pess.json" --enforce | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
+          cat "$RUNNER_TEMP/offset-abba/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+      - name: Upload Offset ABBA artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: offset-abba-${{ matrix.label }}
+          path: ${{ runner.temp }}/offset-abba/
+          retention-days: 30
+
+  offset-callgrind:
+    name: offset-callgrind
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust MSRV and valgrind
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
+          sudo apt-get update && sudo apt-get install -y valgrind
+      - name: Cache cargo registry
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ubuntu-offset-callgrind-reg-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ubuntu-offset-callgrind-reg-
+      - name: Run deterministic Callgrind (Ir, D1mr, DLmr) gates for O1, O2, O4
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 ci/check_offset_callgrind.py --repo-root . --work-dir "$RUNNER_TEMP/offset-callgrind" --summary-out "$GITHUB_STEP_SUMMARY"
+      - name: Upload Offset Callgrind artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: offset-callgrind
+          path: ${{ runner.temp }}/offset-callgrind/
+          retention-days: 30

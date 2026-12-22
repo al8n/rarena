@@ -9,7 +9,8 @@ RUSTFLAGS="-Zsanitizer=address" \
   cargo test -p rarena-allocator --all-features --target "$TARGET" --lib
 RUSTFLAGS="-Zsanitizer=address" \
   cargo test -p rarena-allocator --all-features --target "$TARGET" \
-  --test mem_local --test mem_tlsf --test mem_reentry --test mem_tls --test mem_tracing --test mem_leaks
+  --test mem_local --test mem_tlsf --test mem_reentry --test mem_tls --test mem_tracing --test mem_leaks \
+  --test offset_uninit_msan --test offset_persistence --test offset_v0_compat
 
 echo "=== AddressSanitizer (TLSF invalidation and redzone hooks + negative controls) ==="
 RUSTFLAGS="-Zsanitizer=address --cfg rarena_asan_poison" \
@@ -23,7 +24,8 @@ RUSTFLAGS="-Zsanitizer=leak" \
   cargo test -Zbuild-std -p rarena-allocator --release --all-features --target "$TARGET" --lib
 RUSTFLAGS="-Zsanitizer=leak" \
   cargo test -Zbuild-std -p rarena-allocator --release --all-features --target "$TARGET" \
-  --test mem_local --test mem_tlsf --test mem_reentry --test mem_tls --test mem_tracing
+  --test mem_local --test mem_tlsf --test mem_reentry --test mem_tls --test mem_tracing \
+  --test offset_uninit_msan --test offset_persistence --test offset_v0_compat
 
 echo "=== MemorySanitizer ==="
 RUSTFLAGS="-Zsanitizer=memory -Zsanitizer-memory-track-origins" \
@@ -35,10 +37,31 @@ RUSTFLAGS="-Zsanitizer=memory -Zsanitizer-memory-track-origins" \
 RUSTFLAGS="-Zsanitizer=memory -Zsanitizer-memory-track-origins" \
   cargo test -Zbuild-std -p rarena-allocator --release --no-default-features --features offset,std,memmap --target "$TARGET" \
   --lib
+RUSTFLAGS="-Zsanitizer=memory -Zsanitizer-memory-track-origins" \
+  cargo test -Zbuild-std -p rarena-allocator --release --no-default-features --features offset,std,memmap --target "$TARGET" \
+  --test offset_uninit_msan
+
+echo "=== MemorySanitizer negative control (offset_msan_neg) ==="
+msan_log="$(mktemp)"
+trap 'rm -f "$msan_log"' EXIT
+if RUSTFLAGS="-Zsanitizer=memory -Zsanitizer-memory-track-origins --cfg rarena_msan_neg" \
+  cargo test -Zbuild-std -p rarena-allocator --release --no-default-features \
+  --features offset,std --target "$TARGET" --test offset_msan_neg > "$msan_log" 2>&1; then
+  echo "::error::offset_msan_neg unexpectedly passed without MSan abort!" >&2
+  cat "$msan_log" >&2
+  exit 1
+fi
+if ! grep -Fq "MemorySanitizer: use-of-uninitialized-value" "$msan_log"; then
+  echo "::error::offset_msan_neg failed without expected MSan diagnostic!" >&2
+  cat "$msan_log" >&2
+  exit 1
+fi
+echo "MSan negative control aborted with use-of-uninitialized-value as required."
 
 echo "=== ThreadSanitizer ==="
 RUSTFLAGS="-Zsanitizer=thread" \
   cargo test -Zbuild-std -p rarena-allocator --all-features --target "$TARGET" --lib
 RUSTFLAGS="-Zsanitizer=thread" \
   cargo test -Zbuild-std -p rarena-allocator --all-features --target "$TARGET" \
-  --test mem_local --test mem_tlsf --test mem_reentry --test mem_tls --test mem_tracing
+  --test mem_local --test mem_tlsf --test mem_reentry --test mem_tls --test mem_tracing \
+  --test offset_uninit_msan --test offset_persistence --test offset_v0_compat
