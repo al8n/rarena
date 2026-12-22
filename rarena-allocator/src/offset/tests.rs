@@ -23,15 +23,6 @@ fn loom_cfg_witness_active() {
   });
 }
 
-#[cfg(all(not(feature = "std"), not(all(loom, test))))]
-#[test]
-fn offset_varint_errors_remain_const_without_std() {
-  const DECODE: DecodeError = DecodeError::other("bad varint");
-  const ENCODE: EncodeError = EncodeError::other("short buf");
-  assert_eq!(DECODE, DecodeError::Other("bad varint"));
-  assert_eq!(ENCODE, EncodeError::Other("short buf"));
-}
-
 macro_rules! common_unit_tests {
   ($prefix: literal: $ty:ty {
     type Header = $header:ty;
@@ -6376,7 +6367,7 @@ pub(crate) fn error_variants<A: Allocator>() {
   let s = std::format!("{e}");
   assert!(s.contains("42") && s.contains("10"));
 
-  // Exercise DecodeVarintError path via invalid LEB128 data
+  // Bytes that are no LEB128 value.
   {
     let a = Options::new().with_capacity(1024).alloc::<A>().unwrap();
     let mut buf = a.alloc_bytes(10).unwrap();
@@ -6387,10 +6378,10 @@ pub(crate) fn error_variants<A: Allocator>() {
     unsafe { buf.detach() };
     // SAFETY: Buffer was initialized above with 10 bytes and has no concurrent writers.
     let result = unsafe { a.get_u32_varint(buf.offset()) };
-    if let Err(Error::DecodeVarintError(e)) = result {
-      let s = std::format!("{e}");
-      let _ = s;
-    }
+    assert_eq!(
+      result,
+      Err(Error::DecodeVarint(DecodeVarintError::Overflow))
+    );
   }
 
   // Test std::error::Error trait
@@ -8023,10 +8014,10 @@ pub(crate) fn error_mmap_display() {
   let _ = std::format!("{err}");
 }
 
-/// Exercises DecodeVarintError Display path.
+/// Exercises the display of a varint that cannot be decoded.
 #[cfg(all(not(all(loom, test)), feature = "std"))]
 pub(crate) fn error_varint_display() {
-  let err = Error::DecodeVarintError(varing::DecodeError::overflow());
+  let err = Error::from(DecodeVarintError::Overflow);
   let display = std::format!("{err}");
   assert!(!display.is_empty());
 }
@@ -9047,6 +9038,70 @@ pub(crate) fn read_only_operations<A: Allocator + Debug>(prefix: &str) {
   // lock_exclusive on readonly mmap
   a.lock_exclusive().unwrap();
   a.unlock().unwrap();
+}
+
+#[cfg(not(all(loom, test)))]
+#[test]
+fn varint_errors_tell_what_is_missing() {
+  let arena = Options::new()
+    .with_capacity(256)
+    .alloc::<unsync::Arena>()
+    .unwrap();
+  let numbers = |err: InsufficientSpace| (err.requested().get(), err.available());
+
+  // There is room for one byte. 300 takes two.
+  let mut buf = arena.alloc_bytes(3).unwrap();
+  buf.put_u16_le(0).unwrap();
+  let space = buf.put_u32_varint(300).unwrap_err();
+  assert_eq!(numbers(space), (2, 1));
+  assert_eq!(buf.len(), 2);
+  let mut owned = arena.alloc_bytes_owned(1).unwrap();
+  assert_eq!(
+    numbers(owned.put_i128_varint(i128::MIN).unwrap_err()),
+    (19, 1)
+  );
+  let mut vacant = arena.alloc_uninit(1).unwrap();
+  assert_eq!(
+    numbers(vacant.put_u64_varint(u64::MAX).unwrap_err()),
+    (10, 1)
+  );
+  assert!(vacant.is_empty());
+
+  // The encoding goes on behind the last byte.
+  let mut buf = arena.alloc_bytes(2).unwrap();
+  buf.put_slice(&[0x80; 2]).unwrap();
+  let cut_off = buf.get_u32_varint().unwrap_err();
+  let DecodeVarintError::InsufficientData(data) = cut_off else {
+    panic!("{cut_off}");
+  };
+  assert_eq!((data.required(), data.available()), (None, 2));
+
+  // Three times seven bits, all set, are no `u16`.
+  let mut buf = arena.alloc_bytes(3).unwrap();
+  buf.put_slice(&[0xFF, 0xFF, 0x7F]).unwrap();
+  assert_eq!(buf.get_u16_varint(), Err(DecodeVarintError::Overflow));
+  // SAFETY: The three bytes were written above, and nothing writes to them.
+  assert_eq!(
+    unsafe { arena.get_u16_varint(buf.offset()) },
+    Err(Error::DecodeVarint(DecodeVarintError::Overflow))
+  );
+
+  let data = buf.get_slice(4).unwrap_err();
+  assert_eq!(data.required().map(NonZeroUsize::get), Some(4));
+  assert_eq!(data.available(), 3);
+
+  #[cfg(feature = "std")]
+  {
+    use std::io::{Error as IoError, ErrorKind};
+
+    assert_eq!(IoError::from(space).kind(), ErrorKind::WriteZero);
+    assert_eq!(IoError::from(data).kind(), ErrorKind::UnexpectedEof);
+    assert_eq!(IoError::from(cut_off).kind(), ErrorKind::UnexpectedEof);
+    assert_eq!(
+      IoError::from(DecodeVarintError::Overflow).kind(),
+      ErrorKind::InvalidData
+    );
+  }
 }
 
 #[cfg(not(all(loom, test)))]

@@ -93,7 +93,8 @@ macro_rules! impl_leb128_utils_for_allocator {
     };
 
     paste::paste! {
-      varing::[< decode_ $ty _varint >](buf).map_err(Into::into)
+      varing::[< decode_ $ty _varint >](buf)
+        .map_err(|err| Error::DecodeVarint(DecodeVarintError::from_varing(err)))
     }
   }};
 }

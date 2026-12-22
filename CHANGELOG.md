@@ -7,6 +7,9 @@
 - `Buffer` is sealed.
 - `Options::{map, map_mut, map_copy, map_copy_read_only}_with_path_builder` are gone, and so is the
   re-export of `either`. Build the path first.
+- No type of `varing` is left in the interface. `InsufficientData` and `InsufficientSpace` are types
+  of this crate, `put_*_varint` returns the latter, and `get_*_varint` of a buffer returns the new
+  `DecodeVarintError`. `Error::DecodeVarintError` is now `Error::DecodeVarint(DecodeVarintError)`.
 
 `offset`, FEATURES
 

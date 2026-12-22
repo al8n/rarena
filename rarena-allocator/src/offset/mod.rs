@@ -444,10 +444,13 @@ macro_rules! put_varint {
     paste::paste! {
       #[doc = "Put a `" $ty "` value into the buffer in LEB128 format, returning bytes written."]
       #[inline]
-      pub fn $name(&mut self, value: $ty) -> Result<NonZeroUsize, varing::ConstEncodeError> {
+      pub fn $name(&mut self, value: $ty) -> Result<NonZeroUsize, InsufficientSpace> {
         let mut tmp = [0u8; 19];
-        let max_len = (self.capacity() - self.len).min(tmp.len());
-        let len = varing::[< encode_ $ty _varint_to >](value, &mut tmp[..max_len])?;
+        let available = self.capacity() - self.len;
+        let max_len = available.min(tmp.len());
+        let len = varing::[< encode_ $ty _varint_to >](value, &mut tmp[..max_len]).map_err(|_| {
+          InsufficientSpace::new(varing::[< encoded_ $ty _varint_len >](value), available)
+        })?;
         // SAFETY: `len.get() <= max_len <= self.capacity() - self.len`.
         unsafe {
           core::ptr::copy_nonoverlapping(
@@ -761,9 +764,8 @@ macro_rules! get_varint {
     paste::paste! {
       #[doc = "Decodes a `" $ty "` value in LEB128 format from the initialized prefix."]
       #[inline]
-      pub fn $name(&self) -> Result<(NonZeroUsize, $ty), varing::ConstDecodeError> {
-        varing::[< decode_ $ty _varint >](self)
-          .map(|(bytes, value)| (bytes, value as $ty))
+      pub fn $name(&self) -> Result<(NonZeroUsize, $ty), DecodeVarintError> {
+        varing::[< decode_ $ty _varint >](self).map_err(DecodeVarintError::from_varing)
       }
 
       #[doc = "Decodes a `" $ty "` value in LEB128 format from the initialized prefix, panicking on error."]

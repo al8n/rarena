@@ -1,6 +1,6 @@
 use core::{hash::BuildHasher, num::NonZeroUsize, slice};
 
-use super::{Allocator, Error};
+use super::{Allocator, DecodeVarintError, Error};
 
 /// Safe read-only view over a read-only file-backed `offset` arena.
 ///
@@ -65,7 +65,8 @@ macro_rules! ro_get_varint {
         let gap = (allocated - offset).min($max_len);
         // SAFETY: Read-only arena has initialized bytes over `[offset..offset + gap)` and no writers.
         let buf = unsafe { slice::from_raw_parts(self.arena.raw_ptr().add(offset), gap) };
-        varing::[<decode_ $ty _varint>](buf).map_err(Into::into)
+        varing::[<decode_ $ty _varint>](buf)
+          .map_err(|err| Error::DecodeVarint(DecodeVarintError::from_varing(err)))
       }
     }
   };
