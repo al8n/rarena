@@ -787,6 +787,8 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
       }
       empty_id
     } else {
+      // SAFETY: Offset 0 is `Region::usable_base`.
+      let root = unsafe { pool.ptr_at(0) };
       let (pid, _) = self.descriptors.acquire(
         pool,
         1,
@@ -794,8 +796,8 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
         TagMode::SmallSlab,
         |span| Ok(span.offset),
         |span, _| {
-          // SAFETY: `span.offset` lies within `pool`'s operational window.
-          let page_base = unsafe { pool.ptr_at(span.offset) };
+          // SAFETY: `span.offset` lies within `pool`'s operational window from `root`.
+          let page_base = unsafe { root.byte_add(span.offset) };
           SlabMeta::new::<T>(span, page_base, cls as u8, geom)
         },
       )?;
