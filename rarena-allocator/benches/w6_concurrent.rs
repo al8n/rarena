@@ -877,10 +877,10 @@ impl<T: W6Target + 'static> W6Runner<T> {
     }
 
     let mut acc = W6_ACC_INIT;
-    for tid in 0..self.shared.num_threads {
-      acc = fold(acc, self.shared.accs[tid][0].0.load(Ordering::Relaxed));
-      acc = fold(acc, self.shared.accs[tid][1].0.load(Ordering::Relaxed));
-      acc = fold(acc, self.shared.accs[tid][2].0.load(Ordering::Relaxed));
+    for accs in self.shared.accs.iter().take(self.shared.num_threads) {
+      for phase in accs {
+        acc = fold(acc, phase.0.load(Ordering::Relaxed));
+      }
     }
     Ok(acc)
   }
