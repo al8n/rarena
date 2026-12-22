@@ -1,0 +1,28 @@
+error[E0200]: the trait `TlsSlotOwner` requires an `unsafe impl` declaration
+ --> tests/ui/tls_slot_owner_unsafe.rs:9:1
+  |
+9 | impl TlsSlotOwner for FakeOwner {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: the trait `TlsSlotOwner` cannot be safely implemented for `FakeOwner`
+  = note: the trait has been marked unsafe
+
+error[E0423]: cannot initialize a tuple struct which contains private fields
+  --> tests/ui/tls_slot_owner_unsafe.rs:18:11
+   |
+18 |   let _ = TlsKeyToken(());
+   |           ^^^^^^^^^^^
+   |
+note: constructor is not visible here due to private fields
+  --> src/mem/tls.rs
+   |
+   | pub struct TlsKeyToken(());
+   |                        ^^ private field
+
+error[E0133]: call to unsafe function `TlsEpochHandle::<H>::__new` is unsafe and requires unsafe block
+  --> tests/ui/tls_slot_owner_unsafe.rs:19:11
+   |
+19 |   let _ = TlsEpochHandle::<FakeOwner>::__new();
+   |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ call to unsafe function
+   |
+   = note: consult the function's documentation for information on how to avoid undefined behavior

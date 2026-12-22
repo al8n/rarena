@@ -504,14 +504,22 @@ unsafe impl<A: LocalEpochBackend + 'static> Allocator for TlsEpochKey<A> {
   super::local::allocator_methods!();
 }
 
-/// Macro implementation detail binding a generated TLS handle type to its private `TlsKey`.
+/// Private capability token gating [`TlsSlotOwner::__rarena_tls_key`] to this module.
 #[doc(hidden)]
-pub trait TlsSlotOwner: Copy + 'static {
+pub struct TlsKeyToken(());
+
+/// Macro implementation detail binding a generated TLS handle type to its private `TlsKey`.
+///
+/// # Safety
+/// Implementations must deterministically return the unique static [`TlsKey`] bound to `Self`'s
+/// own private thread-local slot without side effects, callbacks, or unwinding.
+#[doc(hidden)]
+pub unsafe trait TlsSlotOwner: Copy + 'static {
   /// Concrete arena backend owned by this thread-local slot.
   type Backend: LocalArenaBackend + 'static;
 
   /// Returns the private [`TlsKey`] bound to `Self`'s thread-local slot.
-  fn __rarena_tls_key() -> TlsKey<Self::Backend>;
+  fn __rarena_tls_key(token: TlsKeyToken) -> TlsKey<Self::Backend>;
 }
 
 /// Thread-confined, zero-sized epoch view sharing its primary TLS handle's native slot.
@@ -534,9 +542,13 @@ impl<H> Clone for TlsEpochHandle<H> {
 
 impl<H> TlsEpochHandle<H> {
   /// Constructs a zero-sized epoch view for macro-generated `.epoch()` methods.
+  ///
+  /// # Safety
+  /// Only the macro-generated `define_tls_arena!` handle type `H` may construct its epoch view,
+  /// and `H::Backend` must implement [`LocalEpochBackend`].
   #[doc(hidden)]
   #[inline]
-  pub const fn __new() -> Self {
+  pub const unsafe fn __new() -> Self {
     Self { _tag: PhantomData }
   }
 }
@@ -548,60 +560,67 @@ where
   /// Snapshot the calling thread's arena, including any retained frees.
   #[inline]
   pub fn stats(&self) -> Result<ArenaStats, TlsControlError> {
-    H::__rarena_tls_key().stats()
+    H::__rarena_tls_key(TlsKeyToken(())).stats()
   }
 
   /// Drain diagnostic events without changing ownership or lifetime metrics.
   #[inline]
   pub fn take_diagnostics(&self) -> Result<DiagnosticsSnapshot, TlsControlError> {
-    H::__rarena_tls_key().take_diagnostics()
+    H::__rarena_tls_key(TlsKeyToken(())).take_diagnostics()
   }
 
   /// Drain caches across all engines and optionally release free physical pages.
   #[inline]
   pub fn purge(&self, mode: PurgeMode) -> Result<PurgeReport, TlsControlError> {
-    H::__rarena_tls_key().purge(mode)
+    H::__rarena_tls_key(TlsKeyToken(())).purge(mode)
   }
 
   /// Seal the current epoch without invalidating live blocks.
   #[inline]
   pub fn advance_epoch(&self) -> Result<(), TlsControlError> {
-    H::__rarena_tls_key().advance_epoch()
+    H::__rarena_tls_key(TlsKeyToken(())).advance_epoch()
   }
 
   /// Recycle idle chunks in this thread's epoch engine.
   #[inline]
   pub fn reset_idle(&self) -> Result<(), TlsControlError> {
-    H::__rarena_tls_key().reset_idle()
+    H::__rarena_tls_key(TlsKeyToken(())).reset_idle()
   }
 
   /// Reset all epoch chunks if no epoch allocations remain live.
   #[inline]
   pub fn try_reset_all(&self) -> Result<(), TlsResetError> {
-    H::__rarena_tls_key().try_reset_all()
+    H::__rarena_tls_key(TlsKeyToken(())).try_reset_all()
   }
 }
 
-// SAFETY: Every `TlsEpochHandle<H>` is thread-confined and shares the exact same `TlsSlot`
-// admission guard, retention counters, and destruction protocol as `H`.
+// SAFETY: `TlsSlotOwner`'s safety contract guarantees `H::__rarena_tls_key` deterministically
+// returns the unique thread-confined `TlsKey` for `H`'s single `TlsSlot` without side effects or
+// unwinding, sharing its admission guard, retention counters, and destruction protocol.
 unsafe impl<H: TlsSlotOwner> Allocator for TlsEpochHandle<H>
 where
   H::Backend: LocalEpochBackend,
 {
   #[inline]
   fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-    Allocator::allocate(&H::__rarena_tls_key().epoch_key(), layout)
+    Allocator::allocate(&H::__rarena_tls_key(TlsKeyToken(())).epoch_key(), layout)
   }
 
   #[inline]
   fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-    Allocator::allocate_zeroed(&H::__rarena_tls_key().epoch_key(), layout)
+    Allocator::allocate_zeroed(&H::__rarena_tls_key(TlsKeyToken(())).epoch_key(), layout)
   }
 
   #[inline]
   unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
     // SAFETY: forwarded unchanged to the shared slot's epoch view.
-    unsafe { Allocator::deallocate(&H::__rarena_tls_key().epoch_key(), ptr, layout) }
+    unsafe {
+      Allocator::deallocate(
+        &H::__rarena_tls_key(TlsKeyToken(())).epoch_key(),
+        ptr,
+        layout,
+      )
+    }
   }
 
   #[inline]
@@ -612,7 +631,14 @@ where
     new: Layout,
   ) -> Result<NonNull<[u8]>, AllocError> {
     // SAFETY: the caller guarantees the grow contract.
-    unsafe { Allocator::grow(&H::__rarena_tls_key().epoch_key(), ptr, old, new) }
+    unsafe {
+      Allocator::grow(
+        &H::__rarena_tls_key(TlsKeyToken(())).epoch_key(),
+        ptr,
+        old,
+        new,
+      )
+    }
   }
 
   #[inline]
@@ -623,7 +649,14 @@ where
     new: Layout,
   ) -> Result<NonNull<[u8]>, AllocError> {
     // SAFETY: the caller guarantees the grow_zeroed contract.
-    unsafe { Allocator::grow_zeroed(&H::__rarena_tls_key().epoch_key(), ptr, old, new) }
+    unsafe {
+      Allocator::grow_zeroed(
+        &H::__rarena_tls_key(TlsKeyToken(())).epoch_key(),
+        ptr,
+        old,
+        new,
+      )
+    }
   }
 
   #[inline]
@@ -634,7 +667,14 @@ where
     new: Layout,
   ) -> Result<NonNull<[u8]>, AllocError> {
     // SAFETY: the caller guarantees the shrink contract.
-    unsafe { Allocator::shrink(&H::__rarena_tls_key().epoch_key(), ptr, old, new) }
+    unsafe {
+      Allocator::shrink(
+        &H::__rarena_tls_key(TlsKeyToken(())).epoch_key(),
+        ptr,
+        old,
+        new,
+      )
+    }
   }
 }
 
@@ -765,11 +805,15 @@ macro_rules! define_tls_arena {
     $(#[cfg($cfg)])*
     $(#[allow($allow)])*
     $(#[expect($expect)])*
-    impl $crate::mem::tls::TlsSlotOwner for $name {
+    // SAFETY: Each expansion binds `$name` deterministically to its own private static slot
+    // without side effects, callbacks, or unwinding.
+    unsafe impl $crate::mem::tls::TlsSlotOwner for $name {
       type Backend = $backend;
 
       #[inline]
-      fn __rarena_tls_key() -> $crate::mem::tls::TlsKey<$backend> {
+      fn __rarena_tls_key(
+        _: $crate::mem::tls::TlsKeyToken,
+      ) -> $crate::mem::tls::TlsKey<$backend> {
         Self::__rarena_key()
       }
     }
@@ -791,7 +835,8 @@ macro_rules! define_tls_arena {
         $crate::mem::tls::TlsKey<$backend>: ::core::borrow::Borrow<$crate::mem::tls::TlsKey<__RarenaEpoch>>,
       {
         let _ = self;
-        $crate::mem::tls::TlsEpochHandle::__new()
+        // SAFETY: `Self` is this macro-generated handle and the `Borrow` bound enforces an epoch backend.
+        unsafe { $crate::mem::tls::TlsEpochHandle::__new() }
       }
 
       #[inline]
