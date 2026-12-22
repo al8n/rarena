@@ -120,10 +120,9 @@ pub(crate) struct EpochCore<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const 
 impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   EpochCore<PAGE_SHIFT, TAIL_LIFO, AUTO_RESET>
 {
-  /// Validate the full bootstrap, including every descriptor page required by
-  /// eager initialization. A lazy arena must still be able to create one chunk.
-  pub(crate) fn layout(usable_len: usize, opts: EpochOptions) -> Result<MetadataLayout, InitError> {
-    let layout = MetadataLayout::new::<PAGE_SHIFT>(usable_len, 1)?;
+  /// Minimum data granules needed to hold `opts.initial_chunks().max(1)` chunks plus their
+  /// descriptor metadata granules.
+  pub(crate) fn min_data_granules(opts: EpochOptions) -> Result<usize, InitError> {
     let chunks = opts.initial_chunks().max(1);
     if opts.max_chunks().is_some_and(|max| max < chunks) {
       return Err(InitError::InvalidOptions);
@@ -132,14 +131,35 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
       bytes_to_granules_ceil(opts.chunk_size(), PAGE_SHIFT).ok_or(InitError::InvalidOptions)?;
     let descriptors =
       meta_granules_for_descriptors(chunks, PAGE_SHIFT).ok_or(InitError::CapacityTooSmall)?;
-    let minimum = chunks
+    chunks
       .checked_mul(pages as usize)
       .and_then(|data| data.checked_add(descriptors))
-      .ok_or(InitError::CapacityTooSmall)?;
+      .ok_or(InitError::CapacityTooSmall)
+  }
+
+  /// Validate the full bootstrap, including every descriptor page required by
+  /// eager initialization. A lazy arena must still be able to create one chunk.
+  pub(crate) fn layout(usable_len: usize, opts: EpochOptions) -> Result<MetadataLayout, InitError> {
+    let layout = MetadataLayout::new::<PAGE_SHIFT>(usable_len, 1)?;
+    let minimum = Self::min_data_granules(opts)?;
     if minimum > layout.num_data_granules() as usize {
       return Err(InitError::CapacityTooSmall);
     }
     Ok(layout)
+  }
+
+  /// # Safety
+  /// `pool` is fresh, `directory` belongs exclusively to this engine, and its backing remains live
+  /// while the engine exists. All subsequent operations must pair this engine with this same pool.
+  pub(crate) unsafe fn new_with_directory(
+    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    directory: usize,
+    opts: EpochOptions,
+    zero_on_free: bool,
+  ) -> Result<Self, InitError> {
+    // SAFETY: The caller reserves `directory` in `pool` exclusively for this engine.
+    let engine = unsafe { Self::empty_with_directory(pool, directory, opts, zero_on_free)? };
+    engine.initialize(pool)
   }
 
   /// # Safety
@@ -152,14 +172,14 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     zero_on_free: bool,
   ) -> Result<Self, InitError> {
     // SAFETY: The caller reserves this pool's first directory for the engine.
-    let engine = unsafe { Self::empty(pool, opts, zero_on_free)? };
-    engine.initialize(pool)
+    unsafe { Self::new_with_directory(pool, 0, opts, zero_on_free) }
   }
 
   /// # Safety
-  /// The directory and backing requirements of new apply here as well.
-  unsafe fn empty(
+  /// The directory and backing requirements of `new_with_directory` apply here as well.
+  unsafe fn empty_with_directory(
     pool: &GranuleSpanPool<PAGE_SHIFT>,
+    directory: usize,
     opts: EpochOptions,
     zero_on_free: bool,
   ) -> Result<Self, InitError> {
@@ -187,8 +207,8 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
       next_generation: 1,
       initial_chunks: opts.initial_chunks(),
       max_chunks: opts.max_chunks(),
-      // SAFETY: The constructor owns the fresh first directory exclusively.
-      descriptors: unsafe { DescriptorPool::new(pool, 0, 1 << 30)? },
+      // SAFETY: The constructor owns `directory` exclusively.
+      descriptors: unsafe { DescriptorPool::new(pool, directory, 1 << 30)? },
     })
   }
 
@@ -509,6 +529,46 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
       && addr.wrapping_add(old.size()) == self.active_ptr.addr().get()
   }
 
+  /// Attempts to deallocate `addr` directly from the disjoint active chunk without touching
+  /// `PageMap`. Returns `Some(rewound)` if `addr` belonged to the active chunk, or `None` if it
+  /// belongs to an inactive epoch chunk or another engine in a composite arena.
+  ///
+  /// # Safety
+  /// If `addr` lies in `[active_base, active_end)`, it identifies a live allocation fitting `old`
+  /// and the caller relinquishes all access to it.
+  #[inline(always)]
+  pub(crate) unsafe fn try_deallocate_active(&mut self, addr: usize, old: Layout) -> Option<bool> {
+    if self.is_active_tail(addr, old) {
+      // SAFETY: The live block ends at the root-derived active cursor.
+      let block = unsafe { self.active_ptr.byte_sub(old.size()) };
+      if self.zero_on_free {
+        // SAFETY: The caller relinquishes exactly these payload bytes.
+        unsafe { scrub(block, old.size()) };
+      }
+      self.active_live_allocs -= 1;
+      if AUTO_RESET && self.active_live_allocs == 0 {
+        self.active_ptr = self.active_base;
+        return Some(false);
+      }
+      self.active_ptr = block;
+      return Some(true);
+    }
+    let rel = addr.wrapping_sub(self.active_base.addr().get());
+    if rel >= self.active_cap() {
+      return None;
+    }
+    if self.zero_on_free {
+      // SAFETY: Epoch returns exactly the requested size, so old covers all
+      // relinquished bytes without entering any neighboring live allocation.
+      unsafe { scrub(self.active_base.byte_add(rel), old.size()) };
+    }
+    self.active_live_allocs -= 1;
+    if AUTO_RESET && self.active_live_allocs == 0 {
+      self.active_ptr = self.active_base;
+    }
+    Some(false)
+  }
+
   /// Return whether a tail rewind occurred. A last-free automatic reset is
   /// independent of TAIL_LIFO and does not count as a rewind.
   ///
@@ -522,36 +582,12 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     addr: usize,
     old: Layout,
   ) -> bool {
-    if self.is_active_tail(addr, old) {
-      // SAFETY: The live block ends at the root-derived active cursor.
-      let block = unsafe { self.active_ptr.byte_sub(old.size()) };
-      if self.zero_on_free {
-        // SAFETY: The caller relinquishes exactly these payload bytes.
-        unsafe { scrub(block, old.size()) };
-      }
-      self.active_live_allocs -= 1;
-      if AUTO_RESET && self.active_live_allocs == 0 {
-        self.active_ptr = self.active_base;
-        return false;
-      }
-      self.active_ptr = block;
-      return true;
+    // SAFETY: Caller guarantees `addr` and `old` identify a live epoch allocation.
+    if let Some(rewound) = unsafe { self.try_deallocate_active(addr, old) } {
+      return rewound;
     }
-    let rel = addr.wrapping_sub(self.active_base.addr().get());
-    if rel >= self.active_cap() {
-      // SAFETY: This live region block is outside the disjoint active range.
-      unsafe { self.deallocate_inactive(pool, addr, old) };
-      return false;
-    }
-    if self.zero_on_free {
-      // SAFETY: Epoch returns exactly the requested size, so old covers all
-      // relinquished bytes without entering any neighboring live allocation.
-      unsafe { scrub(self.active_base.byte_add(rel), old.size()) };
-    }
-    self.active_live_allocs -= 1;
-    if AUTO_RESET && self.active_live_allocs == 0 {
-      self.active_ptr = self.active_base;
-    }
+    // SAFETY: This live region block is outside the disjoint active range.
+    unsafe { self.deallocate_inactive(pool, addr, old) };
     false
   }
 
@@ -726,7 +762,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     skip: usize,
   ) -> Result<Self, InitError> {
     // SAFETY: The caller supplies a fresh pool as for normal initialization.
-    let mut engine = unsafe { Self::empty(pool, opts, zero_on_free)? };
+    let mut engine = unsafe { Self::empty_with_directory(pool, 0, opts, zero_on_free)? };
     engine.descriptors.fail_at(point, skip);
     engine.initialize(pool)
   }
@@ -773,7 +809,14 @@ fn c4_active_replacement_rollback_and_sealed_frees() {
   let root = NonNull::from(&mut storage.0).cast::<u8>();
   // SAFETY: The aligned storage stays exclusively assigned to this pool and
   // its one descriptor directory. Its entire prefix is initialized to zero.
-  let mut pool = unsafe { GranuleSpanPool::<12>::new(root, layout) };
+  let mut pool = unsafe {
+    GranuleSpanPool::<12>::new(
+      root,
+      layout,
+      #[cfg(rarena_asan_poison)]
+      false,
+    )
+  };
   // SAFETY: This fresh pool and directory are used only by this engine.
   let mut epoch = unsafe { EpochCore::<12, true, true>::new(&mut pool, opts, true) }.unwrap();
   let half = Layout::new::<[u8; 2048]>();

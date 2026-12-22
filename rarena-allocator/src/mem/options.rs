@@ -1,7 +1,10 @@
 //! Configuration types and sealed policy traits for `mem` arenas.
 
 use super::{
-  config::{TlsfProfile, tlsf_max_block_size, tlsf_max_span_bytes, tlsf_min_block_size},
+  config::{
+    TlsfProfile, is_valid_small_max_shift, tlsf_max_block_size, tlsf_max_span_bytes,
+    tlsf_min_block_size,
+  },
   error::InitError,
   math::{bytes_to_granules_ceil, granule_size, granules_to_bytes, is_valid_page_shift},
   sealed,
@@ -332,6 +335,90 @@ impl Default for TlsfOptions {
   }
 }
 
+/// Configuration for the small-object slab engine (`SlabCore` / `LocalSlabArena` and composite
+/// slab views).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, vitrina::View)]
+#[view(
+  get(by = copy, const, attrs(inline)),
+  with(const, attrs(inline)),
+  set(const, attrs(inline)),
+  view = none
+)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SlabOptions {
+  /// Maximum number of empty slab pages cached per size class before returning excess empty pages
+  /// immediately to `GranuleSpanPool`.
+  empty_page_cache_limit: usize,
+}
+
+impl SlabOptions {
+  /// Creates default slab options (`2` cached empty pages per size class).
+  #[inline]
+  pub const fn new() -> Self {
+    Self {
+      empty_page_cache_limit: 2,
+    }
+  }
+}
+
+impl Default for SlabOptions {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+/// Configuration for concurrent (`Send + Sync`) sharded arenas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, vitrina::View)]
+#[view(
+  get(by = copy, const, attrs(inline)),
+  with(const, attrs(inline)),
+  set(const, attrs(inline)),
+  view = none
+)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SyncOptions {
+  /// Maximum number of dynamic thread-owned shards (`1..=4095`).
+  ///
+  /// An additional permanent shared overflow shard (`index = max_shards`) always exists for
+  /// threads beyond this count, non-native-TLS or `no_std + alloc` callers, and thread-teardown
+  /// callers.
+  max_shards: u16,
+  /// Maximum number of remote-free nodes opportunistically drained on a local fast-path
+  /// `allocate` before proceeding (`0` disables opportunistic fast-path draining; slow paths,
+  /// `stats`, `purge`, scavenge, and `Drop` always drain completely).
+  remote_drain_batch: u16,
+  /// Whether pool or `EpochOptions::max_chunks` exhaustion automatically runs one coalesced
+  /// cross-shard scavenge pass before failing or invoking `FallbackGlobal`.
+  scavenge_on_oom: bool,
+}
+
+impl SyncOptions {
+  /// Maximum valid dynamic shard count (`4095`).
+  ///
+  /// Index `max_shards` is reserved for the permanent overflow shard, fitting all shard indices
+  /// `0..=4095` into 12 bits of the atomic page map entry.
+  pub const MAX_DYNAMIC_SHARDS: u16 = 4095;
+
+  /// Creates default concurrent arena options (`32` dynamic shards, `64`-node fast-path remote
+  /// drain batch, automatic scavenge on pool or chunk-cap exhaustion enabled).
+  #[inline]
+  pub const fn new() -> Self {
+    Self {
+      max_shards: 32,
+      remote_drain_batch: 64,
+      scavenge_on_oom: true,
+    }
+  }
+}
+
+impl Default for SyncOptions {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
 /// Top-level configuration for `mem` arenas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(
@@ -349,6 +436,12 @@ pub struct Options {
   /// TLSF engine configuration.
   #[cfg_attr(feature = "serde", serde(default))]
   tlsf: TlsfOptions,
+  /// Slab engine configuration.
+  #[cfg_attr(feature = "serde", serde(default))]
+  slab: SlabOptions,
+  /// Concurrent sharded arena configuration.
+  #[cfg_attr(feature = "serde", serde(default))]
+  sync: SyncOptions,
 }
 
 impl Options {
@@ -359,7 +452,18 @@ impl Options {
       memory: MemoryOptions::new(),
       epoch: EpochOptions::new(),
       tlsf: TlsfOptions::new(),
+      slab: SlabOptions::new(),
+      sync: SyncOptions::new(),
     }
+  }
+
+  /// Validates concurrent sharding option invariants (`1 <= max_shards <= 4095`).
+  #[inline]
+  pub const fn validate_sync(&self) -> Result<(), InitError> {
+    if self.sync.max_shards == 0 || self.sync.max_shards > SyncOptions::MAX_DYNAMIC_SHARDS {
+      return Err(InitError::InvalidOptions);
+    }
+    Ok(())
   }
 
   /// Validates common option invariants for the given `PAGE_SHIFT` (`12..=20`) for an owned backing.
@@ -417,6 +521,137 @@ impl Options {
     &self,
   ) -> Result<u32, InitError> {
     if let Err(err) = self.validate_external_backing() {
+      return Err(err);
+    }
+    self.tlsf.validate_composite_span::<PAGE_SHIFT, P>()
+  }
+
+  /// Validates option invariants for a standalone `LocalSlabArena` with an owned backing.
+  pub const fn validate_slab<const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32>(
+    &self,
+  ) -> Result<(), InitError> {
+    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
+      return Err(InitError::InvalidOptions);
+    }
+    self.validate_owned_backing()
+  }
+
+  /// Validates option invariants for a standalone `LocalSlabArena` backed by an external slice.
+  pub const fn validate_slab_external_slice<const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32>(
+    &self,
+  ) -> Result<(), InitError> {
+    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
+      return Err(InitError::InvalidOptions);
+    }
+    self.validate_external_backing()
+  }
+
+  /// Validates option invariants for a `LocalSlabTlsfArena` with an owned backing, returning the
+  /// rounded composite TLSF span length in granules.
+  pub const fn validate_slab_tlsf<
+    const PAGE_SHIFT: u32,
+    const SMALL_MAX_SHIFT: u32,
+    P: TlsfProfile,
+  >(
+    &self,
+  ) -> Result<u32, InitError> {
+    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
+      return Err(InitError::InvalidOptions);
+    }
+    self.validate_tlsf_composite::<PAGE_SHIFT, P>()
+  }
+
+  /// Validates option invariants for a `LocalSlabTlsfArena` backed by an external slice, returning
+  /// the rounded composite TLSF span length in granules.
+  pub const fn validate_slab_tlsf_external_slice<
+    const PAGE_SHIFT: u32,
+    const SMALL_MAX_SHIFT: u32,
+    P: TlsfProfile,
+  >(
+    &self,
+  ) -> Result<u32, InitError> {
+    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
+      return Err(InitError::InvalidOptions);
+    }
+    self.validate_tlsf_composite_external_slice::<PAGE_SHIFT, P>()
+  }
+
+  /// Validates option invariants for a `LocalTlsfEpochArena` with an owned backing, returning the
+  /// rounded composite TLSF span length in granules.
+  pub const fn validate_tlsf_epoch<const PAGE_SHIFT: u32, P: TlsfProfile>(
+    &self,
+  ) -> Result<u32, InitError> {
+    if let Err(err) = self.validate::<PAGE_SHIFT>() {
+      return Err(err);
+    }
+    self.tlsf.validate_composite_span::<PAGE_SHIFT, P>()
+  }
+
+  /// Validates option invariants for a `LocalTlsfEpochArena` backed by an external slice,
+  /// returning the rounded composite TLSF span length in granules.
+  pub const fn validate_tlsf_epoch_external_slice<const PAGE_SHIFT: u32, P: TlsfProfile>(
+    &self,
+  ) -> Result<u32, InitError> {
+    if let Err(err) = self.validate_external_slice::<PAGE_SHIFT>() {
+      return Err(err);
+    }
+    self.tlsf.validate_composite_span::<PAGE_SHIFT, P>()
+  }
+
+  /// Validates option invariants for a `LocalSlabEpochArena` with an owned backing.
+  pub const fn validate_slab_epoch<const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32>(
+    &self,
+  ) -> Result<(), InitError> {
+    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
+      return Err(InitError::InvalidOptions);
+    }
+    self.validate::<PAGE_SHIFT>()
+  }
+
+  /// Validates option invariants for a `LocalSlabEpochArena` backed by an external slice.
+  pub const fn validate_slab_epoch_external_slice<
+    const PAGE_SHIFT: u32,
+    const SMALL_MAX_SHIFT: u32,
+  >(
+    &self,
+  ) -> Result<(), InitError> {
+    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
+      return Err(InitError::InvalidOptions);
+    }
+    self.validate_external_slice::<PAGE_SHIFT>()
+  }
+
+  /// Validates option invariants for a `LocalHybridArena` with an owned backing, returning the
+  /// rounded composite TLSF span length in granules.
+  pub const fn validate_hybrid<
+    const PAGE_SHIFT: u32,
+    const SMALL_MAX_SHIFT: u32,
+    P: TlsfProfile,
+  >(
+    &self,
+  ) -> Result<u32, InitError> {
+    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
+      return Err(InitError::InvalidOptions);
+    }
+    if let Err(err) = self.validate::<PAGE_SHIFT>() {
+      return Err(err);
+    }
+    self.tlsf.validate_composite_span::<PAGE_SHIFT, P>()
+  }
+
+  /// Validates option invariants for a `LocalHybridArena` backed by an external slice, returning
+  /// the rounded composite TLSF span length in granules.
+  pub const fn validate_hybrid_external_slice<
+    const PAGE_SHIFT: u32,
+    const SMALL_MAX_SHIFT: u32,
+    P: TlsfProfile,
+  >(
+    &self,
+  ) -> Result<u32, InitError> {
+    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
+      return Err(InitError::InvalidOptions);
+    }
+    if let Err(err) = self.validate_external_slice::<PAGE_SHIFT>() {
       return Err(err);
     }
     self.tlsf.validate_composite_span::<PAGE_SHIFT, P>()

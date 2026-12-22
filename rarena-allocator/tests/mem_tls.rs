@@ -43,9 +43,12 @@ use std::sync::{
 };
 
 use rarena_allocator::mem::{
-  BackingKind, DefaultTlsfProfile, DestroyError, DetailedMetrics, EpochOptions, InitError,
-  LocalEpochInner, LocalTlsfInner, MemoryOptions, NoMetrics, Options, PurgeMode, ReturnError,
-  TlsControlError, TlsResetError, tls::define_tls_arena,
+  BackingKind, BitmapTracker, DefaultSlabClasses, DefaultTlsfProfile, DestroyError,
+  DetailedMetrics, EpochOptions, InitError, IntrusiveFreelist, LocalEpochInner, LocalHybridInner,
+  LocalSlabEpochInner, LocalSlabInner, LocalSlabTlsfInner, LocalTlsfEpochInner, LocalTlsfInner,
+  MemoryOptions, NoMetrics, Options, PurgeMode, ReturnError, SlabOptions, TlsControlError,
+  TlsResetError, TlsfOptions,
+  tls::{TlsEpochHandle, define_tls_arena},
 };
 
 fn small_heap_opts() -> Options {
@@ -294,7 +297,6 @@ fn c8_c9_tls_tlsf_lifecycle_reinit_and_detailed_metrics() {
     let l64 = Layout::from_size_align(64, 16).unwrap();
     let l128 = Layout::from_size_align(128, 64).unwrap();
 
-    // Uninitialized state: pure ZST succeeds; nonzero fails / no-ops.
     assert_eq!(h.allocate(zst).unwrap().len(), 0);
     // SAFETY: zst has size 0.
     unsafe { h.deallocate(zst.dangling_ptr(), zst) };
@@ -363,4 +365,259 @@ fn c8_c9_tls_tlsf_lifecycle_reinit_and_detailed_metrics() {
   })
   .join()
   .expect("TLS TLSF lifecycle thread panicked");
+}
+
+#[test]
+fn tls_slab_lifecycle_reinit_cache_limit_and_detailed_metrics() {
+  define_tls_arena!(struct TlsSlabFl: LocalSlabInner<'static, DefaultSlabClasses, IntrusiveFreelist, 16, 13, ReturnError, DetailedMetrics>;);
+  define_tls_arena!(struct TlsSlabBm: LocalSlabInner<'static, DefaultSlabClasses, BitmapTracker, 16, 13, ReturnError, NoMetrics>;);
+
+  assert_eq!(core::mem::size_of::<TlsSlabFl>(), 0);
+  assert_eq!(core::mem::size_of::<TlsSlabBm>(), 0);
+
+  std::thread::spawn(|| {
+    let h = TlsSlabFl::new();
+    let zst = Layout::from_size_align(0, 8).unwrap();
+    let l40 = Layout::from_size_align(40, 8).unwrap();
+    let l60 = Layout::from_size_align(60, 8).unwrap();
+
+    assert_eq!(h.allocate(zst).unwrap().len(), 0);
+    // SAFETY: zst has size 0.
+    unsafe { h.deallocate(zst.dangling_ptr(), zst) };
+    assert!(h.allocate(l40).is_err());
+    assert_eq!(TlsSlabFl::try_destroy(), Err(DestroyError::NotInitialized));
+    assert_eq!(
+      TlsSlabFl::set_slab_empty_page_cache_limit(1),
+      Err(TlsControlError::NotInitialized)
+    );
+
+    let opts = Options::new()
+      .with_memory(
+        MemoryOptions::new()
+          .with_backing(BackingKind::AlignedHeap)
+          .with_virtual_capacity(512 * 1024),
+      )
+      .with_slab(SlabOptions::new().with_empty_page_cache_limit(2));
+
+    TlsSlabFl::init(opts).expect("init slab");
+    assert_eq!(TlsSlabFl::init(opts), Err(InitError::AlreadyInitialized));
+
+    let p = h.allocate(l40).expect("alloc");
+    assert_eq!(p.len(), 40);
+    // SAFETY: p is live over 0..40.
+    unsafe { p.cast::<u8>().as_ptr().write_bytes(0x6D, 40) };
+    assert_eq!(
+      TlsSlabFl::try_destroy(),
+      Err(DestroyError::Busy { live_allocs: 1 })
+    );
+
+    // SAFETY: p is live with l40.
+    let p = unsafe { h.grow_zeroed(p.cast(), l40, l60) }.expect("grow_zeroed relocate");
+    assert_eq!(p.len(), 64);
+    let l64 = Layout::from_size_align(64, 8).unwrap();
+    // SAFETY: p is live with l60 inside a 64 B slot.
+    let p2 = unsafe { h.grow_zeroed(p.cast(), l60, l64) }.expect("grow_zeroed in-place");
+    assert_eq!(p2.cast::<u8>(), p.cast::<u8>());
+    // SAFETY: preserves 0..40 and zeroes 40..64.
+    unsafe {
+      let s = core::slice::from_raw_parts(p2.cast::<u8>().as_ptr(), 64);
+      assert!(s[..40].iter().all(|&b| b == 0x6D));
+      assert!(s[40..].iter().all(|&b| b == 0));
+      h.deallocate(p2.cast(), l64);
+    }
+
+    let st = TlsSlabFl::stats().unwrap();
+    assert!(st.slab().is_some() && st.epoch().is_none() && st.tlsf().is_none());
+    let m = st.metrics().unwrap();
+    assert_eq!(m.alloc_count(), 1);
+    assert_eq!(m.dealloc_count(), 1);
+    assert_eq!(m.realloc_count(), 2);
+    assert_eq!(m.in_place_grow_hits(), 1);
+    assert_eq!(st.slab().unwrap().empty_cached_pages(), 2);
+
+    TlsSlabFl::set_slab_empty_page_cache_limit(0).unwrap();
+    assert_eq!(
+      TlsSlabFl::stats()
+        .unwrap()
+        .slab()
+        .unwrap()
+        .empty_cached_pages(),
+      0
+    );
+    let _ = TlsSlabFl::purge(PurgeMode::ToPool).unwrap();
+    assert_eq!(TlsSlabFl::take_diagnostics().unwrap().purge_calls(), 1);
+
+    TlsSlabFl::try_destroy().expect("destroy cleanly");
+    assert_eq!(TlsSlabFl::stats(), Err(TlsControlError::NotInitialized));
+
+    TlsSlabFl::init(opts).expect("re-init slab");
+    let q = h.allocate_zeroed(l64).expect("alloc after re-init");
+    // SAFETY: q is live with l64.
+    unsafe { h.deallocate(q.cast(), l64) };
+    TlsSlabFl::try_destroy().expect("destroy final");
+
+    TlsSlabBm::init(opts).expect("init bitmap slab");
+    let bh = TlsSlabBm::new();
+    let b = bh.allocate_zeroed(l64).expect("bitmap alloc");
+    assert!(TlsSlabBm::stats().unwrap().metrics().is_none());
+    // SAFETY: b is live with l64.
+    unsafe { bh.deallocate(b.cast(), l64) };
+    TlsSlabBm::try_destroy().expect("destroy bitmap");
+  })
+  .join()
+  .expect("TLS slab lifecycle thread panicked");
+}
+
+#[test]
+fn tls_dual_view_composite_lifecycle_and_handles() {
+  define_tls_arena!(struct TlsSlabTlsf: LocalSlabTlsfInner<'static, DefaultSlabClasses, IntrusiveFreelist, DefaultTlsfProfile, 16, 13, ReturnError, DetailedMetrics>;);
+  define_tls_arena!(struct TlsTlsfEpoch: LocalTlsfEpochInner<'static, DefaultTlsfProfile, 16, true, true, ReturnError, DetailedMetrics>;);
+  define_tls_arena!(struct TlsSlabEpoch: LocalSlabEpochInner<'static, DefaultSlabClasses, IntrusiveFreelist, 16, 13, true, true, ReturnError, DetailedMetrics>;);
+  define_tls_arena!(struct TlsHybrid: LocalHybridInner<'static, DefaultSlabClasses, IntrusiveFreelist, DefaultTlsfProfile, 16, 13, true, true, ReturnError, DetailedMetrics>;);
+
+  assert_eq!(core::mem::size_of::<TlsSlabTlsf>(), 0);
+  assert_eq!(core::mem::size_of::<TlsTlsfEpoch>(), 0);
+  assert_eq!(core::mem::size_of::<TlsEpochHandle<TlsTlsfEpoch>>(), 0);
+  assert_eq!(core::mem::size_of::<TlsSlabEpoch>(), 0);
+  assert_eq!(core::mem::size_of::<TlsEpochHandle<TlsSlabEpoch>>(), 0);
+  assert_eq!(core::mem::size_of::<TlsHybrid>(), 0);
+  assert_eq!(core::mem::size_of::<TlsEpochHandle<TlsHybrid>>(), 0);
+
+  std::thread::spawn(|| {
+    let opts = Options::new()
+      .with_memory(
+        MemoryOptions::new()
+          .with_backing(BackingKind::AlignedHeap)
+          .with_virtual_capacity(2 * 1024 * 1024),
+      )
+      .with_epoch(
+        EpochOptions::new()
+          .with_chunk_size(64 * 1024)
+          .with_initial_chunks(1),
+      )
+      .with_slab(SlabOptions::new().with_empty_page_cache_limit(2))
+      .with_tlsf(
+        TlsfOptions::new()
+          .with_span_size(256 * 1024)
+          .with_huge_direct_threshold(256 * 1024)
+          .with_empty_span_cache_limit(2),
+      );
+
+    let l64 = Layout::from_size_align(64, 8).unwrap();
+    let l16k = Layout::from_size_align(16 * 1024, 64).unwrap();
+    let l256k = Layout::from_size_align(256 * 1024, 64 * 1024).unwrap();
+
+    // Uninitialized state on dual-view handle and epoch view.
+    let hyb = TlsHybrid::new();
+    let ep = hyb.epoch();
+    assert!(hyb.allocate(l64).is_err());
+    assert!(ep.allocate(l64).is_err());
+    assert_eq!(ep.stats(), Err(TlsControlError::NotInitialized));
+    assert_eq!(
+      TlsHybrid::set_tlsf_empty_span_cache_limit(1),
+      Err(TlsControlError::NotInitialized)
+    );
+
+    // Initialize LocalHybridInner in TLS and exercise primary + epoch views sharing one slot.
+    TlsHybrid::init(opts).expect("init hybrid");
+    assert_eq!(TlsHybrid::init(opts), Err(InitError::AlreadyInitialized));
+
+    let p_slab = hyb.allocate(l64).expect("slab");
+    let p_tlsf = hyb.allocate(l16k).expect("tlsf");
+    let p_huge = hyb.allocate(l256k).expect("huge");
+    let p_ep = ep.allocate(l16k).expect("epoch");
+
+    let st = ep.stats().expect("stats via epoch handle");
+    assert_eq!(st.region_live_allocs(), 4);
+    assert_eq!(st.epoch().unwrap().epoch_region_live_allocs(), 1);
+    assert_eq!(
+      TlsHybrid::try_destroy(),
+      Err(DestroyError::Busy { live_allocs: 4 })
+    );
+
+    // Cross-view relocation: Slab -> Epoch via ep.grow_zeroed updates epoch_region_live_allocs.
+    // SAFETY: p_slab is live over 0..64.
+    unsafe { p_slab.cast::<u8>().as_ptr().write_bytes(0x7E, 64) };
+    // SAFETY: p_slab is live with l64.
+    let moved_ep = unsafe { ep.grow_zeroed(p_slab.cast(), l64, l16k) }.expect("slab -> epoch");
+    assert_eq!(
+      TlsHybrid::stats()
+        .unwrap()
+        .epoch()
+        .unwrap()
+        .epoch_region_live_allocs(),
+      2
+    );
+    // SAFETY: 0..64 preserved and 64..16384 zeroed.
+    unsafe {
+      let s = core::slice::from_raw_parts(moved_ep.cast::<u8>().as_ptr(), 16 * 1024);
+      assert!(s[..64].iter().all(|&b| b == 0x7E));
+      assert!(s[64..].iter().all(|&b| b == 0));
+      ep.deallocate(p_tlsf.cast(), l16k);
+      ep.deallocate(p_huge.cast(), l256k);
+      hyb.deallocate(p_ep.cast(), l16k);
+      hyb.deallocate(moved_ep.cast(), l16k);
+    }
+
+    TlsHybrid::set_slab_empty_page_cache_limit(1).unwrap();
+    TlsHybrid::set_tlsf_empty_span_cache_limit(1).unwrap();
+    ep.advance_epoch().unwrap();
+    ep.reset_idle().unwrap();
+    ep.try_reset_all().unwrap();
+    let _ = ep.purge(PurgeMode::ToPool).unwrap();
+    assert_eq!(ep.take_diagnostics().unwrap().purge_calls(), 1);
+    TlsHybrid::try_destroy().expect("destroy hybrid");
+
+    // Re-init on the same live thread.
+    TlsHybrid::init(opts).expect("re-init hybrid");
+    let q = ep.allocate_zeroed(l64).expect("alloc after re-init");
+    // SAFETY: q is live with l64.
+    unsafe { hyb.deallocate(q.cast(), l64) };
+    TlsHybrid::try_destroy().expect("destroy hybrid final");
+
+    // Exercise the remaining three composite TLS arena types.
+    TlsSlabTlsf::init(opts).expect("init slab+tlsf");
+    let st_h = TlsSlabTlsf::new();
+    let a = st_h.allocate(l64).unwrap();
+    let b = st_h.allocate(l16k).unwrap();
+    // SAFETY: a and b are live with l64 and l16k.
+    unsafe {
+      st_h.deallocate(a.cast(), l64);
+      st_h.deallocate(b.cast(), l16k);
+    }
+    TlsSlabTlsf::set_slab_empty_page_cache_limit(0).unwrap();
+    TlsSlabTlsf::set_tlsf_empty_span_cache_limit(0).unwrap();
+    TlsSlabTlsf::try_destroy().expect("destroy slab+tlsf");
+
+    TlsTlsfEpoch::init(opts).expect("init tlsf+epoch");
+    let te_h = TlsTlsfEpoch::new();
+    let te_e = te_h.epoch();
+    let a = te_h.allocate(l16k).unwrap();
+    let b = te_e.allocate(l64).unwrap();
+    // SAFETY: a and b are live with l16k and l64.
+    unsafe {
+      te_e.deallocate(a.cast(), l16k);
+      te_h.deallocate(b.cast(), l64);
+    }
+    TlsTlsfEpoch::set_tlsf_empty_span_cache_limit(0).unwrap();
+    te_e.try_reset_all().unwrap();
+    TlsTlsfEpoch::try_destroy().expect("destroy tlsf+epoch");
+
+    TlsSlabEpoch::init(opts).expect("init slab+epoch");
+    let se_h = TlsSlabEpoch::new();
+    let se_e = se_h.epoch();
+    assert!(se_h.allocate(l16k).is_err());
+    let a = se_h.allocate(l64).unwrap();
+    let b = se_e.allocate(l16k).unwrap();
+    // SAFETY: a and b are live with l64 and l16k.
+    unsafe {
+      se_e.deallocate(a.cast(), l64);
+      se_h.deallocate(b.cast(), l16k);
+    }
+    TlsSlabEpoch::set_slab_empty_page_cache_limit(0).unwrap();
+    se_e.try_reset_all().unwrap();
+    TlsSlabEpoch::try_destroy().expect("destroy slab+epoch");
+  })
+  .join()
+  .expect("TLS composite dual-view thread panicked");
 }

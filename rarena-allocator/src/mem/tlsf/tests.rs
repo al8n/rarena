@@ -1,4 +1,4 @@
-pub(crate) use invariants::verify_standalone_invariants;
+pub(crate) use invariants::{verify_composite_invariants, verify_standalone_invariants};
 
 mod profile_tests {
   use core::{
@@ -409,7 +409,7 @@ mod invariants {
   /// # Safety
   /// The pool and engine are paired. Their physical headers and all
   /// descriptors identified by TLSF tags are initialized and stable.
-  pub(super) unsafe fn verify_composite_invariants<P: TlsfProfile, const SHIFT: u32>(
+  pub(crate) unsafe fn verify_composite_invariants<P: TlsfProfile, const SHIFT: u32>(
     engine: &CompositeTlsf<P, SHIFT>,
     pool: &GranuleSpanPool<SHIFT>,
   ) -> usize {
@@ -475,6 +475,7 @@ mod invariants {
     assert!(cached.is_empty());
     // SAFETY: The physical walk covered every TLSF-tagged extent in the pool.
     unsafe { check_index(&engine.core, engine.root, free) };
+    assert_eq!(live, engine.live_allocs());
     live
   }
 }
@@ -516,7 +517,12 @@ mod span_tests {
     // descriptor slot genuinely uninitialized until the pool writes it.
     let mut pool = unsafe {
       root.as_ptr().write_bytes(0, layout.metadata_reserved_bytes);
-      Pool::new(root, layout)
+      Pool::new(
+        root,
+        layout,
+        #[cfg(rarena_asan_poison)]
+        true,
+      )
     };
     // SAFETY: Directory 1 is fresh and reserved exclusively for this engine.
     let mut engine = unsafe {

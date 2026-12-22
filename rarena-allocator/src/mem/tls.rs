@@ -47,7 +47,10 @@ use std::{alloc::Global, thread::LocalKey};
 
 use super::{
   error::{DestroyError, InitError, ResetError, TlsControlError, TlsResetError},
-  local::{Access, Entry, LocalArenaBackend, LocalBorrowState, LocalEpochBackend, Observers},
+  local::{
+    Access, Entry, LocalArenaBackend, LocalBorrowState, LocalEpochBackend, LocalSlabBackend,
+    LocalTlsfCompositeBackend, Observers,
+  },
   options::{Options, PurgeMode},
   stats::{ArenaStats, DiagnosticsSnapshot, PurgeReport},
 };
@@ -292,6 +295,29 @@ unsafe extern "C" fn lookup_slot<A: LocalArenaBackend + 'static>(
     .cast()
 }
 
+#[inline]
+fn with_tls_slot<A: LocalArenaBackend + 'static, U>(
+  key: &'static LocalKey<TlsSlot<A>>,
+  f: impl FnOnce(&TlsSlot<A>) -> U,
+) -> Result<U, TlsControlError> {
+  if is_terminated() {
+    return Err(TlsControlError::ThreadTeardown);
+  }
+  // SAFETY: `key` is a static reference to the slot for this exact `A`.
+  // The pointer casts preserve the provenance of the key and returned slot.
+  let ptr = unsafe { lookup_slot::<A>(core::ptr::from_ref(key).cast()) }.cast::<TlsSlot<A>>();
+  // SAFETY: On the supported native TLS targets, a successful lookup of our
+  // private const slot points to stable storage on this thread until its TLS
+  // destructor runs. That destructor cannot interleave with this synchronous
+  // call on the same thread. Explicit destruction only detaches the backend,
+  // never the slot. Reentry shares the slot via Cells and must still pass
+  // admission to access the backend. The pointer is neither cached nor sent
+  // across threads, and `f`'s result cannot borrow its short-lived argument.
+  let slot = unsafe { ptr.as_ref() }.ok_or(TlsControlError::ThreadTeardown)?;
+  slot.registered.set(true);
+  Ok(f(slot))
+}
+
 impl<A: LocalArenaBackend + 'static> TlsKey<A> {
   /// Bind a generated handle to its private native TLS key.
   ///
@@ -307,23 +333,7 @@ impl<A: LocalArenaBackend + 'static> TlsKey<A> {
 
   #[inline]
   fn slot<U>(&self, f: impl FnOnce(&TlsSlot<A>) -> U) -> Result<U, TlsControlError> {
-    if is_terminated() {
-      return Err(TlsControlError::ThreadTeardown);
-    }
-    // SAFETY: self.slot is a static reference to the key for this exact A.
-    // The pointer casts preserve the provenance of the key and returned slot.
-    let ptr =
-      unsafe { lookup_slot::<A>(core::ptr::from_ref(self.slot).cast()) }.cast::<TlsSlot<A>>();
-    // SAFETY: On the native TLS targets above, a successful lookup of our
-    // private const slot points to stable storage on this thread until its TLS
-    // destructor runs. That destructor cannot interleave with this synchronous
-    // call on the same thread. Explicit destruction only detaches the backend,
-    // never the slot. Reentry shares the slot via Cells and must still pass
-    // admission to access the backend. The pointer is neither cached nor sent
-    // across threads, and f's result cannot borrow its short-lived argument.
-    let slot = unsafe { ptr.as_ref() }.ok_or(TlsControlError::ThreadTeardown)?;
-    slot.registered.set(true);
-    Ok(f(slot))
+    with_tls_slot(self.slot, f)
   }
 
   /// Initialize this thread's slot with a new owned arena.
@@ -362,6 +372,15 @@ impl<A: LocalArenaBackend + 'static> TlsKey<A> {
 }
 
 impl<A: LocalEpochBackend + 'static> TlsKey<A> {
+  /// Return the epoch-view key bound to this same native TLS slot.
+  #[inline]
+  pub const fn epoch_key(&self) -> TlsEpochKey<A> {
+    TlsEpochKey {
+      slot: self.slot,
+      _marker: PhantomData,
+    }
+  }
+
   /// Seal the active epoch while preserving all live blocks.
   #[inline]
   pub fn advance_epoch(&self) -> Result<(), TlsControlError> {
@@ -391,8 +410,30 @@ impl<A: LocalEpochBackend + 'static> TlsKey<A> {
   }
 }
 
+impl<A: LocalSlabBackend + 'static> TlsKey<A> {
+  /// Update the per-class cached empty-page limit and immediately retire any excess cached pages.
+  #[inline]
+  pub fn set_slab_empty_page_cache_limit(&self, limit: usize) -> Result<(), TlsControlError> {
+    self.with_access(None, |access| {
+      access.backend().set_slab_empty_page_cache_limit(limit)
+    })
+  }
+}
+
+impl<A: LocalTlsfCompositeBackend + 'static> TlsKey<A> {
+  /// Update the composite TLSF cached empty-span limit and immediately retire any excess cached
+  /// spans back to `GranuleSpanPool`.
+  #[inline]
+  pub fn set_tlsf_empty_span_cache_limit(&self, limit: usize) -> Result<(), TlsControlError> {
+    self.with_access(None, |access| {
+      access.backend().set_tlsf_empty_span_cache_limit(limit)
+    })
+  }
+}
+
 impl<A: LocalArenaBackend + 'static> Entry for TlsKey<A> {
   const NEED_STATE_GUARD: bool = true;
+  const EPOCH_VIEW: bool = false;
   type Arena = A;
   type State = TlsState;
   type Error = TlsControlError;
@@ -421,6 +462,220 @@ impl<A: LocalArenaBackend + 'static> Entry for TlsKey<A> {
 // thread exit retains their storage. One guard mediates every nonzero operation.
 unsafe impl<A: LocalArenaBackend + 'static> Allocator for TlsKey<A> {
   super::local::allocator_methods!();
+}
+
+/// Epoch-view key sharing the exact same native `TlsSlot` as its primary `TlsKey`.
+#[doc(hidden)]
+pub struct TlsEpochKey<A: LocalEpochBackend + 'static> {
+  slot: &'static LocalKey<TlsSlot<A>>,
+  _marker: PhantomData<*mut A>,
+}
+
+impl<A: LocalEpochBackend + 'static> Entry for TlsEpochKey<A> {
+  const NEED_STATE_GUARD: bool = true;
+  const EPOCH_VIEW: bool = true;
+  type Arena = A;
+  type State = TlsState;
+  type Error = TlsControlError;
+  type Owner<'a>
+    = ()
+  where
+    Self: 'a;
+
+  #[inline]
+  fn with_access<U>(
+    &self,
+    free: Option<NonNull<u8>>,
+    f: impl FnOnce(&mut Access<'_, Self>) -> U,
+  ) -> Result<U, TlsControlError> {
+    with_tls_slot(self.slot, |slot| {
+      let ptr = slot.ready(free)?;
+      // SAFETY: Ready guarantees the unique initialized box remains attached
+      // until admission ends. There is no callback between ready() and borrow().
+      let mut access = unsafe { Access::<Self>::borrow(ptr, &slot.state, slot.observers(), ()) };
+      Ok(f(&mut access))
+    })?
+  }
+}
+
+// SAFETY: `TlsEpochKey` is thread-confined and shares the exact same `TlsSlot` admission,
+// retention, and destruction state machine as its primary `TlsKey`.
+unsafe impl<A: LocalEpochBackend + 'static> Allocator for TlsEpochKey<A> {
+  super::local::allocator_methods!();
+}
+
+/// Private capability token gating [`TlsSlotOwner::__rarena_tls_key`] to this module.
+#[doc(hidden)]
+pub struct TlsKeyToken(());
+
+/// Macro implementation detail binding a generated TLS handle type to its private `TlsKey`.
+///
+/// # Safety
+/// Implementations must deterministically return the unique static [`TlsKey`] bound to `Self`'s
+/// own private thread-local slot without side effects, callbacks, or unwinding.
+#[doc(hidden)]
+pub unsafe trait TlsSlotOwner: Copy + 'static {
+  /// Concrete arena backend owned by this thread-local slot.
+  type Backend: LocalArenaBackend + 'static;
+
+  /// Returns the private [`TlsKey`] bound to `Self`'s thread-local slot.
+  fn __rarena_tls_key(token: TlsKeyToken) -> TlsKey<Self::Backend>;
+}
+
+/// Thread-confined, zero-sized epoch view sharing its primary TLS handle's native slot.
+///
+/// Allocations and cross-view relocations performed through this handle target the arena's epoch
+/// engine, while deallocations dispatch uniformly across every engine in the shared arena.
+/// `TlsEpochHandle` is `Copy`, `!Send`, `!Sync`, and invariant in the owning handle tag `H`.
+pub struct TlsEpochHandle<H> {
+  _tag: PhantomData<*mut H>,
+}
+
+impl<H> Copy for TlsEpochHandle<H> {}
+
+impl<H> Clone for TlsEpochHandle<H> {
+  #[inline]
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+impl<H> TlsEpochHandle<H> {
+  /// Constructs a zero-sized epoch view for macro-generated `.epoch()` methods.
+  ///
+  /// # Safety
+  /// Only the macro-generated `define_tls_arena!` handle type `H` may construct its epoch view,
+  /// and `H::Backend` must implement [`LocalEpochBackend`].
+  #[doc(hidden)]
+  #[inline]
+  pub const unsafe fn __new() -> Self {
+    Self { _tag: PhantomData }
+  }
+}
+
+impl<H: TlsSlotOwner> TlsEpochHandle<H>
+where
+  H::Backend: LocalEpochBackend,
+{
+  /// Snapshot the calling thread's arena, including any retained frees.
+  #[inline]
+  pub fn stats(&self) -> Result<ArenaStats, TlsControlError> {
+    H::__rarena_tls_key(TlsKeyToken(())).stats()
+  }
+
+  /// Drain diagnostic events without changing ownership or lifetime metrics.
+  #[inline]
+  pub fn take_diagnostics(&self) -> Result<DiagnosticsSnapshot, TlsControlError> {
+    H::__rarena_tls_key(TlsKeyToken(())).take_diagnostics()
+  }
+
+  /// Drain caches across all engines and optionally release free physical pages.
+  #[inline]
+  pub fn purge(&self, mode: PurgeMode) -> Result<PurgeReport, TlsControlError> {
+    H::__rarena_tls_key(TlsKeyToken(())).purge(mode)
+  }
+
+  /// Seal the current epoch without invalidating live blocks.
+  #[inline]
+  pub fn advance_epoch(&self) -> Result<(), TlsControlError> {
+    H::__rarena_tls_key(TlsKeyToken(())).advance_epoch()
+  }
+
+  /// Recycle idle chunks in this thread's epoch engine.
+  #[inline]
+  pub fn reset_idle(&self) -> Result<(), TlsControlError> {
+    H::__rarena_tls_key(TlsKeyToken(())).reset_idle()
+  }
+
+  /// Reset all epoch chunks if no epoch allocations remain live.
+  #[inline]
+  pub fn try_reset_all(&self) -> Result<(), TlsResetError> {
+    H::__rarena_tls_key(TlsKeyToken(())).try_reset_all()
+  }
+}
+
+// SAFETY: `TlsSlotOwner`'s safety contract guarantees `H::__rarena_tls_key` deterministically
+// returns the unique thread-confined `TlsKey` for `H`'s single `TlsSlot` without side effects or
+// unwinding, sharing its admission guard, retention counters, and destruction protocol.
+unsafe impl<H: TlsSlotOwner> Allocator for TlsEpochHandle<H>
+where
+  H::Backend: LocalEpochBackend,
+{
+  #[inline]
+  fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    Allocator::allocate(&H::__rarena_tls_key(TlsKeyToken(())).epoch_key(), layout)
+  }
+
+  #[inline]
+  fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    Allocator::allocate_zeroed(&H::__rarena_tls_key(TlsKeyToken(())).epoch_key(), layout)
+  }
+
+  #[inline]
+  unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+    // SAFETY: forwarded unchanged to the shared slot's epoch view.
+    unsafe {
+      Allocator::deallocate(
+        &H::__rarena_tls_key(TlsKeyToken(())).epoch_key(),
+        ptr,
+        layout,
+      )
+    }
+  }
+
+  #[inline]
+  unsafe fn grow(
+    &self,
+    ptr: NonNull<u8>,
+    old: Layout,
+    new: Layout,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    // SAFETY: the caller guarantees the grow contract.
+    unsafe {
+      Allocator::grow(
+        &H::__rarena_tls_key(TlsKeyToken(())).epoch_key(),
+        ptr,
+        old,
+        new,
+      )
+    }
+  }
+
+  #[inline]
+  unsafe fn grow_zeroed(
+    &self,
+    ptr: NonNull<u8>,
+    old: Layout,
+    new: Layout,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    // SAFETY: the caller guarantees the grow_zeroed contract.
+    unsafe {
+      Allocator::grow_zeroed(
+        &H::__rarena_tls_key(TlsKeyToken(())).epoch_key(),
+        ptr,
+        old,
+        new,
+      )
+    }
+  }
+
+  #[inline]
+  unsafe fn shrink(
+    &self,
+    ptr: NonNull<u8>,
+    old: Layout,
+    new: Layout,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    // SAFETY: the caller guarantees the shrink contract.
+    unsafe {
+      Allocator::shrink(
+        &H::__rarena_tls_key(TlsKeyToken(())).epoch_key(),
+        ptr,
+        old,
+        new,
+      )
+    }
+  }
 }
 
 #[doc(hidden)]
@@ -550,10 +805,38 @@ macro_rules! define_tls_arena {
     $(#[cfg($cfg)])*
     $(#[allow($allow)])*
     $(#[expect($expect)])*
+    // SAFETY: Each expansion binds `$name` deterministically to its own private static slot
+    // without side effects, callbacks, or unwinding.
+    unsafe impl $crate::mem::tls::TlsSlotOwner for $name {
+      type Backend = $backend;
+
+      #[inline]
+      fn __rarena_tls_key(
+        _: $crate::mem::tls::TlsKeyToken,
+      ) -> $crate::mem::tls::TlsKey<$backend> {
+        Self::__rarena_key()
+      }
+    }
+
+    $(#[cfg($cfg)])*
+    $(#[allow($allow)])*
+    $(#[expect($expect)])*
     impl $name {
       /// Construct a handle without touching TLS or initializing any backing.
       pub const fn new() -> Self {
         Self { _tag: ::core::marker::PhantomData }
+      }
+
+      /// Return the thread-confined epoch view sharing this handle's TLS slot (epoch backends only).
+      #[inline]
+      pub const fn epoch<__RarenaEpoch>(&self) -> $crate::mem::tls::TlsEpochHandle<Self>
+      where
+        __RarenaEpoch: $crate::mem::LocalEpochBackend + 'static,
+        $crate::mem::tls::TlsKey<$backend>: ::core::borrow::Borrow<$crate::mem::tls::TlsKey<__RarenaEpoch>>,
+      {
+        let _ = self;
+        // SAFETY: `Self` is this macro-generated handle and the `Borrow` bound enforces an epoch backend.
+        unsafe { $crate::mem::tls::TlsEpochHandle::__new() }
       }
 
       #[inline]
@@ -621,6 +904,24 @@ macro_rules! define_tls_arena {
       {
         ::core::borrow::Borrow::<$crate::mem::tls::TlsKey<__RarenaEpoch>>::borrow(&Self::__rarena_key()).try_reset_all()
       }
+
+      /// Update the per-class slab empty-page cache limit and trim excess pages (slab backends only).
+      pub fn set_slab_empty_page_cache_limit<__RarenaSlab>(limit: usize) -> ::core::result::Result<(), $crate::mem::TlsControlError>
+      where
+        __RarenaSlab: $crate::mem::LocalSlabBackend + 'static,
+        $crate::mem::tls::TlsKey<$backend>: ::core::borrow::Borrow<$crate::mem::tls::TlsKey<__RarenaSlab>>,
+      {
+        ::core::borrow::Borrow::<$crate::mem::tls::TlsKey<__RarenaSlab>>::borrow(&Self::__rarena_key()).set_slab_empty_page_cache_limit(limit)
+      }
+
+      /// Update the composite TLSF empty-span cache limit and trim excess spans (composite TLSF backends only).
+      pub fn set_tlsf_empty_span_cache_limit<__RarenaTlsf>(limit: usize) -> ::core::result::Result<(), $crate::mem::TlsControlError>
+      where
+        __RarenaTlsf: $crate::mem::LocalTlsfCompositeBackend + 'static,
+        $crate::mem::tls::TlsKey<$backend>: ::core::borrow::Borrow<$crate::mem::tls::TlsKey<__RarenaTlsf>>,
+      {
+        ::core::borrow::Borrow::<$crate::mem::tls::TlsKey<__RarenaTlsf>>::borrow(&Self::__rarena_key()).set_tlsf_empty_span_cache_limit(limit)
+      }
     }
 
     // SAFETY: each handle is bound to the same unique thread-local allocator
@@ -671,7 +972,9 @@ pub use crate::define_tls_arena;
 #[cfg(test)]
 #[test]
 fn tlsf_slot_keeps_live_blocks_and_epoch_methods_infer_their_backend() {
-  use super::{BackingKind, EpochOptions, LocalEpochInner, LocalTlsfInner, MemoryOptions};
+  use super::{
+    BackingKind, EpochOptions, LocalEpochInner, LocalSlabInner, LocalTlsfInner, MemoryOptions,
+  };
 
   define_tls_arena!(
     #[allow(dead_code)]
@@ -680,6 +983,10 @@ fn tlsf_slot_keeps_live_blocks_and_epoch_methods_infer_their_backend() {
   define_tls_arena!(
     #[allow(dead_code)]
     struct EpochSlot: LocalEpochInner<'static, 12>;
+  );
+  define_tls_arena!(
+    #[allow(dead_code)]
+    struct SlabSlot: LocalSlabInner<'static>;
   );
   let opts = Options::new()
     .with_memory(
@@ -718,4 +1025,75 @@ fn tlsf_slot_keeps_live_blocks_and_epoch_methods_infer_their_backend() {
   EpochSlot::reset_idle().unwrap();
   EpochSlot::try_reset_all().unwrap();
   EpochSlot::try_destroy().unwrap();
+
+  let slab_opts = Options::new().with_memory(
+    MemoryOptions::new()
+      .with_backing(BackingKind::AlignedHeap)
+      .with_virtual_capacity(256 * 1024),
+  );
+  SlabSlot::init(slab_opts).unwrap();
+  let slab = SlabSlot::new();
+  let l64 = Layout::from_size_align(64, 8).unwrap();
+  let p = slab.allocate(l64).unwrap();
+  assert_eq!(
+    SlabSlot::try_destroy(),
+    Err(DestroyError::Busy { live_allocs: 1 })
+  );
+  assert!(SlabSlot::stats().unwrap().slab().is_some());
+  // SAFETY: `p` is live with `l64`.
+  unsafe { slab.deallocate(p.cast(), l64) };
+  SlabSlot::set_slab_empty_page_cache_limit(0).unwrap();
+  assert_eq!(
+    SlabSlot::stats()
+      .unwrap()
+      .slab()
+      .unwrap()
+      .empty_cached_pages(),
+    0
+  );
+  SlabSlot::try_destroy().unwrap();
+
+  use super::{LocalHybridInner, TlsfOptions};
+  define_tls_arena!(
+    #[allow(dead_code)]
+    struct HybridSlot: LocalHybridInner<'static>;
+  );
+  let hybrid_opts = Options::new()
+    .with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AlignedHeap)
+        .with_virtual_capacity(2 * 1024 * 1024),
+    )
+    .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024))
+    .with_tlsf(
+      TlsfOptions::new()
+        .with_span_size(256 * 1024)
+        .with_huge_direct_threshold(512 * 1024),
+    );
+  HybridSlot::init(hybrid_opts).unwrap();
+  let primary = HybridSlot::new();
+  let epoch_view = primary.epoch();
+  assert_eq!(core::mem::size_of_val(&epoch_view), 0);
+  let p_slab = primary.allocate(l64).unwrap();
+  let p_epoch = epoch_view.allocate(l64).unwrap();
+  assert_eq!(
+    HybridSlot::stats()
+      .unwrap()
+      .epoch()
+      .unwrap()
+      .epoch_region_live_allocs(),
+    1
+  );
+  assert_eq!(HybridSlot::stats().unwrap().region_live_allocs(), 2);
+  // SAFETY: Both allocations are live with `l64` and share the same arena domain.
+  unsafe {
+    epoch_view.deallocate(p_slab.cast(), l64);
+    primary.deallocate(p_epoch.cast(), l64);
+  }
+  HybridSlot::set_slab_empty_page_cache_limit(0).unwrap();
+  HybridSlot::set_tlsf_empty_span_cache_limit(0).unwrap();
+  epoch_view.advance_epoch().unwrap();
+  epoch_view.reset_idle().unwrap();
+  epoch_view.try_reset_all().unwrap();
+  HybridSlot::try_destroy().unwrap();
 }
