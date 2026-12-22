@@ -62,7 +62,14 @@ fn init_pool<const PAGE_SHIFT: u32>(
     .expect("initialize");
   // SAFETY: backing is exclusively borrowed by region, aligned to granule_size(PAGE_SHIFT),
   // and metadata prefix was just zeroed by region.initialize.
-  let pool = unsafe { GranuleSpanPool::<PAGE_SHIFT>::new(region.usable_base, layout) };
+  let pool = unsafe {
+    GranuleSpanPool::<PAGE_SHIFT>::new(
+      region.usable_base,
+      layout,
+      #[cfg(rarena_asan_poison)]
+      false,
+    )
+  };
   pool.verify_invariants();
   (region, pool)
 }
@@ -822,4 +829,880 @@ fn huge_page_policy_explicit_shift_validation() {
     slice_opts.validate_external_slice::<16>(),
     Err(InitError::UnsupportedOption)
   );
+}
+
+#[test]
+fn composite_tlsf_test_fl14_rejection_and_fresh_span_rollback() {
+  use core::alloc::Allocator;
+
+  use super::{
+    config::{DefaultSlabClasses, IntrusiveFreelist, SizeClassTable, TestTlsfFl14, TlsfProfile},
+    local::{LocalHybridArena, LocalSlabTlsfArena, LocalTlsfEpochArena},
+    options::{NoMetrics, ReturnError, TlsfOptions},
+    tlsf::{CompositeTlsf, verify_composite_invariants},
+  };
+
+  struct Small4K;
+  impl SizeClassTable for Small4K {
+    const SLOTS: &'static [usize] = &[16, 32, 64, 128, 256, 512, 1024, 2048];
+  }
+
+  // On 64 KiB granules, a 16 KiB span rounds up to 64 KiB and exceeds TestTlsfFl14's limit.
+  let bad_opts = Options::new()
+    .with_tlsf(TlsfOptions::new().with_span_size(16 * 1024))
+    .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024));
+  let mut big = AlignedBacking::new(16 * 16, 0xA5);
+  assert_eq!(
+    LocalSlabTlsfArena::<
+      DefaultSlabClasses,
+      IntrusiveFreelist,
+      TestTlsfFl14,
+      16,
+      13,
+      ReturnError,
+      NoMetrics,
+    >::try_from_slice(big.as_mut_slice(), bad_opts)
+    .err(),
+    Some(InitError::ExceedsProfileLimit)
+  );
+  assert_eq!(
+    LocalTlsfEpochArena::<TestTlsfFl14, 16, true, true, ReturnError, NoMetrics>::try_from_slice(
+      big.as_mut_slice(),
+      bad_opts,
+    )
+    .err(),
+    Some(InitError::ExceedsProfileLimit)
+  );
+  assert_eq!(
+    LocalHybridArena::<
+      DefaultSlabClasses,
+      IntrusiveFreelist,
+      TestTlsfFl14,
+      16,
+      13,
+      true,
+      true,
+      ReturnError,
+      NoMetrics,
+    >::try_from_slice(big.as_mut_slice(), bad_opts)
+    .err(),
+    Some(InitError::ExceedsProfileLimit)
+  );
+
+  // On 4 KiB granules, 16 KiB (4 granules) is valid across all three composite arenas.
+  let ok_opts = Options::new()
+    .with_tlsf(
+      TlsfOptions::new()
+        .with_span_size(16 * 1024)
+        .with_huge_direct_threshold(32 * 1024),
+    )
+    .with_epoch(EpochOptions::new().with_chunk_size(4096));
+  let mut small = AlignedBacking::new(16, 0xA5);
+  {
+    let mut arena = LocalHybridArena::<
+      Small4K,
+      IntrusiveFreelist,
+      TestTlsfFl14,
+      12,
+      11,
+      true,
+      true,
+      ReturnError,
+      NoMetrics,
+    >::try_from_slice(small.as_mut_slice(), ok_opts)
+    .expect("16 KiB span on 4 KiB granule must succeed");
+    let l = Layout::from_size_align(4096, 16).unwrap();
+    let p = arena.allocate(l).expect("tlsf alloc");
+    arena.verify_invariants();
+    // SAFETY: p is live with l.
+    unsafe { arena.deallocate(p.cast(), l) };
+    arena.verify_invariants();
+  }
+
+  // Fresh-span fit failure and transaction fault injection must construct 0 Live descriptors
+  // on rollback and leave both GranuleSpanPool and LIFO descriptor recycling clean.
+  let mut backing = make_backing::<12>(20, 0xA5);
+  let (_region, mut pool) = init_pool::<12>(backing.as_mut_slice(), 1);
+  let tlsf_opts = TlsfOptions::new()
+    .with_span_size(16 * 1024)
+    .with_empty_span_cache_limit(0);
+  // SAFETY: Directory 0 belongs exclusively to this fresh pool.
+  let mut engine = unsafe {
+    CompositeTlsf::<TestTlsfFl14, 12>::new(
+      &pool,
+      0,
+      tlsf_opts,
+      false,
+      #[cfg(rarena_asan_poison)]
+      false,
+    )
+  }
+  .expect("composite tlsf init");
+  assert_eq!(engine.descriptors_mut().live_constructions, 0);
+
+  // Cycle one span and retire it so descriptor id 0 sits at the top of the LIFO free list.
+  let l_fit = Layout::from_size_align(128, TestTlsfFl14::MIN_ALIGN).unwrap();
+  let p0 = engine.allocate(&mut pool, l_fit, false).expect("span 0");
+  assert_eq!(engine.descriptors_mut().live_constructions, 1);
+  // SAFETY: p0 is live in this engine.
+  unsafe { engine.deallocate(&mut pool, p0.cast::<u8>().addr().get()) };
+  assert_eq!(engine.descriptors_mut().allocation_state().2, 0);
+  // SAFETY: Engine and pool are exclusively owned.
+  assert_eq!(unsafe { verify_composite_invariants(&engine, &pool) }, 0);
+
+  // Requesting more than fits in a fresh 16 KiB span fails fit validation before commit_write.
+  let too_big = Layout::from_size_align(16 * 1024, TestTlsfFl14::MIN_ALIGN).unwrap();
+  assert!(engine.allocate(&mut pool, too_big, false).is_err());
+  assert_eq!(engine.descriptors_mut().live_constructions, 1);
+  assert_eq!(engine.descriptors_mut().allocation_state().2, 0);
+  // SAFETY: Engine and pool remain consistent after fit-check rollback.
+  assert_eq!(unsafe { verify_composite_invariants(&engine, &pool) }, 0);
+
+  // Inject failures at Reserved, Acquired, and Validated: zero Live constructions on rollback.
+  for point in [
+    FaultPoint::Reserved,
+    FaultPoint::Acquired,
+    FaultPoint::Validated,
+  ] {
+    engine.descriptors_mut().fail_at(point, 0);
+    assert!(engine.allocate(&mut pool, l_fit, false).is_err());
+    assert_eq!(engine.descriptors_mut().live_constructions, 1);
+    assert_eq!(engine.descriptors_mut().allocation_state().2, 0);
+    // SAFETY: Engine and pool remain consistent after rollback.
+    assert_eq!(unsafe { verify_composite_invariants(&engine, &pool) }, 0);
+  }
+
+  // Next successful acquisition reuses id 0 with exactly one Live construction.
+  let p1 = engine
+    .allocate(&mut pool, l_fit, false)
+    .expect("reuse id 0");
+  assert_eq!(engine.descriptors_mut().live_constructions, 2);
+  // SAFETY: p1 is live in this engine.
+  unsafe { engine.deallocate(&mut pool, p1.cast::<u8>().addr().get()) };
+  // SAFETY: Engine and pool are clean after final deallocation.
+  assert_eq!(unsafe { verify_composite_invariants(&engine, &pool) }, 0);
+}
+
+#[test]
+fn minimum_backing_sizes_all_seven_arenas() {
+  use core::alloc::Allocator;
+
+  use super::{
+    config::{DefaultTlsfProfile, IntrusiveFreelist, SizeClassTable, TlsfProfile},
+    local::{
+      LocalEpochArena, LocalHybridArena, LocalSlabArena, LocalSlabEpochArena, LocalSlabTlsfArena,
+      LocalTlsfArena, LocalTlsfEpochArena,
+    },
+    options::{NoMetrics, ReturnError, TlsfOptions},
+  };
+
+  struct Small4K;
+  impl SizeClassTable for Small4K {
+    const SLOTS: &'static [usize] = &[16, 32, 64, 128, 256, 512, 1024, 2048];
+  }
+
+  let opts = Options::new()
+    .with_epoch(
+      EpochOptions::new()
+        .with_chunk_size(4096)
+        .with_initial_chunks(1),
+    )
+    .with_tlsf(
+      TlsfOptions::new()
+        .with_span_size(4096)
+        .with_huge_direct_threshold(8192),
+    );
+  let l64 = Layout::from_size_align(64, 8).unwrap();
+
+  // 1. Standalone LocalSlabArena (1 prefix + 1 meta + 1 slab page = 3 granules).
+  {
+    let mut too_small = AlignedBacking::new(2, 0);
+    assert_eq!(
+      LocalSlabArena::<Small4K, IntrusiveFreelist, 12, 11, ReturnError, NoMetrics>::try_from_slice(
+        too_small.as_mut_slice(),
+        opts,
+      )
+      .err(),
+      Some(InitError::CapacityTooSmall)
+    );
+    let mut exact = AlignedBacking::new(3, 0);
+    let arena =
+      LocalSlabArena::<Small4K, IntrusiveFreelist, 12, 11, ReturnError, NoMetrics>::try_from_slice(
+        exact.as_mut_slice(),
+        opts,
+      )
+      .expect("slab exact min");
+    let p = arena.allocate(l64).expect("slab alloc");
+    // SAFETY: p is live with l64.
+    unsafe { arena.deallocate(p.cast(), l64) };
+  }
+
+  // 2. Standalone LocalTlsfArena (MIN_ALIGN + tlsf_min_block_size: 48 B on 64-bit, 24 B on 32-bit).
+  {
+    #[repr(align(16))]
+    struct MinBuf([MaybeUninit<u8>; 64]);
+    let min_bytes =
+      DefaultTlsfProfile::MIN_ALIGN + super::config::tlsf_min_block_size::<DefaultTlsfProfile>();
+    let mut buf = MinBuf([MaybeUninit::uninit(); 64]);
+    assert_eq!(
+      LocalTlsfArena::<DefaultTlsfProfile, ReturnError, NoMetrics>::try_from_slice(
+        &mut buf.0[..min_bytes - 1],
+        opts,
+      )
+      .err(),
+      Some(InitError::CapacityTooSmall)
+    );
+    let arena = LocalTlsfArena::<DefaultTlsfProfile, ReturnError, NoMetrics>::try_from_slice(
+      &mut buf.0[..min_bytes],
+      opts,
+    )
+    .expect("tlsf exact min");
+    let l1 = Layout::from_size_align(1, 1).unwrap();
+    let p = arena.allocate(l1).expect("tlsf min alloc");
+    // SAFETY: p is live with l1.
+    unsafe { arena.deallocate(p.cast(), l1) };
+  }
+
+  // 3. Standalone LocalEpochArena (1 prefix + 1 meta + 1 initial chunk = 3 granules).
+  {
+    let mut too_small = AlignedBacking::new(2, 0);
+    assert_eq!(
+      LocalEpochArena::<12, true, true, ReturnError, NoMetrics>::try_from_slice(
+        too_small.as_mut_slice(),
+        opts,
+      )
+      .err(),
+      Some(InitError::CapacityTooSmall)
+    );
+    let mut exact = AlignedBacking::new(3, 0);
+    let arena = LocalEpochArena::<12, true, true, ReturnError, NoMetrics>::try_from_slice(
+      exact.as_mut_slice(),
+      opts,
+    )
+    .expect("epoch exact min");
+    let p = arena.allocate(l64).expect("epoch alloc");
+    // SAFETY: p is live with l64.
+    unsafe { arena.deallocate(p.cast(), l64) };
+  }
+
+  // 4. Composite LocalSlabTlsfArena (1 prefix + 2 slab + 2 tlsf = 5 granules).
+  {
+    let mut too_small = AlignedBacking::new(4, 0);
+    assert_eq!(
+      LocalSlabTlsfArena::<
+        Small4K,
+        IntrusiveFreelist,
+        DefaultTlsfProfile,
+        12,
+        11,
+        ReturnError,
+        NoMetrics,
+      >::try_from_slice(too_small.as_mut_slice(), opts)
+      .err(),
+      Some(InitError::CapacityTooSmall)
+    );
+    let mut exact = AlignedBacking::new(5, 0);
+    let mut arena = LocalSlabTlsfArena::<
+      Small4K,
+      IntrusiveFreelist,
+      DefaultTlsfProfile,
+      12,
+      11,
+      ReturnError,
+      NoMetrics,
+    >::try_from_slice(exact.as_mut_slice(), opts)
+    .expect("slab+tlsf exact min");
+    let p = arena.allocate(l64).expect("slab+tlsf alloc");
+    arena.verify_invariants();
+    // SAFETY: p is live with l64.
+    unsafe { arena.deallocate(p.cast(), l64) };
+    arena.verify_invariants();
+  }
+
+  // 5. Composite LocalTlsfEpochArena (1 prefix + 2 tlsf + 2 epoch = 5 granules).
+  {
+    let mut too_small = AlignedBacking::new(4, 0);
+    assert_eq!(
+      LocalTlsfEpochArena::<DefaultTlsfProfile, 12, true, true, ReturnError, NoMetrics>::try_from_slice(
+        too_small.as_mut_slice(),
+        opts,
+      )
+      .err(),
+      Some(InitError::CapacityTooSmall)
+    );
+    let mut exact = AlignedBacking::new(5, 0);
+    let mut arena =
+      LocalTlsfEpochArena::<DefaultTlsfProfile, 12, true, true, ReturnError, NoMetrics>::try_from_slice(
+        exact.as_mut_slice(),
+        opts,
+      )
+      .expect("tlsf+epoch exact min");
+    let p = arena.allocate(l64).expect("tlsf+epoch alloc");
+    arena.verify_invariants();
+    // SAFETY: p is live with l64.
+    unsafe { arena.deallocate(p.cast(), l64) };
+    arena.verify_invariants();
+  }
+
+  // 6. Composite LocalSlabEpochArena (1 prefix + 2 slab + 2 epoch = 5 granules).
+  {
+    let mut too_small = AlignedBacking::new(4, 0);
+    assert_eq!(
+      LocalSlabEpochArena::<
+        Small4K,
+        IntrusiveFreelist,
+        12,
+        11,
+        true,
+        true,
+        ReturnError,
+        NoMetrics,
+      >::try_from_slice(too_small.as_mut_slice(), opts)
+      .err(),
+      Some(InitError::CapacityTooSmall)
+    );
+    let mut exact = AlignedBacking::new(5, 0);
+    let mut arena = LocalSlabEpochArena::<
+      Small4K,
+      IntrusiveFreelist,
+      12,
+      11,
+      true,
+      true,
+      ReturnError,
+      NoMetrics,
+    >::try_from_slice(exact.as_mut_slice(), opts)
+    .expect("slab+epoch exact min");
+    let p = arena.allocate(l64).expect("slab+epoch alloc");
+    arena.verify_invariants();
+    // SAFETY: p is live with l64.
+    unsafe { arena.deallocate(p.cast(), l64) };
+    arena.verify_invariants();
+  }
+
+  // 7. Composite LocalHybridArena (1 prefix + 2 slab + 2 tlsf + 2 epoch = 7 granules).
+  {
+    let mut too_small = AlignedBacking::new(6, 0);
+    assert_eq!(
+      LocalHybridArena::<
+        Small4K,
+        IntrusiveFreelist,
+        DefaultTlsfProfile,
+        12,
+        11,
+        true,
+        true,
+        ReturnError,
+        NoMetrics,
+      >::try_from_slice(too_small.as_mut_slice(), opts)
+      .err(),
+      Some(InitError::CapacityTooSmall)
+    );
+    let mut exact = AlignedBacking::new(7, 0);
+    let mut arena = LocalHybridArena::<
+      Small4K,
+      IntrusiveFreelist,
+      DefaultTlsfProfile,
+      12,
+      11,
+      true,
+      true,
+      ReturnError,
+      NoMetrics,
+    >::try_from_slice(exact.as_mut_slice(), opts)
+    .expect("hybrid exact min");
+    let p = arena.allocate(l64).expect("hybrid primary alloc");
+    let q = arena.epoch().allocate(l64).expect("hybrid epoch alloc");
+    arena.verify_invariants();
+    // SAFETY: p and q are live with l64.
+    unsafe {
+      arena.deallocate(p.cast(), l64);
+      arena.epoch().deallocate(q.cast(), l64);
+    }
+    arena.verify_invariants();
+  }
+}
+
+#[test]
+fn hybrid_cross_engine_shadow_fuzzer() {
+  use core::alloc::Allocator;
+
+  use super::{
+    config::{BitmapTracker, DefaultTlsfProfile, FreeTracker, IntrusiveFreelist, SizeClassTable},
+    local::LocalHybridArena,
+    options::{DetailedMetrics, MetricsPolicy, NoMetrics, PurgeMode, ReturnError, TlsfOptions},
+  };
+
+  struct Small4K;
+  impl SizeClassTable for Small4K {
+    const SLOTS: &'static [usize] = &[16, 32, 64, 128, 256, 512, 1024, 2048];
+  }
+
+  #[derive(Clone, Copy)]
+  struct Rng(u64);
+  impl Rng {
+    fn next(&mut self) -> u64 {
+      self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+      let mut z = self.0;
+      z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+      z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+      z ^ (z >> 31)
+    }
+  }
+
+  struct LiveRec {
+    ptr: core::ptr::NonNull<u8>,
+    layout: Layout,
+    phys_len: usize,
+    seed: u8,
+  }
+
+  fn check_bytes(ptr: core::ptr::NonNull<u8>, len: usize, seed: u8) {
+    // SAFETY: ptr is live over 0..len and initialized by write_pattern.
+    let s = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), len) };
+    if cfg!(miri) {
+      // Monotonic sample set: for every keep <= len, S(keep) is a subset of S(len).
+      for (i, &b) in s.iter().enumerate().take(64) {
+        assert_eq!(b, seed.wrapping_add(i as u8));
+      }
+      let mut i = 64usize;
+      while i < len {
+        assert_eq!(s[i], seed.wrapping_add(i as u8));
+        i += 64;
+      }
+    } else {
+      for (i, &b) in s.iter().enumerate() {
+        assert_eq!(b, seed.wrapping_add(i as u8));
+      }
+    }
+  }
+
+  fn write_pattern(ptr: core::ptr::NonNull<u8>, len: usize, seed: u8) {
+    // SAFETY: ptr is exclusively owned and writable over 0..len.
+    let s = unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), len) };
+    if cfg!(miri) {
+      for (i, b) in s.iter_mut().enumerate().take(64) {
+        *b = seed.wrapping_add(i as u8);
+      }
+      let mut i = 64usize;
+      while i < len {
+        s[i] = seed.wrapping_add(i as u8);
+        i += 64;
+      }
+    } else {
+      for (i, b) in s.iter_mut().enumerate() {
+        *b = seed.wrapping_add(i as u8);
+      }
+    }
+  }
+
+  fn check_zeroed(ptr: core::ptr::NonNull<u8>, len: usize) {
+    // SAFETY: ptr is exclusively owned and initialized to zero over 0..len.
+    let s = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), len) };
+    if cfg!(miri) && len > 256 {
+      assert!(s[..64].iter().all(|&b| b == 0));
+      let mut i = 64usize;
+      while i < len - 64 {
+        assert_eq!(s[i], 0);
+        i += 64;
+      }
+      assert!(s[len - 64..].iter().all(|&b| b == 0));
+    } else {
+      assert!(s.iter().all(|&b| b == 0));
+    }
+  }
+
+  fn pick_layout(rng: &mut Rng) -> Layout {
+    let aligns = [1usize, 8, 16, 64, 256, 1024, 4096];
+    let align = aligns[(rng.next() as usize) % aligns.len()];
+    let size = match rng.next() % 10 {
+      0 => 0,
+      1..=3 => 1 + (rng.next() as usize % 2048),
+      4..=6 => 2049 + (rng.next() as usize % 6144),
+      _ => {
+        let span = if cfg!(miri) { 4096 } else { 12_288 };
+        8192 + (rng.next() as usize % span)
+      }
+    };
+    Layout::from_size_align(size, align).unwrap()
+  }
+
+  fn run_fuzz<T: FreeTracker, M: MetricsPolicy>(seed: u64) {
+    let mut backing = AlignedBacking::new(if cfg!(miri) { 32 } else { 64 }, 0xCC);
+    let opts = Options::new()
+      .with_memory(MemoryOptions::new().with_zero_on_free(true))
+      .with_epoch(
+        EpochOptions::new()
+          .with_chunk_size(8192)
+          .with_initial_chunks(1),
+      )
+      .with_tlsf(
+        TlsfOptions::new()
+          .with_span_size(16 * 1024)
+          .with_huge_direct_threshold(8192)
+          .with_empty_span_cache_limit(1),
+      );
+    let mut arena = LocalHybridArena::<
+      Small4K,
+      T,
+      DefaultTlsfProfile,
+      12,
+      11,
+      true,
+      true,
+      ReturnError,
+      M,
+    >::try_from_slice(backing.as_mut_slice(), opts)
+    .expect("hybrid fuzz init");
+
+    let mut rng = Rng(seed);
+    let mut live: Vec<LiveRec> = Vec::new();
+    let mut live_bytes = 0usize;
+    let mut peak_bytes = 0usize;
+    let mut alloc_count = 0u64;
+    let mut dealloc_count = 0u64;
+    let mut realloc_count = 0u64;
+    let mut failed_count = 0u64;
+    let mut bytes_requested = 0u64;
+
+    let steps: usize = if cfg!(miri) { 48 } else { 1_000 };
+    for step in 0..steps {
+      let use_epoch = (rng.next() & 1) != 0;
+      let op = rng.next() % 10;
+      match op {
+        0..=3 if live.len() < 48 => {
+          let layout = pick_layout(&mut rng);
+          let zeroed = (rng.next() & 1) != 0;
+          let res = if use_epoch {
+            if zeroed {
+              arena.epoch().allocate_zeroed(layout)
+            } else {
+              arena.epoch().allocate(layout)
+            }
+          } else if zeroed {
+            arena.allocate_zeroed(layout)
+          } else {
+            arena.allocate(layout)
+          };
+          match res {
+            Ok(blk) => {
+              assert!(blk.cast::<u8>().addr().get().is_multiple_of(layout.align()));
+              assert!(blk.len() >= layout.size());
+              if layout.size() > 0 {
+                if zeroed {
+                  check_zeroed(blk.cast(), blk.len());
+                }
+                let pat = (step as u8).wrapping_mul(31).wrapping_add(7);
+                write_pattern(blk.cast(), layout.size(), pat);
+                live_bytes += blk.len();
+                peak_bytes = peak_bytes.max(live_bytes);
+                alloc_count += 1;
+                bytes_requested += layout.size() as u64;
+                live.push(LiveRec {
+                  ptr: blk.cast(),
+                  layout,
+                  phys_len: blk.len(),
+                  seed: pat,
+                });
+              }
+            }
+            Err(_) => {
+              assert!(layout.size() > 0);
+              failed_count += 1;
+            }
+          }
+        }
+        4..=5 if !live.is_empty() => {
+          let idx = (rng.next() as usize) % live.len();
+          let rec = live.swap_remove(idx);
+          check_bytes(rec.ptr, rec.layout.size(), rec.seed);
+          // SAFETY: rec.ptr is live with rec.layout.
+          unsafe {
+            if use_epoch {
+              arena.epoch().deallocate(rec.ptr, rec.layout);
+            } else {
+              arena.deallocate(rec.ptr, rec.layout);
+            }
+          }
+          live_bytes -= rec.phys_len;
+          dealloc_count += 1;
+        }
+        6..=7 if !live.is_empty() => {
+          let idx = (rng.next() as usize) % live.len();
+          let rec = &mut live[idx];
+          check_bytes(rec.ptr, rec.layout.size(), rec.seed);
+          let target = pick_layout(&mut rng);
+          let old_fit_size = if rec.phys_len > rec.layout.size() && (rng.next() & 1) != 0 {
+            rec.layout.size() + ((rng.next() as usize) % (rec.phys_len - rec.layout.size() + 1))
+          } else {
+            rec.layout.size()
+          };
+          let old_fit = Layout::from_size_align(old_fit_size, rec.layout.align()).unwrap();
+          if target.size() >= old_fit.size() {
+            let zeroed = (rng.next() & 1) != 0;
+            // SAFETY: rec.ptr is live and old_fit fits inside rec.phys_len.
+            let res = unsafe {
+              if use_epoch {
+                if zeroed {
+                  arena.epoch().grow_zeroed(rec.ptr, old_fit, target)
+                } else {
+                  arena.epoch().grow(rec.ptr, old_fit, target)
+                }
+              } else if zeroed {
+                arena.grow_zeroed(rec.ptr, old_fit, target)
+              } else {
+                arena.grow(rec.ptr, old_fit, target)
+              }
+            };
+            match res {
+              Ok(blk) => {
+                assert!(blk.cast::<u8>().addr().get().is_multiple_of(target.align()));
+                assert!(blk.len() >= target.size());
+                check_bytes(blk.cast(), rec.layout.size(), rec.seed);
+                if zeroed && blk.len() > old_fit.size() {
+                  // SAFETY: grow_zeroed zeroes old_fit.size()..blk.len().
+                  let tail_ptr = unsafe { blk.cast::<u8>().byte_add(old_fit.size()) };
+                  check_zeroed(tail_ptr, blk.len() - old_fit.size());
+                }
+                let pat = (step as u8).wrapping_mul(17).wrapping_add(3);
+                write_pattern(blk.cast(), target.size(), pat);
+                live_bytes = live_bytes - rec.phys_len + blk.len();
+                peak_bytes = peak_bytes.max(live_bytes);
+                realloc_count += 1;
+                bytes_requested += target.size() as u64;
+                rec.ptr = blk.cast();
+                rec.layout = target;
+                rec.phys_len = blk.len();
+                rec.seed = pat;
+              }
+              Err(_) => {
+                check_bytes(rec.ptr, rec.layout.size(), rec.seed);
+                failed_count += 1;
+              }
+            }
+          } else {
+            // SAFETY: rec.ptr is live and target.size() < old_fit.size().
+            let res = unsafe {
+              if use_epoch {
+                arena.epoch().shrink(rec.ptr, old_fit, target)
+              } else {
+                arena.shrink(rec.ptr, old_fit, target)
+              }
+            };
+            match res {
+              Ok(blk) => {
+                if target.size() == 0 {
+                  assert_eq!(blk.len(), 0);
+                  live_bytes -= rec.phys_len;
+                  dealloc_count += 1;
+                  live.swap_remove(idx);
+                } else {
+                  assert!(blk.cast::<u8>().addr().get().is_multiple_of(target.align()));
+                  assert!(blk.len() >= target.size());
+                  let keep = rec.layout.size().min(target.size());
+                  check_bytes(blk.cast(), keep, rec.seed);
+                  let pat = (step as u8).wrapping_mul(13).wrapping_add(5);
+                  write_pattern(blk.cast(), target.size(), pat);
+                  live_bytes = live_bytes - rec.phys_len + blk.len();
+                  peak_bytes = peak_bytes.max(live_bytes);
+                  realloc_count += 1;
+                  bytes_requested += target.size() as u64;
+                  rec.ptr = blk.cast();
+                  rec.layout = target;
+                  rec.phys_len = blk.len();
+                  rec.seed = pat;
+                }
+              }
+              Err(_) => {
+                check_bytes(rec.ptr, rec.layout.size(), rec.seed);
+                failed_count += 1;
+              }
+            }
+          }
+        }
+        8 => match rng.next() % 5 {
+          0 => arena.advance_epoch().unwrap(),
+          1 => arena.reset_idle().unwrap(),
+          2 => {
+            let _ = arena.try_reset_all();
+          }
+          3 => {
+            let _ = arena.purge(PurgeMode::ToPool).unwrap();
+          }
+          _ => {
+            let lim = (rng.next() as usize) % 3;
+            arena.set_slab_empty_page_cache_limit(lim).unwrap();
+            arena.set_tlsf_empty_span_cache_limit(lim).unwrap();
+          }
+        },
+        _ => {}
+      }
+
+      if !cfg!(miri) || op == 8 || step.is_multiple_of(8) {
+        arena.verify_invariants();
+      }
+      let st = arena.stats().unwrap();
+      assert_eq!(st.region_live_allocs(), live.len());
+      if let Some(m) = st.metrics() {
+        assert_eq!(m.live_returned_bytes(), live_bytes);
+        assert_eq!(m.peak_live_returned_bytes(), peak_bytes);
+        assert_eq!(m.alloc_count(), alloc_count);
+        assert_eq!(m.dealloc_count(), dealloc_count);
+        assert_eq!(m.realloc_count(), realloc_count);
+        assert_eq!(m.failed_alloc_count(), failed_count);
+        assert_eq!(m.bytes_requested_total(), bytes_requested);
+      }
+    }
+
+    for rec in live.drain(..) {
+      check_bytes(rec.ptr, rec.layout.size(), rec.seed);
+      // SAFETY: rec.ptr is live with rec.layout.
+      unsafe { arena.deallocate(rec.ptr, rec.layout) };
+      live_bytes -= rec.phys_len;
+      dealloc_count += 1;
+    }
+    assert_eq!(live_bytes, 0);
+    let _ = arena.purge(PurgeMode::ToPool).unwrap();
+    arena.try_reset_all().unwrap();
+    arena.verify_invariants();
+    let st = arena.stats().unwrap();
+    assert_eq!(st.region_live_allocs(), 0);
+    if let Some(m) = st.metrics() {
+      assert_eq!(m.live_returned_bytes(), 0);
+      assert_eq!(m.dealloc_count(), dealloc_count);
+    }
+  }
+
+  run_fuzz::<IntrusiveFreelist, DetailedMetrics>(0x5241_5245_4E41_0401);
+  run_fuzz::<BitmapTracker, NoMetrics>(0x5241_5245_4E41_0402);
+}
+
+#[cfg(rarena_asan_poison)]
+#[test]
+fn hybrid_forgotten_arena_leaves_borrowed_slice_accessible() {
+  use core::{alloc::Allocator, ptr};
+
+  use super::{
+    config::{DefaultTlsfProfile, IntrusiveFreelist, SizeClassTable},
+    local::LocalHybridArena,
+    options::{NoMetrics, ReturnError, TlsfOptions},
+  };
+
+  unsafe extern "C" {
+    fn __asan_address_is_poisoned(addr: *const u8) -> core::ffi::c_int;
+  }
+
+  struct Small4K;
+  impl SizeClassTable for Small4K {
+    const SLOTS: &'static [usize] = &[16, 32, 64, 128, 256, 512, 1024, 2048];
+  }
+
+  let mut backing = AlignedBacking::new(16, 0);
+  {
+    let opts = Options::new()
+      .with_epoch(EpochOptions::new().with_chunk_size(4096))
+      .with_tlsf(
+        TlsfOptions::new()
+          .with_span_size(4096)
+          .with_huge_direct_threshold(8192),
+      );
+    let arena = LocalHybridArena::<
+      Small4K,
+      IntrusiveFreelist,
+      DefaultTlsfProfile,
+      12,
+      11,
+      true,
+      true,
+      ReturnError,
+      NoMetrics,
+    >::try_from_slice(backing.as_mut_slice(), opts)
+    .unwrap();
+    let _slab = arena
+      .allocate(Layout::from_size_align(64, 8).unwrap())
+      .unwrap();
+    let _huge = arena
+      .allocate(Layout::from_size_align(8192, 4096).unwrap())
+      .unwrap();
+    let _epoch = arena
+      .epoch()
+      .allocate(Layout::from_size_align(128, 8).unwrap())
+      .unwrap();
+    core::mem::forget(Box::new(arena));
+  }
+  for (i, byte) in backing.as_mut_slice().iter_mut().enumerate() {
+    // SAFETY: Exclusive borrow ended; querying shadow state reads no payload bytes.
+    assert_eq!(
+      unsafe { __asan_address_is_poisoned(ptr::from_ref(byte).cast()) },
+      0,
+      "borrowed byte {i} remained poisoned"
+    );
+    byte.write(i as u8);
+  }
+}
+
+#[cfg(all(rarena_asan_poison, any(feature = "std", feature = "alloc")))]
+#[test]
+fn hybrid_owned_hugespan_poison_and_clean_drop() {
+  use core::alloc::Allocator;
+
+  use super::{
+    config::{DefaultTlsfProfile, IntrusiveFreelist, SizeClassTable},
+    local::LocalHybridArena,
+    options::{NoMetrics, ReturnError, TlsfOptions},
+  };
+
+  unsafe extern "C" {
+    fn __asan_address_is_poisoned(addr: *const u8) -> core::ffi::c_int;
+  }
+
+  struct Small4K;
+  impl SizeClassTable for Small4K {
+    const SLOTS: &'static [usize] = &[16, 32, 64, 128, 256, 512, 1024, 2048];
+  }
+
+  let opts = Options::new()
+    .with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AlignedHeap)
+        .with_virtual_capacity(24 * 4096),
+    )
+    .with_epoch(EpochOptions::new().with_chunk_size(4096))
+    .with_tlsf(
+      TlsfOptions::new()
+        .with_span_size(4096)
+        .with_huge_direct_threshold(8192),
+    );
+  let arena = LocalHybridArena::<
+    Small4K,
+    IntrusiveFreelist,
+    DefaultTlsfProfile,
+    12,
+    11,
+    true,
+    true,
+    ReturnError,
+    NoMetrics,
+  >::try_new(opts)
+  .unwrap();
+
+  let l2g = Layout::from_size_align(8192, 4096).unwrap();
+  let l1g = Layout::from_size_align(4096, 4096).unwrap();
+  let huge = arena.allocate(l2g).unwrap();
+  let base = huge.cast::<u8>();
+  // SAFETY: Querying ASan shadow state reads no uninitialized memory.
+  unsafe {
+    assert_eq!(__asan_address_is_poisoned(base.as_ptr()), 0);
+    assert_eq!(__asan_address_is_poisoned(base.byte_add(4096).as_ptr()), 0);
+    let shrunk = arena.shrink(base, l2g, l1g).unwrap();
+    assert_eq!(shrunk.cast::<u8>(), base);
+    assert_eq!(__asan_address_is_poisoned(base.as_ptr()), 0);
+    assert_ne!(__asan_address_is_poisoned(base.byte_add(4096).as_ptr()), 0);
+    let grown = arena.grow_zeroed(base, l1g, l2g).unwrap();
+    assert_eq!(grown.cast::<u8>(), base);
+    assert_eq!(__asan_address_is_poisoned(base.byte_add(4096).as_ptr()), 0);
+    arena.deallocate(base, l2g);
+    assert_ne!(__asan_address_is_poisoned(base.as_ptr()), 0);
+  }
+  drop(arena);
 }

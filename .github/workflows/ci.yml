@@ -192,14 +192,14 @@ jobs:
               RUSTFLAGS="-D warnings" cargo check -p rarena-allocator --lib --target "$target" --no-default-features --features "$feat"
             done
           done
-      - name: Source-parity verification of mem::tls target_thread_local gate
+      - name: Source-parity verification of mem::tls and mem::sync target_thread_local gates
         shell: bash
         run: |
           set -euo pipefail
           python3 -m py_compile ci/check_tls_targets.py
           python3 ci/check_tls_targets.py --selftest
           NIGHTLY_RUSTC="$(rustup which --toolchain nightly rustc)"
-          python3 ci/check_tls_targets.py --tls-rs rarena-allocator/src/mem/tls.rs --rustc "$NIGHTLY_RUSTC"
+          python3 ci/check_tls_targets.py --tls-rs rarena-allocator/src/mem/tls.rs --sync-rs rarena-allocator/src/mem/sync.rs --rustc "$NIGHTLY_RUSTC"
 
   test:
     name: test (${{ matrix.label }})
@@ -313,27 +313,27 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          plain_list="$(cargo test -p rarena-allocator --features std,offset --lib -- --list)"
-          for witness in \
-            'offset::tests::loom_cfg_witness_active' \
+          witnesses=(
+            'offset::tests::loom_cfg_witness_active'
             'offset::sync::tests::loom_offset_v1_witness_active'
-          do
+            'mem::sync::tests::loom_sync_cfg_witness_active'
+          )
+          plain_list="$(cargo test -p rarena-allocator --features std,mem,offset --lib -- --list)"
+          for witness in "${witnesses[@]}"; do
             if grep -Fq "$witness" <<< "$plain_list"; then
               echo "::error::$witness must NOT be listed without --cfg loom"
               exit 1
             fi
           done
-          loom_list="$(RUSTFLAGS="--cfg loom" cargo test -p rarena-allocator --features std,offset --lib -- --list)"
-          for witness in \
-            'offset::tests::loom_cfg_witness_active' \
-            'offset::sync::tests::loom_offset_v1_witness_active'
-          do
+          loom_list="$(RUSTFLAGS="--cfg loom" cargo test -p rarena-allocator --features std,mem,offset --lib -- --list)"
+          for witness in "${witnesses[@]}"; do
             if ! grep -Fq "$witness" <<< "$loom_list"; then
               echo "::error::$witness MUST be listed under --cfg loom"
               exit 1
             fi
           done
-          RUSTFLAGS="--cfg loom" cargo test -p rarena-allocator --features std,offset,memmap --lib
+          RUSTFLAGS="--cfg loom" cargo test -p rarena-allocator --no-default-features --features std,offset,memmap --lib
+          RUSTFLAGS="--cfg loom" cargo test -p rarena-allocator --features std,mem --lib --release -- mem::sync::tests::
 
   sanitizer:
     name: sanitizer

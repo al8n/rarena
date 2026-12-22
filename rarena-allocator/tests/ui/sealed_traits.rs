@@ -1,4 +1,7 @@
-use rarena_allocator::mem::{LocalArenaBackend, MetricsPolicy, OomPolicy, TlsfProfile};
+use rarena_allocator::mem::{
+  FreeTracker, LocalArenaBackend, LocalSlabBackend, LocalTlsfCompositeBackend, MetricsPolicy,
+  OomPolicy, TlsfProfile,
+};
 
 struct BadOom;
 impl OomPolicy for BadOom {
@@ -12,6 +15,17 @@ impl MetricsPolicy for BadMetrics {
 
 struct BadBackend;
 impl LocalArenaBackend for BadBackend {}
+
+struct BadSlabBackend;
+impl LocalSlabBackend for BadSlabBackend {}
+
+struct BadTlsfCompositeBackend;
+impl LocalTlsfCompositeBackend for BadTlsfCompositeBackend {}
+
+struct BadFreeTracker;
+impl FreeTracker for BadFreeTracker {
+  const IS_BITMAP: bool = false;
+}
 
 struct BadProfile;
 impl TlsfProfile for BadProfile {

@@ -106,13 +106,15 @@ def eval_cfg(ast, flags: Set[str], kv: Dict[str, Set[str]], features: Set[str]) 
     raise ValueError(f"Unknown AST node: {ast}")
 
 
-def extract_tls_cfg_expr(source_text: str) -> str:
-    start_marker = "// BEGIN_TLS_TARGET_CFG"
-    end_marker = "// END_TLS_TARGET_CFG"
+def extract_tls_cfg_expr(
+    source_text: str,
+    start_marker: str = "// BEGIN_TLS_TARGET_CFG",
+    end_marker: str = "// END_TLS_TARGET_CFG",
+) -> str:
     s = source_text.find(start_marker)
     e = source_text.find(end_marker)
     if s == -1 or e == -1 or e <= s:
-        raise ValueError(f"Missing {start_marker} .. {end_marker} block in tls.rs")
+        raise ValueError(f"Missing {start_marker} .. {end_marker} block")
     block = source_text[s + len(start_marker) : e]
     # Strip line comments
     lines = []
@@ -192,16 +194,86 @@ def run_selftest() -> int:
     )
     assert eval_cfg(ast, flags_wg, kv_wg, {"std"}) is False
 
+    # Sync TLS gate marker extraction + 32-bit x86 Linux check
+    sync_rs = pathlib.Path(__file__).resolve().parent.parent / "rarena-allocator/src/mem/sync.rs"
+    sync_expr = extract_tls_cfg_expr(
+        sync_rs.read_text(encoding="utf-8"),
+        "// BEGIN_SYNC_TLS_TARGET_CFG",
+        "// END_SYNC_TLS_TARGET_CFG",
+    )
+    sync_parser = CfgParser(tokenize_cfg(sync_expr))
+    sync_ast = sync_parser.parse_expr()
+    assert sync_parser.peek() is None
+    flags_i686, kv_i686 = parse_rustc_cfg_output(
+        'target_thread_local\ntarget_os="linux"\ntarget_pointer_width="32"\n'
+        'target_env="gnu"\ntarget_arch="x86"\ntarget_family="unix"\ntarget_has_atomic="64"\n'
+    )
+    assert eval_cfg(sync_ast, flags_i686, kv_i686, {"std"}) is True
+    assert eval_cfg(sync_ast, flags_x32, kv_x32, {"std"}) is False
+    assert eval_cfg(sync_ast, flags_w, kv_w, {"std"}) is False
+    assert eval_cfg(sync_ast, flags_wg, kv_wg, {"std"}) is False
+
     print("check_tls_targets.py selftest: OK")
     return 0
 
 
+def verify_gate(
+    label: str,
+    ast,
+    target_cfgs: Dict[str, Tuple[Set[str], Dict[str, Set[str]]]],
+    *,
+    require_atomic64: bool = False,
+    mandatory_admitted: Sequence[str] = (),
+) -> List[str]:
+    admitted: List[str] = []
+    missing_ttl: List[str] = []
+    missing_a64: List[str] = []
+    admitted_set: Set[str] = set()
+    known_targets = set(target_cfgs.keys())
+
+    for target, (flags, kv) in target_cfgs.items():
+        if eval_cfg(ast, flags, kv, {"std"}):
+            admitted.append(target)
+            admitted_set.add(target)
+            if "target_thread_local" not in flags:
+                missing_ttl.append(target)
+            if require_atomic64 and "64" not in kv.get("target_has_atomic", set()):
+                missing_a64.append(target)
+
+    admitted.sort()
+    print(f"[{label}] admitted targets ({len(admitted)}/{len(target_cfgs)}):")
+    for t in admitted:
+        print(f"  - {t}")
+
+    errors: List[str] = []
+    if len(admitted) < 20:
+        errors.append(f"[{label}] admitted target count unexpectedly small: {len(admitted)}")
+    if missing_ttl:
+        errors.append(f"[{label}] admitted targets lacking target_thread_local: {missing_ttl}")
+    if missing_a64:
+        errors.append(f"[{label}] admitted targets lacking target_has_atomic=\"64\": {missing_a64}")
+    for excluded in MANDATORY_EXCLUDED_TARGETS:
+        if excluded not in known_targets:
+            print(f"[{label}] note: negative-exclusion target {excluded} not in rustc target-list")
+        if excluded in admitted_set:
+            errors.append(f"[{label}] mandatory excluded target was admitted: {excluded}")
+    for req in mandatory_admitted:
+        if req in known_targets and req not in admitted_set:
+            errors.append(f"[{label}] mandatory target was NOT admitted: {req}")
+    return errors
+
+
 def main(argv: Sequence[str]) -> int:
-    ap = argparse.ArgumentParser(description="Verify rarena mem::tls target_thread_local cfg gate")
+    ap = argparse.ArgumentParser(description="Verify rarena mem::tls & mem::sync target_thread_local cfg gates")
     ap.add_argument(
         "--tls-rs",
         default="rarena-allocator/src/mem/tls.rs",
         help="Path to mem/tls.rs",
+    )
+    ap.add_argument(
+        "--sync-rs",
+        default=None,
+        help="Optional path to mem/sync.rs to verify BEGIN_SYNC_TLS_TARGET_CFG gate",
     )
     ap.add_argument(
         "--rustc",
@@ -219,7 +291,20 @@ def main(argv: Sequence[str]) -> int:
     parser = CfgParser(tokenize_cfg(expr))
     ast = parser.parse_expr()
     if parser.peek() is not None:
-        raise ValueError(f"Trailing tokens in cfg expression: {parser.peek()}")
+        raise ValueError(f"Trailing tokens in tls.rs cfg expression: {parser.peek()}")
+
+    sync_ast = None
+    if args.sync_rs:
+        sync_path = pathlib.Path(args.sync_rs)
+        sync_expr = extract_tls_cfg_expr(
+            sync_path.read_text(encoding="utf-8"),
+            "// BEGIN_SYNC_TLS_TARGET_CFG",
+            "// END_SYNC_TLS_TARGET_CFG",
+        )
+        sync_parser = CfgParser(tokenize_cfg(sync_expr))
+        sync_ast = sync_parser.parse_expr()
+        if sync_parser.peek() is not None:
+            raise ValueError(f"Trailing tokens in sync.rs cfg expression: {sync_parser.peek()}")
 
     ver = subprocess.check_output([args.rustc, "--version"], text=True).strip()
     print(f"compiler: {ver}")
@@ -231,11 +316,7 @@ def main(argv: Sequence[str]) -> int:
     ]
     print(f"total targets scanned: {len(targets)}")
 
-    admitted: List[str] = []
-    missing_ttl: List[str] = []
-    admitted_set: Set[str] = set()
-    known_targets = set(targets)
-
+    target_cfgs: Dict[str, Tuple[Set[str], Dict[str, Set[str]]]] = {}
     for target in targets:
         proc = subprocess.run(
             [args.rustc, "-Z", "unstable-options", "--print", "cfg", "--target", target],
@@ -244,28 +325,19 @@ def main(argv: Sequence[str]) -> int:
         )
         if proc.returncode != 0:
             raise RuntimeError(f"rustc --print cfg failed for {target}: {proc.stderr.strip()}")
-        flags, kv = parse_rustc_cfg_output(proc.stdout)
-        if eval_cfg(ast, flags, kv, {"std"}):
-            admitted.append(target)
-            admitted_set.add(target)
-            if "target_thread_local" not in flags:
-                missing_ttl.append(target)
+        target_cfgs[target] = parse_rustc_cfg_output(proc.stdout)
 
-    admitted.sort()
-    print(f"admitted targets ({len(admitted)}/{len(targets)}):")
-    for t in admitted:
-        print(f"  - {t}")
-
-    errors: List[str] = []
-    if len(admitted) < 20:
-        errors.append(f"admitted target count unexpectedly small: {len(admitted)}")
-    if missing_ttl:
-        errors.append(f"admitted targets lacking target_thread_local: {missing_ttl}")
-    for excluded in MANDATORY_EXCLUDED_TARGETS:
-        if excluded not in known_targets:
-            print(f"note: negative-exclusion target {excluded} not in rustc target-list")
-        if excluded in admitted_set:
-            errors.append(f"mandatory excluded target was admitted: {excluded}")
+    errors = verify_gate("mem::tls", ast, target_cfgs)
+    if sync_ast is not None:
+        errors.extend(
+            verify_gate(
+                "mem::sync",
+                sync_ast,
+                target_cfgs,
+                require_atomic64=True,
+                mandatory_admitted=("i686-unknown-linux-gnu",),
+            )
+        )
 
     if errors:
         for err in errors:
