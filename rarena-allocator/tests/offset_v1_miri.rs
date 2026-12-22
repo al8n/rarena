@@ -481,6 +481,7 @@ fn object_guards_propagate_unwind_safety_for_sync_arena() {
   use rarena_allocator::offset::{Owned, RefMut};
 
   fn assert_unwind_safe<T: UnwindSafe + RefUnwindSafe>() {}
+  assert_unwind_safe::<sync::Arena>();
   assert_unwind_safe::<Owned<u64, sync::Arena>>();
   assert_unwind_safe::<RefMut<'static, u64, sync::Arena>>();
 }

@@ -1135,6 +1135,8 @@ impl Allocator for Arena {
 
 unsafe impl Send for Arena {}
 unsafe impl Sync for Arena {}
+impl core::panic::UnwindSafe for Arena {}
+impl core::panic::RefUnwindSafe for Arena {}
 
 #[cfg(feature = "allocator_api2")]
 #[cfg_attr(docsrs, doc(cfg(feature = "allocator_api2")))]
