@@ -292,7 +292,7 @@ pub struct TlsKey<A: LocalArenaBackend + 'static> {
 //
 // The caller must pass a pointer derived from a &'static LocalKey<TlsSlot<A>>
 // with the same A as this invocation.
-#[inline(never)]
+#[inline]
 unsafe extern "C" fn lookup_slot<A: LocalArenaBackend + 'static>(
   key: *const core::ffi::c_void,
 ) -> *const core::ffi::c_void {
@@ -437,7 +437,7 @@ impl<A: LocalTlsfCompositeBackend + 'static> TlsKey<A> {
 }
 
 impl<A: LocalArenaBackend + 'static> Entry for TlsKey<A> {
-  const NEED_STATE_GUARD: bool = true;
+  const NEED_STATE_GUARD: bool = A::FALLBACK_GLOBAL;
   const EPOCH_VIEW: bool = false;
   type Arena = A;
   type State = TlsState;
@@ -457,6 +457,9 @@ impl<A: LocalArenaBackend + 'static> Entry for TlsKey<A> {
       let ptr = slot.ready(free)?;
       // SAFETY: Ready guarantees the unique initialized box remains attached
       // until admission ends. There is no callback between ready() and borrow().
+      // FallbackGlobal enters Borrowed before it may call Global. With ReturnError
+      // no operation calls Global or user code, as for the direct owners (`Entry`
+      // in local.rs), so no second access can begin and none has to be refused.
       let mut access = unsafe { Access::<Self>::borrow(ptr, &slot.state, slot.observers(), ()) };
       Ok(f(&mut access))
     })?
@@ -464,7 +467,8 @@ impl<A: LocalArenaBackend + 'static> Entry for TlsKey<A> {
 }
 
 // SAFETY: each key is thread-confined. Destruction refuses live allocations, and
-// thread exit retains their storage. One guard mediates every nonzero operation.
+// thread exit retains their storage. One guard mediates every nonzero operation
+// that may call out of the arena.
 unsafe impl<A: LocalArenaBackend + 'static> Allocator for TlsKey<A> {
   super::local::allocator_methods!();
 }
@@ -477,7 +481,7 @@ pub struct TlsEpochKey<A: LocalEpochBackend + 'static> {
 }
 
 impl<A: LocalEpochBackend + 'static> Entry for TlsEpochKey<A> {
-  const NEED_STATE_GUARD: bool = true;
+  const NEED_STATE_GUARD: bool = A::FALLBACK_GLOBAL;
   const EPOCH_VIEW: bool = true;
   type Arena = A;
   type State = TlsState;
@@ -497,6 +501,9 @@ impl<A: LocalEpochBackend + 'static> Entry for TlsEpochKey<A> {
       let ptr = slot.ready(free)?;
       // SAFETY: Ready guarantees the unique initialized box remains attached
       // until admission ends. There is no callback between ready() and borrow().
+      // FallbackGlobal enters Borrowed before it may call Global. With ReturnError
+      // no operation calls Global or user code, as for the direct owners (`Entry`
+      // in local.rs), so no second access can begin and none has to be refused.
       let mut access = unsafe { Access::<Self>::borrow(ptr, &slot.state, slot.observers(), ()) };
       Ok(f(&mut access))
     })?
