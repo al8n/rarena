@@ -18,7 +18,7 @@ extern crate alloc as std;
 #[cfg_attr(docsrs, doc(cfg(feature = "mem")))]
 pub mod mem;
 
-/// Legacy offset-addressed lock-free arena allocator (`v0.7` surface).
+/// Offset-addressed lock-free and single-threaded arena allocators with persistence support.
 #[cfg(all(feature = "offset", any(feature = "std", feature = "alloc")))]
 #[cfg_attr(
   docsrs,
@@ -26,9 +26,9 @@ pub mod mem;
 )]
 pub mod offset;
 
-/// Caller-driven `tracing` snapshot export (`emit_stats`, `emit_purge`, `emit_diagnostics`).
+/// Caller-driven `tracing` snapshot export (`emit_stats`, `emit_purge`, `emit_diagnostics`, `emit_offset_stats`).
 #[cfg(all(
-  feature = "mem",
+  any(feature = "mem", feature = "offset"),
   feature = "tracing",
   any(feature = "std", feature = "alloc"),
   target_has_atomic = "ptr"
@@ -36,12 +36,18 @@ pub mod offset;
 #[cfg_attr(
   docsrs,
   doc(cfg(all(
-    feature = "mem",
+    any(feature = "mem", feature = "offset"),
     feature = "tracing",
     any(feature = "std", feature = "alloc"),
     target_has_atomic = "ptr"
   )))
 )]
 pub mod tracing {
+  #[cfg(feature = "mem")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "mem")))]
   pub use crate::mem::tracing_export::{emit_diagnostics, emit_purge, emit_stats};
+
+  #[cfg(feature = "offset")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "offset")))]
+  pub use crate::offset::tracing_export::emit_offset_stats;
 }

@@ -1,10 +1,11 @@
 use rarena_allocator::mem::{
   NoMetrics,
-  spike::{Config, Epoch, Slab},
+  spike::{Config, Hybrid, thread_local_arena},
 };
 struct Mine;
 impl Config for Mine {
-  type Engines = (Slab, Epoch);
+  type Engines = Hybrid;
   type Metrics = NoMetrics;
 }
+thread_local_arena!(pub struct Scratch: Mine;);
 fn main() {}

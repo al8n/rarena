@@ -1,8 +1,8 @@
 use rarena_allocator::mem::{
   Options,
-  spike::{Hybrid, ThreadArena, thread_arena},
+  spike::{ArenaHandle, Hybrid, thread_local_arena},
 };
-thread_arena!(struct Scratch: Hybrid;);
+thread_local_arena!(struct Scratch: Hybrid;);
 fn main() {
   Scratch.init(Options::new()).unwrap();
   let v: Vec<u8, Scratch> = Vec::new_in(Scratch);

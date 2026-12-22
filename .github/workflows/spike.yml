@@ -8,21 +8,18 @@ env:
   MSRV: "1.100.0"
 concurrency:
   group: spike-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   shape:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
-      - name: Install Rust and valgrind
-        run: |
-          set -euo pipefail
-          rustup toolchain install "$MSRV" --no-self-update && rustup default "$MSRV"
-          sudo apt-get update && sudo apt-get install -y valgrind
+      - run: rustup toolchain install "$MSRV" --no-self-update && rustup default "$MSRV"
       - name: Library
         run: cargo check -p rarena-allocator
       - name: What a user writes
+        if: ${{ !cancelled() }}
         run: cargo run -p rarena-allocator --example spike_ok
       - name: What the compiler says to a mistake
         if: ${{ !cancelled() }}
@@ -30,13 +27,38 @@ jobs:
           for f in rarena-allocator/examples/probe_*.rs; do
             n=$(basename "$f" .rs)
             echo "=================== $n"
-            if cargo build -q -p rarena-allocator --example "$n" 2>&1 | grep -v '^warning: unused\|^$'; then :; fi
+            if cargo build -q -p rarena-allocator --example "$n" 2>&1 | grep -v '^$' | head -60; then :; fi
           done
-      - name: Instructions
+      - name: Today's tests of the shared arenas, on the composite
         if: ${{ !cancelled() }}
-        run: python3 ci/spike.py
+        run: |
+          python3 ci/spike/swap.py rarena-allocator/tests/mem_sync.rs SYNC
+          cargo test -p rarena-allocator --test mem_sync 2>&1 | tail -80
+          git checkout -q -- rarena-allocator/tests
       - name: What rustdoc shows
         if: ${{ !cancelled() }}
         run: |
           cargo doc -q -p rarena-allocator --no-deps || true
-          python3 ci/spike_doc.py
+          python3 ci/spike/doc.py
+  count:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          rustup toolchain install "$MSRV" --no-self-update && rustup default "$MSRV"
+          sudo apt-get update && sudo apt-get install -y valgrind
+      - name: Instructions, sizes and build time, today and with the composite
+        run: python3 -u ci/spike/count.py
+  proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_RELEASE_LTO: fat
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+      CARGO_PROFILE_RELEASE_PANIC: unwind
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install "$MSRV" --no-self-update && rustup default "$MSRV"
+      - name: The no-panic proofs, with today's arenas and with the composite
+        run: ci/spike/proofs.sh

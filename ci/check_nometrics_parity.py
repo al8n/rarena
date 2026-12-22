@@ -212,23 +212,23 @@ def strip_metrics_from_sync_rs(source: str) -> str:
             1,
         ),
         (
-            "            let prev_phys = unsafe {\n",
-            "            let _ = unsafe {\n",
+            "                let prev_phys = unsafe {\n",
+            "                let _ = unsafe {\n",
             2,
         ),
         (
-            "            let tail_lifo_hit = match unsafe { inner.engine.try_dealloc_epoch_active(addr, old) } {\n",
-            "            let _ = match unsafe { inner.engine.try_dealloc_epoch_active(addr, old) } {\n",
+            "                let tail_lifo_hit =\n",
+            "                let _ =\n",
             1,
         ),
         (
-            "        if let Some((block, tail_lifo_hit)) = in_place {\n",
-            "        if let Some((block, _)) = in_place {\n",
+            "            let (block, tail_lifo_hit) = in_place?;\n",
+            "            let (block, _) = in_place?;\n",
             1,
         ),
         (
-            "        let (prev_phys, tail_lifo_hit) = match owner {\n",
-            "        let (_, _) = match owner {\n",
+            "            let (prev_phys, tail_lifo_hit) = match owner {\n",
+            "            let (_, _) = match owner {\n",
             1,
         ),
         (
@@ -269,11 +269,11 @@ def strip_metrics_from_sync_rs(source: str) -> str:
 
     # Remove metrics-only prev_phys read in resize_impl
     prev_phys_pat = re.compile(
-        r"(?m)^        let prev_phys = if Self::METRICS_ENABLED \{\n"
-        r"(?:          [^\n]*\n)+"
-        r"        \} else \{\n"
-        r"          0\n"
-        r"        \};\n"
+        r"(?m)^            let prev_phys = if Self::METRICS_ENABLED \{\n"
+        r"(?:              [^\n]*\n)+"
+        r"            \} else \{\n"
+        r"              0\n"
+        r"            \};\n"
     )
     out, n_prev = prev_phys_pat.subn("", out)
     if n_prev != 1:
@@ -281,11 +281,11 @@ def strip_metrics_from_sync_rs(source: str) -> str:
 
     # Remove stats() shard metrics aggregation guard
     stats_agg_pat = re.compile(
-        r"(?m)^      if Self::METRICS_ENABLED\n"
-        r"        && let \(Some\(acc\), Some\(snap\)\) = \(shard_metrics\.as_mut\(\), inner\.metrics\.snapshot\(\)\)\n"
-        r"      \{\n"
-        r"(?:        [^\n]*\n)+"
-        r"      \}\n"
+        r"(?m)^        if Self::METRICS_ENABLED\n"
+        r"          && let \(Some\(acc\), Some\(snap\)\) = \(shard_metrics\.as_mut\(\), inner\.metrics\.snapshot\(\)\)\n"
+        r"        \{\n"
+        r"(?:          [^\n]*\n)+"
+        r"        \}\n"
     )
     out, n_agg = stats_agg_pat.subn("", out)
     if n_agg != 1:
@@ -332,8 +332,8 @@ def strip_metrics_from_sync_rs(source: str) -> str:
         r"(?P<body>(?:(?P=i) [^\n]*\n)+)(?P=i)\}\n(?!\s*else\b)"
     )
     out, n_guards = guard_pat.subn(remove_sync_guard, out)
-    if n_guards != 30:
-        raise ValueError(f"Expected 30 metrics guards in sync.rs, removed {n_guards}")
+    if n_guards != 24:
+        raise ValueError(f"Expected 24 metrics guards in sync.rs, removed {n_guards}")
 
     cell_start = out.index("impl<A: SyncArenaBackend> SyncCell<A> {")
     cell_tail = out[cell_start:]

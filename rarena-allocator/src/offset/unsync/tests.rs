@@ -3,7 +3,7 @@
 use super::*;
 
 common_unit_tests!("unsync": Arena {
-  type Header = crate::offset::unsync::sealed::Header;
+  type Header = crate::offset::unsync::sealed::HeaderV0;
   type SegmentNode = super::SegmentNode;
 });
 
@@ -26,10 +26,9 @@ fn oversized_typed_allocation_preserves_arena() {
       .alloc::<Arena>()
       .unwrap();
     let allocated = arena.allocated();
-    // RefMut contains an inline MaybeUninit<T>, so use the same private allocation
-    // path without placing the oversized return type on the test thread's stack.
+    // SAFETY: Oversized type fails validation before touching storage.
     assert!(matches!(
-      arena.alloc_in::<[u8; u32::MAX as usize + 1]>(),
+      unsafe { arena.alloc::<[u8; u32::MAX as usize + 1]>() },
       Err(Error::InsufficientSpace { .. })
     ));
     assert_eq!(arena.allocated(), allocated);
@@ -64,9 +63,9 @@ fn over_page_aligned_typed_allocation_rejected_on_disk() {
   .unwrap();
   assert!(arena.is_ondisk());
   assert!(arena.page_size() < mem::align_of::<OverPageAligned>());
-  // Exercise `alloc_in` directly so `RefMut<OverPageAligned>` is not placed on the stack.
+  // SAFETY: Over-page-aligned type fails validation before touching storage.
   assert!(matches!(
-    arena.alloc_in::<OverPageAligned>(),
+    unsafe { arena.alloc::<OverPageAligned>() },
     Err(Error::InsufficientSpace {
       requested: 131072,
       available: 0,
@@ -161,8 +160,11 @@ fn test_truncate_map_anon_unify() {
 #[test]
 #[cfg(not(all(loom, test)))]
 fn tiny_tail_is_rejected_before_node_alignment() {
-  let arena = Options::new().with_capacity(128).alloc::<Arena>().unwrap();
-  // These segment checks reject the range without accessing storage at the offset.
+  let arena = Options::new()
+    .with_capacity(128)
+    .with_format_version(FormatVersion::V0)
+    .alloc::<Arena>()
+    .unwrap();
   let last_aligned = u32::MAX - 7;
   for (offset, size, charge) in [
     (0, 1, 0),
@@ -171,9 +173,9 @@ fn tiny_tail_is_rejected_before_node_alignment() {
     (last_aligned - 1, 8, 8),
   ] {
     let before = arena.discarded();
-    assert!(!arena.validate_segment(offset, size));
+    assert!(!arena.validate_segment_v0(offset, size));
     assert_eq!(arena.discarded(), before);
-    assert!(matches!(arena.try_new_segment(offset, size), Err(c) if c == charge));
+    assert!(matches!(arena.try_new_segment_v0(offset, size), Err(c) if c == charge));
     assert_eq!(arena.discarded(), before + charge);
   }
 }
@@ -307,10 +309,10 @@ fn test_print_segment_list_empty() {
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_unsync_segment_node_debug() {
-  let node = SegmentNode(UnsafeCell::new(encode_segment_node(100, 200)));
+  let node = SegmentNode(Cell::new(encode_segment_node(100, 200)));
   let debug_str = format!("{:?}", node);
   assert!(debug_str.contains("SegmentNode"));
-  assert!(debug_str.contains("offset"));
+  assert!(debug_str.contains("size"));
   assert!(debug_str.contains("next"));
 }
 
@@ -369,11 +371,11 @@ fn test_allocator_api2_aligned() {
 #[test]
 #[cfg(not(all(loom, test)))]
 fn zero_size_freelist_nodes_are_spliced_in_memory() {
-  // Leading zero-size node on Optimistic and Pessimistic paths.
   for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
     let arena = Options::new()
       .with_capacity(256)
       .with_unify(true)
+      .with_format_version(FormatVersion::V0)
       .with_freelist(policy)
       .alloc::<Arena>()
       .unwrap();
@@ -388,19 +390,20 @@ fn zero_size_freelist_nodes_are_spliced_in_memory() {
     } else {
       (32u32, 64u32, 40u32)
     };
-    *arena.get_segment_node(head_off).as_inner_ref_mut() =
-      encode_segment_node(REMOVED_SEGMENT_NODE, next_off);
+    arena
+      .get_segment_node(head_off)
+      .set(encode_segment_node(REMOVED_SEGMENT_NODE, next_off));
 
     let got = arena.alloc_bytes(live_size).unwrap();
     assert_eq!(got.offset(), next_off as usize + SEGMENT_NODE_SIZE);
     assert_eq!(arena.discard_freelist().unwrap(), 0);
   }
 
-  // Interior zero-size node spliced during optimistic and pessimistic dealloc insertion.
   for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
     let arena = Options::new()
       .with_capacity(256)
       .with_unify(true)
+      .with_format_version(FormatVersion::V0)
       .with_freelist(policy)
       .alloc::<Arena>()
       .unwrap();
@@ -414,16 +417,15 @@ fn zero_size_freelist_nodes_are_spliced_in_memory() {
     drop(b1);
     drop(b2);
 
-    // b0 -> 32 (20B), b1 -> 64 (24B), b2 -> 96 (40B); mark middle node 64 zero-size.
     let next_after_mid = if policy == Freelist::Optimistic {
       32u32
     } else {
       96u32
     };
-    *arena.get_segment_node(64).as_inner_ref_mut() =
-      encode_segment_node(REMOVED_SEGMENT_NODE, next_after_mid);
+    arena
+      .get_segment_node(64)
+      .set(encode_segment_node(REMOVED_SEGMENT_NODE, next_after_mid));
 
-    // Dropping b3 (144, data_size 24B) traverses and splices out zero-size node 64.
     drop(b3);
     let mid = arena.alloc_bytes(24).unwrap();
     if policy == Freelist::Optimistic {

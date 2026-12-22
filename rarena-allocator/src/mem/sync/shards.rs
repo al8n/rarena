@@ -312,7 +312,7 @@ pub enum ShardAllocErr {
 }
 
 /// Per-shard small-object slab engine sharing the global atomic `slab_dir` and `pool.lock`.
-pub(crate) struct SyncSlabShard<
+pub struct SyncSlabShard<
   C: SizeClassTable,
   T: FreeTracker,
   const PAGE_SHIFT: u32,
@@ -651,15 +651,14 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
       .copied()
       .ok_or(ShardAllocErr::NotEligible)?;
     let root = self.root;
-    let pid = {
-      let mut pool = pool_lock.lock();
+    let pid = pool_lock.with(|pool| {
       let PoolState {
         granules,
         slab_descs,
         ..
-      } = &mut *pool;
+      } = pool;
       let descs = slab_descs.as_mut().ok_or(ShardAllocErr::NotEligible)?;
-      let (pid, _, ()) = descs
+      descs
         .acquire(
           granules,
           1,
@@ -676,9 +675,9 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
             SlabMeta::new::<T>(span, page_base, cls as u8, geom)
           },
         )
-        .map_err(|_| ShardAllocErr::PoolExhausted)?;
-      pid
-    };
+        .map(|(pid, _, ())| pid)
+        .map_err(|_| ShardAllocErr::PoolExhausted)
+    })?;
     self.owned_pages += 1;
 
     if self.first_meta_granule.is_none() && (pid as usize) < (1usize << (PAGE_SHIFT - 6)) {
@@ -745,19 +744,18 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     }
     #[cfg(not(rarena_asan_poison))]
     let _ = page_base;
-    {
-      let mut pool = pool_lock.lock();
+    pool_lock.with(|pool| {
       let PoolState {
         granules,
         slab_descs,
         ..
-      } = &mut *pool;
+      } = pool;
       granules.release_span(granule_start, 1);
       if let Some(descs) = slab_descs.as_mut() {
         // SAFETY: `PageMap` and all shard lists are now free of `pid`.
         unsafe { descs.retire_id(pid) };
       }
-    }
+    });
     self.owned_pages -= 1;
   }
 
@@ -1005,7 +1003,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
 }
 
 /// Per-shard TLSF engine dynamically acquiring and retiring spans from the shared granule pool.
-pub(crate) struct SyncTlsfShard<P: TlsfProfile, const PAGE_SHIFT: u32> {
+pub struct SyncTlsfShard<P: TlsfProfile, const PAGE_SHIFT: u32> {
   core: TlsfCore<P>,
   tlsf_dir: NonNull<AtomicPtr<u8>>,
   pagemap: NonNull<AtomicU64>,
@@ -1172,16 +1170,15 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> SyncTlsfShard<P, PAGE_SHIFT> {
     let root = self.root;
     let usable_len = self.usable_len;
     let span_granules = self.span_granules;
-    // Quick check before acquiring pool.lock: if even a granule-aligned span of `span_granules`
-    // cannot fit `layout`, fail as NotEligible so caller doesn't waste a scavenge pass.
-    let mut fit_failed = false;
-    let plan = {
-      let mut pool = pool_lock.lock();
+    let plan = pool_lock.with(|pool| {
+      // If even a granule-aligned span of `span_granules` cannot fit `layout`, fail as NotEligible
+      // so caller doesn't waste a scavenge pass.
+      let mut fit_failed = false;
       let PoolState {
         granules,
         tlsf_descs,
         ..
-      } = &mut *pool;
+      } = pool;
       let descs = tlsf_descs.as_mut().ok_or(ShardAllocErr::NotEligible)?;
       let acquired = descs.acquire(
         granules,
@@ -1215,16 +1212,11 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> SyncTlsfShard<P, PAGE_SHIFT> {
         },
       );
       match acquired {
-        Ok((_, _, (_, plan))) => plan,
-        Err(_) => {
-          return Err(if fit_failed {
-            ShardAllocErr::NotEligible
-          } else {
-            ShardAllocErr::PoolExhausted
-          });
-        }
+        Ok((_, _, (_, plan))) => Ok(plan),
+        Err(_) if fit_failed => Err(ShardAllocErr::NotEligible),
+        Err(_) => Err(ShardAllocErr::PoolExhausted),
       }
-    };
+    })?;
     self.active_spans += 1;
     self.owned_spans += 1;
     self.live_allocs += 1;
@@ -1305,19 +1297,18 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> SyncTlsfShard<P, PAGE_SHIFT> {
       // SAFETY: Entire retired span belongs exclusively to this shard prior to pool release.
       unsafe { super::super::tlsf::restore(self.root.byte_add(span.offset), span.bytes) };
     }
-    {
-      let mut pool = pool_lock.lock();
+    pool_lock.with(|pool| {
       let PoolState {
         granules,
         tlsf_descs,
         ..
-      } = &mut *pool;
+      } = pool;
       granules.release_span(span.start, span.count);
       if let Some(descs) = tlsf_descs.as_mut() {
         // SAFETY: `PageMap`, cache list, and TLSF buckets are now completely free of `id`.
         unsafe { descs.retire_id(id) };
       }
-    }
+    });
     self.owned_spans -= 1;
     span.bytes
   }
@@ -1619,11 +1610,7 @@ const EPOCH_SWEEP_BUDGET: usize = 64;
 
 /// Per-shard bump-epoch engine using counter-only remote frees so arbitrary 1-byte align-1
 /// allocations require zero intrusive payload pointers.
-pub(crate) struct SyncEpochShard<
-  const PAGE_SHIFT: u32,
-  const TAIL_LIFO: bool,
-  const AUTO_RESET: bool,
-> {
+pub struct SyncEpochShard<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool> {
   active_ptr: NonNull<u8>,
   active_end: usize,
   active_base: NonNull<u8>,
@@ -1948,21 +1935,20 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     } else {
       self.owned_ordinary_chunks -= 1;
     }
-    {
-      let mut pool = pool_lock.lock();
+    pool_lock.with(|pool| {
       let PoolState {
         granules,
         epoch_descs,
         total_epoch_chunks,
         ..
-      } = &mut *pool;
+      } = pool;
       *total_epoch_chunks -= 1;
       granules.release_span(start, count);
       if let Some(descs) = epoch_descs.as_mut() {
         // SAFETY: `PageMap` and all shard lists are now free of `id`, and quiescence was proven.
         unsafe { descs.retire_id(id) };
       }
-    }
+    });
     cap
   }
 
@@ -2128,18 +2114,17 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     let root_addr = self.root.addr().get();
     let chunk_granules = self.chunk_granules;
     let max_chunks = self.max_chunks.unwrap_or(usize::MAX);
-    let mut fit_failed = false;
-    let (id, place) = {
-      let mut pool = pool_lock.lock();
+    let (id, place) = pool_lock.with(|pool| {
       if pool.total_epoch_chunks >= max_chunks {
         return Err(ShardAllocErr::PoolExhausted);
       }
+      let mut fit_failed = false;
       let PoolState {
         granules,
         epoch_descs,
         total_epoch_chunks,
         ..
-      } = &mut *pool;
+      } = pool;
       let descs = epoch_descs.as_mut().ok_or(ShardAllocErr::NotEligible)?;
       let acquired = descs.acquire(
         granules,
@@ -2162,17 +2147,12 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
       match acquired {
         Ok((id, _, place)) => {
           *total_epoch_chunks += 1;
-          (id, place)
+          Ok((id, place))
         }
-        Err(_) => {
-          return Err(if fit_failed {
-            ShardAllocErr::NotEligible
-          } else {
-            ShardAllocErr::PoolExhausted
-          });
-        }
+        Err(_) if fit_failed => Err(ShardAllocErr::NotEligible),
+        Err(_) => Err(ShardAllocErr::PoolExhausted),
       }
-    };
+    })?;
     self.owned_ordinary_chunks += 1;
     Ok((id, place))
   }
@@ -2191,8 +2171,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
       bytes_to_granules_ceil(layout.size(), PAGE_SHIFT).ok_or(ShardAllocErr::NotEligible)?;
     let max_chunks = self.max_chunks.unwrap_or(usize::MAX);
     let generation = next_gen.fetch_add(1, Ordering::Relaxed);
-    let (id, offset) = {
-      let mut pool = pool_lock.lock();
+    let (id, offset) = pool_lock.with(|pool| {
       if pool.total_epoch_chunks >= max_chunks {
         return Err(ShardAllocErr::PoolExhausted);
       }
@@ -2201,7 +2180,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
         epoch_descs,
         total_epoch_chunks,
         ..
-      } = &mut *pool;
+      } = pool;
       let descs = epoch_descs.as_mut().ok_or(ShardAllocErr::NotEligible)?;
       let (id, span, ()) = descs
         .acquire(
@@ -2218,8 +2197,8 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
         )
         .map_err(|_| ShardAllocErr::PoolExhausted)?;
       *total_epoch_chunks += 1;
-      (id, span.offset)
-    };
+      Ok((id, span.offset))
+    })?;
     self.owned_oversize_chunks += 1;
     self.link_oversize(id);
     // SAFETY: Committed oversize span covers `layout.size()` bytes at `offset`.

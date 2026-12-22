@@ -3401,11 +3401,6 @@ impl<H: LocalOwner> Entry for H {
   }
 }
 
-/// SPIKE, never merged.
-#[cfg(feature = "std")]
-#[path = "local/spike.rs"]
-pub mod spike;
-
 macro_rules! control_methods {
   () => {
     /// Snapshot capacity, ownership and any enabled metrics.
@@ -4526,6 +4521,10 @@ pub use handles::{
   LocalSlabEpochArenaHandle, LocalSlabTlsfArenaHandle, LocalTlsfArenaHandle,
   LocalTlsfEpochArenaEpochHandle, LocalTlsfEpochArenaHandle,
 };
+
+/// SPIKE, never merged.
+#[cfg(all(feature = "std", not(test)))]
+pub mod spike;
 
 #[cfg(test)]
 impl<

@@ -45,7 +45,7 @@ pub use error::{
   ControlError, DestroyError, InitError, ResetError, TlsControlError, TlsResetError,
 };
 /// SPIKE, never merged.
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", not(test)))]
 pub use local::spike;
 pub use local::{
   LocalArenaBackend, LocalEpochArena, LocalEpochArenaRef, LocalEpochBackend, LocalEpochInner,
