@@ -1906,6 +1906,26 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     }
   }
 
+  /// Writes the whole arena to its file and waits until the file has it.
+  ///
+  /// Does nothing for an arena that no file keeps: one without a file, a read-only or a
+  /// copy-on-write one, and one whose file goes with it.
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  pub(crate) fn persist(&self) -> std::io::Result<()> {
+    match &self.backend {
+      MemoryBackend::MmapMut {
+        file: Some(file),
+        remove_on_drop,
+        is_copy: false,
+        ..
+      } if !remove_on_drop.load(Ordering::Acquire) => {
+        self.flush()?;
+        file.sync_all()
+      }
+      _ => Ok(()),
+    }
+  }
+
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn flush_async(&self) -> std::io::Result<()> {
     match &self.backend {

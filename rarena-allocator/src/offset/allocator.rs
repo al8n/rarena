@@ -391,6 +391,30 @@ pub trait Allocator: sealed::Sealed {
     self.as_ref().flush()
   }
 
+  /// Writes the whole arena to its file, waits until the file has it, and lets go of this handle.
+  ///
+  /// Dropping the last handle writes the file as well, but an error of that is lost. `close`
+  /// reports it.
+  ///
+  /// Other handles go on: clones, owned buffers and owned sub-bumps. The file then has what the
+  /// arena held when `close` was called. What is written later has to be flushed again.
+  ///
+  /// There is nothing to write for an arena that no file keeps, and `close` returns `Ok`: one on the
+  /// heap or in an anonymous memory map, a read-only or a copy-on-write one, and one that removes
+  /// its file ([`remove_on_drop`](Self::remove_on_drop)).
+  ///
+  /// # Errors
+  /// Returns the error of the system. The file may lack any of the bytes that were not flushed
+  /// before. This handle is gone in this case too.
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
+  fn close(self) -> std::io::Result<()> {
+    self.as_ref().persist()
+  }
+
   /// Asynchronously flushes the memory-mapped file to disk.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(

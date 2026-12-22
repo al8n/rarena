@@ -1649,6 +1649,8 @@ impl FreelistGuard<'_> {
   }
 }
 
+/// The last handle lets go of the memory. An arena that is kept in a file is written to it, but an
+/// error of that is lost: `Allocator::close` reports it.
 impl Drop for Arena {
   fn drop(&mut self) {
     // SAFETY: Arc-style reference-counted teardown of the shared `Memory` allocation.

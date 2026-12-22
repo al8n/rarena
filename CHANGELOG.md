@@ -13,6 +13,7 @@
 
 `offset`, FEATURES
 
+- `Allocator::close` writes the arena to its file and reports the error that dropping it cannot.
 - `SubBump::arena` and `SubBumpOwned::arena`.
 
 `offset`, FIXES

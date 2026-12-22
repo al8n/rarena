@@ -843,6 +843,70 @@ fn ondisk_freelist_mutations_and_create_truncate_leave_clean_state() {
   }
 }
 
+fn closes<A: Allocator + core::fmt::Debug>(name: &str) {
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join(name);
+  let opts = Options::new().with_read(true).with_write(true);
+
+  let offset;
+  {
+    // SAFETY: Fresh exclusive temporary file.
+    let arena = unsafe {
+      opts
+        .with_capacity(4096)
+        .with_create_new(true)
+        .map_mut::<A, _>(&path)
+    }
+    .unwrap();
+    let mut record = arena.alloc_uninit(6).unwrap();
+    record.put_slice(b"CLOSED").unwrap();
+    offset = record.commit().offset() as usize;
+
+    // Another handle goes on.
+    let other = arena.clone();
+    arena.close().unwrap();
+    assert_eq!(other.refs(), 1);
+    assert_eq!(&fs::read(&path).unwrap()[offset..offset + 6], b"CLOSED");
+    let _ = other.alloc_uninit(6).unwrap().commit();
+    other.close().unwrap();
+  }
+
+  // There is nothing to write for an arena that no file keeps.
+  // SAFETY: The writer is closed.
+  let reader = unsafe { opts.map::<A, _>(&path) }.unwrap();
+  assert_eq!(
+    reader.as_read_only().unwrap().get_bytes(offset, 6).unwrap(),
+    b"CLOSED"
+  );
+  reader.close().unwrap();
+
+  let before = fs::read(&path).unwrap();
+  // SAFETY: The reader is closed.
+  let copy = unsafe { opts.map_copy::<A, _>(&path) }.unwrap();
+  let mut private = copy.alloc_uninit(4).unwrap();
+  private.put_slice(b"MINE").unwrap();
+  let _ = private.commit();
+  copy.close().unwrap();
+  assert_eq!(fs::read(&path).unwrap(), before);
+
+  let opts = opts.with_capacity(4096);
+  opts.alloc::<A>().unwrap().close().unwrap();
+  opts.map_anon::<A>().unwrap().close().unwrap();
+
+  // SAFETY: The copy is closed.
+  let last = unsafe { opts.map_mut::<A, _>(&path) }.unwrap();
+  last.remove_on_drop(true);
+  last.close().unwrap();
+  assert!(!path.exists());
+}
+
+#[test]
+fn close_writes_the_file_and_lets_other_handles_go_on() {
+  closes::<unsync::Arena>("close_unsync.bin");
+  #[cfg(target_has_atomic = "64")]
+  closes::<sync::Arena>("close_sync.bin");
+}
+
 /// Three parts of a file, whole pages on every system: the header, a reference to an object, and
 /// the object itself.
 const PART: usize = 64 * 1024;
