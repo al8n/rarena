@@ -515,12 +515,11 @@ macro_rules! common_unit_tests {
         let checksum = unsafe { arena.checksum(&cks) };
 
         let mut expected = cks.build_hasher();
-        expected.write(arena.allocated_memory());
+        // SAFETY: `[0..allocated)` is initialized and uniquely owned on this thread.
+        let alloc_mem = unsafe { arena.allocated_memory() };
+        expected.write(alloc_mem);
         assert_eq!(checksum, expected.finish());
-        assert_eq!(
-          checksum,
-          u64::from(crc32fast::hash(arena.allocated_memory()))
-        );
+        assert_eq!(checksum, u64::from(crc32fast::hash(alloc_mem)));
       });
     }
 
@@ -547,12 +546,11 @@ macro_rules! common_unit_tests {
         let checksum = unsafe { arena.checksum(&cks) };
 
         let mut expected = cks.build_hasher();
-        expected.write(&arena.allocated_memory()[5..]);
+        // SAFETY: `[5..allocated)` is initialized and uniquely owned on this thread.
+        let alloc_mem = unsafe { arena.allocated_memory() };
+        expected.write(&alloc_mem[5..]);
         assert_eq!(checksum, expected.finish());
-        assert_eq!(
-          checksum,
-          u64::from(crc32fast::hash(&arena.allocated_memory()[5..]))
-        );
+        assert_eq!(checksum, u64::from(crc32fast::hash(&alloc_mem[5..])));
       });
     }
 
@@ -586,21 +584,28 @@ macro_rules! common_unit_tests {
         assert_eq!(core::mem::size_of::<$header>(), 24);
         assert_eq!(core::mem::align_of::<$header>(), 8);
 
-        for reserved in [0u32, 5] {
-          let arena = $crate::offset::Options::new()
-            .with_reserved(reserved)
-            .with_unify(true)
-            .with_capacity(1024)
-            .alloc::<$ty>()
-            .unwrap();
-          let cks = BuildHasherDefault::<Fnv1a>::default();
-          // SAFETY: `arena` is uniquely held on this thread, unified header bytes are fully
-          // initialized (including explicit trailing padding), and `Fnv1a` does not touch `arena`.
-          let checksum = unsafe { arena.checksum(&cks) };
+        for version in [
+          $crate::offset::FormatVersion::V0,
+          $crate::offset::FormatVersion::V1,
+        ] {
+          for reserved in [0u32, 5] {
+            let arena = $crate::offset::Options::new()
+              .with_reserved(reserved)
+              .with_unify(true)
+              .with_format_version(version)
+              .with_capacity(1024)
+              .alloc::<$ty>()
+              .unwrap();
+            let cks = BuildHasherDefault::<Fnv1a>::default();
+            // SAFETY: `arena` is uniquely held on this thread, unified header bytes are fully
+            // initialized (including explicit trailing padding), and `Fnv1a` does not touch `arena`.
+            let checksum = unsafe { arena.checksum(&cks) };
 
-          let mut expected = cks.build_hasher();
-          expected.write(&arena.allocated_memory()[reserved as usize..]);
-          assert_eq!(checksum, expected.finish());
+            let mut expected = cks.build_hasher();
+            // SAFETY: `[reserved..allocated)` is fully initialized on a fresh unified arena.
+            expected.write(&unsafe { arena.allocated_memory() }[reserved as usize..]);
+            assert_eq!(checksum, expected.finish());
+          }
         }
       });
     }
@@ -754,6 +759,7 @@ macro_rules! common_unit_tests {
           let arena = $crate::offset::Options::new()
             .with_capacity(512)
             .with_unify(unify)
+            .with_format_version($crate::offset::FormatVersion::V0)
             .with_freelist(freelist)
             .alloc::<$ty>()
             .unwrap();
@@ -1232,6 +1238,7 @@ macro_rules! common_unit_tests {
         $crate::offset::tests::allocator_properties(
           $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
+            .with_zeroed(true)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -1877,6 +1884,7 @@ macro_rules! common_unit_tests {
         $crate::offset::tests::arena_remaining_and_data(
           $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
+            .with_zeroed(true)
             .alloc::<$ty>()
             .unwrap(),
         );
@@ -2983,6 +2991,14 @@ pub(crate) fn small_capacity_map_anon<A: Allocator + Debug>(unify: bool) {
     assert!(
       Options::new()
         .with_unify(true)
+        .with_capacity(56)
+        .map_anon::<A>()
+        .is_ok()
+    );
+    assert!(
+      Options::new()
+        .with_unify(true)
+        .with_format_version(FormatVersion::V0)
         .with_capacity(41)
         .map_anon::<A>()
         .is_ok()
@@ -3047,6 +3063,7 @@ pub(crate) mod reuse {
     .with_reserved(11)
     .with_maximum_alignment(16)
     .with_minimum_segment_size(1)
+    .with_format_version(FormatVersion::V0)
     .with_zeroed(true);
   const NODE: usize = 16;
   const DATA: usize = NODE + 8;
@@ -3304,6 +3321,7 @@ pub(crate) mod reuse {
       let arena = Options::new()
         .with_capacity(176)
         .with_unify(true)
+        .with_format_version(FormatVersion::V0)
         .with_minimum_segment_size(20)
         .with_freelist(freelist)
         .alloc::<A>()
@@ -3325,6 +3343,7 @@ pub(crate) mod reuse {
       let arena = Options::new()
         .with_capacity(256)
         .with_unify(true)
+        .with_format_version(FormatVersion::V0)
         .with_maximum_alignment(16)
         .with_minimum_segment_size(1)
         .with_freelist(freelist)
@@ -3347,6 +3366,7 @@ pub(crate) mod reuse {
     let arena = Options::new()
       .with_capacity(256)
       .with_unify(true)
+      .with_format_version(FormatVersion::V0)
       .with_maximum_alignment(16)
       .with_minimum_segment_size(1)
       .with_freelist(Freelist::Pessimistic)
@@ -3368,6 +3388,7 @@ pub(crate) mod reuse {
     let arena = Options::new()
       .with_capacity(256)
       .with_unify(true)
+      .with_format_version(FormatVersion::V0)
       .with_maximum_alignment(16)
       .with_minimum_segment_size(1)
       .with_freelist(Freelist::Optimistic)
@@ -3390,6 +3411,7 @@ pub(crate) mod reuse {
     let arena = Options::new()
       .with_capacity(256)
       .with_unify(true)
+      .with_format_version(FormatVersion::V0)
       .with_maximum_alignment(16)
       .with_minimum_segment_size(1)
       .with_freelist(Freelist::Optimistic)
@@ -3421,6 +3443,7 @@ pub(crate) mod reuse {
       let arena = Options::new()
         .with_capacity(256)
         .with_unify(true)
+        .with_format_version(FormatVersion::V0)
         .with_maximum_alignment(16)
         .with_minimum_segment_size(1)
         .with_freelist(policy)
@@ -3489,6 +3512,7 @@ pub(crate) mod reuse {
       let arena = Options::new()
         .with_capacity(256)
         .with_unify(true)
+        .with_format_version(FormatVersion::V0)
         .with_minimum_segment_size(1)
         .with_freelist(policy)
         .alloc::<A>()
@@ -3529,6 +3553,7 @@ pub(crate) mod reuse {
       let arena2 = Options::new()
         .with_capacity(256)
         .with_unify(true)
+        .with_format_version(FormatVersion::V0)
         .with_minimum_segment_size(1)
         .with_freelist(policy)
         .alloc::<A>()
@@ -3578,6 +3603,7 @@ pub(crate) mod reuse {
       let arena = Options::new()
         .with_capacity(256)
         .with_unify(true)
+        .with_format_version(FormatVersion::V0)
         .with_zeroed(false)
         .with_minimum_segment_size(1)
         .with_freelist(policy)
@@ -3664,6 +3690,7 @@ pub(crate) mod reuse {
       let arena = Options::new()
         .with_capacity(256)
         .with_unify(true)
+        .with_format_version(FormatVersion::V0)
         .with_minimum_segment_size(1)
         .with_freelist(policy)
         .alloc::<unsync::Arena>()
@@ -3756,6 +3783,7 @@ pub(crate) mod reuse {
         let arena = Options::new()
           .with_capacity(256)
           .with_unify(true)
+          .with_format_version(FormatVersion::V0)
           .with_minimum_segment_size(1)
           .with_freelist(policy)
           .alloc::<sync::Arena>()
@@ -3842,8 +3870,9 @@ pub(crate) mod reuse {
           };
           state.events += 1;
           for offset in 40..72 {
+            // SAFETY: `[40..72)` was zeroed prior to emitting the tracing event.
             assert_eq!(
-              state.arena.get_u8(offset).unwrap(),
+              unsafe { state.arena.get_u8(offset) }.unwrap(),
               0,
               "tracing subscriber observed unzeroed byte at offset {offset}"
             );
@@ -3859,6 +3888,7 @@ pub(crate) mod reuse {
       let arena = Options::new()
         .with_capacity(256)
         .with_unify(true)
+        .with_format_version(FormatVersion::V0)
         .with_zeroed(true)
         .with_minimum_segment_size(1)
         .with_freelist(policy)
@@ -4101,7 +4131,8 @@ pub(crate) mod reuse {
     for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
       let arena = OPTIONS.with_freelist(freelist).alloc::<A>().unwrap();
       let _fill = dirty_segment(&arena, available);
-      let node = arena.get_u64_le(NODE).unwrap();
+      // SAFETY: `NODE` and `DATA` lie inside the initialized zeroed test arena with no concurrent writers.
+      let node = unsafe { arena.get_u64_le(NODE) }.unwrap();
       let zst = Layout::new::<Align16Zst>();
       let empty = Api2Allocator::allocate(&arena, zst).unwrap();
       assert_eq!(empty.len(), 0);
@@ -4114,15 +4145,19 @@ pub(crate) mod reuse {
         block.cast::<u8>().as_ptr(),
         arena.raw_mut_ptr().wrapping_add(DATA + header)
       );
-      assert_eq!(arena.get_u64_le(NODE).unwrap(), node);
-      assert_eq!(arena.get_u32_le(DATA).unwrap(), (DATA as u32).to_le());
-      assert_eq!(
-        arena.get_u32_le(DATA + 4).unwrap(),
-        (available as u32).to_le()
-      );
+      // SAFETY: Same single-threaded initialized inspection.
+      unsafe {
+        assert_eq!(arena.get_u64_le(NODE).unwrap(), node);
+        assert_eq!(arena.get_u32_le(DATA).unwrap(), (DATA as u32).to_le());
+        assert_eq!(
+          arena.get_u32_le(DATA + 4).unwrap(),
+          (available as u32).to_le()
+        );
+      }
       // SAFETY: Return the live allocation using its original layout.
       unsafe { Api2Allocator::deallocate(&arena, block.cast(), layout) };
-      assert_eq!(arena.get_u64_le(NODE).unwrap(), node);
+      // SAFETY: Same single-threaded initialized inspection.
+      assert_eq!(unsafe { arena.get_u64_le(NODE) }.unwrap(), node);
       assert_eq!(arena.discard_freelist().unwrap() as usize, available - 8);
       assert_eq!(
         arena.discarded() as usize,
@@ -4287,7 +4322,8 @@ pub(crate) fn check_data_offset<A: Allocator>(l: A, offset: usize) {
   let data_offset = l.data_offset();
   assert_eq!(data_offset, offset);
 
-  let b = l.data();
+  // SAFETY: Fresh arena has `allocated == data_offset`, so `data()` is empty.
+  let b = unsafe { l.data() };
   assert_eq!(b, &[] as &[u8]);
 }
 
@@ -4325,7 +4361,10 @@ mod persisted_freelist {
   const OPTIONS: Options = Options::new()
     .with_capacity(256)
     .with_read(true)
-    .with_write(true);
+    .with_write(true)
+    .with_format_version(FormatVersion::V0)
+    .with_legacy_v0_policy(LegacyV0Policy::ReadWriteCompat)
+    .with_zeroed(true);
 
   #[test]
   #[cfg(target_has_atomic = "64")]
@@ -4386,7 +4425,8 @@ mod persisted_freelist {
     let arena = opts.with_unify(true).alloc::<unsync::Arena>().unwrap();
     let _live = arena.alloc_bytes(92).unwrap();
     assert_eq!(arena.allocated(), 124);
-    let mut bytes = arena.memory().to_vec();
+    // SAFETY: `OPTIONS` uses `zeroed = true` and `arena` is uniquely owned.
+    let mut bytes = unsafe { arena.memory() }.to_vec();
     bytes[124..].fill(0xa5);
     bytes
   }
@@ -4491,8 +4531,11 @@ mod persisted_freelist {
         .unwrap();
         assert_eq!(arena.capacity(), 256);
         assert_eq!(arena.allocated(), 124);
-        assert_eq!(arena.allocated_memory(), &bytes[..124]);
-        assert!(arena.memory()[124..256].iter().all(|&b| b == 0));
+        // SAFETY: `OPTIONS` has `zeroed = true` and `arena` is uniquely owned.
+        unsafe {
+          assert_eq!(arena.allocated_memory(), &bytes[..124]);
+          assert!(arena.memory()[124..256].iter().all(|&b| b == 0));
+        }
         assert_eq!(arena.discard_freelist().unwrap(), 24);
         drop(arena);
         assert_eq!(fs::metadata(path).unwrap().len(), 256);
@@ -4588,7 +4631,8 @@ mod persisted_freelist {
       // SAFETY: The file is private and no other mapping exists.
       let arena = unsafe { opts.map_mut::<unsync::Arena, _>(&path) }.unwrap();
       assert_eq!(arena.discard_freelist().unwrap(), 48);
-      assert!(arena.memory()[124..].iter().all(|&b| b == 0));
+      // SAFETY: `OPTIONS` has `zeroed = true` and `arena` is uniquely owned.
+      assert!(unsafe { arena.memory() }[124..].iter().all(|&b| b == 0));
     }
   }
 
@@ -4631,13 +4675,23 @@ mod persisted_freelist {
       fs::write(path, bytes).unwrap();
       // SAFETY: This private file is not accessed while mapped.
       let arena = unsafe { opts.map_mut::<A, _>(path) }.unwrap();
-      assert!(arena.memory()[124..].iter().all(|&byte| byte == 0));
+      // SAFETY: `OPTIONS` has `zeroed = true` and `arena` is uniquely owned.
+      assert!(
+        unsafe { arena.memory() }[124..]
+          .iter()
+          .all(|&byte| byte == 0)
+      );
       drop(arena);
 
       fs::write(path, bytes).unwrap();
       // SAFETY: This private file is not accessed while mapped.
       let arena = unsafe { opts.map_copy::<A, _>(path) }.unwrap();
-      assert!(arena.memory()[124..].iter().all(|&byte| byte == 0));
+      // SAFETY: `OPTIONS` has `zeroed = true` and `arena` is uniquely owned.
+      assert!(
+        unsafe { arena.memory() }[124..]
+          .iter()
+          .all(|&byte| byte == 0)
+      );
       drop(arena);
       assert_eq!(fs::read(path).unwrap(), bytes);
     }
@@ -4675,7 +4729,8 @@ mod persisted_freelist {
       let arena = opts.with_unify(true).alloc::<unsync::Arena>().unwrap();
       let _live = arena.alloc_bytes(alloc_bytes).unwrap();
       assert_eq!(arena.allocated(), 32 + alloc_bytes as usize);
-      arena.memory().to_vec()
+      // SAFETY: `OPTIONS` has `zeroed = true` and `arena` is uniquely owned.
+      unsafe { arena.memory() }.to_vec()
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -5609,39 +5664,35 @@ pub(crate) fn allocator_getters<A: Allocator>(a: A) {
   unsafe { buf.detach() };
   drop(buf);
 
-  // Test get_u8 / get_i8
-  assert!(a.get_u8(data_start).is_ok());
-  assert!(a.get_i8(data_start).is_ok());
-
-  // Test bounds checking
-  let too_big = a.capacity() + 1;
-  assert!(a.get_u8(too_big).is_err());
-  assert!(a.get_i8(too_big).is_err());
-
-  // Test multi-byte getters
-  assert!(a.get_u16_le(data_start).is_ok());
-  assert!(a.get_u16_be(data_start).is_ok());
-  assert!(a.get_u32_le(data_start).is_ok());
-  assert!(a.get_u32_be(data_start).is_ok());
-  assert!(a.get_u64_le(data_start).is_ok());
-  assert!(a.get_u64_be(data_start).is_ok());
-  assert!(a.get_i16_le(data_start).is_ok());
-  assert!(a.get_i16_be(data_start).is_ok());
-  assert!(a.get_i32_le(data_start).is_ok());
-  assert!(a.get_i32_be(data_start).is_ok());
-  assert!(a.get_i64_le(data_start).is_ok());
-  assert!(a.get_i64_be(data_start).is_ok());
-
-  // Test bounds checking for larger types
-  let alloc = a.allocated();
-  if alloc > 0 {
-    assert!(a.get_u64_le(alloc).is_err());
-    assert!(a.get_u32_be(alloc).is_err());
-    assert!(a.get_u16_le(alloc).is_err());
-  }
-
-  // Test unchecked getters
+  // SAFETY: `[data_start..data_start + 64)` was fully initialized above with no concurrent writers.
   unsafe {
+    assert!(a.get_u8(data_start).is_ok());
+    assert!(a.get_i8(data_start).is_ok());
+
+    let too_big = a.capacity() + 1;
+    assert!(a.get_u8(too_big).is_err());
+    assert!(a.get_i8(too_big).is_err());
+
+    assert!(a.get_u16_le(data_start).is_ok());
+    assert!(a.get_u16_be(data_start).is_ok());
+    assert!(a.get_u32_le(data_start).is_ok());
+    assert!(a.get_u32_be(data_start).is_ok());
+    assert!(a.get_u64_le(data_start).is_ok());
+    assert!(a.get_u64_be(data_start).is_ok());
+    assert!(a.get_i16_le(data_start).is_ok());
+    assert!(a.get_i16_be(data_start).is_ok());
+    assert!(a.get_i32_le(data_start).is_ok());
+    assert!(a.get_i32_be(data_start).is_ok());
+    assert!(a.get_i64_le(data_start).is_ok());
+    assert!(a.get_i64_be(data_start).is_ok());
+
+    let alloc = a.allocated();
+    if alloc > 0 {
+      assert!(a.get_u64_le(alloc).is_err());
+      assert!(a.get_u32_be(alloc).is_err());
+      assert!(a.get_u16_le(alloc).is_err());
+    }
+
     let _ = a.get_u8_unchecked(data_start);
     let _ = a.get_i8_unchecked(data_start);
   }
@@ -5666,17 +5717,17 @@ pub(crate) fn allocator_properties<A: Allocator>(a: A) {
   let ps = a.page_size();
   assert!(ps > 0);
 
-  // Test data
-  let data = a.data();
-  assert!(data.is_empty()); // No allocations yet beyond header
+  // SAFETY: Test arena was constructed with `with_zeroed(true)` and has no concurrent writers.
+  unsafe {
+    let data = a.data();
+    assert!(data.is_empty());
 
-  // Test allocated_memory
-  let mem = a.allocated_memory();
-  assert_eq!(mem.len(), allocated);
+    let mem = a.allocated_memory();
+    assert_eq!(mem.len(), allocated);
 
-  // Test memory
-  let full_mem = a.memory();
-  assert_eq!(full_mem.len(), cap);
+    let full_mem = a.memory();
+    assert_eq!(full_mem.len(), cap);
+  }
 
   // Test refs
   let refs = a.refs();
@@ -6279,7 +6330,8 @@ pub(crate) fn error_variants<A: Allocator>() {
       buf.put_u8(0x80 | (i as u8)).unwrap();
     }
     unsafe { buf.detach() };
-    let result = a.get_u32_varint(buf.offset());
+    // SAFETY: Buffer was initialized above with 10 bytes and has no concurrent writers.
+    let result = unsafe { a.get_u32_varint(buf.offset()) };
     if let Err(Error::DecodeVarintError(e)) = result {
       let s = std::format!("{e}");
       let _ = s;
@@ -6465,27 +6517,28 @@ pub(crate) fn allocator_leb128<A: Allocator>(a: A) {
 
   unsafe { buf.detach() };
 
-  // Read back using allocator methods
-  let data_start = buf.offset();
-  let (bytes_read, val) = a.get_u32_varint(data_start).unwrap();
-  assert_eq!(val, 300);
+  // SAFETY: All varint bytes were initialized above with no concurrent writers.
+  unsafe {
+    let data_start = buf.offset();
+    let (bytes_read, val) = a.get_u32_varint(data_start).unwrap();
+    assert_eq!(val, 300);
 
-  let (bytes_read2, val2) = a.get_u64_varint(data_start + bytes_read.get()).unwrap();
-  assert_eq!(val2, 100000);
+    let (bytes_read2, val2) = a.get_u64_varint(data_start + bytes_read.get()).unwrap();
+    assert_eq!(val2, 100000);
 
-  let (bytes_read3, val3) = a
-    .get_i32_varint(data_start + bytes_read.get() + bytes_read2.get())
-    .unwrap();
-  assert_eq!(val3, -42);
+    let (bytes_read3, val3) = a
+      .get_i32_varint(data_start + bytes_read.get() + bytes_read2.get())
+      .unwrap();
+    assert_eq!(val3, -42);
 
-  let (_bytes_read4, val4) = a
-    .get_i64_varint(data_start + bytes_read.get() + bytes_read2.get() + bytes_read3.get())
-    .unwrap();
-  assert_eq!(val4, -100000);
+    let (_bytes_read4, val4) = a
+      .get_i64_varint(data_start + bytes_read.get() + bytes_read2.get() + bytes_read3.get())
+      .unwrap();
+    assert_eq!(val4, -100000);
 
-  // Test out-of-bounds LEB128 read
-  let result = a.get_u32_varint(a.allocated() + 1);
-  assert!(result.is_err());
+    let result = a.get_u32_varint(a.allocated() + 1);
+    assert!(result.is_err());
+  }
 }
 
 #[cfg(all(
@@ -7157,14 +7210,15 @@ pub(crate) fn arena_remaining_and_data<A: Allocator>(a: A) {
   assert!(data_offset > 0);
   assert_eq!(remaining_before, cap - data_offset);
 
-  // Test data() - returns allocated data region
-  let data = a.data();
-  let allocated = a.allocated();
-  assert_eq!(data.len(), allocated - data_offset);
+  // SAFETY: Test arena was constructed with `with_zeroed(true)` and has no concurrent writers.
+  unsafe {
+    let data = a.data();
+    let allocated = a.allocated();
+    assert_eq!(data.len(), allocated - data_offset);
 
-  // Test memory()
-  let memory = a.memory();
-  assert_eq!(memory.len(), cap);
+    let memory = a.memory();
+    assert_eq!(memory.len(), cap);
+  }
 
   // Allocate and check remaining decreases
   let b = a.alloc_bytes(64).unwrap();
@@ -7981,7 +8035,8 @@ pub(crate) fn allocator_is_methods<A: Allocator>(a: A) {
   // Test get_u8 and other byte-order reads
   let data_offset = a.data_offset();
   if a.allocated() > data_offset {
-    let _ = a.get_u8(data_offset);
+    // SAFETY: Caller arena has initialized allocated prefix with no concurrent writers.
+    let _ = unsafe { a.get_u8(data_offset) };
   }
 }
 
@@ -9041,4 +9096,255 @@ pub(crate) fn read_only_operations<A: Allocator + Debug>(prefix: &str) {
   // lock_exclusive on readonly mmap
   a.lock_exclusive().unwrap();
   a.unlock().unwrap();
+}
+
+#[cfg(not(all(loom, test)))]
+#[test]
+fn segregated_freelist_224_bins_partition_and_search() {
+  use crate::offset::freelist::{
+    FL_COUNT, NODE_V1_SIZE, SL_LEN, bin_bounds, mapping_insert, mapping_search,
+  };
+
+  let mut expected_lo = NODE_V1_SIZE;
+  let mut bin_count = 0usize;
+  for fl in 0..FL_COUNT {
+    for sl in 0..SL_LEN {
+      let (lo, hi) = bin_bounds(fl, sl);
+      assert_eq!(lo, expected_lo, "gap or overlap at bin ({fl}, {sl})");
+      assert!(lo <= hi);
+      assert_eq!(mapping_insert(lo), (fl, sl));
+      assert_eq!(mapping_insert(hi), (fl, sl));
+      let mid = lo + (hi - lo) / 2;
+      assert_eq!(mapping_insert(mid), (fl, sl));
+
+      // `mapping_search(lo)` lands on `(fl, sl)` itself without upward rounding.
+      assert_eq!(mapping_search(lo), Some((fl, sl)));
+
+      // `mapping_search(lo + 1)` lands strictly on the next bin, or `None` for the top bin.
+      if hi < u32::MAX {
+        let next = if sl + 1 < SL_LEN {
+          (fl, sl + 1)
+        } else {
+          (fl + 1, 0)
+        };
+        assert_eq!(mapping_search(lo + 1), Some(next));
+        assert_eq!(mapping_search(hi), Some(next));
+        expected_lo = hi + 1;
+      } else {
+        assert_eq!(mapping_search(lo + 1), None);
+        assert_eq!(mapping_search(u32::MAX), None);
+      }
+      bin_count += 1;
+    }
+  }
+  assert_eq!(bin_count, 224);
+  assert_eq!(mapping_search(0), Some((0, 0)));
+  assert_eq!(mapping_search(15), Some((0, 0)));
+  assert_eq!(mapping_search(16), Some((0, 0)));
+}
+
+#[cfg(all(feature = "std", not(all(loom, test))))]
+#[test]
+fn in_memory_validate_existing_bytes_v1_and_v0_faults() {
+  use crate::offset::memory::validate_existing_bytes;
+  use std::io::ErrorKind;
+
+  type H0 = <unsync::Arena as sealed::Sealed>::HeaderV0;
+  type H1 = <unsync::Arena as sealed::Sealed>::HeaderV1;
+
+  fn build_v1_image(freelist: Freelist, reserved: u32, allocated: u32) -> std::vec::Vec<u8> {
+    let arena = Options::new()
+      .with_capacity(512)
+      .with_unify(true)
+      .with_reserved(reserved)
+      .with_freelist(freelist)
+      .with_zeroed(true)
+      .alloc::<unsync::Arena>()
+      .unwrap();
+    let extra = allocated as usize - arena.data_offset();
+    if extra > 0 {
+      let mut b = arena.alloc_bytes(extra as u32).unwrap();
+      b.set_len(extra);
+      // SAFETY: Detach so bytes stay allocated in the snapshot image.
+      unsafe { b.detach() };
+    }
+    // SAFETY: Arena was created with `zeroed = true` and is uniquely owned.
+    unsafe { arena.memory() }.to_vec()
+  }
+
+  fn write_u32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+  }
+
+  fn write_node_v1(buf: &mut [u8], off: usize, total_size: u32, prev_all: u32, next_all: u32) {
+    write_u32(buf, off, total_size);
+    write_u32(buf, off + 4, prev_all);
+    write_u32(buf, off + 8, next_all);
+    write_u32(buf, off + 12, SENTINEL_SEGMENT_NODE_OFFSET);
+  }
+
+  // Valid clean v1 image passes validation.
+  let clean = build_v1_image(Freelist::Optimistic, 0, 256);
+  let v = validate_existing_bytes::<H0, H1>(
+    &clean,
+    0,
+    Some(Freelist::Optimistic),
+    0,
+    LegacyV0Policy::ReadOnlyOnly,
+    RecoveryMode::Strict,
+    false,
+  )
+  .unwrap();
+  assert_eq!(v.version, FormatVersion::V1);
+  assert_eq!(v.header_offset, 8);
+  assert_eq!(v.data_offset, 56);
+  assert_eq!(v.allocated, 256);
+  assert!(!v.freelist_corrupt);
+
+  // Preamble faults: flipped endian bit, reserved preamble bit, unknown version.
+  let mut bad_endian = clean.clone();
+  bad_endian[0] ^= ENDIAN_BIG_BIT;
+  assert_eq!(
+    validate_existing_bytes::<H0, H1>(
+      &bad_endian,
+      0,
+      None,
+      0,
+      LegacyV0Policy::ReadOnlyOnly,
+      RecoveryMode::Strict,
+      true,
+    )
+    .unwrap_err()
+    .kind(),
+    ErrorKind::InvalidData
+  );
+
+  let mut bad_flag = clean.clone();
+  bad_flag[0] |= 0x02;
+  assert_eq!(
+    validate_existing_bytes::<H0, H1>(
+      &bad_flag,
+      0,
+      None,
+      0,
+      LegacyV0Policy::ReadOnlyOnly,
+      RecoveryMode::Strict,
+      true,
+    )
+    .unwrap_err()
+    .kind(),
+    ErrorKind::InvalidData
+  );
+
+  let mut bad_ver = clean.clone();
+  bad_ver[6..8].copy_from_slice(&2u16.to_le_bytes());
+  assert_eq!(
+    validate_existing_bytes::<H0, H1>(
+      &bad_ver,
+      0,
+      None,
+      0,
+      LegacyV0Policy::ReadOnlyOnly,
+      RecoveryMode::Strict,
+      true,
+    )
+    .unwrap_err()
+    .kind(),
+    ErrorKind::InvalidData
+  );
+
+  // HeaderV1 faults: bad header_size, bad data_offset, bad page_alignment_cap, non-zero reserved_zero.
+  let mut bad_hdr_sz = clean.clone();
+  write_u32(&mut bad_hdr_sz, 8 + 28, 40);
+  assert_eq!(
+    validate_existing_bytes::<H0, H1>(
+      &bad_hdr_sz,
+      0,
+      None,
+      0,
+      LegacyV0Policy::ReadOnlyOnly,
+      RecoveryMode::Strict,
+      true,
+    )
+    .unwrap_err()
+    .kind(),
+    ErrorKind::InvalidData
+  );
+
+  let mut bad_res = clean.clone();
+  bad_res[8 + 47] = 1;
+  assert_eq!(
+    validate_existing_bytes::<H0, H1>(
+      &bad_res,
+      0,
+      None,
+      0,
+      LegacyV0Policy::ReadOnlyOnly,
+      RecoveryMode::Strict,
+      true,
+    )
+    .unwrap_err()
+    .kind(),
+    ErrorKind::InvalidData
+  );
+
+  // Freelist faults: DIRTY_FREELIST, 0xFFFF_FFF8 overflow trap, cycle, broken back-pointer, overlap.
+  let mut dirty = clean.clone();
+  write_u32(&mut dirty, 8 + 24, DIRTY_FREELIST_FLAG);
+
+  let mut wrap_trap = clean.clone();
+  write_u32(&mut wrap_trap, 8 + 12, 0xFFFF_FFF8);
+  write_u32(&mut wrap_trap, 8 + 16, 1);
+  write_u32(&mut wrap_trap, 8 + 20, 16);
+
+  let mut cyclic = clean.clone();
+  write_u32(&mut cyclic, 8 + 12, 64);
+  write_u32(&mut cyclic, 8 + 16, 2);
+  write_u32(&mut cyclic, 8 + 20, 64);
+  write_node_v1(&mut cyclic, 64, 32, SENTINEL_SEGMENT_NODE_OFFSET, 112);
+  write_node_v1(&mut cyclic, 112, 32, 64, 64);
+
+  let mut bad_back = clean.clone();
+  write_u32(&mut bad_back, 8 + 12, 64);
+  write_u32(&mut bad_back, 8 + 16, 2);
+  write_u32(&mut bad_back, 8 + 20, 64);
+  write_node_v1(&mut bad_back, 64, 32, SENTINEL_SEGMENT_NODE_OFFSET, 112);
+  write_node_v1(&mut bad_back, 112, 32, 999, SENTINEL_SEGMENT_NODE_OFFSET);
+
+  let mut overlap = clean.clone();
+  write_u32(&mut overlap, 8 + 12, 64);
+  write_u32(&mut overlap, 8 + 16, 2);
+  write_u32(&mut overlap, 8 + 20, 128);
+  write_node_v1(&mut overlap, 64, 64, SENTINEL_SEGMENT_NODE_OFFSET, 96);
+  write_node_v1(&mut overlap, 96, 64, 64, SENTINEL_SEGMENT_NODE_OFFSET);
+
+  for faulty in [&dirty, &wrap_trap, &cyclic, &bad_back, &overlap] {
+    assert_eq!(
+      validate_existing_bytes::<H0, H1>(
+        faulty,
+        0,
+        Some(Freelist::Optimistic),
+        0,
+        LegacyV0Policy::ReadOnlyOnly,
+        RecoveryMode::Strict,
+        false,
+      )
+      .unwrap_err()
+      .kind(),
+      ErrorKind::InvalidData
+    );
+    let recovered = validate_existing_bytes::<H0, H1>(
+      faulty,
+      0,
+      Some(Freelist::Optimistic),
+      0,
+      LegacyV0Policy::ReadOnlyOnly,
+      RecoveryMode::DiscardCorruptFreelist,
+      false,
+    )
+    .unwrap();
+    assert!(recovered.freelist_corrupt);
+    assert_eq!(recovered.all_free_head, SENTINEL_SEGMENT_NODE_OFFSET);
+    assert_eq!(recovered.allocated, 256);
+  }
 }

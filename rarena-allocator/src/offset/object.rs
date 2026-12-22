@@ -1,37 +1,18 @@
 use core::{
-  mem::MaybeUninit,
+  mem,
   ptr::{self, NonNull},
 };
 
 use super::*;
 
+/// An owned reservation for a value `T` stored directly in arena memory.
 #[derive(Debug)]
-enum Kind<T> {
-  Slot(MaybeUninit<T>),
-  Inline(NonNull<T>),
-  /// zero-sized type
-  Dangling(NonNull<T>),
-}
-
-impl<T> Default for Kind<T> {
-  fn default() -> Self {
-    if mem::size_of::<T>() == 0 {
-      Kind::Dangling(NonNull::dangling())
-    } else if mem::needs_drop::<T>() {
-      Kind::Slot(MaybeUninit::uninit())
-    } else {
-      Kind::Inline(NonNull::dangling())
-    }
-  }
-}
-
-/// An owned to a value `T` in the ARENA.
-#[derive(Debug)]
-#[must_use = "The `T` is uninitialized, and must be initialized by `write` before it is used, if `T` is not zero sized type."]
+#[must_use = "The `T` is uninitialized, and must be initialized by `write` before it is used, if `T` is not a zero-sized type."]
 pub struct Owned<T, A: Allocator> {
-  kind: Kind<T>,
+  ptr: NonNull<T>,
   arena: A,
   detached: bool,
+  initialized: bool,
   pub(super) allocated: Meta,
 }
 
@@ -39,33 +20,25 @@ unsafe impl<A: Allocator + Send, T: Send> Send for Owned<T, A> {}
 unsafe impl<A: Allocator + Sync, T: Sync> Sync for Owned<T, A> {}
 
 impl<T, A: Allocator> crate::offset::Buffer for Owned<T, A> {
-  /// Returns how many bytes of `T` occupies.
-  ///
-  /// If this value is `0`, then the `T` is ZST (zero sized type).
+  /// Returns how many bytes `T` occupies (`0` for ZST).
   #[inline]
   fn capacity(&self) -> usize {
     self.allocated.ptr_size as usize
   }
 
-  /// Returns the offset of `T` to the pointer of the ARENA.
-  ///
-  /// If this value is `0`, then the `T` is ZST (zero sized type).
+  /// Returns the aligned offset of `T` from the start of the arena (`0` for ZST).
   #[inline]
   fn offset(&self) -> usize {
     self.allocated.ptr_offset as usize
   }
 
-  /// Returns how many bytes of buffer the value occupies.
-  ///
-  /// If this value is `0`, then the `T` is ZST (zero sized type).
+  /// Returns the total backing allocation size in bytes (`0` for ZST).
   #[inline]
   fn buffer_capacity(&self) -> usize {
     self.allocated.memory_size as usize
   }
 
-  /// Returns the offset to the pointer of the ARENA.
-  ///
-  /// If this value is `0`, then the `T` is ZST (zero sized type).
+  /// Returns the backing allocation start offset from the start of the arena (`0` for ZST).
   #[inline]
   fn buffer_offset(&self) -> usize {
     self.allocated.memory_offset as usize
@@ -84,121 +57,98 @@ impl<T, A: Allocator> crate::offset::Buffer for Owned<T, A> {
     )
   }
 
-  /// Asynchronously flush the buffer to the disk.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   fn flush_async(&self) -> std::io::Result<()> {
     self.arena.flush_async_range(
-      self.allocated.memory_offset as usize,
-      self.allocated.memory_size as usize,
+      self.allocated.ptr_offset as usize,
+      self.allocated.ptr_size as usize,
     )
   }
 }
 
 impl<T, A: Allocator> Owned<T, A> {
-  /// Write a value to the `RefMut`.
+  /// Writes `value` directly into the arena slot, dropping any previously written value first.
   #[inline]
   pub fn write(&mut self, value: T) {
-    match &mut self.kind {
-      Kind::Slot(slot) => unsafe {
-        slot.as_mut_ptr().write(value);
-      },
-      Kind::Inline(ptr) => unsafe {
-        ptr.as_ptr().write(value);
-      },
-      Kind::Dangling(_) => {}
+    if self.initialized && mem::needs_drop::<T>() {
+      self.initialized = false;
+      // SAFETY: `self.ptr` holds an initialized `T` exclusively owned by `self`.
+      unsafe { ptr::drop_in_place(self.ptr.as_ptr()) };
     }
+    // SAFETY: `self.ptr` is aligned and valid for writes of `T` (or dangling for ZST `T`).
+    unsafe { self.ptr.as_ptr().write(value) };
+    self.initialized = true;
+  }
+
+  /// Marks the slot as initialized after initializing it via [`as_mut_ptr`](Self::as_mut_ptr).
+  ///
+  /// # Safety
+  /// The caller must have written a valid `T` through [`as_mut_ptr`](Self::as_mut_ptr) before
+  /// calling this method.
+  #[inline]
+  pub unsafe fn assume_init(&mut self) {
+    self.initialized = true;
   }
 
   /// Returns a shared reference to the value.
   ///
-  /// ## Safety
-  /// - The value must be initialized.
+  /// # Safety
+  /// The value must be initialized.
+  #[inline]
   pub unsafe fn as_ref(&self) -> &T {
-    unsafe {
-      match &self.kind {
-        Kind::Slot(slot) => slot.as_ptr().as_ref().unwrap(),
-        Kind::Inline(ptr) => ptr.as_ref(),
-        Kind::Dangling(val) => val.as_ref(),
-      }
-    }
+    // SAFETY: Caller guarantees `self.ptr` points to an initialized `T`.
+    unsafe { self.ptr.as_ref() }
   }
 
   /// Returns a mutable reference to the value.
   ///
-  /// ## Safety
-  /// - The value must be initialized.
+  /// # Safety
+  /// The value must be initialized.
+  #[inline]
   pub unsafe fn as_mut(&mut self) -> &mut T {
-    unsafe {
-      match &mut self.kind {
-        Kind::Slot(slot) => slot.as_mut_ptr().as_mut().unwrap(),
-        Kind::Inline(ptr) => ptr.as_mut(),
-        Kind::Dangling(val) => val.as_mut(),
-      }
-    }
+    // SAFETY: Caller guarantees `self.ptr` points to an initialized `T`.
+    unsafe { self.ptr.as_mut() }
   }
 
-  /// Returns a pointer to the underlying `T` storage.
-  ///
-  /// The returned pointer may point to uninitialized memory.
-  ///
-  /// - For `Kind::Slot(MaybeUninit<T>)`, this returns a pointer to the slot's
-  ///   storage, even if the value has not been initialized yet.
-  /// - For `Kind::Inline` and `Kind::Dangling` (e.g. zero-sized types), this
-  ///   may be a dangling pointer such as [`NonNull::dangling()`] when the
-  ///   value is not initialized.
+  /// Returns a non-null pointer to the underlying in-arena `T` storage (or [`NonNull::dangling()`]
+  /// for zero-sized types).
+  #[inline]
   pub fn as_mut_ptr(&mut self) -> NonNull<T> {
-    match &mut self.kind {
-      // SAFETY: MaybeUninit always has a valid, non-null pointer to its storage.
-      Kind::Slot(slot) => unsafe { NonNull::new_unchecked(slot.as_mut_ptr()) },
-      Kind::Inline(ptr) => *ptr,
-      Kind::Dangling(val) => *val,
-    }
+    self.ptr
   }
 }
 
 impl<T, A: Allocator> Drop for Owned<T, A> {
   fn drop(&mut self) {
-    match &mut self.kind {
-      Kind::Slot(slot) => {
-        if !self.detached {
-          unsafe {
-            if mem::needs_drop::<T>() {
-              let ptr = slot.as_mut_ptr();
-              if !ptr.is_null() {
-                ptr::drop_in_place(ptr);
-              }
-            }
-          }
-          // SAFETY: offset and offset + size are inbounds of the ARENA.
-          unsafe {
-            self
-              .arena
-              .dealloc(self.allocated.memory_offset, self.allocated.memory_size);
-          }
-        }
+    if self.detached {
+      return;
+    }
+
+    if self.initialized && mem::needs_drop::<T>() {
+      self.initialized = false;
+      // SAFETY: `self.ptr` holds an initialized `T` exclusively owned by `self`.
+      unsafe { ptr::drop_in_place(self.ptr.as_ptr()) };
+    }
+
+    if self.allocated.memory_size > 0 {
+      // SAFETY: `memory_offset..memory_offset + memory_size` is exclusively owned by `self`.
+      unsafe {
+        self
+          .arena
+          .dealloc(self.allocated.memory_offset, self.allocated.memory_size);
       }
-      Kind::Inline(_) => {
-        if !self.detached {
-          // SAFETY: offset and offset + size are inbounds of the ARENA.
-          unsafe {
-            self
-              .arena
-              .dealloc(self.allocated.memory_offset, self.allocated.memory_size);
-          }
-        }
-      }
-      Kind::Dangling(_) => {}
     }
   }
 }
 
-/// A mutable reference to a value `T` in the ARENA.
+/// A borrowed mutable reservation for a value `T` stored directly in arena memory.
 #[derive(Debug)]
-#[must_use = "The `T` is uninitialized, and must be initialized by `write` before it is used, if `T` is not zero sized type."]
+#[must_use = "The `T` is uninitialized, and must be initialized by `write` before it is used, if `T` is not a zero-sized type."]
 pub struct RefMut<'a, T, A: Allocator> {
-  kind: Kind<T>,
+  ptr: NonNull<T>,
   arena: &'a A,
   detached: bool,
+  initialized: bool,
   pub(super) allocated: Meta,
 }
 
@@ -223,11 +173,12 @@ impl<T, A: Allocator> crate::offset::Buffer for RefMut<'_, T, A> {
     self.allocated.memory_offset as usize
   }
 
-  /// Detach the value from the ARENA, which means when the value is dropped,
-  /// the underlying memory will not be collected for futhur allocation.
+  /// Detaches the value from the arena so dropping this guard does not run `Drop` on `T`
+  /// and does not deallocate the backing range.
   ///
-  /// ## Safety
-  /// - If `T` is not inlined ([`core::mem::needs_drop::<T>()`](core::mem::needs_drop) returns `true`), then users should take care of dropping the value by themselves.
+  /// # Safety
+  /// If `core::mem::needs_drop::<T>()` is `true`, the caller becomes responsible for dropping
+  /// the value before the arena is dropped.
   #[inline]
   unsafe fn detach(&mut self) {
     self.detached = true;
@@ -251,80 +202,63 @@ impl<T, A: Allocator> crate::offset::Buffer for RefMut<'_, T, A> {
 }
 
 impl<'a, T, A: Allocator> RefMut<'a, T, A> {
-  /// Write a value to the `RefMut`.
+  /// Writes `value` directly into the arena slot, dropping any previously written value first.
   #[inline]
   pub fn write(&mut self, value: T) {
-    match &mut self.kind {
-      Kind::Slot(slot) => unsafe {
-        slot.as_mut_ptr().write(value);
-      },
-      Kind::Inline(ptr) => unsafe {
-        ptr.as_ptr().write(value);
-      },
-      Kind::Dangling(_) => {}
+    if self.initialized && mem::needs_drop::<T>() {
+      self.initialized = false;
+      // SAFETY: `self.ptr` holds an initialized `T` exclusively owned by `self`.
+      unsafe { ptr::drop_in_place(self.ptr.as_ptr()) };
     }
+    // SAFETY: `self.ptr` is aligned and valid for writes of `T` (or dangling for ZST `T`).
+    unsafe { self.ptr.as_ptr().write(value) };
+    self.initialized = true;
+  }
+
+  /// Marks the slot as initialized after initializing it via [`as_mut_ptr`](Self::as_mut_ptr).
+  ///
+  /// # Safety
+  /// The caller must have written a valid `T` through [`as_mut_ptr`](Self::as_mut_ptr) before
+  /// calling this method.
+  #[inline]
+  pub unsafe fn assume_init(&mut self) {
+    self.initialized = true;
   }
 
   /// Returns a shared reference to the value.
   ///
-  /// ## Safety
-  /// - The value must be initialized.
+  /// # Safety
+  /// The value must be initialized.
+  #[inline]
   pub unsafe fn as_ref(&self) -> &T {
-    unsafe {
-      match &self.kind {
-        Kind::Slot(slot) => slot.as_ptr().as_ref().unwrap(),
-        Kind::Inline(ptr) => ptr.as_ref(),
-        Kind::Dangling(val) => val.as_ref(),
-      }
-    }
+    // SAFETY: Caller guarantees `self.ptr` points to an initialized `T`.
+    unsafe { self.ptr.as_ref() }
   }
 
   /// Returns a mutable reference to the value.
   ///
-  /// ## Safety
-  /// - The value must be initialized.
+  /// # Safety
+  /// The value must be initialized.
+  #[inline]
   pub unsafe fn as_mut(&mut self) -> &mut T {
-    unsafe {
-      match &mut self.kind {
-        Kind::Slot(slot) => slot.as_mut_ptr().as_mut().unwrap(),
-        Kind::Inline(ptr) => ptr.as_mut(),
-        Kind::Dangling(val) => val.as_mut(),
-      }
-    }
+    // SAFETY: Caller guarantees `self.ptr` points to an initialized `T`.
+    unsafe { self.ptr.as_mut() }
   }
 
-  /// Returns a non-null pointer to the underlying `T`.
-  ///
-  /// The returned pointer may refer to uninitialized memory when this value
-  /// was constructed from a `Kind::Slot(MaybeUninit<T>)`; in that case it
-  /// still points to the slot's storage rather than [`NonNull::dangling()`].
-  /// For zero-sized types created via `Self::new_zst`, [`NonNull::dangling()`]
-  /// is returned.
+  /// Returns a non-null pointer to the underlying in-arena `T` storage (or [`NonNull::dangling()`]
+  /// for zero-sized types).
+  #[inline]
   pub fn as_mut_ptr(&mut self) -> NonNull<T> {
-    match &mut self.kind {
-      // SAFETY: MaybeUninit always has a valid, non-null pointer to its storage.
-      Kind::Slot(slot) => unsafe { NonNull::new_unchecked(slot.as_mut_ptr()) },
-      Kind::Inline(ptr) => *ptr,
-      Kind::Dangling(val) => *val,
-    }
+    self.ptr
   }
 
   #[inline]
-  pub(super) fn new(slot: MaybeUninit<T>, allocated: Meta, arena: &'a A) -> Self {
+  pub(super) fn new_in_arena(ptr: NonNull<T>, allocated: Meta, arena: &'a A) -> Self {
     Self {
-      kind: Kind::Slot(slot),
+      ptr,
       arena,
       detached: false,
-      allocated,
-    }
-  }
-
-  #[inline]
-  pub(super) fn new_inline(value: NonNull<T>, allocated: Meta, arena: &'a A) -> Self {
-    Self {
-      kind: Kind::Inline(value),
-      arena,
-      detached: false,
+      initialized: false,
       allocated,
     }
   }
@@ -332,22 +266,26 @@ impl<'a, T, A: Allocator> RefMut<'a, T, A> {
   #[inline]
   pub(super) fn new_zst(arena: &'a A) -> Self {
     Self {
-      kind: Kind::Dangling(NonNull::dangling()),
-      allocated: Meta::null(arena.raw_ptr() as _),
+      ptr: NonNull::dangling(),
+      allocated: Meta::null(arena.raw_ptr()),
       arena,
       detached: false,
+      initialized: false,
     }
   }
 
   #[allow(clippy::wrong_self_convention)]
   #[inline]
   pub(super) fn to_owned(&mut self) -> Owned<T, A> {
+    let initialized = self.initialized;
     self.detached = true;
+    self.initialized = false;
 
     Owned {
+      ptr: self.ptr,
       arena: self.arena.clone(),
-      kind: mem::take(&mut self.kind),
       detached: false,
+      initialized,
       allocated: self.allocated,
     }
   }
@@ -355,36 +293,23 @@ impl<'a, T, A: Allocator> RefMut<'a, T, A> {
 
 impl<T, A: Allocator> Drop for RefMut<'_, T, A> {
   fn drop(&mut self) {
-    match &mut self.kind {
-      Kind::Slot(slot) => {
-        if !self.detached {
-          unsafe {
-            if mem::needs_drop::<T>() {
-              let ptr = slot.as_mut_ptr();
-              if !ptr.is_null() {
-                ptr::drop_in_place(ptr);
-              }
-            }
-          }
-          // SAFETY: offset and offset + size are inbounds of the ARENA.
-          unsafe {
-            self
-              .arena
-              .dealloc(self.allocated.memory_offset, self.allocated.memory_size);
-          }
-        }
+    if self.detached {
+      return;
+    }
+
+    if self.initialized && mem::needs_drop::<T>() {
+      self.initialized = false;
+      // SAFETY: `self.ptr` holds an initialized `T` exclusively owned by `self`.
+      unsafe { ptr::drop_in_place(self.ptr.as_ptr()) };
+    }
+
+    if self.allocated.memory_size > 0 {
+      // SAFETY: `memory_offset..memory_offset + memory_size` is exclusively owned by `self`.
+      unsafe {
+        self
+          .arena
+          .dealloc(self.allocated.memory_offset, self.allocated.memory_size);
       }
-      Kind::Inline(_) => {
-        if !self.detached {
-          // SAFETY: offset and offset + size are inbounds of the ARENA.
-          unsafe {
-            self
-              .arena
-              .dealloc(self.allocated.memory_offset, self.allocated.memory_size);
-          }
-        }
-      }
-      Kind::Dangling(_) => {}
     }
   }
 }

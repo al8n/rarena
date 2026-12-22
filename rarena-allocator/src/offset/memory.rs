@@ -1,15 +1,24 @@
-use core::{marker::PhantomData, ptr, slice};
+use core::{marker::PhantomData, mem, ptr, slice};
 
-use either::Either;
+#[cfg(all(not(feature = "std"), not(test)))]
+use std::boxed::Box;
 
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 use memmap2::MmapOptions;
 
 use super::{
   common::*,
-  sealed::{Header, PathRefCounter, RefCounter},
+  freelist::SegregatedIndex,
+  sealed::{GenerationCounter, HeaderV0Ops, HeaderV1Ops, PathRefCounter, RefCounter},
   *,
 };
+
+pub(crate) enum HeaderStorage<H0, H1> {
+  UnifiedV0(u32),
+  UnifiedV1(u32),
+  HeapV0(H0),
+  HeapV1(H1),
+}
 
 enum MemoryBackend<P: PathRefCounter> {
   #[allow(dead_code)]
@@ -18,7 +27,7 @@ enum MemoryBackend<P: PathRefCounter> {
   MmapMut {
     path: P,
     buf: *mut memmap2::MmapMut,
-    file: std::fs::File,
+    file: Option<std::fs::File>,
     opts: Options,
     remove_on_drop: AtomicBool,
   },
@@ -26,7 +35,7 @@ enum MemoryBackend<P: PathRefCounter> {
   Mmap {
     path: P,
     buf: *mut memmap2::Mmap,
-    file: std::fs::File,
+    file: Option<std::fs::File>,
     remove_on_drop: AtomicBool,
   },
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -36,29 +45,31 @@ enum MemoryBackend<P: PathRefCounter> {
   },
 }
 
-pub(crate) struct Memory<R, P: PathRefCounter, H> {
+pub(crate) struct Memory<R, P: PathRefCounter, H0, H1, G> {
   refs: R,
-  // Shared by all sync::Arena clones, outside both the mapped header and the data.
+  pub(crate) generation: G,
   #[cfg(target_has_atomic = "64")]
-  pub(super) freelist_locked: AtomicBool,
+  pub(super) freelist_locked: crossbeam_utils::CachePadded<AtomicBool>,
   reserved: usize,
   cap: u32,
   data_offset: usize,
+  header_offset: usize,
   pub(crate) flag: MemoryFlags,
-  header_ptr: Either<u32, H>,
-  ptr: *mut u8,
+  pub(crate) header_storage: HeaderStorage<H0, H1>,
+  pub(crate) ptr: *mut u8,
   #[allow(dead_code)]
   backend: MemoryBackend<P>,
+  pub(crate) segregated_index: Option<Box<UnsafeCell<SegregatedIndex>>>,
+  format_version: FormatVersion,
+  effective_page_align_cap: u32,
+  freelist_corrupt_discarded: bool,
   unify: bool,
   magic_version: u16,
-  version: u16,
   freelist: Freelist,
   read_only: bool,
   max_retries: u8,
   zeroed: bool,
 
-  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  header_offset: usize,
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   lock_meta: bool,
 }
@@ -66,18 +77,21 @@ pub(crate) struct Memory<R, P: PathRefCounter, H> {
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 #[inline]
 fn mmap_mut(mmap_options: MmapOptions, file: &std::fs::File) -> std::io::Result<memmap2::MmapMut> {
+  // SAFETY: Caller accepts file-backed mmap contract.
   unsafe { mmap_options.map_mut(file) }
 }
 
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 #[inline]
 fn mmap_copy(mmap_options: MmapOptions, file: &std::fs::File) -> std::io::Result<memmap2::MmapMut> {
+  // SAFETY: Caller accepts file-backed mmap contract.
   unsafe { mmap_options.map_copy(file) }
 }
 
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 #[inline]
 fn mmap(mmap_options: MmapOptions, file: &std::fs::File) -> std::io::Result<memmap2::Mmap> {
+  // SAFETY: Caller accepts file-backed mmap contract.
   unsafe { mmap_options.map(file) }
 }
 
@@ -87,63 +101,482 @@ fn mmap_copy_read_only(
   mmap_options: MmapOptions,
   file: &std::fs::File,
 ) -> std::io::Result<memmap2::Mmap> {
+  // SAFETY: Caller accepts file-backed mmap contract.
   unsafe { mmap_options.map_copy_read_only(file) }
 }
 
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-fn validate_existing<H: Header>(
+#[inline]
+unsafe fn mlock_slice(bytes: &[u8]) -> std::io::Result<()> {
+  #[cfg(not(windows))]
+  {
+    if bytes.is_empty() {
+      return Ok(());
+    }
+    // SAFETY: Caller owns the mapped slice passed to `mlock`.
+    unsafe {
+      rustix::mm::mlock(bytes.as_ptr() as _, bytes.len())
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
+    }
+  }
+  #[cfg(windows)]
+  {
+    let _ = bytes;
+    Ok(())
+  }
+}
+
+#[cfg(all(
+  feature = "std",
+  any(test, all(feature = "memmap", not(target_family = "wasm")))
+))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ValidatedImage {
+  pub(crate) version: FormatVersion,
+  pub(crate) freelist: Freelist,
+  pub(crate) header_offset: usize,
+  pub(crate) header_align: usize,
+  pub(crate) data_offset: usize,
+  pub(crate) allocated: usize,
+  pub(crate) all_free_head: u32,
+  pub(crate) page_alignment_cap: u32,
+  pub(crate) freelist_corrupt: bool,
+}
+
+#[cfg(all(
+  feature = "std",
+  any(test, all(feature = "memmap", not(target_family = "wasm")))
+))]
+fn read_u32_ne(bytes: &[u8], off: usize) -> u32 {
+  u32::from_ne_bytes(bytes[off..off + 4].try_into().unwrap())
+}
+
+#[cfg(all(
+  feature = "std",
+  any(test, all(feature = "memmap", not(target_family = "wasm")))
+))]
+fn read_u64_ne(bytes: &[u8], off: usize) -> u64 {
+  u64::from_ne_bytes(bytes[off..off + 8].try_into().unwrap())
+}
+
+/// Validates a persisted v0 or v1 arena image strictly on raw bytes.
+///
+/// Executes identically on live file mappings and in-memory byte-slice tests (including Miri).
+#[cfg(all(
+  feature = "std",
+  any(test, all(feature = "memmap", not(target_family = "wasm")))
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_existing_bytes<H0, H1>(
   existing: &[u8],
-  header: &H,
-  data_offset: usize,
   reserved: usize,
   expected_freelist: Option<Freelist>,
   magic_version: u16,
-) -> std::io::Result<(Freelist, usize)> {
-  let freelist = super::sanity_check(
-    expected_freelist,
-    magic_version,
-    &existing[reserved..reserved + mem::align_of::<H>()],
-  )?;
-  let allocated = header.load_allocated() as usize;
-  if !(data_offset..=existing.len()).contains(&allocated) {
-    return Err(std::io::Error::new(
-      std::io::ErrorKind::InvalidData,
-      "invalid arena allocation boundary",
-    ));
+  legacy_v0_policy: LegacyV0Policy,
+  recovery_mode: RecoveryMode,
+  read_only: bool,
+) -> std::io::Result<ValidatedImage> {
+  use std::io::{Error as IoError, ErrorKind};
+
+  let preamble_end = reserved
+    .checked_add(PREAMBLE_SIZE)
+    .ok_or_else(|| invalid_input("file is not in a valid layout"))?;
+  if existing.len() < preamble_end {
+    return Err(invalid_input("file is not in a valid layout"));
   }
-  if matches!(freelist, Freelist::Optimistic | Freelist::Pessimistic) {
-    validate_freelist(
-      &existing[..allocated],
-      data_offset,
-      freelist,
-      header.load_sentinel(),
-    )?;
+
+  let preamble = &existing[reserved..preamble_end];
+  let preamble_flags = preamble[PREAMBLE_FLAGS_OFFSET];
+  let stored_freelist = Freelist::try_from(preamble[FREELIST_OFFSET]).map_err(invalid_data)?;
+
+  if let Some(expected) = expected_freelist
+    && stored_freelist != expected
+  {
+    return Err(bad_freelist());
   }
-  Ok((freelist, allocated))
+
+  if preamble[MAGIC_TEXT_OFFSET..MAGIC_TEXT_OFFSET + MAGIC_TEXT_SIZE] != MAGIC_TEXT {
+    return Err(bad_magic());
+  }
+
+  let stored_magic_version = u16::from_le_bytes(
+    preamble[MAGIC_VERSION_OFFSET..MAGIC_VERSION_OFFSET + MAGIC_VERSION_SIZE]
+      .try_into()
+      .unwrap(),
+  );
+  if stored_magic_version != magic_version {
+    return Err(invalid_data(MagicVersionMismatch::new(
+      magic_version,
+      stored_magic_version,
+    )));
+  }
+
+  let stored_version = u16::from_le_bytes(
+    preamble[VERSION_OFFSET..VERSION_OFFSET + VERSION_SIZE]
+      .try_into()
+      .unwrap(),
+  );
+
+  match stored_version {
+    V1_VERSION => {
+      let Some((header_offset, data_offset)) =
+        header_meta_for_version::<H0, H1>(reserved, true, FormatVersion::V1)
+      else {
+        return Err(invalid_input("file is not in a valid layout"));
+      };
+      if existing.len() < data_offset {
+        return Err(invalid_input("file is not in a valid layout"));
+      }
+
+      let host_big_endian = if cfg!(target_endian = "big") {
+        ENDIAN_BIG_BIT
+      } else {
+        0
+      };
+      if (preamble_flags & !ENDIAN_BIG_BIT) != 0 {
+        return Err(IoError::new(
+          ErrorKind::InvalidData,
+          "invalid arena preamble flags",
+        ));
+      }
+      if (preamble_flags & ENDIAN_BIG_BIT) != host_big_endian {
+        return Err(IoError::new(
+          ErrorKind::InvalidData,
+          "arena endianness mismatch",
+        ));
+      }
+
+      let hdr = &existing[header_offset..data_offset];
+      if hdr.len() < 48 {
+        return Err(invalid_input("file is not in a valid layout"));
+      }
+      let allocated = read_u32_ne(hdr, 0);
+      let all_free_head = read_u32_ne(hdr, 12);
+      let freelist_count = read_u32_ne(hdr, 16);
+      let freelist_bytes = read_u32_ne(hdr, 20);
+      let state_flags = read_u32_ne(hdr, 24);
+      let header_size = read_u32_ne(hdr, 28);
+      let stored_data_offset = read_u32_ne(hdr, 32);
+      let page_alignment_cap = read_u32_ne(hdr, 36);
+      let reserved_zero = &hdr[40..48];
+
+      let expected_header_size = mem::size_of::<H1>() as u32;
+      if header_size != expected_header_size {
+        return Err(IoError::new(
+          ErrorKind::InvalidData,
+          "invalid v1 header size",
+        ));
+      }
+      if stored_data_offset != data_offset as u32 {
+        return Err(IoError::new(
+          ErrorKind::InvalidData,
+          "v1 header data_offset mismatch",
+        ));
+      }
+      if !page_alignment_cap.is_power_of_two() || !(4096..=16_777_216).contains(&page_alignment_cap)
+      {
+        return Err(IoError::new(
+          ErrorKind::InvalidData,
+          "invalid v1 page alignment cap",
+        ));
+      }
+      if reserved_zero != [0u8; 8] {
+        return Err(IoError::new(
+          ErrorKind::InvalidData,
+          "non-zero v1 reserved header bytes",
+        ));
+      }
+      if (state_flags & !DIRTY_FREELIST_FLAG) != 0 {
+        return Err(IoError::new(
+          ErrorKind::InvalidData,
+          "unknown v1 header state flags",
+        ));
+      }
+
+      let allocated_usize = allocated as usize;
+      if !(data_offset..=existing.len()).contains(&allocated_usize) {
+        return Err(IoError::new(
+          ErrorKind::InvalidData,
+          "invalid arena allocation boundary",
+        ));
+      }
+
+      let freelist_corrupt = match stored_freelist {
+        Freelist::None | Freelist::Discard => {
+          if all_free_head != SENTINEL_SEGMENT_NODE_OFFSET
+            || freelist_count != 0
+            || freelist_bytes != 0
+            || (state_flags & DIRTY_FREELIST_FLAG) != 0
+          {
+            return Err(IoError::new(
+              ErrorKind::InvalidData,
+              "non-empty freelist metadata on disabled freelist mode",
+            ));
+          }
+          false
+        }
+        Freelist::Optimistic | Freelist::Pessimistic => {
+          match validate_freelist_v1(
+            &existing[..allocated_usize],
+            data_offset,
+            all_free_head,
+            freelist_count,
+            freelist_bytes,
+            state_flags,
+          ) {
+            Ok(()) => false,
+            Err(err) => match recovery_mode {
+              RecoveryMode::Strict => return Err(err),
+              RecoveryMode::DiscardCorruptFreelist => true,
+            },
+          }
+        }
+      };
+
+      Ok(ValidatedImage {
+        version: FormatVersion::V1,
+        freelist: stored_freelist,
+        header_offset,
+        header_align: mem::align_of::<H1>(),
+        data_offset,
+        allocated: allocated_usize,
+        all_free_head: if freelist_corrupt {
+          SENTINEL_SEGMENT_NODE_OFFSET
+        } else {
+          all_free_head
+        },
+        page_alignment_cap,
+        freelist_corrupt,
+      })
+    }
+    V0_VERSION => {
+      match legacy_v0_policy {
+        LegacyV0Policy::Reject => {
+          return Err(invalid_data(VersionMismatch::new(V1_VERSION, V0_VERSION)));
+        }
+        LegacyV0Policy::ReadOnlyOnly if !read_only => {
+          return Err(invalid_data(VersionMismatch::new(V1_VERSION, V0_VERSION)));
+        }
+        LegacyV0Policy::ReadOnlyOnly | LegacyV0Policy::ReadWriteCompat => {}
+      }
+
+      let Some((header_offset, data_offset)) =
+        header_meta_for_version::<H0, H1>(reserved, true, FormatVersion::V0)
+      else {
+        return Err(invalid_input("file is not in a valid layout"));
+      };
+      if existing.len() < data_offset {
+        return Err(invalid_input("file is not in a valid layout"));
+      }
+      if preamble_flags != 0 {
+        return Err(IoError::new(
+          ErrorKind::InvalidData,
+          "invalid v0 preamble flags",
+        ));
+      }
+
+      let hdr = &existing[header_offset..data_offset];
+      let sentinel = read_u64_ne(hdr, 0);
+      let allocated = read_u32_ne(hdr, 8) as usize;
+      if !(data_offset..=existing.len()).contains(&allocated) {
+        return Err(IoError::new(
+          ErrorKind::InvalidData,
+          "invalid arena allocation boundary",
+        ));
+      }
+
+      if matches!(
+        stored_freelist,
+        Freelist::Optimistic | Freelist::Pessimistic
+      ) {
+        validate_freelist_v0(
+          &existing[..allocated],
+          data_offset,
+          stored_freelist,
+          sentinel,
+        )?;
+      }
+
+      Ok(ValidatedImage {
+        version: FormatVersion::V0,
+        freelist: stored_freelist,
+        header_offset,
+        header_align: mem::align_of::<H0>(),
+        data_offset,
+        allocated,
+        all_free_head: SENTINEL_SEGMENT_NODE_OFFSET,
+        page_alignment_cap: *PAGE_SIZE,
+        freelist_corrupt: false,
+      })
+    }
+    other => Err(invalid_data(VersionMismatch::new(V1_VERSION, other))),
+  }
 }
 
-// On reopen, inspect the allocated prefix as bytes before either arena can
-// accept a persisted freelist. Older unsync files may contain nodes aligned
-// to only four bytes.
-#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-fn validate_freelist(
+#[cfg(all(
+  feature = "std",
+  any(test, all(feature = "memmap", not(target_family = "wasm")))
+))]
+fn validate_freelist_v1(
+  allocated: &[u8],
+  data_offset: usize,
+  all_free_head: u32,
+  expected_count: u32,
+  expected_bytes: u32,
+  state_flags: u32,
+) -> std::io::Result<()> {
+  use std::io::{Error as IoError, ErrorKind};
+
+  if (state_flags & DIRTY_FREELIST_FLAG) != 0 {
+    return Err(IoError::new(
+      ErrorKind::InvalidData,
+      "dirty v1 freelist flag set",
+    ));
+  }
+
+  if all_free_head == SENTINEL_SEGMENT_NODE_OFFSET {
+    if expected_count != 0 || expected_bytes != 0 {
+      return Err(IoError::new(
+        ErrorKind::InvalidData,
+        "empty v1 freelist has non-zero count or bytes",
+      ));
+    }
+    return Ok(());
+  }
+
+  let read_node = |offset: u32| -> std::io::Result<(u32, u32, u32, usize)> {
+    let invalid = || IoError::new(ErrorKind::InvalidData, "invalid v1 freelist node");
+    let off = offset as usize;
+    if off < data_offset || !off.is_multiple_of(8) {
+      return Err(invalid());
+    }
+    let hdr_end = off
+      .checked_add(16)
+      .filter(|&e| e <= allocated.len())
+      .ok_or_else(invalid)?;
+    let total_size = read_u32_ne(allocated, off);
+    let prev_all = read_u32_ne(allocated, off + 4);
+    let next_all = read_u32_ne(allocated, off + 8);
+    let _ = hdr_end;
+    if total_size < 16 {
+      return Err(invalid());
+    }
+    let span_end = off
+      .checked_add(total_size as usize)
+      .filter(|&e| e <= allocated.len())
+      .ok_or_else(invalid)?;
+    Ok((total_size, prev_all, next_all, span_end))
+  };
+
+  // Floyd cycle detection before allocating any Vec storage.
+  let max_nodes = (allocated.len() - data_offset) / 16;
+  let mut slow = all_free_head;
+  let mut fast = all_free_head;
+  let mut fast_steps = 0usize;
+  while fast != SENTINEL_SEGMENT_NODE_OFFSET {
+    fast = read_node(fast)?.2;
+    fast_steps += 1;
+    if fast_steps > max_nodes {
+      return Err(IoError::new(
+        ErrorKind::InvalidData,
+        "v1 freelist exceeds maximum node count",
+      ));
+    }
+    if fast == SENTINEL_SEGMENT_NODE_OFFSET {
+      break;
+    }
+    fast = read_node(fast)?.2;
+    fast_steps += 1;
+    if fast_steps > max_nodes {
+      return Err(IoError::new(
+        ErrorKind::InvalidData,
+        "v1 freelist exceeds maximum node count",
+      ));
+    }
+    slow = read_node(slow)?.2;
+    if slow == fast {
+      return Err(IoError::new(ErrorKind::InvalidData, "v1 freelist cycle"));
+    }
+  }
+
+  // Linear pass verifying back-pointers, count, and u64 total bytes before overlap sort.
+  let mut cur = all_free_head;
+  let mut expected_prev = SENTINEL_SEGMENT_NODE_OFFSET;
+  let mut walked_count = 0u32;
+  let mut walked_bytes = 0u64;
+  while cur != SENTINEL_SEGMENT_NODE_OFFSET {
+    let (total_size, prev_all, next_all, _) = read_node(cur)?;
+    if prev_all != expected_prev {
+      return Err(IoError::new(
+        ErrorKind::InvalidData,
+        "broken v1 freelist back-pointer",
+      ));
+    }
+    walked_count = walked_count
+      .checked_add(1)
+      .ok_or_else(|| IoError::new(ErrorKind::InvalidData, "v1 freelist count overflow"))?;
+    walked_bytes += u64::from(total_size);
+    expected_prev = cur;
+    cur = next_all;
+  }
+
+  let max_bytes = (allocated.len() - data_offset) as u64;
+  if walked_count != expected_count
+    || walked_bytes != u64::from(expected_bytes)
+    || walked_bytes > max_bytes
+  {
+    return Err(IoError::new(
+      ErrorKind::InvalidData,
+      "v1 freelist count or bytes mismatch",
+    ));
+  }
+
+  if walked_count < 2 {
+    return Ok(());
+  }
+
+  let mut extents = std::vec::Vec::new();
+  extents
+    .try_reserve_exact(walked_count as usize)
+    .map_err(|_| ErrorKind::OutOfMemory)?;
+  let mut cur = all_free_head;
+  while cur != SENTINEL_SEGMENT_NODE_OFFSET {
+    let (_, _, next_all, span_end) = read_node(cur)?;
+    extents.push((cur as usize, span_end));
+    cur = next_all;
+  }
+  extents.sort_unstable_by_key(|&(start, _)| start);
+  if extents.windows(2).any(|pair| pair[1].0 < pair[0].1) {
+    return Err(IoError::new(
+      ErrorKind::InvalidData,
+      "overlapping freelist nodes",
+    ));
+  }
+  Ok(())
+}
+
+#[cfg(all(
+  feature = "std",
+  any(test, all(feature = "memmap", not(target_family = "wasm")))
+))]
+fn validate_freelist_v0(
   allocated: &[u8],
   data_offset: usize,
   freelist: Freelist,
   sentinel: u64,
 ) -> std::io::Result<()> {
-  use std::io::{Error, ErrorKind};
+  use std::io::{Error as IoError, ErrorKind};
 
   let (size, head) = decode_segment_node(sentinel);
   if size != SENTINEL_SEGMENT_NODE_SIZE {
-    return Err(Error::new(
+    return Err(IoError::new(
       ErrorKind::InvalidData,
       "invalid freelist sentinel",
     ));
   }
 
   let node = |offset: u32| -> std::io::Result<(u32, u32, usize)> {
-    let invalid_node = || Error::new(ErrorKind::InvalidData, "invalid freelist node");
+    let invalid_node = || IoError::new(ErrorKind::InvalidData, "invalid freelist node");
     let offset = offset as usize;
     let end = offset.checked_add(8).ok_or_else(invalid_node)?;
     if offset < data_offset || !offset.is_multiple_of(8) || end > allocated.len() {
@@ -152,7 +585,6 @@ fn validate_freelist(
 
     let word = u64::from_ne_bytes(allocated[offset..end].try_into().unwrap());
     let (size, next) = decode_segment_node(word);
-    // A zero-size removed node still occupies its header and has a link to validate.
     let end = end
       .checked_add(size as usize)
       .filter(|&end| end <= allocated.len())
@@ -160,8 +592,6 @@ fn validate_freelist(
     Ok((size, next, end))
   };
 
-  // Floyd's fast cursor counts every node. Reject cycles before allocating
-  // storage for the extents, even if a cycle follows a long valid prefix.
   let mut slow = head;
   let mut fast = head;
   let mut count = 0;
@@ -185,9 +615,7 @@ fn validate_freelist(
     return Ok(());
   }
 
-  // Verify monotonic live-node ordering in link order, then compare complete
-  // ranges in address order to ensure disjoint extents.
-  let mut extents = Vec::new();
+  let mut extents = std::vec::Vec::new();
   extents
     .try_reserve_exact(count)
     .map_err(|_| ErrorKind::OutOfMemory)?;
@@ -203,7 +631,7 @@ fn validate_freelist(
           Freelist::None | Freelist::Discard => unreachable!(),
         };
         if !ordered {
-          return Err(Error::new(
+          return Err(IoError::new(
             ErrorKind::InvalidData,
             "invalid freelist ordering",
           ));
@@ -216,7 +644,7 @@ fn validate_freelist(
   }
   extents.sort_unstable_by_key(|&(start, _)| start);
   if extents.windows(2).any(|pair| pair[1].0 < pair[0].1) {
-    return Err(Error::new(
+    return Err(IoError::new(
       ErrorKind::InvalidData,
       "overlapping freelist nodes",
     ));
@@ -224,7 +652,9 @@ fn validate_freelist(
   Ok(())
 }
 
-impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
+impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: GenerationCounter>
+  Memory<R, PR, H0, H1, G>
+{
   #[inline]
   pub(crate) const fn freelist(&self) -> Freelist {
     self.freelist
@@ -236,8 +666,13 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   }
 
   #[inline]
+  pub(crate) const fn format_version(&self) -> FormatVersion {
+    self.format_version
+  }
+
+  #[inline]
   pub(crate) const fn version(&self) -> u16 {
-    self.version
+    self.format_version as u16
   }
 
   #[inline]
@@ -271,81 +706,254 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   }
 
   #[inline]
+  pub(crate) const fn effective_page_align_cap(&self) -> u32 {
+    self.effective_page_align_cap
+  }
+
+  #[inline]
+  pub(crate) const fn freelist_corrupt_discarded(&self) -> bool {
+    self.freelist_corrupt_discarded
+  }
+
+  #[inline]
   pub(crate) const fn unify(&self) -> bool {
     self.unify || self.flag.contains(MemoryFlags::ON_DISK)
   }
 
   #[inline]
+  pub(crate) fn header_v0(&self) -> &H0 {
+    match &self.header_storage {
+      // SAFETY: `off` was validated at construction and points to an initialized aligned `H0`.
+      HeaderStorage::UnifiedV0(off) => unsafe { &*self.ptr.add(*off as usize).cast::<H0>() },
+      HeaderStorage::HeapV0(h) => h,
+      HeaderStorage::UnifiedV1(_) | HeaderStorage::HeapV1(_) => {
+        unreachable!("header_v0 called on v1 arena")
+      }
+    }
+  }
+
+  #[inline]
+  pub(crate) fn header_v1(&self) -> &H1 {
+    match &self.header_storage {
+      // SAFETY: `off` was validated at construction and points to an initialized aligned `H1`.
+      HeaderStorage::UnifiedV1(off) => unsafe { &*self.ptr.add(*off as usize).cast::<H1>() },
+      HeaderStorage::HeapV1(h) => h,
+      HeaderStorage::UnifiedV0(_) | HeaderStorage::HeapV0(_) => {
+        unreachable!("header_v1 called on v0 arena")
+      }
+    }
+  }
+
+  #[inline]
+  pub(crate) fn load_allocated(&self) -> u32 {
+    match self.format_version {
+      FormatVersion::V0 => self.header_v0().load_allocated(),
+      FormatVersion::V1 => self.header_v1().load_allocated(),
+    }
+  }
+
+  #[inline]
+  pub(crate) fn load_min_segment_size(&self) -> u32 {
+    match self.format_version {
+      FormatVersion::V0 => self.header_v0().load_min_segment_size(),
+      FormatVersion::V1 => self.header_v1().load_min_segment_size(),
+    }
+  }
+
+  #[inline]
+  fn init_segregated_index(
+    version: FormatVersion,
+    freelist: Freelist,
+    read_only: bool,
+  ) -> Option<Box<UnsafeCell<SegregatedIndex>>> {
+    if version == FormatVersion::V1
+      && !read_only
+      && matches!(freelist, Freelist::Optimistic | Freelist::Pessimistic)
+    {
+      Some(Box::new(UnsafeCell::new(SegregatedIndex::new())))
+    } else {
+      None
+    }
+  }
+
+  /// Resets the arena in-place via `&self`, never forming `&mut Memory` so cached raw pointers
+  /// into `HeaderStorage` remain valid across `self` and all sibling clones.
+  pub(crate) unsafe fn clear(&self) {
+    let old_allocated = self.load_allocated() as usize;
+    let min_segment_size = self.load_min_segment_size();
+
+    // SAFETY: Caller guarantees quiescence (no concurrent accesses or live guards).
+    unsafe {
+      if self.unify {
+        if self.reserved > 0 {
+          ptr::write_bytes(self.ptr, 0, self.reserved);
+        }
+        write_preamble(
+          self.format_version,
+          self.freelist as u8,
+          self.magic_version,
+          slice::from_raw_parts_mut(self.ptr.add(self.reserved), PREAMBLE_SIZE),
+        );
+        let pad_start = self.reserved + PREAMBLE_SIZE;
+        if self.header_offset > pad_start {
+          ptr::write_bytes(self.ptr.add(pad_start), 0, self.header_offset - pad_start);
+        }
+      } else {
+        ptr::write_bytes(self.ptr, 0, self.data_offset);
+      }
+
+      match self.format_version {
+        FormatVersion::V0 => self
+          .header_v0()
+          .reset_in_place(self.data_offset as u32, min_segment_size),
+        FormatVersion::V1 => self
+          .header_v1()
+          .reset_in_place(self.data_offset as u32, min_segment_size),
+      }
+
+      if self.zeroed && old_allocated > self.data_offset {
+        ptr::write_bytes(
+          self.ptr.add(self.data_offset),
+          0,
+          old_allocated - self.data_offset,
+        );
+      }
+    }
+
+    if let Some(ref idx) = self.segregated_index {
+      with_cell_mut(idx, SegregatedIndex::reset);
+    }
+
+    self.generation.bump();
+  }
+
+  #[inline]
   #[cfg(not(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))]
-  pub(crate) fn truncate(&mut self, allocated: usize, size: usize) {
-    let size_u32 = u32::try_from(size).expect("arena capacity exceeds u32::MAX");
+  pub(crate) fn truncate(&mut self, allocated: usize, size: usize) -> Result<(), Error> {
+    let Ok(size_u32) = u32::try_from(size) else {
+      return Err(Error::InsufficientSpace {
+        requested: u32::MAX,
+        available: self.cap,
+      });
+    };
+    if size < self.data_offset {
+      return Err(Error::InsufficientSpace {
+        requested: self.data_offset as u32,
+        available: size_u32,
+      });
+    }
     match &mut self.backend {
       MemoryBackend::Vec(aligned_vec, _) => {
-        let new = AlignedVec::new::<H>(size, aligned_vec.align);
-
+        if size > AlignedVec::max_capacity(aligned_vec.align) {
+          return Err(Error::InsufficientSpace {
+            requested: size_u32,
+            available: self.cap,
+          });
+        }
+        let new = AlignedVec::new_with_align(size, aligned_vec.align, self.zeroed);
+        // SAFETY: `allocated <= size` and both buffers are disjoint.
         unsafe {
           let ptr = new.ptr.as_ptr();
           ptr::copy_nonoverlapping(aligned_vec.ptr.as_ptr(), ptr, allocated);
           self.ptr = ptr;
         }
-
         *aligned_vec = new;
         self.cap = size_u32;
+        self.generation.bump();
       }
     }
+    Ok(())
   }
 
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn truncate(&mut self, allocated: usize, size: usize) -> std::io::Result<()> {
     let size_u32 = validate_mmap_capacity(size as u64, self.data_offset as u64)?;
+    let should_lock_meta = self.lock_meta && self.unify;
+    let reserved = self.reserved;
+    let data_offset = self.data_offset;
+    let zeroed = self.zeroed;
+
     match &mut self.backend {
       MemoryBackend::Vec(aligned_vec, _) => {
-        let new = AlignedVec::new::<H>(size, aligned_vec.align);
-
+        let new = AlignedVec::new_with_align(size, aligned_vec.align, zeroed);
+        // SAFETY: `allocated <= size` and old/new heap allocations are disjoint.
         unsafe {
           let ptr = new.ptr.as_ptr();
           ptr::copy_nonoverlapping(aligned_vec.ptr.as_ptr(), ptr, allocated);
           self.ptr = ptr;
         }
-
         *aligned_vec = new;
       }
       MemoryBackend::MmapMut {
         buf, file, opts, ..
-      } => unsafe {
+      } => {
         let target_len = opts
           .offset
           .checked_add(size_u32 as u64)
           .ok_or_else(|| invalid_input("arena file length overflow"))?;
-        let _ = Box::from_raw(*buf);
-
-        let current_file_size = file.metadata()?.len();
-        if current_file_size < target_len {
-          file.set_len(target_len)?;
+        if should_lock_meta && !buf.is_null() {
+          // SAFETY: Unlock before unmapping on Unix.
+          #[cfg(not(windows))]
+          unsafe {
+            let old_ref = &**buf;
+            if data_offset <= old_ref.len() {
+              let _ =
+                rustix::mm::munlock(old_ref.as_ptr().add(reserved) as _, data_offset - reserved);
+            }
+          }
+        }
+        if !buf.is_null() {
+          // SAFETY: Caller holds `&mut Memory` with `refs == 1`; null before drop to stay safe on error.
+          let old = unsafe { Box::from_raw(*buf) };
+          *buf = ptr::null_mut();
+          drop(old);
         }
 
-        let mut mmap = mmap_mut(opts.with_capacity(size_u32).to_mmap_options(), file)?;
+        let file_ref = file
+          .as_ref()
+          .ok_or_else(|| invalid_input("backing file already closed"))?;
+        let current_file_size = file_ref.metadata()?.len();
+        if current_file_size < target_len {
+          file_ref.set_len(target_len)?;
+        }
+
+        let mut mmap = mmap_mut(opts.with_capacity(size_u32).to_mmap_options(), file_ref)?;
+        if should_lock_meta {
+          // SAFETY: Lock metadata prefix strictly before deriving `as_mut_ptr()` and `Box::into_raw`.
+          unsafe { mlock_slice(&mmap[reserved..data_offset])? };
+        }
         let ptr = mmap.as_mut_ptr();
         *buf = Box::into_raw(Box::new(mmap));
         self.ptr = ptr;
-      },
+      }
       MemoryBackend::Mmap { .. } => return Ok(()),
       MemoryBackend::AnonymousMmap { buf, opts } => {
-        opts
-          .with_capacity(size_u32)
-          .to_mmap_options()
-          .map_anon()
-          .map(|mut new| {
-            new[..allocated].copy_from_slice(&buf[..allocated]);
-            self.ptr = new.as_mut_ptr();
-            *buf = new;
-          })?;
+        let mut new = opts.with_capacity(size_u32).to_mmap_options().map_anon()?;
+        if should_lock_meta {
+          // SAFETY: Lock metadata prefix strictly before deriving `as_mut_ptr()`.
+          unsafe { mlock_slice(&new[reserved..data_offset])? };
+        }
+        let new_ptr = new.as_mut_ptr();
+        // SAFETY: Copy raw bytes (never forming `&[u8]` over potentially uninitialized regions).
+        unsafe {
+          ptr::copy_nonoverlapping(buf.as_ptr(), new_ptr, allocated);
+        }
+        if should_lock_meta {
+          #[cfg(not(windows))]
+          unsafe {
+            if data_offset <= buf.len() {
+              let _ = rustix::mm::munlock(buf.as_ptr().add(reserved) as _, data_offset - reserved);
+            }
+          }
+        }
+        self.ptr = new_ptr;
+        *buf = new;
       }
     }
 
     self.cap = size_u32;
-
+    self.generation.bump();
     Ok(())
   }
 
@@ -373,88 +981,93 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     }
   }
 
-  pub(crate) unsafe fn clear(&mut self) {
-    unsafe {
-      let (header_ptr_offset, data_offset) =
-        header_meta::<H>(self.reserved, self.unify).expect("validated arena layout");
-
-      let min_segment_size = self.header().load_min_segment_size();
-      let header = if self.unify {
-        let header_ptr = self.ptr.add(header_ptr_offset);
-        let header = header_ptr.cast::<H>();
-        header.write(H::new(data_offset as u32, min_segment_size));
-        Either::Left(header_ptr_offset as u32)
-      } else {
-        Either::Right(H::new(data_offset as u32, min_segment_size))
-      };
-
-      core::ptr::write_bytes(
-        self.ptr.add(data_offset),
-        0,
-        self.cap as usize - data_offset,
-      );
-
-      self.header_ptr = header;
-      self.data_offset = data_offset;
-    }
-  }
-
   pub(crate) fn alloc(opts: Options) -> Result<Self, Error> {
     let vec_cap = opts.capacity();
-    let alignment = opts.maximum_alignment().max(8);
+    let version = opts.format_version();
+    let hdr_align = match version {
+      FormatVersion::V0 => mem::align_of::<H0>(),
+      FormatVersion::V1 => mem::align_of::<H1>(),
+    };
+    let alignment = opts.maximum_alignment().max(hdr_align).max(8);
     let min_segment_size = opts.minimum_segment_size();
     let unify = opts.unify();
     let reserved = opts.reserved() as usize;
-    let header_ptr_offset = check_capacity::<H>(reserved, unify, vec_cap as usize)?;
+    let (header_offset, data_offset) =
+      check_capacity_for_version::<H0, H1>(reserved, unify, version, vec_cap as usize)?;
 
-    let mut vec = AlignedVec::new::<H>(vec_cap as usize, alignment);
-    // Safety: we have add the overhead for the header
-    unsafe {
-      let ptr = vec.as_mut_ptr();
-      ptr::write_bytes(ptr, 0, vec.cap);
+    let mut vec = AlignedVec::new_with_align(vec_cap as usize, alignment, opts.zeroed());
+    let ptr = vec.as_mut_ptr();
 
-      let (header, data_offset) = if unify {
-        let data_offset = header_ptr_offset + mem::size_of::<H>();
-        let header_ptr = ptr.add(header_ptr_offset).cast::<H>();
-        super::write_sanity(
+    // SAFETY: `data_offset <= vec.cap` and `header_offset` is aligned for the chosen header type.
+    let header_storage = unsafe {
+      if !opts.zeroed() {
+        // Zero the full `[0..data_offset)` prefix so reserved bytes, padding, and non-unified
+        // marker byte are always initialized.
+        ptr::write_bytes(ptr, 0, data_offset);
+      }
+
+      if unify {
+        write_preamble(
+          version,
           opts.freelist() as u8,
           opts.magic_version(),
-          slice::from_raw_parts_mut(ptr.add(reserved), mem::align_of::<H>()),
+          slice::from_raw_parts_mut(ptr.add(reserved), PREAMBLE_SIZE),
         );
-        header_ptr.write(H::new(data_offset as u32, min_segment_size));
-        (Either::Left(header_ptr_offset as _), data_offset)
+        match version {
+          FormatVersion::V0 => {
+            ptr
+              .add(header_offset)
+              .cast::<H0>()
+              .write(H0::new(data_offset as u32, min_segment_size));
+            HeaderStorage::UnifiedV0(header_offset as u32)
+          }
+          FormatVersion::V1 => {
+            ptr.add(header_offset).cast::<H1>().write(H1::new(
+              data_offset as u32,
+              min_segment_size,
+              *PAGE_SIZE,
+            ));
+            HeaderStorage::UnifiedV1(header_offset as u32)
+          }
+        }
       } else {
-        let data_offset = header_ptr_offset;
-        (
-          Either::Right(H::new(data_offset as u32, min_segment_size)),
-          data_offset,
-        )
-      };
+        match version {
+          FormatVersion::V0 => HeaderStorage::HeapV0(H0::new(data_offset as u32, min_segment_size)),
+          FormatVersion::V1 => {
+            HeaderStorage::HeapV1(H1::new(data_offset as u32, min_segment_size, *PAGE_SIZE))
+          }
+        }
+      }
+    };
 
-      Ok(Self {
-        cap: vec_cap,
-        #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-        lock_meta: false,
-        #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-        header_offset: header_ptr_offset,
-        reserved: opts.reserved() as usize,
-        refs: R::new(1),
-        #[cfg(target_has_atomic = "64")]
-        freelist_locked: AtomicBool::new(false),
-        flag: MemoryFlags::empty(),
-        ptr,
-        header_ptr: header,
-        backend: MemoryBackend::Vec(vec, PhantomData),
-        data_offset,
-        unify,
-        magic_version: opts.magic_version(),
-        version: CURRENT_VERSION,
-        freelist: opts.freelist(),
-        read_only: false,
-        max_retries: opts.maximum_retries(),
-        zeroed: opts.zeroed(),
-      })
-    }
+    let segregated_index = Self::init_segregated_index(version, opts.freelist(), false);
+
+    Ok(Self {
+      refs: R::new(1),
+      generation: G::new(1),
+      #[cfg(target_has_atomic = "64")]
+      freelist_locked: crossbeam_utils::CachePadded::new(AtomicBool::new(false)),
+      reserved,
+      cap: vec_cap,
+      data_offset,
+      header_offset,
+      flag: MemoryFlags::empty(),
+      header_storage,
+      ptr,
+      backend: MemoryBackend::Vec(vec, PhantomData),
+      segregated_index,
+      format_version: version,
+      effective_page_align_cap: u32::MAX,
+      freelist_corrupt_discarded: false,
+      unify,
+      magic_version: opts.magic_version(),
+      freelist: opts.freelist(),
+      read_only: false,
+      max_retries: opts.maximum_retries(),
+      zeroed: opts.zeroed(),
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+      lock_meta: false,
+    })
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -469,13 +1082,12 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   pub(crate) fn map_mut_with_path_builder<PB, E>(
     path_builder: PB,
     opts: Options,
-  ) -> Result<Self, Either<E, std::io::Error>>
+  ) -> Result<Self, either::Either<E, std::io::Error>>
   where
     PB: FnOnce() -> Result<std::path::PathBuf, E>,
   {
-    let path = path_builder().map_err(Either::Left)?;
-
-    Self::map_mut_in(path, opts, mmap_mut).map_err(Either::Right)
+    let path = path_builder().map_err(either::Either::Left)?;
+    Self::map_mut_in(path, opts, mmap_mut).map_err(either::Either::Right)
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -490,13 +1102,12 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   pub(crate) fn map_copy_with_path_builder<PB, E>(
     path_builder: PB,
     opts: Options,
-  ) -> Result<Self, Either<E, std::io::Error>>
+  ) -> Result<Self, either::Either<E, std::io::Error>>
   where
     PB: FnOnce() -> Result<std::path::PathBuf, E>,
   {
-    let path = path_builder().map_err(Either::Left)?;
-
-    Self::map_mut_in(path, opts, mmap_copy).map_err(Either::Right)
+    let path = path_builder().map_err(either::Either::Left)?;
+    Self::map_mut_in(path, opts, mmap_copy).map_err(either::Either::Right)
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -505,172 +1116,284 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     opts: Options,
     f: impl FnOnce(MmapOptions, &std::fs::File) -> std::io::Result<memmap2::MmapMut>,
   ) -> std::io::Result<Self> {
-    // The aligned header and the start of its data must fit in arena offsets.
     let reserved = opts.reserved() as usize;
-    let Some((_, prefix_size)) = header_meta::<H>(reserved, true) else {
+
+    // 1. Version-independent pre-open validation.
+    if !opts.offset.is_multiple_of(8) {
+      return Err(invalid_input("unaligned arena header"));
+    }
+    if (opts.reserved as u64)
+      .checked_add(PREAMBLE_SIZE as u64)
+      .is_none_or(|e| e > u32::MAX as u64)
+    {
       return Err(invalid_input("file is not in a valid layout"));
-    };
-    let prefix_size = prefix_size as u64;
+    }
+
     let target_len = opts
       .capacity
       .map(|cap| {
-        validate_mmap_capacity(cap as u64, prefix_size)?;
+        validate_mmap_capacity(cap as u64, (reserved + PREAMBLE_SIZE) as u64)?;
         opts
           .offset
           .checked_add(cap as u64)
           .ok_or_else(|| invalid_input("arena file length overflow"))
       })
       .transpose()?;
-    if !opts.offset.is_multiple_of(mem::align_of::<H>() as u64) {
-      return Err(invalid_input("unaligned arena header"));
+
+    if opts.create_new() || opts.truncate() {
+      let cap = opts
+        .capacity
+        .ok_or_else(|| invalid_input("arena capacity is required when creating or truncating"))?;
+      let Some((_, prefix_size)) =
+        header_meta_for_version::<H0, H1>(reserved, true, opts.format_version())
+      else {
+        return Err(invalid_input("file is not in a valid layout"));
+      };
+      validate_mmap_capacity(cap as u64, prefix_size as u64)?;
     }
-    let (create_new, file) = opts.open(path.as_path())?;
+
+    // 2. Atomic open / create / truncate.
+    let (is_new, file) = opts.open::<H0, H1, _>(path.as_path())?;
     let file_size = file.metadata()?.len();
     let original_available = file_size.saturating_sub(opts.offset);
 
     let min_segment_size = opts.minimum_segment_size();
     let freelist = opts.freelist();
     let magic_version = opts.magic_version();
-    let lock_meta = opts.lock_meta();
+    let should_lock_meta = opts.lock_meta();
 
-    if !create_new {
-      if opts.capacity.is_none() {
-        validate_mmap_capacity(original_available, prefix_size)?;
-      } else if original_available < prefix_size {
+    if !is_new {
+      let min_preamble = (reserved as u64) + (PREAMBLE_SIZE as u64);
+      if original_available < min_preamble {
         return Err(invalid_input("file is not in a valid layout"));
+      }
+      if opts.capacity.is_none() {
+        validate_mmap_capacity(original_available, min_preamble)?;
       }
     }
 
+    // 3. Pre-extension validation before calling `file.set_len(target_len)`.
     if let Some(target_len) = target_len
       && file_size < target_len
     {
-      // Extending a truncated arena would replace lost data with zeros.
-      // Windows also requires the validation mapping to be dropped before resizing.
-      if !create_new {
+      if !is_new {
         let existing_len = usize::try_from(original_available).map_err(invalid_input)?;
-        let header_offset =
-          check_capacity::<H>(reserved, true, existing_len).map_err(invalid_input)?;
-        // SAFETY: The caller excludes changes to the file while it is mapped.
+        // SAFETY: Caller excludes concurrent external modifications while mapped.
         let existing = unsafe {
           MmapOptions::new()
             .offset(opts.offset)
             .len(existing_len)
             .map(&file)?
         };
-        let header_ptr = existing.as_ptr().wrapping_add(header_offset).cast::<H>();
-        if !header_ptr.is_aligned() {
-          return Err(invalid_input("unaligned arena header"));
-        }
-        // SAFETY: The sealed headers contain only integer fields and the full
-        // aligned prefix is mapped. Load atomics from a writable local copy.
-        let header = unsafe { header_ptr.read() };
-        let data_offset = header_offset + mem::size_of::<H>();
-        validate_existing(
+        let validated = validate_existing_bytes::<H0, H1>(
           &existing,
-          &header,
-          data_offset,
           reserved,
           Some(freelist),
           magic_version,
+          opts.legacy_v0_policy(),
+          opts.recovery_mode(),
+          false,
         )?;
+        if !(existing.as_ptr().addr() + validated.header_offset)
+          .is_multiple_of(validated.header_align)
+        {
+          return Err(invalid_input("unaligned arena header"));
+        }
+        drop(existing);
       }
       file.set_len(target_len)?;
     }
 
-    unsafe {
-      f(opts.to_mmap_options(), &file).and_then(|mut mmap| {
-        let cap_u32 = validate_mmap_capacity(mmap.len() as u64, prefix_size)?;
-        let cap = cap_u32 as usize;
+    // 4. Final mapping, validation, pre-`Box::into_raw` `mlock`, and post-`Deref` `as_mut_ptr()`.
+    let mut mmap = f(opts.to_mmap_options(), &file)?;
+    let cap_u32 = validate_mmap_capacity(mmap.len() as u64, (reserved + PREAMBLE_SIZE) as u64)?;
+    let cap = cap_u32 as usize;
 
-        let header_ptr_offset = check_capacity::<H>(reserved, true, cap).map_err(invalid_input)?;
+    let (
+      version,
+      header_offset,
+      header_align,
+      data_offset,
+      allocated,
+      all_free_head,
+      page_alignment_cap,
+      freelist_corrupt,
+    ) = if is_new {
+      let ver = opts.format_version();
+      let Some((hdr_off, data_off)) = header_meta_for_version::<H0, H1>(reserved, true, ver) else {
+        return Err(invalid_input("file is not in a valid layout"));
+      };
+      if cap < data_off {
+        return Err(invalid_input(
+          "arena capacity is smaller than layout prefix",
+        ));
+      }
+      let hdr_align = match ver {
+        FormatVersion::V0 => mem::align_of::<H0>(),
+        FormatVersion::V1 => mem::align_of::<H1>(),
+      };
+      (
+        ver,
+        hdr_off,
+        hdr_align,
+        data_off,
+        data_off,
+        SENTINEL_SEGMENT_NODE_OFFSET,
+        *PAGE_SIZE,
+        false,
+      )
+    } else {
+      let existing_len = cap.min(usize::try_from(original_available).unwrap_or(usize::MAX));
+      let v = validate_existing_bytes::<H0, H1>(
+        &mmap[..existing_len],
+        reserved,
+        Some(freelist),
+        magic_version,
+        opts.legacy_v0_policy(),
+        opts.recovery_mode(),
+        false,
+      )?;
+      if cap < v.data_offset {
+        return Err(invalid_input(
+          "arena capacity is smaller than layout prefix",
+        ));
+      }
+      if v.allocated > cap {
+        return Err(std::io::Error::new(
+          std::io::ErrorKind::InvalidData,
+          "invalid arena allocation boundary",
+        ));
+      }
+      (
+        v.version,
+        v.header_offset,
+        v.header_align,
+        v.data_offset,
+        v.allocated,
+        v.all_free_head,
+        v.page_alignment_cap,
+        v.freelist_corrupt,
+      )
+    };
 
-        let ptr = mmap.as_mut_ptr();
-
-        let data_offset = header_ptr_offset + mem::size_of::<H>();
-        let header_ptr = ptr.add(header_ptr_offset).cast::<H>();
-        // A non-page-aligned file offset can also shift the mapping's base.
-        if !header_ptr.is_aligned() {
-          return Err(invalid_input("unaligned arena header"));
-        }
-
-        let (version, magic_version) = if create_new {
-          // initialize the memory with 0
-          ptr::write_bytes(ptr, 0, cap);
-
-          super::write_sanity(
-            freelist as u8,
-            magic_version,
-            slice::from_raw_parts_mut(ptr.add(reserved), mem::align_of::<H>()),
-          );
-
-          // Safety: we have add the overhead for the header
-          header_ptr.write(Header::new(data_offset as u32, min_segment_size));
-
-          (CURRENT_VERSION, magic_version)
-        } else {
-          let existing_len = cap.min(usize::try_from(original_available).unwrap_or(usize::MAX));
-          let (_, allocated) = validate_existing(
-            &mmap[..existing_len],
-            &*header_ptr,
-            data_offset,
-            reserved,
-            Some(freelist),
-            magic_version,
-          )?;
-          if cap > allocated {
-            ptr::write_bytes(ptr.add(allocated), 0, cap - allocated);
-          }
-          (CURRENT_VERSION, magic_version)
-        };
-
-        let this = Self {
-          cap: cap_u32,
-          reserved,
-          flag: MemoryFlags::ON_DISK | MemoryFlags::MMAP,
-          backend: MemoryBackend::MmapMut {
-            remove_on_drop: AtomicBool::new(false),
-            path: PR::new(path),
-            buf: Box::into_raw(Box::new(mmap)),
-            opts,
-            file,
-          },
-          header_ptr: Either::Left(header_ptr_offset as _),
-          ptr,
-          refs: R::new(1),
-          #[cfg(target_has_atomic = "64")]
-          freelist_locked: AtomicBool::new(false),
-          data_offset,
-          unify: true,
-          magic_version,
-          version,
-          freelist,
-          read_only: false,
-          max_retries: opts.maximum_retries(),
-          zeroed: opts.zeroed(),
-          lock_meta: false,
-          header_offset: header_ptr_offset,
-        };
-
-        if lock_meta {
-          this.mlock(header_ptr_offset, mem::size_of::<H>())?;
-        }
-
-        Ok(this)
-      })
+    if !(mmap.as_ptr().addr() + header_offset).is_multiple_of(header_align) {
+      return Err(invalid_input("unaligned arena header"));
     }
+
+    if should_lock_meta {
+      // SAFETY: Lock `[reserved..data_offset)` strictly before `mmap.as_mut_ptr()` and
+      // `Box::into_raw` so errors drop `mmap` cleanly and no `Deref` follows `as_mut_ptr()`.
+      unsafe { mlock_slice(&mmap[reserved..data_offset])? };
+    }
+
+    // Derive root mutable pointer strictly after all `&mmap[..]` validation slices and `mlock`.
+    let ptr = mmap.as_mut_ptr();
+    let mut segregated_index = Self::init_segregated_index(version, freelist, false);
+
+    // SAFETY: `ptr` carries mutable root provenance over `[0..cap)`, `header_offset` is aligned,
+    // and `data_offset <= allocated <= cap`.
+    let header_storage = unsafe {
+      if is_new {
+        ptr::write_bytes(ptr, 0, data_offset);
+        write_preamble(
+          version,
+          freelist as u8,
+          magic_version,
+          slice::from_raw_parts_mut(ptr.add(reserved), PREAMBLE_SIZE),
+        );
+        match version {
+          FormatVersion::V0 => {
+            ptr
+              .add(header_offset)
+              .cast::<H0>()
+              .write(H0::new(data_offset as u32, min_segment_size));
+            HeaderStorage::UnifiedV0(header_offset as u32)
+          }
+          FormatVersion::V1 => {
+            ptr.add(header_offset).cast::<H1>().write(H1::new(
+              data_offset as u32,
+              min_segment_size,
+              *PAGE_SIZE,
+            ));
+            HeaderStorage::UnifiedV1(header_offset as u32)
+          }
+        }
+      } else {
+        let existing_len = cap.min(usize::try_from(original_available).unwrap_or(usize::MAX));
+        if opts.zeroed() && existing_len > allocated {
+          ptr::write_bytes(ptr.add(allocated), 0, existing_len - allocated);
+        }
+        match version {
+          FormatVersion::V0 => HeaderStorage::UnifiedV0(header_offset as u32),
+          FormatVersion::V1 => {
+            let hdr_ref = &*ptr.add(header_offset).cast::<H1>();
+            if freelist_corrupt {
+              hdr_ref.discard_corrupt_freelist_in_place();
+            } else if let Some(ref mut idx_cell) = segregated_index {
+              with_cell_mut(idx_cell, |idx| {
+                freelist::rebuild_index_from_all_free_v1(
+                  ptr,
+                  data_offset as u32,
+                  cap_u32,
+                  all_free_head,
+                  idx,
+                );
+              });
+            }
+            HeaderStorage::UnifiedV1(header_offset as u32)
+          }
+        }
+      }
+    };
+
+    let effective_page_align_cap = match version {
+      FormatVersion::V0 => *PAGE_SIZE,
+      FormatVersion::V1 => (*PAGE_SIZE).min(page_alignment_cap),
+    };
+
+    Ok(Self {
+      refs: R::new(1),
+      generation: G::new(1),
+      #[cfg(target_has_atomic = "64")]
+      freelist_locked: crossbeam_utils::CachePadded::new(AtomicBool::new(false)),
+      reserved,
+      cap: cap_u32,
+      data_offset,
+      header_offset,
+      flag: MemoryFlags::ON_DISK | MemoryFlags::MMAP,
+      header_storage,
+      ptr,
+      backend: MemoryBackend::MmapMut {
+        remove_on_drop: AtomicBool::new(false),
+        path: PR::new(path),
+        buf: Box::into_raw(Box::new(mmap)),
+        opts,
+        file: Some(file),
+      },
+      segregated_index,
+      format_version: version,
+      effective_page_align_cap,
+      freelist_corrupt_discarded: false,
+      unify: true,
+      magic_version,
+      freelist,
+      read_only: false,
+      max_retries: opts.maximum_retries(),
+      zeroed: opts.zeroed(),
+      lock_meta: should_lock_meta,
+    })
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_with_path_builder<PB, E>(
     path_builder: PB,
     opts: Options,
-  ) -> Result<Self, Either<E, std::io::Error>>
+  ) -> Result<Self, either::Either<E, std::io::Error>>
   where
     PB: FnOnce() -> Result<std::path::PathBuf, E>,
   {
-    let path = path_builder().map_err(Either::Left)?;
-
-    Self::map_in(path, opts, mmap).map_err(Either::Right)
+    let path = path_builder().map_err(either::Either::Left)?;
+    Self::map_in(path, opts, mmap).map_err(either::Either::Right)
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -682,13 +1405,12 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   pub(crate) fn map_copy_read_only_with_path_builder<PB, E>(
     path_builder: PB,
     opts: Options,
-  ) -> Result<Self, Either<E, std::io::Error>>
+  ) -> Result<Self, either::Either<E, std::io::Error>>
   where
     PB: FnOnce() -> Result<std::path::PathBuf, E>,
   {
-    let path = path_builder().map_err(Either::Left)?;
-
-    Self::map_in(path, opts, mmap_copy_read_only).map_err(Either::Right)
+    let path = path_builder().map_err(either::Either::Left)?;
+    Self::map_in(path, opts, mmap_copy_read_only).map_err(either::Either::Right)
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -705,19 +1427,15 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     opts: Options,
     f: impl FnOnce(MmapOptions, &std::fs::File) -> std::io::Result<memmap2::Mmap>,
   ) -> std::io::Result<Self> {
-    use either::Either;
-
-    if !path.exists() {
-      return Err(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        "file not found",
-      ));
-    }
-    if !opts.offset.is_multiple_of(mem::align_of::<H>() as u64) {
+    if !opts.offset.is_multiple_of(8) {
       return Err(invalid_input("unaligned arena header"));
     }
+    let reserved = opts.reserved() as usize;
+    let min_preamble = (opts.reserved as u64)
+      .checked_add(PREAMBLE_SIZE as u64)
+      .filter(|&e| e <= u32::MAX as u64)
+      .ok_or_else(|| invalid_input("file is not in a valid layout"))?;
 
-    // clear write permissions
     let opts = opts
       .with_create(false)
       .with_create_new(false)
@@ -726,180 +1444,185 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
       .with_append(false)
       .with_truncate(false);
 
-    let (_, file) = opts.open(&path)?;
-    let reserved = opts.reserved();
+    let (_, file) = opts.open::<H0, H1, _>(&path)?;
     let magic_version = opts.magic_version();
-
     let size = file.metadata()?.len();
     let offset = opts.offset();
     let available = size.saturating_sub(offset);
-    let Some((_, prefix_size)) = header_meta::<H>(reserved as usize, true) else {
-      return Err(invalid_input("file is not in a valid layout"));
-    };
-    let prefix_size = prefix_size as u64;
     let mapped_len = opts
       .capacity
       .map_or(available, |cap| available.min(cap as u64));
-    validate_mmap_capacity(mapped_len, prefix_size)?;
+    validate_mmap_capacity(mapped_len, min_preamble)?;
 
-    let mmap_opts = {
-      let mut mopts = MmapOptions::new();
-      if opts.populate() {
-        mopts.populate();
-      }
+    let mut mmap_opts = MmapOptions::new();
+    if opts.populate() {
+      mmap_opts.populate();
+    }
+    if offset > 0 {
+      mmap_opts.offset(offset);
+    }
+    if let Some(cap) = opts.capacity {
+      mmap_opts.len(available.min(cap as u64) as usize);
+    }
 
-      if offset > 0 {
-        mopts.offset(offset);
-      }
+    let mmap = f(mmap_opts, &file)?;
+    let len_u32 = validate_mmap_capacity(mmap.len() as u64, min_preamble)?;
+    let len = len_u32 as usize;
 
-      if let Some(cap) = opts.capacity {
-        mopts.len(available.min(cap as u64) as usize);
-      }
-      mopts
+    let v = validate_existing_bytes::<H0, H1>(
+      &mmap[..len],
+      reserved,
+      None,
+      magic_version,
+      opts.legacy_v0_policy(),
+      opts.recovery_mode(),
+      true,
+    )?;
+
+    if !(mmap.as_ptr().addr() + v.header_offset).is_multiple_of(v.header_align) {
+      return Err(invalid_input("unaligned arena header"));
+    }
+
+    let should_lock_meta = opts.lock_meta();
+    if should_lock_meta {
+      // SAFETY: Lock `[reserved..data_offset)` strictly before `Box::into_raw`.
+      unsafe { mlock_slice(&mmap[reserved..v.data_offset])? };
+    }
+
+    let ptr = mmap.as_ptr() as *mut u8;
+    let header_storage = match v.version {
+      FormatVersion::V0 => HeaderStorage::UnifiedV0(v.header_offset as u32),
+      FormatVersion::V1 => HeaderStorage::UnifiedV1(v.header_offset as u32),
+    };
+    let effective_page_align_cap = match v.version {
+      FormatVersion::V0 => *PAGE_SIZE,
+      FormatVersion::V1 => (*PAGE_SIZE).min(v.page_alignment_cap),
     };
 
-    unsafe {
-      f(mmap_opts, &file).and_then(|mmap| {
-        let len_u32 = validate_mmap_capacity(mmap.len() as u64, prefix_size)?;
-        let len = len_u32 as usize;
-        let reserved = reserved as usize;
-
-        let header_ptr_offset = check_capacity::<H>(reserved, true, len).map_err(invalid_input)?;
-
-        let ptr = mmap.as_ptr();
-        let header_ptr = ptr.add(header_ptr_offset).cast::<H>();
-        if !header_ptr.is_aligned() {
-          return Err(invalid_input("unaligned arena header"));
-        }
-
-        let data_offset = header_ptr_offset + mem::size_of::<H>();
-        // SAFETY: The sealed headers contain only integer fields and the full
-        // aligned prefix is mapped. Load atomics from a writable local copy.
-        let header = header_ptr.read();
-        let (freelist, _) = validate_existing(
-          &mmap[..len],
-          &header,
-          data_offset,
-          reserved,
-          None,
-          magic_version,
-        )?;
-
-        let this = Self {
-          cap: len_u32,
-          reserved,
-          flag: MemoryFlags::ON_DISK | MemoryFlags::MMAP,
-          backend: MemoryBackend::Mmap {
-            remove_on_drop: AtomicBool::new(false),
-            path: PR::new(path),
-            buf: Box::into_raw(Box::new(mmap)),
-            file,
-          },
-          header_ptr: Either::Left(header_ptr_offset as u32),
-          ptr: ptr as _,
-          refs: R::new(1),
-          #[cfg(target_has_atomic = "64")]
-          freelist_locked: AtomicBool::new(false),
-          data_offset,
-          unify: true,
-          magic_version,
-          version: CURRENT_VERSION,
-          freelist,
-          read_only: true,
-          max_retries: opts.maximum_retries(),
-          zeroed: opts.zeroed(),
-          lock_meta: opts.lock_meta(),
-          header_offset: header_ptr_offset,
-        };
-
-        if this.lock_meta {
-          this.mlock(header_ptr_offset, mem::size_of::<H>())?;
-        }
-
-        Ok(this)
-      })
-    }
+    Ok(Self {
+      refs: R::new(1),
+      generation: G::new(1),
+      #[cfg(target_has_atomic = "64")]
+      freelist_locked: crossbeam_utils::CachePadded::new(AtomicBool::new(false)),
+      reserved,
+      cap: len_u32,
+      data_offset: v.data_offset,
+      header_offset: v.header_offset,
+      flag: MemoryFlags::ON_DISK | MemoryFlags::MMAP,
+      header_storage,
+      ptr,
+      backend: MemoryBackend::Mmap {
+        remove_on_drop: AtomicBool::new(false),
+        path: PR::new(path),
+        buf: Box::into_raw(Box::new(mmap)),
+        file: Some(file),
+      },
+      segregated_index: None,
+      format_version: v.version,
+      effective_page_align_cap,
+      freelist_corrupt_discarded: v.freelist_corrupt,
+      unify: true,
+      magic_version,
+      freelist: v.freelist,
+      read_only: true,
+      max_retries: opts.maximum_retries(),
+      zeroed: opts.zeroed(),
+      lock_meta: should_lock_meta,
+    })
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_anon(opts: Options) -> std::io::Result<Self> {
     let unify = opts.unify();
-    let reserved = opts.reserved();
-    let Some((_, prefix_size)) = header_meta::<H>(reserved as usize, unify) else {
+    let reserved = opts.reserved() as usize;
+    let version = opts.format_version();
+    let Some((header_offset, data_offset)) =
+      header_meta_for_version::<H0, H1>(reserved, unify, version)
+    else {
       return Err(invalid_input("file is not in a valid layout"));
     };
-    let prefix_size = prefix_size as u64;
     if let Some(cap) = opts.capacity {
-      validate_mmap_capacity(cap as u64, prefix_size)?;
+      validate_mmap_capacity(cap as u64, data_offset as u64)?;
     }
 
-    opts.to_mmap_options().map_anon().and_then(|mut mmap| {
-      let map_cap_u32 = validate_mmap_capacity(mmap.len() as u64, prefix_size)?;
-      let map_cap = map_cap_u32 as usize;
+    let mut mmap = opts.to_mmap_options().map_anon()?;
+    let map_cap_u32 = validate_mmap_capacity(mmap.len() as u64, data_offset as u64)?;
 
-      let alignment = opts.maximum_alignment().max(mem::align_of::<H>());
+    let should_lock_meta = opts.lock_meta() && unify;
+    if should_lock_meta {
+      // SAFETY: Lock metadata prefix strictly before deriving `as_mut_ptr()`.
+      unsafe { mlock_slice(&mmap[reserved..data_offset])? };
+    }
 
-      let freelist = opts.freelist();
-      let min_segment_size = opts.minimum_segment_size();
-      let magic_version = opts.magic_version();
+    let freelist = opts.freelist();
+    let min_segment_size = opts.minimum_segment_size();
+    let magic_version = opts.magic_version();
 
-      let header_ptr_offset =
-        check_capacity::<H>(reserved as usize, unify, map_cap).map_err(invalid_input)?;
-
-      // TODO:  should we align the memory?
-      let _alignment = alignment.max(mem::align_of::<H>());
-      let ptr = mmap.as_mut_ptr();
-
-      // Safety: we have add the overhead for the header
-      unsafe {
-        ptr::write_bytes(ptr, 0, map_cap);
-
-        let (header, data_offset) = if unify {
-          let data_offset = header_ptr_offset + mem::size_of::<H>();
-          let header_ptr = ptr.add(header_ptr_offset).cast::<H>();
-          super::write_sanity(
-            freelist as u8,
-            magic_version,
-            slice::from_raw_parts_mut(ptr.add(reserved as usize), mem::align_of::<H>()),
-          );
-          header_ptr.write(H::new(data_offset as u32, min_segment_size));
-          (Either::Left(header_ptr_offset as _), data_offset)
-        } else {
-          let data_offset = header_ptr_offset;
-          (
-            Either::Right(H::new(data_offset as u32, min_segment_size)),
-            data_offset,
-          )
-        };
-
-        let this = Self {
-          reserved: reserved as usize,
-          header_offset: header_ptr_offset,
-          flag: MemoryFlags::MMAP,
-          cap: map_cap_u32,
-          backend: MemoryBackend::AnonymousMmap { buf: mmap, opts },
-          refs: R::new(1),
-          #[cfg(target_has_atomic = "64")]
-          freelist_locked: AtomicBool::new(false),
-          data_offset,
-          header_ptr: header,
-          ptr,
-          unify,
+    // Anonymous OS mappings are demand-zeroed; write only `[0..data_offset)` without eagerly
+    // faulting unused pages above `data_offset`.
+    let ptr = mmap.as_mut_ptr();
+    // SAFETY: `data_offset <= map_cap` and anonymous mmap base is OS page-aligned (`>= 4096`).
+    let header_storage = unsafe {
+      if unify {
+        write_preamble(
+          version,
+          freelist as u8,
           magic_version,
-          version: CURRENT_VERSION,
-          freelist,
-          read_only: false,
-          max_retries: opts.maximum_retries(),
-          zeroed: opts.zeroed(),
-          lock_meta: opts.lock_meta(),
-        };
-
-        if this.lock_meta {
-          this.mlock(header_ptr_offset, mem::size_of::<H>())?;
+          slice::from_raw_parts_mut(ptr.add(reserved), PREAMBLE_SIZE),
+        );
+        match version {
+          FormatVersion::V0 => {
+            ptr
+              .add(header_offset)
+              .cast::<H0>()
+              .write(H0::new(data_offset as u32, min_segment_size));
+            HeaderStorage::UnifiedV0(header_offset as u32)
+          }
+          FormatVersion::V1 => {
+            ptr.add(header_offset).cast::<H1>().write(H1::new(
+              data_offset as u32,
+              min_segment_size,
+              *PAGE_SIZE,
+            ));
+            HeaderStorage::UnifiedV1(header_offset as u32)
+          }
         }
-
-        Ok(this)
+      } else {
+        match version {
+          FormatVersion::V0 => HeaderStorage::HeapV0(H0::new(data_offset as u32, min_segment_size)),
+          FormatVersion::V1 => {
+            HeaderStorage::HeapV1(H1::new(data_offset as u32, min_segment_size, *PAGE_SIZE))
+          }
+        }
       }
+    };
+
+    let segregated_index = Self::init_segregated_index(version, freelist, false);
+
+    Ok(Self {
+      refs: R::new(1),
+      generation: G::new(1),
+      #[cfg(target_has_atomic = "64")]
+      freelist_locked: crossbeam_utils::CachePadded::new(AtomicBool::new(false)),
+      reserved,
+      cap: map_cap_u32,
+      data_offset,
+      header_offset,
+      flag: MemoryFlags::MMAP,
+      header_storage,
+      ptr,
+      backend: MemoryBackend::AnonymousMmap { buf: mmap, opts },
+      segregated_index,
+      format_version: version,
+      effective_page_align_cap: u32::MAX,
+      freelist_corrupt_discarded: false,
+      unify,
+      magic_version,
+      freelist,
+      read_only: false,
+      max_retries: opts.maximum_retries(),
+      zeroed: opts.zeroed(),
+      lock_meta: should_lock_meta,
     })
   }
 
@@ -907,8 +1630,12 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   pub(crate) fn lock_exclusive(&self) -> std::io::Result<()> {
     use fs4::FileExt;
     match &self.backend {
-      MemoryBackend::MmapMut { file, .. } => FileExt::lock(file),
-      MemoryBackend::Mmap { file, .. } => FileExt::lock(file),
+      MemoryBackend::MmapMut {
+        file: Some(file), ..
+      }
+      | MemoryBackend::Mmap {
+        file: Some(file), ..
+      } => FileExt::lock(file),
       _ => Ok(()),
     }
   }
@@ -917,8 +1644,12 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   pub(crate) fn lock_shared(&self) -> std::io::Result<()> {
     use fs4::FileExt;
     match &self.backend {
-      MemoryBackend::MmapMut { file, .. } => FileExt::lock_shared(file),
-      MemoryBackend::Mmap { file, .. } => FileExt::lock_shared(file),
+      MemoryBackend::MmapMut {
+        file: Some(file), ..
+      }
+      | MemoryBackend::Mmap {
+        file: Some(file), ..
+      } => FileExt::lock_shared(file),
       _ => Ok(()),
     }
   }
@@ -936,8 +1667,12 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   pub(crate) fn try_lock_exclusive(&self) -> std::io::Result<bool> {
     use fs4::FileExt;
     match &self.backend {
-      MemoryBackend::MmapMut { file, .. } => Self::map_try_lock(FileExt::try_lock(file)),
-      MemoryBackend::Mmap { file, .. } => Self::map_try_lock(FileExt::try_lock(file)),
+      MemoryBackend::MmapMut {
+        file: Some(file), ..
+      }
+      | MemoryBackend::Mmap {
+        file: Some(file), ..
+      } => Self::map_try_lock(FileExt::try_lock(file)),
       _ => Ok(false),
     }
   }
@@ -946,8 +1681,12 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   pub(crate) fn try_lock_shared(&self) -> std::io::Result<bool> {
     use fs4::FileExt;
     match &self.backend {
-      MemoryBackend::MmapMut { file, .. } => Self::map_try_lock(FileExt::try_lock_shared(file)),
-      MemoryBackend::Mmap { file, .. } => Self::map_try_lock(FileExt::try_lock_shared(file)),
+      MemoryBackend::MmapMut {
+        file: Some(file), ..
+      }
+      | MemoryBackend::Mmap {
+        file: Some(file), ..
+      } => Self::map_try_lock(FileExt::try_lock_shared(file)),
       _ => Ok(false),
     }
   }
@@ -956,110 +1695,98 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   pub(crate) fn unlock(&self) -> std::io::Result<()> {
     use fs4::FileExt;
     match &self.backend {
-      MemoryBackend::MmapMut { file, .. } => FileExt::unlock(file),
-      MemoryBackend::Mmap { file, .. } => FileExt::unlock(file),
+      MemoryBackend::MmapMut {
+        file: Some(file), ..
+      }
+      | MemoryBackend::Mmap {
+        file: Some(file), ..
+      } => FileExt::unlock(file),
       _ => Ok(()),
     }
   }
 
-  /// ## Safety
-  /// - offset and len must be valid and in bounds.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) unsafe fn mlock(&self, offset: usize, len: usize) -> std::io::Result<()> {
     #[cfg(not(windows))]
-    unsafe {
-      match &self.backend {
+    {
+      let buf_len = match &self.backend {
         MemoryBackend::MmapMut { buf, .. } => {
-          let buf = &**buf;
-          let buf_len = buf.len();
-          if offset + len > buf_len {
-            return Err(range_out_of_bounds(offset, len, buf_len));
+          if buf.is_null() {
+            return Ok(());
           }
-
-          let ptr = buf.as_ptr().add(offset);
-          rustix::mm::mlock(ptr as _, len)
-            .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
+          // SAFETY: Live mapping owned by `self`.
+          unsafe { (**buf).len() }
         }
         MemoryBackend::Mmap { buf, .. } => {
-          let buf = &**buf;
-          let buf_len = buf.len();
-          if offset + len > buf_len {
-            return Err(range_out_of_bounds(offset, len, buf_len));
+          if buf.is_null() {
+            return Ok(());
           }
-
-          let ptr = buf.as_ref().as_ptr().add(offset);
-          rustix::mm::mlock(ptr as _, len)
-            .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
+          // SAFETY: Live mapping owned by `self`.
+          unsafe { (**buf).len() }
         }
-        MemoryBackend::AnonymousMmap { buf, .. } => {
-          let buf_len = buf.len();
-          if offset + len > buf_len {
-            return Err(range_out_of_bounds(offset, len, buf_len));
-          }
+        MemoryBackend::AnonymousMmap { buf, .. } => buf.len(),
+        MemoryBackend::Vec(_, _) => return Ok(()),
+      };
 
-          let ptr = buf.as_ref().as_ptr().add(offset);
-          rustix::mm::mlock(ptr as _, len)
-            .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
-        }
-        _ => Ok(()),
+      if offset.checked_add(len).is_none_or(|end| end > buf_len) {
+        return Err(range_out_of_bounds(offset, len, buf_len));
+      }
+      if len == 0 {
+        return Ok(());
+      }
+      // SAFETY: Checked `offset + len <= buf_len`; `self.ptr` points into the live mapping.
+      unsafe {
+        rustix::mm::mlock(self.ptr.add(offset) as _, len)
+          .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
       }
     }
 
     #[cfg(windows)]
     {
-      let _ = offset;
-      let _ = len;
+      let _ = (offset, len);
       Ok(())
     }
   }
 
-  /// ## Safety
-  /// - offset and len must be valid and in bounds.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) unsafe fn munlock(&self, offset: usize, len: usize) -> std::io::Result<()> {
     #[cfg(not(windows))]
-    unsafe {
-      match &self.backend {
+    {
+      let buf_len = match &self.backend {
         MemoryBackend::MmapMut { buf, .. } => {
-          let buf = &**buf;
-          let buf_len = buf.len();
-          if offset + len > buf_len {
-            return Err(range_out_of_bounds(offset, len, buf_len));
+          if buf.is_null() {
+            return Ok(());
           }
-
-          let ptr = buf.as_ref().as_ptr().add(offset);
-          rustix::mm::munlock(ptr as _, len)
-            .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
+          // SAFETY: Live mapping owned by `self`.
+          unsafe { (**buf).len() }
         }
         MemoryBackend::Mmap { buf, .. } => {
-          let buf = &**buf;
-          let buf_len = buf.len();
-          if offset + len > buf_len {
-            return Err(range_out_of_bounds(offset, len, buf_len));
+          if buf.is_null() {
+            return Ok(());
           }
-
-          let ptr = buf.as_ref().as_ptr().add(offset);
-          rustix::mm::munlock(ptr as _, len)
-            .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
+          // SAFETY: Live mapping owned by `self`.
+          unsafe { (**buf).len() }
         }
-        MemoryBackend::AnonymousMmap { buf, .. } => {
-          let buf_len = buf.len();
-          if offset + len > buf_len {
-            return Err(range_out_of_bounds(offset, len, buf_len));
-          }
+        MemoryBackend::AnonymousMmap { buf, .. } => buf.len(),
+        MemoryBackend::Vec(_, _) => return Ok(()),
+      };
 
-          let ptr = buf.as_ref().as_ptr().add(offset);
-          rustix::mm::munlock(ptr as _, len)
-            .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
-        }
-        _ => Ok(()),
+      if offset.checked_add(len).is_none_or(|end| end > buf_len) {
+        return Err(range_out_of_bounds(offset, len, buf_len));
+      }
+      if len == 0 {
+        return Ok(());
+      }
+      // SAFETY: Checked `offset + len <= buf_len`; `self.ptr` points into the live mapping.
+      unsafe {
+        rustix::mm::munlock(self.ptr.add(offset) as _, len)
+          .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
       }
     }
 
     #[cfg(windows)]
     {
-      let _ = offset;
-      let _ = len;
+      let _ = (offset, len);
       Ok(())
     }
   }
@@ -1067,8 +1794,10 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn flush(&self) -> std::io::Result<()> {
     match &self.backend {
-      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-      MemoryBackend::MmapMut { buf: mmap, .. } => unsafe { (**mmap).flush() },
+      MemoryBackend::MmapMut { buf: mmap, .. } if !mmap.is_null() => {
+        // SAFETY: Live `MmapMut` owned by `self`.
+        unsafe { (**mmap).flush() }
+      }
       _ => Ok(()),
     }
   }
@@ -1076,8 +1805,10 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn flush_async(&self) -> std::io::Result<()> {
     match &self.backend {
-      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-      MemoryBackend::MmapMut { buf: mmap, .. } => unsafe { (**mmap).flush_async() },
+      MemoryBackend::MmapMut { buf: mmap, .. } if !mmap.is_null() => {
+        // SAFETY: Live `MmapMut` owned by `self`.
+        unsafe { (**mmap).flush_async() }
+      }
       _ => Ok(()),
     }
   }
@@ -1085,16 +1816,15 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn flush_range(&self, offset: usize, len: usize) -> std::io::Result<()> {
     match &self.backend {
-      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-      MemoryBackend::MmapMut { buf: mmap, .. } => unsafe {
-        let mmap = &**mmap;
+      MemoryBackend::MmapMut { buf: mmap, .. } if !mmap.is_null() => {
+        // SAFETY: Live `MmapMut` owned by `self`.
+        let mmap = unsafe { &**mmap };
         let mmap_len = mmap.len();
-        if offset + len > mmap_len {
+        if offset.checked_add(len).is_none_or(|end| end > mmap_len) {
           return Err(range_out_of_bounds(offset, len, mmap_len));
         }
-
         mmap.flush_range(offset, len)
-      },
+      }
       _ => Ok(()),
     }
   }
@@ -1102,153 +1832,90 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn flush_async_range(&self, offset: usize, len: usize) -> std::io::Result<()> {
     match &self.backend {
-      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-      MemoryBackend::MmapMut { buf: mmap, .. } => unsafe {
-        let mmap = &**mmap;
+      MemoryBackend::MmapMut { buf: mmap, .. } if !mmap.is_null() => {
+        // SAFETY: Live `MmapMut` owned by `self`.
+        let mmap = unsafe { &**mmap };
         let mmap_len = mmap.len();
-        if offset + len > mmap_len {
+        if offset.checked_add(len).is_none_or(|end| end > mmap_len) {
           return Err(range_out_of_bounds(offset, len, mmap_len));
         }
-
         mmap.flush_async_range(offset, len)
-      },
+      }
       _ => Ok(()),
     }
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  #[cfg_attr(
-    docsrs,
-    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
-  )]
+  fn flush_header_and_range_impl(
+    &self,
+    offset: usize,
+    len: usize,
+    is_async: bool,
+  ) -> std::io::Result<()> {
+    let MemoryBackend::MmapMut { buf: mmap, .. } = &self.backend else {
+      return Ok(());
+    };
+    if mmap.is_null() {
+      return Ok(());
+    }
+    // SAFETY: Live `MmapMut` owned by `self`.
+    let mmap = unsafe { &**mmap };
+    let mmap_len = mmap.len();
+    let header_start = self.reserved;
+    let header_end = self.data_offset;
+    let header_len = header_end - header_start;
+
+    let do_flush = |off: usize, n: usize| {
+      if is_async {
+        mmap.flush_async_range(off, n)
+      } else {
+        mmap.flush_range(off, n)
+      }
+    };
+
+    if len == 0 {
+      return do_flush(header_start, header_len);
+    }
+
+    let Some(flush_end) = offset.checked_add(len).filter(|&end| end <= mmap_len) else {
+      return Err(range_out_of_bounds(offset, len, mmap_len));
+    };
+
+    let page_size = (*PAGE_SIZE) as usize;
+    let header_start_page = header_start / page_size;
+    let header_end_page = header_end.div_ceil(page_size);
+    let range_start_page = offset / page_size;
+    let range_end_page = flush_end.div_ceil(page_size);
+
+    if header_start_page == range_start_page && header_end_page == range_end_page {
+      let start = header_start.min(offset);
+      return do_flush(start, header_end.max(flush_end) - start);
+    }
+
+    if offset <= header_start && header_end <= flush_end {
+      return do_flush(offset, len);
+    }
+
+    do_flush(header_start, header_len).and_then(|()| do_flush(offset, len))
+  }
+
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn flush_header_and_range(&self, offset: usize, len: usize) -> std::io::Result<()> {
-    match &self.backend {
-      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-      MemoryBackend::MmapMut { buf: mmap, .. } => unsafe {
-        let mmap = &**mmap;
-        let mmap_len = mmap.len();
-        if len == 0 {
-          return mmap.flush_range(self.header_offset, mem::size_of::<H>());
-        }
-
-        if offset + len > mmap_len {
-          return Err(range_out_of_bounds(offset, len, mmap_len));
-        }
-
-        let header_offset = self.header_offset;
-        let header_size = mem::size_of::<H>();
-        let page_size = (*PAGE_SIZE) as usize;
-
-        let header_range_start = header_offset;
-        let header_range_end = header_offset + header_size;
-        let header_start_page = header_range_start / page_size;
-        let header_end_page = header_range_end.div_ceil(page_size);
-
-        let flush_end = offset + len;
-        let range_start_page = offset / page_size;
-        let range_end_page = flush_end.div_ceil(page_size);
-
-        if header_start_page == range_start_page && header_end_page == range_end_page {
-          let start = header_offset.min(offset);
-          return mmap.flush_range(start, header_range_end.max(flush_end) - start);
-        }
-
-        if offset <= header_offset && header_range_end <= flush_end {
-          return mmap.flush_range(offset, len);
-        }
-
-        mmap
-          .flush_range(header_offset, header_size)
-          .and_then(|_| mmap.flush_range(offset, len))
-      },
-      _ => Ok(()),
-    }
+    self.flush_header_and_range_impl(offset, len, false)
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  #[cfg_attr(
-    docsrs,
-    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
-  )]
   pub(crate) fn flush_async_header_and_range(
     &self,
     offset: usize,
     len: usize,
   ) -> std::io::Result<()> {
-    match &self.backend {
-      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-      MemoryBackend::MmapMut { buf: mmap, .. } => unsafe {
-        let mmap = &**mmap;
-        let mmap_len = mmap.len();
-        if len == 0 {
-          return mmap.flush_async_range(self.header_offset, mem::size_of::<H>());
-        }
-
-        if offset + len > mmap_len {
-          return Err(range_out_of_bounds(offset, len, mmap_len));
-        }
-
-        let header_offset = self.header_offset;
-        let header_size = mem::size_of::<H>();
-        let page_size = (*PAGE_SIZE) as usize;
-
-        let header_range_start = header_offset;
-        let header_range_end = header_offset + header_size;
-        let header_start_page = header_range_start / page_size;
-        let header_end_page = header_range_end.div_ceil(page_size);
-
-        let flush_end = offset + len;
-        let range_start_page = offset / page_size;
-        let range_end_page = flush_end.div_ceil(page_size);
-
-        if header_start_page == range_start_page && header_end_page == range_end_page {
-          let start = header_offset.min(offset);
-          return mmap.flush_async_range(start, header_range_end.max(flush_end) - start);
-        }
-
-        if offset <= header_offset && header_range_end <= flush_end {
-          return mmap.flush_async_range(offset, len);
-        }
-
-        mmap
-          .flush_async_range(header_offset, header_size)
-          .and_then(|_| mmap.flush_async_range(offset, len))
-      },
-      _ => Ok(()),
-    }
-  }
-
-  #[allow(dead_code)]
-  #[inline]
-  pub(crate) const fn as_ptr(&self) -> *const u8 {
-    self.ptr
+    self.flush_header_and_range_impl(offset, len, true)
   }
 
   #[inline]
   pub(crate) const fn as_mut_ptr(&self) -> *mut u8 {
     self.ptr
-  }
-
-  #[inline]
-  pub(crate) fn header(&self) -> &H {
-    unsafe {
-      match &self.header_ptr {
-        Either::Left(header_ptr_offset) => &*self.ptr.add(*header_ptr_offset as usize).cast::<H>(),
-        Either::Right(header) => header,
-      }
-    }
-  }
-
-  #[inline]
-  pub(crate) fn header_mut(&mut self) -> &mut H {
-    unsafe {
-      match &mut self.header_ptr {
-        Either::Left(header_ptr_offset) => {
-          &mut *self.ptr.add(*header_ptr_offset as usize).cast::<H>()
-        }
-        Either::Right(header) => header,
-      }
-    }
   }
 
   #[inline]
@@ -1261,24 +1928,29 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
     &self.refs
   }
 
-  /// Only works on mmap with a file backend, unmounts the memory mapped file and truncates it to the specified size.
+  /// Releases file mappings and OS metadata locks on final arena drop.
   ///
-  /// ## Safety:
-  /// - This method must be invoked in the drop impl of `Arena`.
+  /// # Safety
+  /// Must be called exclusively from the last live `Arena`'s `Drop` implementation.
   #[allow(unused_unsafe)]
   pub(crate) unsafe fn unmount(&mut self) {
-    // SAFETY: All unsafe operations below are valid because this method's
-    // safety contract requires it to be called only from the Arena drop impl,
-    // ensuring exclusive access to the memory backend.
+    // SAFETY: Caller guarantees exclusive last-owner access during `Arena::drop`.
     unsafe {
-      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-      if self.lock_meta {
-        let _ = self.munlock(self.header_offset, mem::size_of::<H>());
+      #[cfg(all(loom, test))]
+      match &self.header_storage {
+        HeaderStorage::UnifiedV0(off) => {
+          ptr::drop_in_place(self.ptr.add(*off as usize).cast::<H0>());
+        }
+        HeaderStorage::UnifiedV1(off) => {
+          ptr::drop_in_place(self.ptr.add(*off as usize).cast::<H1>());
+        }
+        HeaderStorage::HeapV0(_) | HeaderStorage::HeapV1(_) => {}
       }
 
-      // Any errors during unmapping/closing are ignored as the only way
-      // to report them would be through panicking which is highly discouraged
-      // in Drop impls, c.f. https://github.com/rust-lang/lang-team/issues/97
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+      if self.lock_meta && self.unify {
+        let _ = self.munlock(self.reserved, self.data_offset - self.reserved);
+      }
 
       #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       match &mut self.backend {
@@ -1289,15 +1961,17 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
           remove_on_drop,
           ..
         } => {
-          if remove_on_drop.load(Ordering::Acquire) {
+          let remove = remove_on_drop.load(Ordering::Acquire);
+          if !buf.is_null() {
             let _ = Box::from_raw(*buf);
-            core::ptr::drop_in_place(file);
-            let _ = std::fs::remove_file(path.as_path());
-            return;
+            *buf = ptr::null_mut();
           }
-
-          let _ = Box::from_raw(*buf);
-          let _ = file.sync_all();
+          if remove {
+            drop(file.take());
+            let _ = std::fs::remove_file(path.as_path());
+          } else if let Some(f) = file.as_ref() {
+            let _ = f.sync_all();
+          }
         }
         MemoryBackend::Mmap {
           path,
@@ -1306,14 +1980,15 @@ impl<R: RefCounter, PR: PathRefCounter, H: Header> Memory<R, PR, H> {
           remove_on_drop,
           ..
         } => {
-          if remove_on_drop.load(Ordering::Acquire) {
+          let remove = remove_on_drop.load(Ordering::Acquire);
+          if !buf.is_null() {
             let _ = Box::from_raw(*buf);
-            core::ptr::drop_in_place(file);
-            let _ = std::fs::remove_file(path.as_path());
-            return;
+            *buf = ptr::null_mut();
           }
-
-          let _ = Box::from_raw(*buf);
+          if remove {
+            drop(file.take());
+            let _ = std::fs::remove_file(path.as_path());
+          }
         }
         _ => {}
       }
@@ -1347,14 +2022,21 @@ fn validate_mmap_capacity(cap: u64, prefix_size: u64) -> std::io::Result<u32> {
 }
 
 #[inline]
-fn header_meta<H>(reserved: usize, unify: bool) -> Option<(usize, usize)> {
+pub(crate) fn header_meta_for_version<H0, H1>(
+  reserved: usize,
+  unify: bool,
+  version: FormatVersion,
+) -> Option<(usize, usize)> {
   let reserved = u64::try_from(reserved).ok()?;
   let (header_offset, prefix_size) = if unify {
-    let align = mem::align_of::<H>() as u64;
+    let (align, size) = match version {
+      FormatVersion::V0 => (mem::align_of::<H0>() as u64, mem::size_of::<H0>() as u64),
+      FormatVersion::V1 => (mem::align_of::<H1>() as u64, mem::size_of::<H1>() as u64),
+    };
     let header_offset = reserved
       .checked_next_multiple_of(align)?
       .checked_add(align)?;
-    let prefix_size = header_offset.checked_add(mem::size_of::<H>() as u64)?;
+    let prefix_size = header_offset.checked_add(size)?;
     (header_offset, prefix_size)
   } else {
     let prefix_size = reserved.checked_add(1)?;
@@ -1370,9 +2052,16 @@ fn header_meta<H>(reserved: usize, unify: bool) -> Option<(usize, usize)> {
 }
 
 #[inline]
-fn check_capacity<H>(reserved: usize, unify: bool, capacity: usize) -> Result<usize, Error> {
+fn check_capacity_for_version<H0, H1>(
+  reserved: usize,
+  unify: bool,
+  version: FormatVersion,
+  capacity: usize,
+) -> Result<(usize, usize), Error> {
   let available = u32::try_from(capacity).unwrap_or(u32::MAX);
-  let Some((header_ptr_offset, prefix_size)) = header_meta::<H>(reserved, unify) else {
+  let Some((header_offset, prefix_size)) =
+    header_meta_for_version::<H0, H1>(reserved, unify, version)
+  else {
     return Err(Error::InsufficientSpace {
       requested: u32::MAX,
       available,
@@ -1386,5 +2075,5 @@ fn check_capacity<H>(reserved: usize, unify: bool, capacity: usize) -> Result<us
     });
   }
 
-  Ok(header_ptr_offset)
+  Ok((header_offset, prefix_size))
 }

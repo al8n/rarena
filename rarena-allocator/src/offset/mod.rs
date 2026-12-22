@@ -1,11 +1,21 @@
-//! Legacy offset-addressed lock-free arena allocator (`v0.7` surface).
+//! Offset-addressed lock-free and single-threaded arena allocators with persistence support.
 
 mod allocator;
+mod bytes;
 mod common;
+mod contiguous;
 mod error;
+pub(crate) mod freelist;
 mod memory;
+mod object;
 mod options;
+mod read_only;
 mod sealed;
+mod stats;
+mod sub_bump;
+#[cfg(all(feature = "tracing", target_has_atomic = "ptr"))]
+pub(crate) mod tracing_export;
+mod vacant;
 
 #[cfg(test)]
 #[macro_use]
@@ -14,9 +24,20 @@ mod tests;
 use core::{mem, num::NonZeroUsize};
 
 pub use allocator::Allocator;
+pub use bytes::*;
+pub use contiguous::{
+  ContiguousLayout, ContiguousPublished, ContiguousReservation, LayoutPart, MAX_CONTIGUOUS_PARTS,
+};
 pub use either;
 pub use error::*;
+#[doc(hidden)]
+pub use freelist::measure_v1_freelist_steps;
+pub use object::*;
 pub use options::*;
+pub use read_only::ReadOnlyView;
+pub use stats::OffsetStats;
+pub use sub_bump::{SubBump, SubBumpOwned, SubBumpStats};
+pub use vacant::{PublishedSpan, VacantBuffer, VacantBufferOwned, VacantSlice};
 
 #[cold]
 #[inline(never)]
@@ -39,18 +60,23 @@ fn abort() -> ! {
   }
 }
 
-const FREELIST_OFFSET: usize = 1;
+pub(crate) const PREAMBLE_SIZE: usize = 8;
+pub(crate) const PREAMBLE_FLAGS_OFFSET: usize = 0;
+pub(crate) const ENDIAN_BIG_BIT: u8 = 0b0000_0001;
+pub(crate) const FREELIST_OFFSET: usize = 1;
 const FREELIST_SIZE: usize = mem::size_of::<Freelist>();
-const MAGIC_TEXT: [u8; 2] = *b"al";
-const MAGIC_TEXT_OFFSET: usize = FREELIST_OFFSET + FREELIST_SIZE;
-const MAGIC_TEXT_SIZE: usize = MAGIC_TEXT.len();
-const MAGIC_VERISON_OFFSET: usize = MAGIC_TEXT_OFFSET + MAGIC_TEXT_SIZE;
-const MAGIC_VERISON_SIZE: usize = mem::size_of::<u16>();
-const VERSION_OFFSET: usize = MAGIC_VERISON_OFFSET + MAGIC_VERISON_SIZE;
-const VERSION_SIZE: usize = mem::size_of::<u16>();
-const CURRENT_VERSION: u16 = 0;
-const SENTINEL_SEGMENT_NODE_OFFSET: u32 = u32::MAX;
-const SENTINEL_SEGMENT_NODE_SIZE: u32 = u32::MAX;
+pub(crate) const MAGIC_TEXT: [u8; 2] = *b"al";
+pub(crate) const MAGIC_TEXT_OFFSET: usize = FREELIST_OFFSET + FREELIST_SIZE;
+pub(crate) const MAGIC_TEXT_SIZE: usize = MAGIC_TEXT.len();
+pub(crate) const MAGIC_VERSION_OFFSET: usize = MAGIC_TEXT_OFFSET + MAGIC_TEXT_SIZE;
+pub(crate) const MAGIC_VERSION_SIZE: usize = mem::size_of::<u16>();
+pub(crate) const VERSION_OFFSET: usize = MAGIC_VERSION_OFFSET + MAGIC_VERSION_SIZE;
+pub(crate) const VERSION_SIZE: usize = mem::size_of::<u16>();
+pub(crate) const V0_VERSION: u16 = FormatVersion::V0 as u16;
+pub(crate) const V1_VERSION: u16 = FormatVersion::V1 as u16;
+pub(crate) const SENTINEL_SEGMENT_NODE_OFFSET: u32 = u32::MAX;
+pub(crate) const SENTINEL_SEGMENT_NODE_SIZE: u32 = u32::MAX;
+pub(crate) const DIRTY_FREELIST_FLAG: u32 = 1;
 
 #[cfg(all(feature = "std", not(target_family = "wasm")))]
 static PAGE_SIZE: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
@@ -63,6 +89,7 @@ static PAGE_SIZE: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
   {
     use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 
+    // SAFETY: `SYSTEM_INFO` is a plain C struct initialized by `GetSystemInfo`.
     unsafe {
       let mut system_info: SYSTEM_INFO = core::mem::zeroed();
       GetSystemInfo(&mut system_info);
@@ -83,11 +110,7 @@ pub enum ArenaPosition {
   /// Sets the offset to the capacity of the allocator minus the provided number of bytes.
   End(u32),
 
-  /// Sets the offset to the current position plus the specified number of
-  /// bytes.
-  ///
-  /// It is possible to seek beyond the end of an object, but it's an error to
-  /// seek before byte 0.
+  /// Sets the offset to the current position plus the specified number of bytes.
   Current(i64),
 }
 
@@ -100,28 +123,27 @@ bitflags::bitflags! {
   }
 }
 
-/// The memory chunk allocated from the allocator.
+/// A memory chunk allocated from an `offset` [`Allocator`].
 pub trait Buffer {
-  /// Returns how many bytes of accessible buffer occupies.
+  /// Returns how many accessible bytes the buffer occupies.
   fn capacity(&self) -> usize;
 
-  /// Returns the accessible offset to the pointer of the allocator.
+  /// Returns the accessible offset from the start of the arena.
   fn offset(&self) -> usize;
 
-  /// Returns how many bytes of the whole buffer occupies.
+  /// Returns how many total backing bytes the buffer occupies (including alignment padding).
   fn buffer_capacity(&self) -> usize;
 
-  /// Returns the offset to the pointer of the allocator.
+  /// Returns the backing allocation start offset from the start of the arena.
   fn buffer_offset(&self) -> usize;
 
-  /// Detach the value from the ARENA, which means when the value is dropped,
-  /// the underlying buffer will not be collected for futhur allocation.
+  /// Detaches the buffer from the arena so dropping it does not deallocate the backing range.
   ///
-  /// ## Safety
-  /// - The caller must ensure the value is dropped before the ARENA is dropped.
+  /// # Safety
+  /// The caller must ensure no dangling references or leaked destructors outlive the arena.
   unsafe fn detach(&mut self);
 
-  /// Flush the buffer to the disk.
+  /// Flushes the buffer range to disk.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -129,7 +151,7 @@ pub trait Buffer {
   )]
   fn flush(&self) -> std::io::Result<()>;
 
-  /// Asynchronously flush the buffer to the disk.
+  /// Asynchronously flushes the buffer range to disk.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -139,68 +161,46 @@ pub trait Buffer {
 }
 
 #[inline]
-fn write_sanity(freelist: u8, magic_version: u16, data: &mut [u8]) {
+pub(crate) fn write_preamble(
+  version: FormatVersion,
+  freelist: u8,
+  magic_version: u16,
+  data: &mut [u8],
+) {
+  debug_assert!(data.len() >= PREAMBLE_SIZE);
+  data[PREAMBLE_FLAGS_OFFSET] = match version {
+    FormatVersion::V0 => 0,
+    FormatVersion::V1 => {
+      if cfg!(target_endian = "big") {
+        ENDIAN_BIG_BIT
+      } else {
+        0
+      }
+    }
+  };
   data[FREELIST_OFFSET] = freelist;
   data[MAGIC_TEXT_OFFSET..MAGIC_TEXT_OFFSET + MAGIC_TEXT_SIZE].copy_from_slice(&MAGIC_TEXT);
-  data[MAGIC_VERISON_OFFSET..MAGIC_VERISON_OFFSET + MAGIC_VERISON_SIZE]
+  data[MAGIC_VERSION_OFFSET..MAGIC_VERSION_OFFSET + MAGIC_VERSION_SIZE]
     .copy_from_slice(&magic_version.to_le_bytes());
   data[VERSION_OFFSET..VERSION_OFFSET + VERSION_SIZE]
-    .copy_from_slice(&CURRENT_VERSION.to_le_bytes());
+    .copy_from_slice(&(version as u16).to_le_bytes());
 }
 
-#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+#[cfg(all(
+  feature = "std",
+  any(test, all(feature = "memmap", not(target_family = "wasm")))
+))]
 #[inline]
-fn sanity_check(
-  freelist: Option<Freelist>,
-  magic_version: u16,
-  data: &[u8],
-) -> std::io::Result<Freelist> {
-  let stored_freelist = data[FREELIST_OFFSET];
-  let stored_freelist = Freelist::try_from(stored_freelist).map_err(invalid_data)?;
-
-  if let Some(freelist) = freelist
-    && stored_freelist != freelist
-  {
-    return Err(bad_freelist());
-  }
-
-  let stored_magic_version: u16 = u16::from_le_bytes(
-    data[MAGIC_VERISON_OFFSET..MAGIC_VERISON_OFFSET + MAGIC_VERISON_SIZE]
-      .try_into()
-      .unwrap(),
-  );
-  let version: u16 = u16::from_le_bytes(
-    data[VERSION_OFFSET..VERSION_OFFSET + VERSION_SIZE]
-      .try_into()
-      .unwrap(),
-  );
-
-  if stored_magic_version != magic_version {
-    return Err(invalid_data(MagicVersionMismatch::new(
-      magic_version,
-      stored_magic_version,
-    )));
-  }
-
-  if version != CURRENT_VERSION {
-    return Err(invalid_data(VersionMismatch::new(CURRENT_VERSION, version)));
-  }
-
-  if data[MAGIC_TEXT_OFFSET..MAGIC_TEXT_OFFSET + MAGIC_TEXT_SIZE] != MAGIC_TEXT {
-    return Err(bad_magic());
-  }
-  Ok(stored_freelist)
-}
-
-#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-#[inline]
-fn invalid_data<E: std::error::Error + Send + Sync + 'static>(e: E) -> std::io::Error {
+pub(crate) fn invalid_data<E: core::error::Error + Send + Sync + 'static>(e: E) -> std::io::Error {
   std::io::Error::new(std::io::ErrorKind::InvalidData, e)
 }
 
-#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+#[cfg(all(
+  feature = "std",
+  any(test, all(feature = "memmap", not(target_family = "wasm")))
+))]
 #[inline]
-fn invalid_input<E: Into<std::boxed::Box<dyn std::error::Error + Send + Sync>>>(
+pub(crate) fn invalid_input<E: Into<std::boxed::Box<dyn core::error::Error + Send + Sync>>>(
   e: E,
 ) -> std::io::Error {
   std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
@@ -208,105 +208,108 @@ fn invalid_input<E: Into<std::boxed::Box<dyn std::error::Error + Send + Sync>>>(
 
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 #[inline]
-fn range_out_of_bounds(offset: usize, len: usize, cap: usize) -> std::io::Error {
+pub(crate) fn range_out_of_bounds(offset: usize, len: usize, cap: usize) -> std::io::Error {
   #[derive(Debug)]
-  struct Err {
+  struct RangeErr {
     offset: usize,
     len: usize,
     cap: usize,
   }
 
-  impl std::fmt::Display for Err {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+  impl core::fmt::Display for RangeErr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
       write!(
         f,
-        "range [{}..{}] out of bounds (cap={})",
+        "range [{}..+{}) out of bounds (cap={})",
         self.offset, self.len, self.cap
       )
     }
   }
 
-  impl std::error::Error for Err {}
+  impl core::error::Error for RangeErr {}
 
-  std::io::Error::new(std::io::ErrorKind::InvalidInput, Err { offset, len, cap })
+  std::io::Error::new(
+    std::io::ErrorKind::InvalidInput,
+    RangeErr { offset, len, cap },
+  )
 }
 
-#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+#[cfg(all(
+  feature = "std",
+  any(test, all(feature = "memmap", not(target_family = "wasm")))
+))]
 #[inline]
-fn bad_magic() -> std::io::Error {
+pub(crate) fn bad_magic() -> std::io::Error {
   std::io::Error::new(std::io::ErrorKind::InvalidData, "arena has bad magic")
 }
 
-#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+#[cfg(all(
+  feature = "std",
+  any(test, all(feature = "memmap", not(target_family = "wasm")))
+))]
 #[inline]
-fn bad_freelist() -> std::io::Error {
+pub(crate) fn bad_freelist() -> std::io::Error {
   std::io::Error::new(std::io::ErrorKind::InvalidData, "freelist mismatch")
 }
 
 #[inline]
-const fn decode_segment_node(val: u64) -> (u32, u32) {
+pub(crate) const fn decode_segment_node(val: u64) -> (u32, u32) {
   ((val >> 32) as u32, val as u32)
 }
 
 #[inline]
-const fn encode_segment_node(size: u32, next: u32) -> u64 {
+pub(crate) const fn encode_segment_node(size: u32, next: u32) -> u64 {
   ((size as u64) << 32) | next as u64
 }
 
-/// Calculates the aligned offset for a given type `T` starting from `current_offset`.
-///
-/// This function aligns the given `current_offset` to the next boundary that satisfies the alignment requirements of type `T`.
-///
-/// # Parameters
-///
-/// - `current_offset`: The initial offset that needs to be aligned.
-///
-/// # Returns
-///
-/// The aligned offset that is the next multiple of the alignment requirement of type `T`.
-///
-/// ## Examples
-///
-/// ```ignore
-/// use std::mem;
-///
-/// #[repr(C, align(8))]
-/// struct Meta {
-///     a: u64,
-///     b: u64,
-/// }
-///
-/// let initial_offset: u32 = 1;
-/// let aligned_offset = align_offset::<Meta>(initial_offset);
-/// assert_eq!(aligned_offset, 8);
-/// ```
-///
-/// # Explanation
-///
-/// - Given an `alignment` of type `T`, this function calculates the next aligned offset from `current_offset`.
-/// - It ensures that the result is a multiple of `alignment` by adding `alignment - 1` to `current_offset` and then clearing the lower bits using bitwise AND with the negation of `alignment - 1`.
-///
-/// ```ignore
-/// let alignment = mem::align_of::<T>() as u32;
-/// (current_offset + alignment - 1) & !(alignment - 1)
-/// ```
+#[inline]
+pub(crate) const fn checked_align_up_u32(val: u32, align: u32) -> Option<u32> {
+  debug_assert!(align.is_power_of_two());
+  let mask = align - 1;
+  match val.checked_add(mask) {
+    Some(v) => Some(v & !mask),
+    None => None,
+  }
+}
+
+#[inline]
+pub(crate) const fn checked_align_up_8(offset: u32) -> Option<u32> {
+  checked_align_up_u32(offset, 8)
+}
+
+/// Calculates the next offset at or after `current_offset` aligned to `align_of::<T>()`.
 #[inline]
 pub const fn align_offset<T>(current_offset: u32) -> u32 {
   let alignment = core::mem::align_of::<T>() as u32;
   (current_offset + alignment - 1) & !(alignment - 1)
 }
 
-// The backing allocation can be less aligned than T. Only the low address
-// bits determine padding, even when the hypothetical cursor wraps usize.
+// The backing allocation can be less aligned than `align`; only the low address bits
+// determine padding, even when the hypothetical cursor wraps `usize`.
 #[inline]
-fn align_offset_for_base<T>(base: *const u8, current_offset: u32) -> Option<u32> {
+pub(crate) fn align_offset_for_base_align(
+  base: *const u8,
+  current_offset: u32,
+  align: u32,
+) -> Option<u32> {
+  debug_assert!(align.is_power_of_two());
+  if align <= 1 {
+    return Some(current_offset);
+  }
+  let addr = base.addr().wrapping_add(current_offset as usize);
+  let padding = addr.wrapping_neg() & ((align as usize) - 1);
+  current_offset.checked_add(u32::try_from(padding).ok()?)
+}
+
+#[inline]
+pub(crate) fn align_offset_for_base<T>(base: *const u8, current_offset: u32) -> Option<u32> {
   let addr = base.addr().wrapping_add(current_offset as usize);
   let padding = addr.wrapping_neg() & (mem::align_of::<T>() - 1);
   current_offset.checked_add(u32::try_from(padding).ok()?)
 }
 
 #[inline]
-fn aligned_bytes_size<T>(arena: &impl Allocator, extra: u32) -> Result<u32, Error> {
+pub(crate) fn aligned_bytes_size<T>(arena: &impl Allocator, extra: u32) -> Result<u32, Error> {
   u32::try_from(mem::size_of::<T>())
     .ok()
     .and_then(|size| size.checked_add(extra))
@@ -316,19 +319,45 @@ fn aligned_bytes_size<T>(arena: &impl Allocator, extra: u32) -> Result<u32, Erro
     })
 }
 
-// An overflowing bump end can still leave room for the request in a lower segment.
 #[inline]
-fn aligned_bytes_end<T>(base: *const u8, allocated: u32, size: u32, cap: u32) -> Option<u32> {
+pub(crate) fn aligned_bytes_end_align(
+  base: *const u8,
+  allocated: u32,
+  size: u32,
+  align: u32,
+  cap: u32,
+) -> Option<u32> {
+  align_offset_for_base_align(base, allocated, align)?
+    .checked_add(size)
+    .filter(|&end| end <= cap)
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn aligned_bytes_end<T>(
+  base: *const u8,
+  allocated: u32,
+  size: u32,
+  cap: u32,
+) -> Option<u32> {
   align_offset_for_base::<T>(base, allocated)?
     .checked_add(size)
     .filter(|&end| end <= cap)
 }
 
-// Exact aligned size needed within a candidate segment whose payload starts at data_offset.
 #[inline]
-fn aligned_segment_size<T>(base: *const u8, data_offset: u32, requested: u32) -> Option<u32> {
+pub(crate) fn aligned_segment_size_align(
+  base: *const u8,
+  data_offset: u32,
+  align: u32,
+  requested: u32,
+) -> Option<u32> {
+  debug_assert!(align.is_power_of_two());
+  if align <= 1 {
+    return Some(requested);
+  }
   let addr = base.addr().wrapping_add(data_offset as usize);
-  let padding = addr.wrapping_neg() & (mem::align_of::<T>() - 1);
+  let padding = addr.wrapping_neg() & ((align as usize) - 1);
   requested.checked_add(u32::try_from(padding).ok()?)
 }
 
@@ -343,7 +372,7 @@ macro_rules! write_byte_order {
         self.$put_name(value).map_err(|e| std::io::Error::new(std::io::ErrorKind::WriteZero, e))
       }
     }
-  }
+  };
 }
 
 macro_rules! put_byte_order {
@@ -354,12 +383,12 @@ macro_rules! put_byte_order {
       pub fn $name(&mut self, value: $ty) -> Result<(), InsufficientSpace> {
         const SIZE: NonZeroUsize = NonZeroUsize::new(core::mem::size_of::<$ty>()).unwrap();
 
-        if self.len + SIZE.get() > self.capacity() {
+        if self.len.checked_add(SIZE.get()).is_none_or(|end| end > self.capacity()) {
           return Err(InsufficientSpace::new(SIZE, self.capacity() - self.len));
         }
 
-        // SAFETY: We have checked the buffer size.
-        unsafe { self. [< $name _unchecked >](value); }
+        // SAFETY: Checked `self.len + SIZE <= self.capacity()`.
+        unsafe { self.[< $name _unchecked >](value); }
         Ok(())
       }
 
@@ -368,83 +397,77 @@ macro_rules! put_byte_order {
       #[doc = "For a safe alternative see [`" $name "`](Self::" $name ")."]
       ///
       /// ## Safety
-      ///
-      /// Calling this method if the buffer does not have enough space to hold the value is *[undefined behavior]*.
-      ///
-      /// [undefined behavior]: https://doc.rust-lang.org/reference/behavior-considered-undefined.html
+      /// Calling this method when `self.len() + size_of::<T>() > self.capacity()` is undefined behavior.
       #[inline]
       pub unsafe fn [< $name _unchecked >] (&mut self, value: $ty) {
         const SIZE: usize = core::mem::size_of::<$ty>();
-
-        let cur = self.len;
-        let buf = self.buffer_mut();
-        buf[cur..cur + SIZE].copy_from_slice(&value.$converter());
+        let bytes = value.$converter();
+        // SAFETY: Caller guarantees `self.len + SIZE <= self.capacity()`.
+        unsafe {
+          core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.as_mut_ptr().add(self.len), SIZE);
+        }
         self.len += SIZE;
       }
     }
-  }
+  };
 }
 
 #[cfg(feature = "std")]
 macro_rules! write_varint {
   ($write_name:ident::$put_name:ident($ty:ident)) => {
     paste::paste! {
-      #[doc = "Write a `" $ty "` value into the buffer in LEB128 format, return number of bytes written on success, or an error if the buffer does not have enough space."]
+      #[doc = "Write a `" $ty "` value into the buffer in LEB128 format, returning bytes written."]
       #[inline]
       #[cfg(feature = "std")]
       pub fn $write_name(&mut self, value: $ty) -> std::io::Result<NonZeroUsize> {
         self.$put_name(value).map_err(|e| std::io::Error::new(std::io::ErrorKind::WriteZero, e))
       }
     }
-  }
+  };
 }
 
 macro_rules! put_varint {
   ($name:ident($ty:ident)) => {
     paste::paste! {
-      #[doc = "Put a `" $ty "` value into the buffer in LEB128 format, return an error if the buffer does not have enough space."]
-      ///
-      /// Returns the number of bytes written.
+      #[doc = "Put a `" $ty "` value into the buffer in LEB128 format, returning bytes written."]
       #[inline]
       pub fn $name(&mut self, value: $ty) -> Result<NonZeroUsize, varing::ConstEncodeError> {
-        let buf = unsafe {
-          core::slice::from_raw_parts_mut(self.as_mut_ptr().add(self.len), self.capacity() - self.len)
-        };
-        varing::[< encode_ $ty _varint_to >](value, buf)
-          .inspect(|len| self.len += len.get())
-          .map_err(Into::into)
+        let mut tmp = [0u8; 19];
+        let max_len = (self.capacity() - self.len).min(tmp.len());
+        let len = varing::[< encode_ $ty _varint_to >](value, &mut tmp[..max_len])?;
+        // SAFETY: `len.get() <= max_len <= self.capacity() - self.len`.
+        unsafe {
+          core::ptr::copy_nonoverlapping(
+            tmp.as_ptr(),
+            self.as_mut_ptr().add(self.len),
+            len.get(),
+          );
+        }
+        self.len += len.get();
+        Ok(len)
       }
 
-      #[doc = "Put a `" $ty "` value into the buffer in LEB128 format, without doing error checking."]
-      ///
-      /// Returns the number of bytes written.
-      ///
-      /// # Panics
-      ///
-      #[doc = "- If the buffer does not have enough space to hold the `" $ty "`."]
+      #[doc = "Put a `" $ty "` value into the buffer in LEB128 format, panicking if out of space."]
       #[inline]
       pub fn [< $name _unchecked >] (&mut self, value: $ty) -> NonZeroUsize {
-        let buf = unsafe {
-          core::slice::from_raw_parts_mut(self.as_mut_ptr().add(self.len), self.capacity() - self.len)
-        };
-        varing::[< encode_ $ty _varint_to >] (value, buf).inspect(|len| self.len += len.get()).unwrap()
+        self.$name(value).unwrap()
       }
     }
-  }
+  };
 }
 
-trait ArenaSource {
+pub(crate) trait ArenaSource {
   type Arena: Allocator;
 
   fn arena_ref(&self) -> Option<&Self::Arena>;
 }
 
-impl<A: Allocator> ArenaSource for &A {
+impl<A: Allocator> ArenaSource for vacant::ReservationTarget<'_, A> {
   type Arena = A;
 
   #[inline]
   fn arena_ref(&self) -> Option<&A> {
-    Some(self)
+    Some(self.arena())
   }
 }
 
@@ -459,9 +482,7 @@ impl<A: Allocator> ArenaSource for either::Either<A, core::ptr::NonNull<u8>> {
 
 macro_rules! impl_bytes_mut_utils {
   (align) => {
-    /// Advance the buffer length by the padding needed to align `T`.
-    ///
-    /// Returns an aligned pointer without reserving space for the value.
+    /// Advances the buffer length by the zero-initialized padding needed to align `T`.
     #[inline]
     pub fn align_to<T>(&mut self) -> Result<core::ptr::NonNull<T>, InsufficientSpace> {
       self.aligned_ptr::<T>(0)
@@ -474,7 +495,7 @@ macro_rules! impl_bytes_mut_utils {
       }
       if let Some(arena) = ArenaSource::arena_ref(&self.arena)
         && arena.is_ondisk()
-        && mem::align_of::<T>() > arena.page_size()
+        && mem::align_of::<T>() > arena.effective_page_align_cap()
       {
         return Err(InsufficientSpace::new(
           NonZeroUsize::new(size.max(1)).unwrap(),
@@ -490,6 +511,12 @@ macro_rules! impl_bytes_mut_utils {
         return Err(InsufficientSpace::new(needed, available));
       }
 
+      if padding > 0 {
+        // SAFETY: `padding <= available`, and zeroing ensures `Deref` over `[0..self.len]`
+        // never exposes uninitialized alignment padding bytes.
+        unsafe { core::ptr::write_bytes(cursor, 0, padding) };
+      }
+
       self.len += padding;
       // SAFETY: The aligned cursor is within the visible buffer or at its end.
       Ok(unsafe {
@@ -497,10 +524,10 @@ macro_rules! impl_bytes_mut_utils {
       })
     }
 
-    /// Set the buffer length.
+    /// Sets the initialized buffer length, zero-filling any newly exposed prefix bytes.
     ///
     /// # Panics
-    /// - If `len` is greater than the capacity of the buffer.
+    /// Panics if `len > self.capacity()`.
     #[inline]
     pub fn set_len(&mut self, len: usize) {
       if len > self.capacity() {
@@ -514,99 +541,100 @@ macro_rules! impl_bytes_mut_utils {
       let olen = self.len;
       self.len = len;
       if len > olen {
+        // SAFETY: `olen < len <= self.capacity()`; zeroing guarantees `[0..self.len]` is initialized.
         unsafe { core::ptr::write_bytes(self.as_mut_ptr().add(olen), 0, len - olen) };
-      } else {
+      } else if ArenaSource::arena_ref(&self.arena).is_some_and(Allocator::zeroed) {
+        // SAFETY: `len < olen <= self.capacity()`.
         unsafe { core::ptr::write_bytes(self.as_mut_ptr().add(len), 0, olen - len) };
       }
     }
 
-    /// Put `T` into the buffer, return an error if the buffer does not have enough space.
+    /// Writes `val` at the current buffer cursor.
     ///
-    /// You may want to use `put_aligned` instead of this method.
-    ///
-    /// ## Safety
-    ///
-    /// - Must invoke `align_to` before invoking this method, if `T` is not ZST.
-    /// - If `T` needs to be dropped and callers invoke [`detach`](crate::offset::Buffer::detach),
-    ///   then the caller must ensure that the `T` is dropped before the allocator is dropped.
-    ///   Otherwise, it will lead to memory leaks.
-    ///
-    /// - If this is file backed allocator, then `T` must be recoverable from bytes.
-    ///   1. Types require allocation are not recoverable.
-    ///   2. Pointers are not recoverable, like `*const T`, `*mut T`, `NonNull` and any structs contains pointers,
-    ///      although those types are on stack, but they cannot be recovered, when reopens the file.
-    pub unsafe fn put<T>(&mut self, val: T) -> Result<&mut T, InsufficientSpace> { unsafe {
+    /// # Safety
+    /// - The cursor must be aligned for `T` if `T` is not zero-sized (call `align_to::<T>()` first).
+    /// - If `T` needs drop and the buffer is detached, the caller must drop `T` before the arena drops.
+    /// - For file-backed arenas, `T` must be byte-recoverable across process restarts.
+    pub unsafe fn put<T>(&mut self, val: T) -> Result<&mut T, InsufficientSpace> {
       let size = core::mem::size_of::<T>();
 
       if size == 0 {
-        // Even an empty buffer or an unaligned cursor must yield an aligned ZST reference.
         let mut ptr = core::ptr::NonNull::<T>::dangling();
-        ptr.as_ptr().write(val);
-        return Ok(ptr.as_mut());
+        // SAFETY: Dangling aligned pointer is valid for zero-sized `T`.
+        unsafe {
+          ptr.as_ptr().write(val);
+          return Ok(ptr.as_mut());
+        }
       }
 
       if self.len.checked_add(size).is_none_or(|end| end > self.capacity()) {
-        return Err(InsufficientSpace::new(NonZeroUsize::new(size).unwrap(), self.capacity() - self.len));
+        return Err(InsufficientSpace::new(
+          NonZeroUsize::new(size).unwrap(),
+          self.capacity() - self.len,
+        ));
       }
 
-      // SAFETY: We have checked the buffer size.
-      let ptr = self.as_mut_ptr().add(self.len).cast::<T>();
-      ptr.write(val);
-      self.len += size;
-      Ok(&mut *ptr)
-    }}
+      // SAFETY: Checked capacity and caller guarantees cursor alignment for `T`.
+      unsafe {
+        let ptr = self.as_mut_ptr().add(self.len).cast::<T>();
+        ptr.write(val);
+        self.len += size;
+        Ok(&mut *ptr)
+      }
+    }
 
-    /// Put `T` into the buffer, return an error if the buffer does not have enough space.
+    /// Aligns the buffer cursor for `T` (zero-filling padding) and writes `val`.
     ///
-    /// ## Safety
-    ///
-    /// - If `T` needs to be dropped and callers invoke [`RefMut::detach`](crate::offset::RefMut::detach),
-    ///   then the caller must ensure that the `T` is dropped before the allocator is dropped.
-    ///   Otherwise, it will lead to memory leaks.
-    ///
-    /// - If this is file backed allocator, then `T` must be recoverable from bytes.
-    ///   1. Types require allocation are not recoverable.
-    ///   2. Pointers are not recoverable, like `*const T`, `*mut T`, `NonNull` and any structs contains pointers,
-    ///      although those types are on stack, but they cannot be recovered, when reopens the file.
-    pub unsafe fn put_aligned<T>(&mut self, val: T) -> Result<&mut T, InsufficientSpace> { unsafe {
+    /// # Safety
+    /// - If `T` needs drop and the buffer is detached, the caller must drop `T` before the arena drops.
+    /// - For file-backed arenas, `T` must be byte-recoverable across process restarts.
+    pub unsafe fn put_aligned<T>(&mut self, val: T) -> Result<&mut T, InsufficientSpace> {
       let size = mem::size_of::<T>();
       let mut ptr = self.aligned_ptr::<T>(size)?;
 
-      ptr.as_ptr().write(val);
-      self.len += size;
-      Ok(ptr.as_mut())
-    }}
+      // SAFETY: `aligned_ptr` verified alignment and space for `size` bytes.
+      unsafe {
+        ptr.as_ptr().write(val);
+        self.len += size;
+        Ok(ptr.as_mut())
+      }
+    }
   };
   (slice) => {
-    /// Put a bytes slice into the buffer, return an error if the buffer does not have enough space.
+    /// Copies `slice` into the buffer, returning an error if there is insufficient capacity.
     #[inline]
     pub fn put_slice(&mut self, slice: &[u8]) -> Result<(), InsufficientSpace> {
       let size = slice.len();
-
-      if self.len + size > self.capacity() {
-        return Err(InsufficientSpace::new(NonZeroUsize::new(size).unwrap(), self.capacity() - self.len));
+      if size == 0 {
+        return Ok(());
       }
 
-      // SAFETY: We have checked the buffer size.
+      if self.len.checked_add(size).is_none_or(|end| end > self.capacity()) {
+        return Err(InsufficientSpace::new(
+          NonZeroUsize::new(size).unwrap(),
+          self.capacity() - self.len,
+        ));
+      }
+
+      // SAFETY: Checked `self.len + size <= self.capacity()`.
       unsafe { self.put_slice_unchecked(slice); }
       Ok(())
     }
 
-    /// Put a bytes slice into the buffer, without doing bounds checking.
+    /// Copies `slice` into the buffer without bounds checking.
     ///
-    /// For a safe alternative see [`put_slice`](Self::put_slice).
-    ///
-    /// ## Safety
-    ///
-    /// Calling this method if the buffer does not have enough space to hold the slice is *[undefined behavior]*.
-    ///
-    /// [undefined behavior]: https://doc.rust-lang.org/reference/behavior-considered-undefined.html
+    /// # Safety
+    /// Calling this method when `self.len() + slice.len() > self.capacity()` is undefined behavior.
     #[inline]
     pub unsafe fn put_slice_unchecked(&mut self, slice: &[u8]) {
       let size = slice.len();
-      let cur = self.len;
-      let buf = self.buffer_mut();
-      buf[cur..cur + size].copy_from_slice(slice);
+      if size == 0 {
+        return;
+      }
+      // SAFETY: Caller guarantees `self.len + size <= self.capacity()`, and `slice` cannot alias `&mut self`.
+      unsafe {
+        core::ptr::copy_nonoverlapping(slice.as_ptr(), self.as_mut_ptr().add(self.len), size);
+      }
       self.len += size;
     }
   };
@@ -635,63 +663,53 @@ macro_rules! impl_bytes_mut_utils {
     )*
   };
   (8) => {
-    /// Put a `u8` value into the buffer, return an error if the buffer does not have enough space.
+    /// Appends a `u8` to the buffer.
     #[inline]
     pub fn put_u8(&mut self, value: u8) -> Result<(), InsufficientSpace> {
       const SIZE: NonZeroUsize = NonZeroUsize::new(core::mem::size_of::<u8>()).unwrap();
 
-      if self.len + SIZE.get() > self.capacity() {
+      if self.len.checked_add(SIZE.get()).is_none_or(|end| end > self.capacity()) {
         return Err(InsufficientSpace::new(SIZE, self.capacity() - self.len));
       }
 
-      // SAFETY: We have checked the buffer size.
+      // SAFETY: Checked `self.len + 1 <= self.capacity()`.
       unsafe { self.put_u8_unchecked(value); }
       Ok(())
     }
 
-    /// Put a `u8` value into the buffer, without doing bounds checking.
+    /// Appends a `u8` to the buffer without bounds checking.
     ///
-    /// For a safe alternative see [`put_u8`](Self::put_u8).
-    ///
-    /// ## Safety
-    ///
-    /// Calling this method if the buffer does not have enough space to hold the value is *[undefined behavior]*.
-    ///
-    /// [undefined behavior]: https://doc.rust-lang.org/reference/behavior-considered-undefined.html
+    /// # Safety
+    /// Calling this method when `self.len() >= self.capacity()` is undefined behavior.
     #[inline]
     pub unsafe fn put_u8_unchecked(&mut self, value: u8) {
-      let cur = self.len;
-      let buf = self.buffer_mut();
-      buf[cur] = value;
+      // SAFETY: Caller guarantees `self.len < self.capacity()`.
+      unsafe { *self.as_mut_ptr().add(self.len) = value; }
       self.len += 1;
     }
 
-    /// Put a `i8` value into the buffer, return an error if the buffer does not have enough space.
+    /// Appends an `i8` to the buffer.
     #[inline]
     pub fn put_i8(&mut self, value: i8) -> Result<(), InsufficientSpace> {
       self.put_u8(value as u8)
     }
 
-    /// Put a `i8` value into the buffer, without doing bounds checking.
+    /// Appends an `i8` to the buffer without bounds checking.
     ///
-    /// For a safe alternative see [`put_i8`](Self::put_i8).
-    ///
-    /// ## Safety
-    ///
-    /// Calling this method if the buffer does not have enough space to hold the value is *[undefined behavior]*.
-    ///
-    /// [undefined behavior]: https://doc.rust-lang.org/reference/behavior-considered-undefined.html
+    /// # Safety
+    /// Calling this method when `self.len() >= self.capacity()` is undefined behavior.
     #[inline]
-    pub unsafe fn put_i8_unchecked(&mut self, value: i8) { unsafe {
-      self.put_u8_unchecked(value as u8)
-    }}
+    pub unsafe fn put_i8_unchecked(&mut self, value: i8) {
+      // SAFETY: Caller guarantees `self.len < self.capacity()`.
+      unsafe { self.put_u8_unchecked(value as u8) }
+    }
   };
 }
 
 macro_rules! get_byte_order {
   ($name:ident::$converter:ident($ty:ident, $endian:literal)) => {
     paste::paste! {
-      #[doc = "Get a `" $ty "` value from the buffer in " $endian " byte order, return an error if the buffer does not have enough bytes."]
+      #[doc = "Pops a `" $ty "` value from the end of the initialized prefix in " $endian " byte order."]
       #[inline]
       pub fn $name(&mut self) -> Result<$ty, InsufficientData> {
         const SIZE: NonZeroUsize = NonZeroUsize::new(core::mem::size_of::<$ty>()).unwrap();
@@ -700,118 +718,106 @@ macro_rules! get_byte_order {
           return Err(InsufficientData::with_required(SIZE, self.len));
         }
 
-        // SAFETY: We have checked the buffer size.
+        // SAFETY: Checked `self.len >= SIZE`.
         unsafe { Ok(self.[< $name _unchecked >]()) }
       }
 
-      #[doc = "Get a `" $ty "` value from the buffer in " $endian " byte order, without doing bounds checking."]
+      #[doc = "Pops a `" $ty "` value from the end of the initialized prefix without bounds checking."]
       ///
-      #[doc = "For a safe alternative see [`" $name "`](Self::" $name ")."]
-      ///
-      /// ## Safety
-      ///
-      /// Calling this method if the buffer does not have enough bytes to read the value is *[undefined behavior]*.
-      ///
-      /// [undefined behavior]: https://doc.rust-lang.org/reference/behavior-considered-undefined.html
+      /// # Safety
+      /// Calling this method when `self.len() < size_of::<T>()` is undefined behavior.
       #[inline]
       pub unsafe fn [< $name _unchecked >](&mut self) -> $ty {
-        const SIZE: NonZeroUsize = NonZeroUsize::new(core::mem::size_of::<$ty>()).unwrap();
+        const SIZE: usize = core::mem::size_of::<$ty>();
 
-        let cur = self.len - SIZE.get();
-        let buf = self.buffer();
-        let value = <$ty>::$converter(buf[cur..cur + SIZE.get()].try_into().unwrap());
-        self.len -= SIZE.get();
+        let cur = self.len - SIZE;
+        // SAFETY: Caller guarantees `self.len >= SIZE` and `[cur..cur + SIZE)` is initialized.
+        let bytes = unsafe { core::slice::from_raw_parts(self.as_ptr().add(cur), SIZE) };
+        let value = <$ty>::$converter(bytes.try_into().unwrap());
+        self.len -= SIZE;
         value
       }
     }
-  }
+  };
 }
 
 macro_rules! get_varint {
   ($name:ident($ty:ident)) => {
     paste::paste! {
-      #[doc = "Get a `" $ty "` value from the buffer in LEB128 format, return an error if the buffer does not have a valid LEB128 format `" $ty "`."]
-      ///
-      /// # Returns
-      ///
-      /// - The first element of the tuple is the number of bytes read from the buffer.
-      /// - The second element of the tuple is the decoded value.
-      #[doc = "- The second element of the tuple is the decoded `" $ty "`."]
+      #[doc = "Decodes a `" $ty "` value in LEB128 format from the initialized prefix."]
       #[inline]
       pub fn $name(&self) -> Result<(NonZeroUsize, $ty), varing::ConstDecodeError> {
         varing::[< decode_ $ty _varint >](self)
           .map(|(bytes, value)| (bytes, value as $ty))
       }
 
-      #[doc = "Get a `" $ty "` value from the buffer in LEB128 format, without doing checking."]
-      ///
-      #[doc = "For a safe alternative see [`" $name "`](Self::" $name ")."]
-      ///
-      /// # Panics
-      ///
-      #[doc = "- If the buffer does not have a valid LEB128 format `" $ty "`."]
+      #[doc = "Decodes a `" $ty "` value in LEB128 format from the initialized prefix, panicking on error."]
       #[inline]
       pub fn [< $name _unchecked >](&mut self) -> (NonZeroUsize, $ty) {
-        varing::[< decode_ $ty _varint >](self)
-          .map(|(bytes, value)| (bytes, value as $ty))
-          .unwrap()
+        self.$name().unwrap()
       }
     }
-  }
+  };
 }
 
 macro_rules! impl_bytes_utils {
   (slice) => {
-    /// Get a byte slice from the buffer, return an error if the buffer does not have enough bytes.
+    /// Returns the first `size` bytes of the initialized prefix.
     #[inline]
     pub fn get_slice(&self, size: usize) -> Result<&[u8], InsufficientData> {
+      if size == 0 {
+        return Ok(&[]);
+      }
       if self.len < size {
-        return Err(InsufficientData::with_required(NonZeroUsize::new(size).unwrap(), self.len));
+        return Err(InsufficientData::with_required(
+          NonZeroUsize::new(size).unwrap(),
+          self.len,
+        ));
       }
 
-      // SAFETY: We have checked the buffer size.
-      unsafe { Ok(self.get_slice_unchecked(size)) }
+      Ok(&self[..size])
     }
 
-    /// Get a byte slice from the buffer, without doing bounds checking.
+    /// Returns the first `size` bytes without bounds checking.
     ///
-    /// For a safe alternative see [`get_slice`](Self::get_slice).
-    ///
-    /// ## Safety
-    ///
-    /// Calling this method if the buffer does not have enough bytes to read the slice is *[undefined behavior]*.
-    ///
-    /// [undefined behavior]: https://doc.rust-lang.org/reference/behavior-considered-undefined.html
+    /// # Safety
+    /// Calling this method when `size > self.len()` is undefined behavior.
     #[inline]
     pub unsafe fn get_slice_unchecked(&self, size: usize) -> &[u8] {
-      let buf = self.buffer();
-      &buf[..size]
+      if size == 0 {
+        return &[];
+      }
+      // SAFETY: Caller guarantees `[0..size)` is initialized and in-bounds.
+      unsafe { core::slice::from_raw_parts(self.as_ptr(), size) }
     }
 
-    /// Get a mutable byte slice from the buffer, return an error if the buffer does not have enough bytes.
+    /// Returns the first `size` bytes of the initialized prefix mutably.
     #[inline]
     pub fn get_slice_mut(&mut self, size: usize) -> Result<&mut [u8], InsufficientData> {
+      if size == 0 {
+        return Ok(&mut []);
+      }
       if self.len < size {
-        return Err(InsufficientData::with_required(NonZeroUsize::new(size).unwrap(), self.len));
+        return Err(InsufficientData::with_required(
+          NonZeroUsize::new(size).unwrap(),
+          self.len,
+        ));
       }
 
-      // SAFETY: We have checked the buffer size.
-      unsafe { Ok(self.get_slice_mut_unchecked(size)) }
+      Ok(&mut self[..size])
     }
 
-    /// Get a mutable byte slice from the buffer, without doing bounds checking.
+    /// Returns the first `size` bytes mutably without bounds checking.
     ///
-    /// For a safe alternative see [`get_slice_mut`](Self::get_slice_mut).
-    ///
-    /// ## Safety
-    ///
-    /// Calling this method if the buffer does not have enough bytes to read the slice is *[undefined behavior]*.
-    ///
-    /// [undefined behavior]: https://doc.rust-lang.org/reference/behavior-considered-undefined.html
+    /// # Safety
+    /// Calling this method when `size > self.len()` is undefined behavior.
     #[inline]
     pub unsafe fn get_slice_mut_unchecked(&mut self, size: usize) -> &mut [u8] {
-      let buf = self.buffer_mut();
-      &mut buf[..size]
+      if size == 0 {
+        return &mut [];
+      }
+      // SAFETY: Caller guarantees `[0..size)` is initialized and in-bounds.
+      unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr(), size) }
     }
   };
   ($($ty:ident), +$(,)?) => {
@@ -831,54 +837,45 @@ macro_rules! impl_bytes_utils {
     )*
   };
   (8) => {
-    /// Get a `u8` value from the buffer, return an error if the buffer does not have enough bytes.
+    /// Pops a `u8` from the end of the initialized prefix.
     #[inline]
     pub fn get_u8(&mut self) -> Result<u8, InsufficientData> {
       if self.len < 1 {
         return Err(InsufficientData::with_required(NonZeroUsize::new(1).unwrap(), self.len));
       }
 
-      // SAFETY: We have checked the buffer size.
+      // SAFETY: Checked `self.len >= 1`.
       unsafe { Ok(self.get_u8_unchecked()) }
     }
 
-    /// Get a `u8` value from the buffer, without doing bounds checking.
+    /// Pops a `u8` from the end of the initialized prefix without bounds checking.
     ///
-    /// For a safe alternative see [`get_u8`](Self::get_u8).
-    ///
-    /// ## Safety
-    ///
-    /// Calling this method if the buffer does not have enough bytes to read the value is *[undefined behavior]*.
-    ///
-    /// [undefined behavior]: https://doc.rust-lang.org/reference/behavior-considered-undefined.html
+    /// # Safety
+    /// Calling this method when `self.len() == 0` is undefined behavior.
     #[inline]
     pub unsafe fn get_u8_unchecked(&mut self) -> u8 {
       let cur = self.len - 1;
-      let buf = self.buffer();
-      let value = buf[cur];
+      // SAFETY: Caller guarantees `self.len >= 1` and byte `cur` is initialized.
+      let value = unsafe { *self.as_ptr().add(cur) };
       self.len -= 1;
       value
     }
 
-    /// Get a `i8` value from the buffer, return an error if the buffer does not have enough bytes.
+    /// Pops an `i8` from the end of the initialized prefix.
     #[inline]
     pub fn get_i8(&mut self) -> Result<i8, InsufficientData> {
       self.get_u8().map(|v| v as i8)
     }
 
-    /// Get a `i8` value from the buffer, without doing bounds checking.
+    /// Pops an `i8` from the end of the initialized prefix without bounds checking.
     ///
-    /// For a safe alternative see [`get_i8`](Self::get_i8).
-    ///
-    /// ## Safety
-    ///
-    /// Calling this method if the buffer does not have enough bytes to read the value is *[undefined behavior]*.
-    ///
-    /// [undefined behavior]: https://doc.rust-lang.org/reference/behavior-considered-undefined.html
+    /// # Safety
+    /// Calling this method when `self.len() == 0` is undefined behavior.
     #[inline]
-    pub unsafe fn get_i8_unchecked(&mut self) -> i8 { unsafe {
-      self.get_u8_unchecked() as i8
-    }}
+    pub unsafe fn get_i8_unchecked(&mut self) -> i8 {
+      // SAFETY: Caller guarantees `self.len >= 1`.
+      unsafe { self.get_u8_unchecked() as i8 }
+    }
   };
 }
 
@@ -901,24 +898,6 @@ macro_rules! impl_write_in {
 }
 
 macro_rules! impl_write {
-  ($ident: ident) => {
-    #[cfg(feature = "std")]
-    impl std::io::Write for $ident {
-      impl_write_in!();
-    }
-  };
-  ($ident: ident<'a>) => {
-    #[cfg(feature = "std")]
-    impl<'a> std::io::Write for $ident<'a> {
-      impl_write_in!();
-    }
-  };
-  ($ident: ident<T>) => {
-    #[cfg(feature = "std")]
-    impl<T> std::io::Write for $ident<T> {
-      impl_write_in!();
-    }
-  };
   ($ident: ident<A>) => {
     #[cfg(feature = "std")]
     impl<A: $crate::offset::Allocator> std::io::Write for $ident<A> {
@@ -933,7 +912,11 @@ macro_rules! impl_write {
   };
 }
 
-/// The metadata of the structs allocated from ARENA.
+pub(crate) use impl_bytes_mut_utils;
+pub(crate) use impl_bytes_utils;
+pub(crate) use impl_write;
+
+/// Metadata describing an allocated region within an `offset` arena.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Meta {
   parent_ptr: *const u8,
@@ -948,7 +931,7 @@ unsafe impl Sync for Meta {}
 
 impl Meta {
   #[inline]
-  const fn null(parent_ptr: *const u8) -> Self {
+  pub(crate) const fn null(parent_ptr: *const u8) -> Self {
     Self {
       parent_ptr,
       memory_offset: 0,
@@ -959,20 +942,22 @@ impl Meta {
   }
 
   #[inline]
-  const fn new(parent_ptr: *const u8, memory_offset: u32, memory_size: u32) -> Self {
+  pub(crate) const fn new(parent_ptr: *const u8, memory_offset: u32, memory_size: u32) -> Self {
     Self {
       parent_ptr,
       memory_offset,
       memory_size,
-      // just set the ptr_offset to the memory_offset, and ptr_size to the memory_size.
-      // we will align the ptr_offset and ptr_size when it should be aligned.
       ptr_offset: memory_offset,
       ptr_size: memory_size,
     }
   }
 
   #[inline]
-  unsafe fn clear<A: Allocator>(&self, arena: &A) {
+  pub(crate) unsafe fn clear<A: Allocator>(&self, arena: &A) {
+    if self.ptr_size == 0 {
+      return;
+    }
+    // SAFETY: Caller owns `[ptr_offset .. ptr_offset + ptr_size)` exclusively.
     unsafe {
       let ptr = arena.raw_mut_ptr().add(self.ptr_offset as usize);
       core::ptr::write_bytes(ptr, 0, self.ptr_size as usize);
@@ -980,16 +965,35 @@ impl Meta {
   }
 
   #[inline]
-  fn align_to<T>(&mut self) {
+  pub(crate) fn align_to_runtime(&mut self, align: u32, exact_size: Option<u32>) {
+    self.ptr_offset = align_offset_for_base_align(self.parent_ptr, self.memory_offset, align)
+      .expect("aligned offset exceeds arena range");
+    let avail = self
+      .memory_offset
+      .checked_add(self.memory_size)
+      .and_then(|end| end.checked_sub(self.ptr_offset))
+      .expect("aligned payload exceeds its backing allocation");
+    self.ptr_size = match exact_size {
+      Some(sz) => {
+        assert!(sz <= avail, "requested payload exceeds backing allocation");
+        sz
+      }
+      None => avail,
+    };
+  }
+
+  #[cfg(test)]
+  #[inline]
+  pub(crate) fn align_to<T>(&mut self) {
     self.align_bytes_to::<T>();
     let size = u32::try_from(mem::size_of::<T>()).expect("type size checked before allocation");
     assert!(size <= self.ptr_size, "type exceeds its backing allocation");
     self.ptr_size = size;
   }
 
+  #[cfg(test)]
   #[inline]
-  fn align_bytes_to<T>(&mut self) {
-    // The bump path reserves exact padding and the freelist reserves the maximum.
+  pub(crate) fn align_bytes_to<T>(&mut self) {
     self.ptr_offset = align_offset_for_base::<T>(self.parent_ptr, self.memory_offset)
       .expect("aligned offset exceeds arena range");
     self.ptr_size = self
@@ -1000,12 +1004,6 @@ impl Meta {
   }
 }
 
-mod bytes;
-pub use bytes::*;
-
-mod object;
-pub use object::*;
-
 #[cfg(feature = "allocator_api2")]
 macro_rules! impl_core_allocator {
   ($arena:ty, $($mod:ident)::+) => {
@@ -1013,15 +1011,20 @@ macro_rules! impl_core_allocator {
       &self,
       layout: core::alloc::Layout,
     ) -> Result<core::ptr::NonNull<[u8]>, $($mod)::+::AllocError> {
+      if self.read_only() {
+        return Err($($mod)::+::AllocError);
+      }
+      if self.is_ondisk() && layout.align() > self.effective_page_align_cap() {
+        return Err($($mod)::+::AllocError);
+      }
       if layout.size() == 0 {
         return Ok(core::ptr::NonNull::slice_from_raw_parts(layout.dangling_ptr(), 0));
       }
 
-      // We store an 8-byte header (memory_offset: u32, memory_size: u32) before the
-      // user-visible pointer. Over-allocate to guarantee alignment after this header.
-      let header_size = core::mem::size_of::<u32>() * 2; // 8 bytes
+      // Store an 8-byte header (`memory_offset: u32, memory_size: u32`) immediately preceding
+      // the returned aligned pointer so `deallocate` can recover the backing span.
+      let header_size = core::mem::size_of::<u32>() * 2;
       let align = layout.align();
-      // Total extra: header + worst-case alignment padding
       let extra = header_size
         .checked_add(align)
         .and_then(|v| v.checked_sub(1))
@@ -1033,36 +1036,34 @@ macro_rules! impl_core_allocator {
         .ok_or($($mod)::+::AllocError)?;
 
       let mut buf = Allocator::alloc_bytes(self, total).map_err(|_| $($mod)::+::AllocError)?;
-
       let memory_offset = Buffer::buffer_offset(&buf) as u32;
       let memory_size = Buffer::buffer_capacity(&buf) as u32;
 
-      // Detach so the arena doesn't dealloc when BytesRefMut drops
+      // SAFETY: Detach so ownership transfers to the returned `NonNull<[u8]>`.
       unsafe { Buffer::detach(&mut buf) };
+      drop(buf);
 
-      // Use the arena's raw pointer for provenance that outlives the BytesRefMut
+      // Derive from the arena's root pointer for strict provenance across `deallocate`.
       let base_ptr = Allocator::raw_mut_ptr(self);
-
-      // Find the aligned pointer after the header
-      let buf_ptr = unsafe { base_ptr.add(memory_offset as usize) };
-      let header_end = unsafe { buf_ptr.add(header_size) };
-      let aligned_ptr = {
-        let addr = header_end as usize;
-        let aligned_addr = (addr + align - 1) & !(align - 1);
-        let offset = aligned_addr - addr;
-        unsafe { header_end.add(offset) }
+      // SAFETY: `memory_offset + header_size + pad + layout.size() <= memory_offset + memory_size <= cap`.
+      let aligned_ptr = unsafe {
+        let buf_ptr = base_ptr.add(memory_offset as usize);
+        let header_end = buf_ptr.add(header_size);
+        let pad = header_end.align_offset(align);
+        header_end.add(pad)
       };
 
-      // Write the memory_offset and memory_size just before the aligned pointer
+      // SAFETY: `header_size` bytes immediately precede `aligned_ptr` inside `[memory_offset..memory_offset + memory_size)`.
       unsafe {
         let meta_ptr = aligned_ptr.sub(header_size);
-        core::ptr::write_unaligned(meta_ptr as *mut u32, memory_offset);
+        core::ptr::write_unaligned(meta_ptr.cast::<u32>(), memory_offset);
         core::ptr::write_unaligned(
-          meta_ptr.add(core::mem::size_of::<u32>()) as *mut u32,
+          meta_ptr.add(core::mem::size_of::<u32>()).cast::<u32>(),
           memory_size,
         );
       }
 
+      // SAFETY: `aligned_ptr` lies within the non-null arena backing.
       let ptr = unsafe { core::ptr::NonNull::new_unchecked(aligned_ptr) };
       Ok(core::ptr::NonNull::slice_from_raw_parts(ptr, layout.size()))
     }
@@ -1072,27 +1073,26 @@ macro_rules! impl_core_allocator {
         return;
       }
 
+      // SAFETY: `ptr` was returned by `allocate` on this arena, and `base_ptr` carries
+      // provenance over both the user slice and its preceding 8-byte header.
       unsafe {
         let header_size = core::mem::size_of::<u32>() * 2;
-        // Compute the offset of the metadata within the arena from the returned pointer.
-        // We use the arena's raw pointer for provenance to avoid Stacked Borrows issues,
-        // since the returned pointer's tag may not cover the metadata region.
         let base_ptr = Allocator::raw_mut_ptr(self);
         let ptr_offset = ptr.as_ptr().offset_from(base_ptr) as usize;
         let meta_ptr = base_ptr.add(ptr_offset - header_size);
-        let memory_offset = core::ptr::read_unaligned(meta_ptr as *const u32);
+        let memory_offset = core::ptr::read_unaligned(meta_ptr.cast::<u32>());
         let memory_size =
-          core::ptr::read_unaligned(meta_ptr.add(core::mem::size_of::<u32>()) as *const u32);
+          core::ptr::read_unaligned(meta_ptr.add(core::mem::size_of::<u32>()).cast::<u32>());
         Allocator::dealloc(self, memory_offset, memory_size);
       }
     }
   };
 }
 
-/// Lock-free allocator allocator can be used in concurrent environments.
+/// Lock-free concurrent `offset` arena allocator.
 #[cfg(target_has_atomic = "64")]
 #[cfg_attr(docsrs, doc(cfg(target_has_atomic = "64")))]
 pub mod sync;
 
-/// allocator allocator for single-threaded environments.
+/// Single-threaded `offset` arena allocator.
 pub mod unsync;

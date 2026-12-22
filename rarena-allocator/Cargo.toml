@@ -44,6 +44,7 @@ offset = [
   "dep:either",
   "dep:paste",
   "dep:varing",
+  "dep:vitrina",
 ]
 memmap = ["dep:memmap2", "dep:fs4"]
 allocator_api2 = ["dep:allocator-api2"]
@@ -94,6 +95,11 @@ harness = false
 required-features = ["std", "offset"]
 
 [[bench]]
+name = "offset_perf"
+harness = false
+required-features = ["std", "offset"]
+
+[[bench]]
 name = "w3_epoch"
 harness = false
 required-features = ["std", "mem"]
@@ -119,5 +125,6 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(docsrs)',
   'cfg(loom)',
   'cfg(rarena_asan_poison)',
+  'cfg(rarena_msan_neg)',
   'cfg(tarpaulin)',
 ] }
