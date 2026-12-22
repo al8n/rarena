@@ -1,0 +1,1 @@
+error[E0080]: evaluation panicked: SizeClassTable::SLOTS last entry must equal 1 << SMALL_MAX_SHIFT

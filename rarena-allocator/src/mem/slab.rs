@@ -1299,3 +1299,6 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     );
   }
 }
+
+#[cfg(test)]
+mod tests;

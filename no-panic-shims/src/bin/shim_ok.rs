@@ -8,9 +8,16 @@ use core::{
 use no_panic::no_panic;
 
 use rarena_allocator::mem::{
-  BackingKind, DefaultTlsfProfile, DetailedMetrics, EpochOptions, FallbackGlobal, LocalEpochArena,
-  LocalTlsfArena, MemoryOptions, NoMetrics, Options, PurgeMode, ReturnError, TlsfOptions,
+  BackingKind, BitmapTracker, DefaultSlabClasses, DefaultTlsfProfile, DetailedMetrics,
+  EpochOptions, FallbackGlobal, IntrusiveFreelist, LocalEpochArena, LocalSlabArena, LocalTlsfArena,
+  MemoryOptions, NoMetrics, Options, PurgeMode, ReturnError, SizeClassTable, SlabOptions,
+  TlsfOptions,
 };
+
+struct Small4KClasses;
+impl SizeClassTable for Small4KClasses {
+  const SLOTS: &'static [usize] = &[8, 16, 32, 64, 128, 256, 512, 1024, 2048];
+}
 
 #[cfg_attr(not(debug_assertions), no_panic)]
 #[inline(never)]
@@ -188,6 +195,216 @@ fn exercise_local_mmap(sz1: usize, align: usize) -> usize {
   }
   let _ = arena.advance_epoch();
   let _ = arena.reset_idle();
+  if let Ok(r) = arena.purge(PurgeMode::ReleasePhysical) {
+    acc = acc.wrapping_add(r.advised_attempted_bytes());
+  }
+  acc
+}
+
+#[cfg_attr(not(debug_assertions), no_panic)]
+#[inline(never)]
+fn exercise_slab_external_freelist_no_metrics(
+  buf: &mut [MaybeUninit<u8>],
+  sz1: usize,
+  sz2: usize,
+  align: usize,
+) -> usize {
+  let Ok(l1) = Layout::from_size_align(sz1, align) else {
+    return 0;
+  };
+  let Ok(l2) = Layout::from_size_align(sz2, align) else {
+    return 0;
+  };
+  let Ok(arena) = LocalSlabArena::<
+    Small4KClasses,
+    IntrusiveFreelist,
+    12,
+    11,
+    ReturnError,
+    NoMetrics,
+  >::try_from_slice(buf, Options::new()) else {
+    return 0;
+  };
+
+  let mut acc = 0usize;
+  if let Ok(p) = arena.allocate(l1) {
+    acc = acc.wrapping_add(p.len());
+    let (p, cur) = if l2.size() >= l1.size() {
+      // SAFETY: p is live and fits l1.
+      match unsafe { arena.grow(p.cast(), l1, l2) } {
+        Ok(next) => (next, l2),
+        Err(_) => (p, l1),
+      }
+    } else {
+      // SAFETY: p is live and fits l1.
+      match unsafe { arena.shrink(p.cast(), l1, l2) } {
+        Ok(next) => (next, l2),
+        Err(_) => (p, l1),
+      }
+    };
+    // SAFETY: p is live and fits cur.
+    unsafe { arena.deallocate(p.cast(), cur) };
+  }
+  if let Ok(p) = arena.allocate_zeroed(l1) {
+    acc = acc.wrapping_add(p.len());
+    // SAFETY: p is live and fits l1.
+    unsafe { arena.deallocate(p.cast(), l1) };
+  }
+  let _ = arena.set_slab_empty_page_cache_limit(1);
+  if let Ok(s) = arena.stats()
+    && let Some(sl) = s.slab()
+  {
+    acc = acc.wrapping_add(sl.empty_cached_pages());
+  }
+  if let Ok(d) = arena.take_diagnostics() {
+    acc = acc.wrapping_add(d.oom_events() as usize);
+  }
+  if let Ok(r) = arena.purge(PurgeMode::ToPool) {
+    acc = acc.wrapping_add(r.returned_to_pool_bytes());
+  }
+  if let Ok(r) = arena.purge(PurgeMode::ReleasePhysical) {
+    acc = acc.wrapping_add(r.scanned_free_bytes());
+  }
+  acc
+}
+
+#[cfg_attr(not(debug_assertions), no_panic)]
+#[inline(never)]
+fn exercise_slab_external_bitmap_detailed(
+  buf: &mut [MaybeUninit<u8>],
+  sz1: usize,
+  sz2: usize,
+  align: usize,
+) -> usize {
+  let Ok(l1) = Layout::from_size_align(sz1, align) else {
+    return 0;
+  };
+  let Ok(l2) = Layout::from_size_align(sz2, align) else {
+    return 0;
+  };
+  let opts = Options::new()
+    .with_memory(MemoryOptions::new().with_zero_on_free(true))
+    .with_slab(SlabOptions::new().with_empty_page_cache_limit(2));
+  let Ok(arena) = LocalSlabArena::<
+    Small4KClasses,
+    BitmapTracker,
+    12,
+    11,
+    ReturnError,
+    DetailedMetrics,
+  >::try_from_slice(buf, opts) else {
+    return 0;
+  };
+
+  let mut acc = 0usize;
+  if let Ok(p) = arena.allocate(l1) {
+    let (p, cur) = if l2.size() >= l1.size() {
+      // SAFETY: p is live and fits l1.
+      match unsafe { arena.grow_zeroed(p.cast(), l1, l2) } {
+        Ok(next) => (next, l2),
+        Err(_) => (p, l1),
+      }
+    } else {
+      // SAFETY: p is live and fits l1.
+      match unsafe { arena.shrink(p.cast(), l1, l2) } {
+        Ok(next) => (next, l2),
+        Err(_) => (p, l1),
+      }
+    };
+    // SAFETY: p is live and fits cur.
+    unsafe { arena.deallocate(p.cast(), cur) };
+  }
+  let _ = arena.set_slab_empty_page_cache_limit(0);
+  if let Ok(s) = arena.stats() {
+    acc = acc.wrapping_add(s.total_live_allocs());
+    if let Some(m) = s.metrics() {
+      acc = acc.wrapping_add(m.alloc_count() as usize);
+    }
+  }
+  let _ = arena.take_diagnostics();
+  let _ = arena.purge(PurgeMode::ToPool);
+  acc
+}
+
+#[cfg_attr(not(debug_assertions), no_panic)]
+#[inline(never)]
+fn exercise_slab_owned_fallback(sz1: usize, sz2: usize, align: usize) -> usize {
+  let Ok(l1) = Layout::from_size_align(sz1, align) else {
+    return 0;
+  };
+  let Ok(l2) = Layout::from_size_align(sz2, align) else {
+    return 0;
+  };
+  let opts = Options::new().with_memory(
+    MemoryOptions::new()
+      .with_backing(BackingKind::AlignedHeap)
+      .with_virtual_capacity(256 * 1024),
+  );
+  let Ok(arena) = LocalSlabArena::<
+    DefaultSlabClasses,
+    BitmapTracker,
+    16,
+    13,
+    FallbackGlobal,
+    DetailedMetrics,
+  >::try_new(opts) else {
+    return 0;
+  };
+  let mut acc = 0usize;
+  if let Ok(p) = arena.allocate(l1) {
+    acc = acc.wrapping_add(p.len());
+    let (p, cur) = if l2.size() >= l1.size() {
+      // SAFETY: p is live and fits l1.
+      match unsafe { arena.grow_zeroed(p.cast(), l1, l2) } {
+        Ok(next) => (next, l2),
+        Err(_) => (p, l1),
+      }
+    } else {
+      // SAFETY: p is live and fits l1.
+      match unsafe { arena.shrink(p.cast(), l1, l2) } {
+        Ok(next) => (next, l2),
+        Err(_) => (p, l1),
+      }
+    };
+    // SAFETY: p is live and fits cur.
+    unsafe { arena.deallocate(p.cast(), cur) };
+  }
+  let _ = arena.purge(PurgeMode::ReleasePhysical);
+  if let Ok(s) = arena.stats()
+    && let Some(sl) = s.slab()
+  {
+    acc = acc.wrapping_add(sl.live_slot_bytes());
+  }
+  acc
+}
+
+#[cfg_attr(not(debug_assertions), no_panic)]
+#[inline(never)]
+fn exercise_slab_mmap(sz1: usize, align: usize) -> usize {
+  let Ok(l1) = Layout::from_size_align(sz1, align) else {
+    return 0;
+  };
+  let opts = Options::new().with_memory(
+    MemoryOptions::new()
+      .with_backing(BackingKind::AnonymousMmap)
+      .with_virtual_capacity(256 * 1024),
+  );
+  let Ok(arena) = LocalSlabArena::<
+    DefaultSlabClasses,
+    IntrusiveFreelist,
+    16,
+    13,
+    ReturnError,
+    NoMetrics,
+  >::try_new(opts) else {
+    return 0;
+  };
+  let mut acc = 0usize;
+  if let Ok(p) = arena.allocate(l1) {
+    acc = acc.wrapping_add(p.len());
+    // SAFETY: p is live and fits l1.
+    unsafe { arena.deallocate(p.cast(), l1) };
+  }
   if let Ok(r) = arena.purge(PurgeMode::ReleasePhysical) {
     acc = acc.wrapping_add(r.advised_attempted_bytes());
   }
@@ -380,6 +597,216 @@ fn exercise_tlsf_mmap(sz1: usize, align: usize) -> usize {
   acc
 }
 
+#[cfg_attr(not(debug_assertions), no_panic)]
+#[inline(never)]
+fn exercise_slab_external_freelist_no_metrics(
+  buf: &mut [MaybeUninit<u8>],
+  sz1: usize,
+  sz2: usize,
+  align: usize,
+) -> usize {
+  let Ok(l1) = Layout::from_size_align(sz1, align) else {
+    return 0;
+  };
+  let Ok(l2) = Layout::from_size_align(sz2, align) else {
+    return 0;
+  };
+  let Ok(arena) = LocalSlabArena::<
+    Small4KClasses,
+    IntrusiveFreelist,
+    12,
+    11,
+    ReturnError,
+    NoMetrics,
+  >::try_from_slice(buf, Options::new()) else {
+    return 0;
+  };
+
+  let mut acc = 0usize;
+  if let Ok(p) = arena.allocate(l1) {
+    acc = acc.wrapping_add(p.len());
+    let (p, cur) = if l2.size() >= l1.size() {
+      // SAFETY: p is live and fits l1.
+      match unsafe { arena.grow(p.cast(), l1, l2) } {
+        Ok(next) => (next, l2),
+        Err(_) => (p, l1),
+      }
+    } else {
+      // SAFETY: p is live and fits l1.
+      match unsafe { arena.shrink(p.cast(), l1, l2) } {
+        Ok(next) => (next, l2),
+        Err(_) => (p, l1),
+      }
+    };
+    // SAFETY: p is live and fits cur.
+    unsafe { arena.deallocate(p.cast(), cur) };
+  }
+  if let Ok(p) = arena.allocate_zeroed(l1) {
+    acc = acc.wrapping_add(p.len());
+    // SAFETY: p is live and fits l1.
+    unsafe { arena.deallocate(p.cast(), l1) };
+  }
+  let _ = arena.set_slab_empty_page_cache_limit(1);
+  if let Ok(s) = arena.stats()
+    && let Some(sl) = s.slab()
+  {
+    acc = acc.wrapping_add(sl.empty_cached_pages());
+  }
+  if let Ok(d) = arena.take_diagnostics() {
+    acc = acc.wrapping_add(d.oom_events() as usize);
+  }
+  if let Ok(r) = arena.purge(PurgeMode::ToPool) {
+    acc = acc.wrapping_add(r.returned_to_pool_bytes());
+  }
+  if let Ok(r) = arena.purge(PurgeMode::ReleasePhysical) {
+    acc = acc.wrapping_add(r.scanned_free_bytes());
+  }
+  acc
+}
+
+#[cfg_attr(not(debug_assertions), no_panic)]
+#[inline(never)]
+fn exercise_slab_external_bitmap_detailed(
+  buf: &mut [MaybeUninit<u8>],
+  sz1: usize,
+  sz2: usize,
+  align: usize,
+) -> usize {
+  let Ok(l1) = Layout::from_size_align(sz1, align) else {
+    return 0;
+  };
+  let Ok(l2) = Layout::from_size_align(sz2, align) else {
+    return 0;
+  };
+  let opts = Options::new()
+    .with_memory(MemoryOptions::new().with_zero_on_free(true))
+    .with_slab(SlabOptions::new().with_empty_page_cache_limit(2));
+  let Ok(arena) = LocalSlabArena::<
+    Small4KClasses,
+    BitmapTracker,
+    12,
+    11,
+    ReturnError,
+    DetailedMetrics,
+  >::try_from_slice(buf, opts) else {
+    return 0;
+  };
+
+  let mut acc = 0usize;
+  if let Ok(p) = arena.allocate(l1) {
+    let (p, cur) = if l2.size() >= l1.size() {
+      // SAFETY: p is live and fits l1.
+      match unsafe { arena.grow_zeroed(p.cast(), l1, l2) } {
+        Ok(next) => (next, l2),
+        Err(_) => (p, l1),
+      }
+    } else {
+      // SAFETY: p is live and fits l1.
+      match unsafe { arena.shrink(p.cast(), l1, l2) } {
+        Ok(next) => (next, l2),
+        Err(_) => (p, l1),
+      }
+    };
+    // SAFETY: p is live and fits cur.
+    unsafe { arena.deallocate(p.cast(), cur) };
+  }
+  let _ = arena.set_slab_empty_page_cache_limit(0);
+  if let Ok(s) = arena.stats() {
+    acc = acc.wrapping_add(s.total_live_allocs());
+    if let Some(m) = s.metrics() {
+      acc = acc.wrapping_add(m.alloc_count() as usize);
+    }
+  }
+  let _ = arena.take_diagnostics();
+  let _ = arena.purge(PurgeMode::ToPool);
+  acc
+}
+
+#[cfg_attr(not(debug_assertions), no_panic)]
+#[inline(never)]
+fn exercise_slab_owned_fallback(sz1: usize, sz2: usize, align: usize) -> usize {
+  let Ok(l1) = Layout::from_size_align(sz1, align) else {
+    return 0;
+  };
+  let Ok(l2) = Layout::from_size_align(sz2, align) else {
+    return 0;
+  };
+  let opts = Options::new().with_memory(
+    MemoryOptions::new()
+      .with_backing(BackingKind::AlignedHeap)
+      .with_virtual_capacity(256 * 1024),
+  );
+  let Ok(arena) = LocalSlabArena::<
+    DefaultSlabClasses,
+    BitmapTracker,
+    16,
+    13,
+    FallbackGlobal,
+    DetailedMetrics,
+  >::try_new(opts) else {
+    return 0;
+  };
+  let mut acc = 0usize;
+  if let Ok(p) = arena.allocate(l1) {
+    acc = acc.wrapping_add(p.len());
+    let (p, cur) = if l2.size() >= l1.size() {
+      // SAFETY: p is live and fits l1.
+      match unsafe { arena.grow_zeroed(p.cast(), l1, l2) } {
+        Ok(next) => (next, l2),
+        Err(_) => (p, l1),
+      }
+    } else {
+      // SAFETY: p is live and fits l1.
+      match unsafe { arena.shrink(p.cast(), l1, l2) } {
+        Ok(next) => (next, l2),
+        Err(_) => (p, l1),
+      }
+    };
+    // SAFETY: p is live and fits cur.
+    unsafe { arena.deallocate(p.cast(), cur) };
+  }
+  let _ = arena.purge(PurgeMode::ReleasePhysical);
+  if let Ok(s) = arena.stats()
+    && let Some(sl) = s.slab()
+  {
+    acc = acc.wrapping_add(sl.live_slot_bytes());
+  }
+  acc
+}
+
+#[cfg_attr(not(debug_assertions), no_panic)]
+#[inline(never)]
+fn exercise_slab_mmap(sz1: usize, align: usize) -> usize {
+  let Ok(l1) = Layout::from_size_align(sz1, align) else {
+    return 0;
+  };
+  let opts = Options::new().with_memory(
+    MemoryOptions::new()
+      .with_backing(BackingKind::AnonymousMmap)
+      .with_virtual_capacity(256 * 1024),
+  );
+  let Ok(arena) = LocalSlabArena::<
+    DefaultSlabClasses,
+    IntrusiveFreelist,
+    16,
+    13,
+    ReturnError,
+    NoMetrics,
+  >::try_new(opts) else {
+    return 0;
+  };
+  let mut acc = 0usize;
+  if let Ok(p) = arena.allocate(l1) {
+    acc = acc.wrapping_add(p.len());
+    // SAFETY: p is live and fits l1.
+    unsafe { arena.deallocate(p.cast(), l1) };
+  }
+  if let Ok(r) = arena.purge(PurgeMode::ReleasePhysical) {
+    acc = acc.wrapping_add(r.advised_attempted_bytes());
+  }
+  acc
+}
+
 #[cfg(all(
   not(target_family = "wasm"),
   any(
@@ -417,12 +844,16 @@ fn exercise_tlsf_mmap(sz1: usize, align: usize) -> usize {
 ))]
 mod tls_shims {
   use super::*;
-  use rarena_allocator::mem::{LocalEpochInner, LocalTlsfInner, tls::define_tls_arena};
+  use rarena_allocator::mem::{
+    LocalEpochInner, LocalSlabInner, LocalTlsfInner, tls::define_tls_arena,
+  };
 
   define_tls_arena!(struct TlsNoMetrics: LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>;);
   define_tls_arena!(struct TlsDetailed: LocalEpochInner<'static, 16, true, true, FallbackGlobal, DetailedMetrics>;);
   define_tls_arena!(struct TlsTlsfNoMetrics: LocalTlsfInner<'static, DefaultTlsfProfile, ReturnError, NoMetrics>;);
   define_tls_arena!(struct TlsTlsfDetailed: LocalTlsfInner<'static, DefaultTlsfProfile, FallbackGlobal, DetailedMetrics>;);
+  define_tls_arena!(struct TlsSlabNoMetrics: LocalSlabInner<'static, DefaultSlabClasses, IntrusiveFreelist, 16, 13, ReturnError, NoMetrics>;);
+  define_tls_arena!(struct TlsSlabDetailed: LocalSlabInner<'static, DefaultSlabClasses, BitmapTracker, 16, 13, FallbackGlobal, DetailedMetrics>;);
 
   #[cfg_attr(not(debug_assertions), no_panic)]
   #[inline(never)]
@@ -592,6 +1023,94 @@ mod tls_shims {
     }
     acc
   }
+
+  #[cfg_attr(not(debug_assertions), no_panic)]
+  #[inline(never)]
+  pub(super) fn exercise_tls_slab_no_metrics(sz1: usize, sz2: usize, align: usize) -> usize {
+    let Ok(l1) = Layout::from_size_align(sz1, align) else {
+      return 0;
+    };
+    let Ok(l2) = Layout::from_size_align(sz2, align) else {
+      return 0;
+    };
+    let opts = Options::new().with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AlignedHeap)
+        .with_virtual_capacity(256 * 1024),
+    );
+    let mut acc = 0usize;
+    if TlsSlabNoMetrics::init(opts).is_ok() {
+      let handle = TlsSlabNoMetrics::new();
+      if let Ok(p) = handle.allocate(l1) {
+        acc = acc.wrapping_add(p.len());
+        let (p, cur) = if l2.size() >= l1.size() {
+          // SAFETY: p is live and fits l1.
+          match unsafe { handle.grow(p.cast(), l1, l2) } {
+            Ok(next) => (next, l2),
+            Err(_) => (p, l1),
+          }
+        } else {
+          // SAFETY: p is live and fits l1.
+          match unsafe { handle.shrink(p.cast(), l1, l2) } {
+            Ok(next) => (next, l2),
+            Err(_) => (p, l1),
+          }
+        };
+        // SAFETY: p is live and fits cur.
+        unsafe { handle.deallocate(p.cast(), cur) };
+      }
+      let _ = TlsSlabNoMetrics::set_slab_empty_page_cache_limit(1);
+      let _ = TlsSlabNoMetrics::stats();
+      let _ = TlsSlabNoMetrics::take_diagnostics();
+      let _ = TlsSlabNoMetrics::purge(PurgeMode::ToPool);
+      let _ = TlsSlabNoMetrics::try_destroy();
+    }
+    acc
+  }
+
+  #[cfg_attr(not(debug_assertions), no_panic)]
+  #[inline(never)]
+  pub(super) fn exercise_tls_slab_detailed(sz1: usize, sz2: usize, align: usize) -> usize {
+    let Ok(l1) = Layout::from_size_align(sz1, align) else {
+      return 0;
+    };
+    let Ok(l2) = Layout::from_size_align(sz2, align) else {
+      return 0;
+    };
+    let opts = Options::new().with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AlignedHeap)
+        .with_virtual_capacity(256 * 1024),
+    );
+    let mut acc = 0usize;
+    if TlsSlabDetailed::init(opts).is_ok() {
+      let handle = TlsSlabDetailed::new();
+      if let Ok(p) = handle.allocate_zeroed(l1) {
+        acc = acc.wrapping_add(p.len());
+        let (p, cur) = if l2.size() >= l1.size() {
+          // SAFETY: p is live and fits l1.
+          match unsafe { handle.grow_zeroed(p.cast(), l1, l2) } {
+            Ok(next) => (next, l2),
+            Err(_) => (p, l1),
+          }
+        } else {
+          // SAFETY: p is live and fits l1.
+          match unsafe { handle.shrink(p.cast(), l1, l2) } {
+            Ok(next) => (next, l2),
+            Err(_) => (p, l1),
+          }
+        };
+        // SAFETY: p is live and fits cur.
+        unsafe { handle.deallocate(p.cast(), cur) };
+      }
+      let _ = TlsSlabDetailed::set_slab_empty_page_cache_limit(0);
+      let _ = TlsSlabDetailed::stats();
+      let _ = TlsSlabDetailed::take_diagnostics();
+      let _ = TlsSlabDetailed::purge(PurgeMode::ReleasePhysical);
+      let _ = TlsSlabDetailed::try_destroy();
+    }
+    acc
+  }
 }
 
 fn main() {
@@ -632,6 +1151,24 @@ fn main() {
     black_box(64),
   ));
   let _ = black_box(exercise_tlsf_mmap(black_box(128), black_box(64)));
+  let _ = black_box(exercise_slab_external_freelist_no_metrics(
+    black_box(&mut storage),
+    black_box(64),
+    black_box(256),
+    black_box(16),
+  ));
+  let _ = black_box(exercise_slab_external_bitmap_detailed(
+    black_box(&mut storage),
+    black_box(128),
+    black_box(64),
+    black_box(16),
+  ));
+  let _ = black_box(exercise_slab_owned_fallback(
+    black_box(64),
+    black_box(512),
+    black_box(16),
+  ));
+  let _ = black_box(exercise_slab_mmap(black_box(128), black_box(16)));
 
   #[cfg(all(
     not(target_family = "wasm"),
@@ -688,6 +1225,16 @@ fn main() {
       black_box(64),
       black_box(256),
       black_box(64),
+    ));
+    let _ = black_box(tls_shims::exercise_tls_slab_no_metrics(
+      black_box(64),
+      black_box(256),
+      black_box(16),
+    ));
+    let _ = black_box(tls_shims::exercise_tls_slab_detailed(
+      black_box(64),
+      black_box(256),
+      black_box(16),
     ));
   }
 }

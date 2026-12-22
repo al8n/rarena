@@ -1,0 +1,24 @@
+error[E0277]: the trait bound `LocalSlabInner<'static>: LocalEpochBackend` is not satisfied
+ --> tests/ui/tls_slab_no_epoch.rs:6:11
+  |
+6 |   let _ = SlabOnly::advance_epoch();
+  |           ^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `LocalEpochBackend` is not implemented for `LocalSlabInner<'static>`
+  |
+help: the trait `LocalEpochBackend` is implemented for `LocalEpochInner<'_, P, T, R, O, M>`
+ --> src/mem/local.rs
+  |
+  | / impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy> LocalEpochBackend
+  | |   for LocalEpochInner<'_, P, T, R, O, M>
+  | |________________________________________^
+note: required by a bound in `SlabOnly::advance_epoch`
+ --> tests/ui/tls_slab_no_epoch.rs:3:1
+  |
+3 | define_tls_arena!(struct SlabOnly: LocalSlabInner<'static>;);
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `SlabOnly::advance_epoch`
+  |
+ ::: src/mem/tls.rs
+  |
+  |     impl $name {
+...
+  |       pub fn advance_epoch<__RarenaEpoch>() -> ::core::result::Result<(), $crate::mem::TlsControlError>
+  = note: this error originates in the macro `$crate::define_tls_arena` which comes from the expansion of the macro `define_tls_arena` (in Nightly builds, run with -Z macro-backtrace for more info)
