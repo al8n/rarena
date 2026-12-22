@@ -1,8 +1,498 @@
 //! Compile-time profile configurations for `mem` allocator engines.
 
-use core::mem::size_of;
+use core::{
+  marker::PhantomData,
+  mem::{align_of, size_of},
+};
 
-use super::sealed;
+use super::{
+  math::{checked_align_up, granule_size, is_valid_page_shift},
+  sealed,
+};
+
+/// Maximum number of size classes supported by a [`SizeClassTable`].
+pub const MAX_SLAB_CLASSES: usize = 64;
+
+/// Minimum guaranteed payload alignment in bytes for slab allocations (`align_of::<usize>()`).
+pub const MIN_GUARANTEED_ALIGN: usize = align_of::<usize>();
+
+/// Sentinel stored in `LUT_SMALL` when a request size has no fitting class in the table.
+pub(crate) const LUT_NONE: u8 = u8::MAX;
+
+/// Minimum supported `SMALL_MAX_SHIFT` (`16` B maximum small slot).
+pub(crate) const MIN_SMALL_MAX_SHIFT: u32 = 4;
+
+/// Returns `true` if `small_max_shift` lies in `4..page_shift` with a valid `page_shift`.
+#[inline]
+pub(crate) const fn is_valid_small_max_shift(small_max_shift: u32, page_shift: u32) -> bool {
+  is_valid_page_shift(page_shift)
+    && small_max_shift >= MIN_SMALL_MAX_SHIFT
+    && small_max_shift < page_shift
+}
+
+/// Declarative size-class table for [`LocalSlabArena`](super::LocalSlabArena).
+///
+/// This is the only user-implementable slab configuration trait. It exposes only a compile-time
+/// slice of slot sizes — zero methods and zero runtime callbacks — and is validated at compile
+/// time against `PAGE_SHIFT`, `SMALL_MAX_SHIFT`, and the selected [`FreeTracker`].
+pub trait SizeClassTable: 'static {
+  /// Strictly increasing slot sizes in bytes (`1..=64` classes), each `>= size_of::<usize>()`,
+  /// a multiple of [`MIN_GUARANTEED_ALIGN`], with `SLOTS[last] == (1 << SMALL_MAX_SHIFT)`.
+  const SLOTS: &'static [usize];
+}
+
+/// Sealed compile-time slot-tracking strategy for [`LocalSlabArena`](super::LocalSlabArena).
+pub trait FreeTracker: sealed::Sealed + 'static {
+  /// Whether this tracker uses the hierarchical 1/2/3-level bitmap layout (`true`)
+  /// or the intrusive page-relative freelist (`false`).
+  #[doc(hidden)]
+  const IS_BITMAP: bool;
+}
+
+/// Zero-overhead intrusive freelist tracker with lazy bump allocation and LIFO slot reuse.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct IntrusiveFreelist;
+
+impl sealed::Sealed for IntrusiveFreelist {}
+
+impl FreeTracker for IntrusiveFreelist {
+  const IS_BITMAP: bool = false;
+}
+
+/// Hierarchical 1/2/3-level bitmap tracker keeping cold slots untouched during allocation and
+/// deallocation.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BitmapTracker;
+
+impl sealed::Sealed for BitmapTracker {}
+
+impl FreeTracker for BitmapTracker {
+  const IS_BITMAP: bool = true;
+}
+
+/// Standard 36-class geometric size-class table (`8 B` to `8,192 B`, `SMALL_MAX_SHIFT = 13`).
+///
+/// Domain-scoped internal waste bounds (size-only):
+/// - `1..=8 B`: at most `700%` over request (`87.5%` over slot) at `1 -> 8`.
+/// - `9..=64 B`: at most `77.78%` over request (`43.75%` over slot) at `9 -> 16`.
+/// - `65..=8,192 B`: at most `24.97%` over request (`19.98%` over slot) at `4,097 -> 5,120`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GeometricClasses;
+
+impl SizeClassTable for GeometricClasses {
+  const SLOTS: &'static [usize] = &[
+    8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640,
+    768, 896, 1024, 1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192,
+  ];
+}
+
+/// 32-bit 40-class geometric size-class table (`4 B` to `8,192 B`, `SMALL_MAX_SHIFT = 13`).
+///
+/// Extends [`GeometricClasses`] with `4`-byte granularity classes below `32 B` on 32-bit targets
+/// while preserving the `24.97%` maximum waste bound across `65..=8,192 B`.
+#[cfg(target_pointer_width = "32")]
+#[cfg_attr(docsrs, doc(cfg(target_pointer_width = "32")))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GeometricClasses32;
+
+#[cfg(target_pointer_width = "32")]
+impl SizeClassTable for GeometricClasses32 {
+  const SLOTS: &'static [usize] = &[
+    4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384,
+    448, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144,
+    7168, 8192,
+  ];
+}
+
+/// Platform-selected default [`SizeClassTable`] (`GeometricClasses` on 64-bit targets,
+/// `GeometricClasses32` on 32-bit targets).
+#[cfg(target_pointer_width = "64")]
+pub type DefaultSlabClasses = GeometricClasses;
+
+/// Platform-selected default [`SizeClassTable`] (`GeometricClasses` on 64-bit targets,
+/// `GeometricClasses32` on 32-bit targets).
+#[cfg(target_pointer_width = "32")]
+pub type DefaultSlabClasses = GeometricClasses32;
+
+/// Hierarchical bitmap tier selected at compile time from a class's slot capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum BitmapTier {
+  /// `1..=64` slots: inline `l2: u64` in `SlabMeta`, `data_origin = 0`.
+  TierA = 0,
+  /// `65..=4,096` slots: inline `l1: u64` in `SlabMeta`, page-start `l2: [u64; W]`.
+  TierB = 1,
+  /// `4,097..=262,144` slots: inline `l0: u64`, page-start `l1: [u64; S]` + `l2: [u64; W]`.
+  TierC = 2,
+}
+
+/// Guaranteed alignment of every slot in a page-aligned slab of `slot_size`-byte slots.
+#[inline]
+pub(crate) const fn slot_align(slot_size: usize, page_size: usize) -> usize {
+  let low_bit = slot_size & slot_size.wrapping_neg();
+  if low_bit < page_size {
+    low_bit
+  } else {
+    page_size
+  }
+}
+
+/// Number of 64-bit leaf words `W(c) = ceil(c / 64)`.
+#[inline]
+pub(crate) const fn bitmap_words(cap: usize) -> usize {
+  cap.div_ceil(64)
+}
+
+/// Number of 64-bit level-1 summary words `S(c) = ceil(W(c) / 64)`.
+#[inline]
+pub(crate) const fn bitmap_l1_words(cap: usize) -> usize {
+  bitmap_words(cap).div_ceil(64)
+}
+
+/// Selects the exact hierarchical bitmap tier for `cap` (`1..=262,144`).
+#[inline]
+pub(crate) const fn bitmap_tier(cap: usize) -> BitmapTier {
+  if cap <= 64 {
+    BitmapTier::TierA
+  } else if cap <= 4_096 {
+    BitmapTier::TierB
+  } else {
+    BitmapTier::TierC
+  }
+}
+
+/// Computes the aligned page-relative data origin for a `BitmapTracker` page holding `cap` slots.
+#[inline]
+pub(crate) const fn bitmap_data_origin(cap: usize, align: usize) -> Option<usize> {
+  if cap <= 64 {
+    return Some(0);
+  }
+  let w = bitmap_words(cap);
+  let words = if cap <= 4_096 {
+    w
+  } else {
+    bitmap_l1_words(cap) + w
+  };
+  let raw_bytes = match words.checked_mul(8) {
+    Some(b) => b,
+    None => return None,
+  };
+  checked_align_up(raw_bytes, align)
+}
+
+/// Computes the maximum number of `slot_size`-byte slots (aligned to `align`) that fit inside a
+/// `page_size`-byte page together with the hierarchical bitmap header.
+pub(crate) const fn max_bitmap_slots(page_size: usize, slot_size: usize, align: usize) -> usize {
+  if slot_size == 0 || align == 0 || !align.is_power_of_two() || align > page_size {
+    return 0;
+  }
+  let max_by_div = page_size / slot_size;
+  let mut lo = 0usize;
+  let mut hi = if max_by_div < 262_144 {
+    max_by_div
+  } else {
+    262_144
+  };
+  while lo < hi {
+    let mid = lo + (hi - lo).div_ceil(2);
+    let fits = match bitmap_data_origin(mid, align) {
+      Some(origin) => match mid.checked_mul(slot_size) {
+        Some(payload) => match origin.checked_add(payload) {
+          Some(total) => total <= page_size,
+          None => false,
+        },
+        None => false,
+      },
+      None => false,
+    };
+    if fits {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  lo
+}
+
+/// Computes the 40-bit fixed-point reciprocal multiplier `ceil(2^40 / slot_size)` used by
+/// `BitmapTracker` deallocation to convert a page-relative slot offset to its slot index.
+#[inline]
+pub(crate) const fn slot_magic_mul(slot_size: usize) -> u64 {
+  let s = slot_size as u64;
+  ((1u64 << 40) + s - 1) / s
+}
+
+/// Builds the 257-entry compile-time fast-path lookup table for any [`SizeClassTable`].
+///
+/// `LUT_SMALL[0]` is always `u8::MAX`. For `k` in `1..=256`, `LUT_SMALL[k]` is the smallest class
+/// index `c` with `T::SLOTS[c] >= k * MIN_GUARANTEED_ALIGN`, or `u8::MAX` if none fits.
+pub(crate) const fn build_lut_small<T: SizeClassTable>() -> [u8; 257] {
+  let mut lut = [LUT_NONE; 257];
+  let slots = T::SLOTS;
+  let mut k = 1usize;
+  while k <= 256 {
+    let req = k * MIN_GUARANTEED_ALIGN;
+    let mut c = 0usize;
+    while c < slots.len() {
+      if slots[c] >= req {
+        lut[k] = c as u8;
+        break;
+      }
+      c += 1;
+    }
+    k += 1;
+  }
+  lut
+}
+
+/// Failure reason reported by compile-time slab configuration validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlabConfigError {
+  InvalidPageShift,
+  InvalidSmallMaxShift,
+  InvalidClassCount,
+  SlotBelowWordSize,
+  SlotNotAlignedMultiple,
+  SlotsNotStrictlyIncreasing,
+  LastSlotMismatch,
+  SlotCapBelowTwo,
+  DataOriginOverflow,
+}
+
+/// Validates a `(SizeClassTable, FreeTracker, PAGE_SHIFT, SMALL_MAX_SHIFT)` combination at compile
+/// time.
+pub(crate) const fn validate_slab_config<
+  C: SizeClassTable,
+  T: FreeTracker,
+  const PAGE_SHIFT: u32,
+  const SMALL_MAX_SHIFT: u32,
+>() -> Result<(), SlabConfigError> {
+  if !is_valid_page_shift(PAGE_SHIFT) {
+    return Err(SlabConfigError::InvalidPageShift);
+  }
+  if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
+    return Err(SlabConfigError::InvalidSmallMaxShift);
+  }
+  let slots = C::SLOTS;
+  if slots.is_empty() || slots.len() > MAX_SLAB_CLASSES {
+    return Err(SlabConfigError::InvalidClassCount);
+  }
+  let page_size = granule_size(PAGE_SHIFT);
+  let max_small = 1usize << SMALL_MAX_SHIFT;
+  let mut i = 0usize;
+  while i < slots.len() {
+    let s = slots[i];
+    if s < size_of::<usize>() {
+      return Err(SlabConfigError::SlotBelowWordSize);
+    }
+    if s & (MIN_GUARANTEED_ALIGN - 1) != 0 {
+      return Err(SlabConfigError::SlotNotAlignedMultiple);
+    }
+    if i > 0 && s <= slots[i - 1] {
+      return Err(SlabConfigError::SlotsNotStrictlyIncreasing);
+    }
+    let align = slot_align(s, page_size);
+    let cap = if T::IS_BITMAP {
+      max_bitmap_slots(page_size, s, align)
+    } else {
+      page_size / s
+    };
+    if cap < 2 {
+      return Err(SlabConfigError::SlotCapBelowTwo);
+    }
+    if T::IS_BITMAP && bitmap_data_origin(cap, align).is_none() {
+      return Err(SlabConfigError::DataOriginOverflow);
+    }
+    i += 1;
+  }
+  if slots[slots.len() - 1] != max_small {
+    return Err(SlabConfigError::LastSlotMismatch);
+  }
+  Ok(())
+}
+
+/// Compile-time assertion enforcing all slab configuration invariants.
+pub(crate) const fn assert_slab_config<
+  C: SizeClassTable,
+  T: FreeTracker,
+  const PAGE_SHIFT: u32,
+  const SMALL_MAX_SHIFT: u32,
+>() {
+  match validate_slab_config::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>() {
+    Ok(()) => {}
+    Err(SlabConfigError::InvalidPageShift) => panic!("slab PAGE_SHIFT must be in 12..=20"),
+    Err(SlabConfigError::InvalidSmallMaxShift) => {
+      panic!("slab SMALL_MAX_SHIFT must be in 4..PAGE_SHIFT")
+    }
+    Err(SlabConfigError::InvalidClassCount) => {
+      panic!("SizeClassTable::SLOTS length must be in 1..=64")
+    }
+    Err(SlabConfigError::SlotBelowWordSize) => {
+      panic!("SizeClassTable::SLOTS entries must be >= size_of::<usize>()")
+    }
+    Err(SlabConfigError::SlotNotAlignedMultiple) => {
+      panic!("SizeClassTable::SLOTS entries must be multiples of MIN_GUARANTEED_ALIGN")
+    }
+    Err(SlabConfigError::SlotsNotStrictlyIncreasing) => {
+      panic!("SizeClassTable::SLOTS entries must be strictly increasing")
+    }
+    Err(SlabConfigError::LastSlotMismatch) => {
+      panic!("SizeClassTable::SLOTS last entry must equal 1 << SMALL_MAX_SHIFT")
+    }
+    Err(SlabConfigError::SlotCapBelowTwo) => {
+      panic!("every slab size class must fit at least 2 slots per page")
+    }
+    Err(SlabConfigError::DataOriginOverflow) => {
+      panic!("bitmap data origin overflowed usize")
+    }
+  }
+}
+
+/// Precomputed per-class slab page geometry stored in `.rodata`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ClassGeom {
+  pub(crate) slot_size: u32,
+  pub(crate) slot_align: u32,
+  pub(crate) slot_cap: u32,
+  pub(crate) data_origin: u32,
+  pub(crate) magic_mul: u64,
+  pub(crate) l1_words: u8,
+  pub(crate) tier: BitmapTier,
+}
+
+impl ClassGeom {
+  const EMPTY: Self = Self {
+    slot_size: 0,
+    slot_align: 0,
+    slot_cap: 0,
+    data_origin: 0,
+    magic_mul: 0,
+    l1_words: 0,
+    tier: BitmapTier::TierA,
+  };
+}
+
+/// Builds the compile-time per-class geometry array for a validated slab configuration.
+pub(crate) const fn build_class_geom<
+  C: SizeClassTable,
+  T: FreeTracker,
+  const PAGE_SHIFT: u32,
+  const SMALL_MAX_SHIFT: u32,
+>() -> [ClassGeom; MAX_SLAB_CLASSES] {
+  assert_slab_config::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>();
+  let mut table = [ClassGeom::EMPTY; MAX_SLAB_CLASSES];
+  let page_size = granule_size(PAGE_SHIFT);
+  let slots = C::SLOTS;
+  let mut i = 0usize;
+  while i < slots.len() {
+    let s = slots[i];
+    let align = slot_align(s, page_size);
+    let (cap, data_origin, tier, l1_words) = if T::IS_BITMAP {
+      let cap = max_bitmap_slots(page_size, s, align);
+      let origin = match bitmap_data_origin(cap, align) {
+        Some(v) => v,
+        None => panic!("validated bitmap data origin must not overflow"),
+      };
+      let tier = bitmap_tier(cap);
+      let l1 = match tier {
+        BitmapTier::TierC => bitmap_l1_words(cap) as u8,
+        BitmapTier::TierA | BitmapTier::TierB => 0,
+      };
+      (cap, origin, tier, l1)
+    } else {
+      (page_size / s, 0, BitmapTier::TierA, 0)
+    };
+    table[i] = ClassGeom {
+      slot_size: s as u32,
+      slot_align: align as u32,
+      slot_cap: cap as u32,
+      data_origin: data_origin as u32,
+      magic_mul: slot_magic_mul(s),
+      l1_words,
+      tier,
+    };
+    i += 1;
+  }
+  table
+}
+
+/// Compile-time lookup tables and class selection for a concrete slab parameterization.
+pub(crate) struct SlabTable<C, T, const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32>(
+  PhantomData<(C, T)>,
+);
+
+impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32>
+  SlabTable<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>
+{
+  pub(crate) const LUT_SMALL: [u8; 257] = {
+    assert_slab_config::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>();
+    build_lut_small::<C>()
+  };
+
+  pub(crate) const CLASS_GEOM: [ClassGeom; MAX_SLAB_CLASSES] =
+    build_class_geom::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>();
+
+  /// Selects the smallest class index in `0..C::SLOTS.len()` satisfying both `size` and `align`.
+  #[inline(always)]
+  pub(crate) fn class_for(size: usize, align: usize) -> Option<usize> {
+    let lut = &Self::LUT_SMALL;
+    if size <= 256 * MIN_GUARANTEED_ALIGN && align <= MIN_GUARANTEED_ALIGN {
+      let idx = (size + (MIN_GUARANTEED_ALIGN - 1)) >> MIN_GUARANTEED_ALIGN.trailing_zeros();
+      let cls = lut.get(idx).copied()?;
+      return (cls != LUT_NONE).then_some(cls as usize);
+    }
+    Self::class_for_general(size, align)
+  }
+
+  #[inline]
+  fn class_for_general(size: usize, align: usize) -> Option<usize> {
+    if size == 0 || size > (1usize << SMALL_MAX_SHIFT) || align > granule_size(PAGE_SHIFT) {
+      return None;
+    }
+    let slots = C::SLOTS;
+    let len = slots.len();
+    let mut lo = 0usize;
+    let mut hi = len;
+    while lo < hi {
+      let mid = lo + ((hi - lo) >> 1);
+      let s = slots.get(mid).copied()?;
+      if s < size {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    if lo >= len {
+      return None;
+    }
+    let geom = &Self::CLASS_GEOM;
+    for c in lo..len {
+      if geom.get(c)?.slot_align as usize >= align {
+        return Some(c);
+      }
+    }
+    None
+  }
+}
+
+const _: () = {
+  assert_slab_config::<GeometricClasses, IntrusiveFreelist, 14, 13>();
+  assert_slab_config::<GeometricClasses, BitmapTracker, 14, 13>();
+  assert_slab_config::<GeometricClasses, IntrusiveFreelist, 16, 13>();
+  assert_slab_config::<GeometricClasses, BitmapTracker, 16, 13>();
+  assert_slab_config::<GeometricClasses, IntrusiveFreelist, 20, 13>();
+  assert_slab_config::<GeometricClasses, BitmapTracker, 20, 13>();
+};
+
+#[cfg(target_pointer_width = "32")]
+const _: () = {
+  assert_slab_config::<GeometricClasses32, IntrusiveFreelist, 14, 13>();
+  assert_slab_config::<GeometricClasses32, BitmapTracker, 14, 13>();
+  assert_slab_config::<GeometricClasses32, IntrusiveFreelist, 16, 13>();
+  assert_slab_config::<GeometricClasses32, BitmapTracker, 16, 13>();
+  assert_slab_config::<GeometricClasses32, IntrusiveFreelist, 20, 13>();
+  assert_slab_config::<GeometricClasses32, BitmapTracker, 20, 13>();
+};
 
 /// Sentinel offset indicating an empty TLSF free list or absent neighbor link.
 pub(crate) const TLSF_NONE_OFF: usize = usize::MAX;

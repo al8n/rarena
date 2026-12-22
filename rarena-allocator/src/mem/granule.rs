@@ -55,6 +55,11 @@ impl PageMapEntry {
   }
 
   #[inline]
+  fn slab_id(self) -> Option<u32> {
+    (self.0 >> 30 == 1).then_some(self.0 & 0x3fff_ffff)
+  }
+
+  #[inline]
   fn epoch_id(self) -> Option<u32> {
     (self.0 >> 30 == 3).then_some(self.0 & 0x3fff_ffff)
   }
@@ -80,7 +85,6 @@ const _: () = {
 #[derive(Clone, Copy)]
 pub(crate) enum TagMode {
   InternalMeta,
-  #[allow(dead_code, reason = "Reserved for the slab engine")]
   SmallSlab(u32),
   TlsfSpan(u32),
   #[allow(
@@ -396,6 +400,12 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
   pub(crate) unsafe fn ptr_at(&self, off: usize) -> NonNull<u8> {
     // SAFETY: The caller supplied an in-bounds byte offset from this live root.
     unsafe { self.root.byte_add(off) }
+  }
+
+  #[inline(always)]
+  pub(crate) fn slab_id(&self, off: usize) -> Option<u32> {
+    let g = off.checked_sub(self.metadata_reserved_bytes())? >> PAGE_SHIFT;
+    self.page(u32::try_from(g).ok()?).slab_id()
   }
 
   #[inline]

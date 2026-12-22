@@ -96,6 +96,29 @@ pub struct TlsfStats {
   pub(crate) empty_span_cache_limit: usize,
 }
 
+/// Slab engine page-list occupancy and slot accounting snapshot.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vitrina::View)]
+#[view(get(by = copy, const, attrs(inline)), view = none)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct SlabStats {
+  /// Number of configured size classes in the active [`SizeClassTable`](super::SizeClassTable).
+  pub(crate) class_count: usize,
+  /// Number of slab pages currently on `Partial` lists (`0 < used < slot_cap`).
+  pub(crate) partial_pages: usize,
+  /// Number of slab pages currently on `Full` lists (`used == slot_cap`).
+  pub(crate) full_pages: usize,
+  /// Number of empty slab pages currently cached in `EmptyCached` lists (`used == 0`).
+  pub(crate) empty_cached_pages: usize,
+  /// Configured maximum number of cached empty slab pages per size class.
+  pub(crate) empty_page_cache_limit: usize,
+  /// Number of currently live allocated slots across all `Partial` and `Full` pages.
+  pub(crate) live_slots: usize,
+  /// Total slot bytes currently occupied by live allocations (`sum(used * slot_size)`).
+  pub(crate) live_slot_bytes: usize,
+  /// Total free slots currently available inside `Partial` pages (`sum(slot_cap - used)`).
+  pub(crate) free_slots_in_partial_pages: usize,
+}
+
 /// Optional detailed hot-path metrics snapshot (present only when `MetricsPolicy = DetailedMetrics`).
 ///
 /// These counters are never reset by `take_diagnostics()`.
@@ -155,6 +178,8 @@ pub struct ArenaStats {
   pub(crate) epoch: Option<EpochStats>,
   /// TLSF engine statistics (when the arena includes a TLSF engine).
   pub(crate) tlsf: Option<TlsfStats>,
+  /// Slab engine statistics (when the arena includes a slab engine).
+  pub(crate) slab: Option<SlabStats>,
   /// Mandatory non-resettable count of currently live in-region allocations.
   pub(crate) region_live_allocs: usize,
   /// Mandatory non-resettable count of currently live `FallbackGlobal` allocations.
