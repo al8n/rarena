@@ -7,8 +7,9 @@ use core::{
 use std::{alloc::Global, time::Instant};
 
 use rarena_allocator::mem::{
-  BackingKind, BitmapTracker, DefaultSlabClasses, DetailedMetrics, FreeTracker, IntrusiveFreelist,
-  LocalSlabArena, MemoryOptions, MetricsPolicy, NoMetrics, Options, ReturnError,
+  BackingKind, BitmapTracker, DefaultSlabClasses, DefaultTlsfProfile, DetailedMetrics,
+  EpochOptions, FreeTracker, IntrusiveFreelist, LocalHybridArena, LocalSlabArena, MemoryOptions,
+  MetricsPolicy, NoMetrics, Options, ReturnError, TlsfOptions,
 };
 
 const W2_SEED: u64 = 0x5241_5245_4E41_0002;
@@ -105,6 +106,32 @@ impl<T: FreeTracker, M: MetricsPolicy> W2Target
   #[inline(always)]
   unsafe fn dealloc(&mut self, ptr: NonNull<u8>, layout: Layout) {
     // SAFETY: forwarded unchanged to LocalSlabArena::deallocate.
+    unsafe { Allocator::deallocate(self, ptr, layout) };
+  }
+}
+
+impl<T: FreeTracker, M: MetricsPolicy> W2Target
+  for LocalHybridArena<
+    '_,
+    DefaultSlabClasses,
+    T,
+    DefaultTlsfProfile,
+    16,
+    13,
+    true,
+    true,
+    ReturnError,
+    M,
+  >
+{
+  #[inline(always)]
+  fn alloc(&mut self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
+    Allocator::allocate(self, layout).map(NonNull::cast)
+  }
+
+  #[inline(always)]
+  unsafe fn dealloc(&mut self, ptr: NonNull<u8>, layout: Layout) {
+    // SAFETY: forwarded unchanged to LocalHybridArena::deallocate.
     unsafe { Allocator::deallocate(self, ptr, layout) };
   }
 }
@@ -367,11 +394,68 @@ fn verify_slab_variant<T: FreeTracker>(name: &str, table: &mut Vec<W2Entry>) {
   assert_eq!(arena.stats().expect("stats").region_live_allocs(), 0);
 }
 
+fn make_hybrid_opts() -> Options {
+  Options::new()
+    .with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AnonymousMmap)
+        .with_virtual_capacity(W2_POOL_BYTES),
+    )
+    .with_epoch(
+      EpochOptions::new()
+        .with_chunk_size(64 * 1024)
+        .with_initial_chunks(1),
+    )
+    .with_tlsf(TlsfOptions::new().with_span_size(1024 * 1024))
+}
+
+fn verify_hybrid_variant<T: FreeTracker>(name: &str, table: &mut Vec<W2Entry>) {
+  let mut arena = LocalHybridArena::<
+    DefaultSlabClasses,
+    T,
+    DefaultTlsfProfile,
+    16,
+    13,
+    true,
+    true,
+    ReturnError,
+    NoMetrics,
+  >::try_new(make_hybrid_opts())
+  .expect("rarena hybrid init");
+  let (cks, _) =
+    run_w2_iter_timed(&mut arena, table, W2_TABLE_LEN, W2_STEPS, false).expect("rarena hybrid W2");
+  assert_eq!(cks, W2_REF_CHECKSUM, "{name} W2 checksum mismatch");
+  let st = arena.stats().expect("stats");
+  assert_eq!(st.region_live_allocs(), 0);
+  assert_eq!(st.fallback_live_allocs(), 0);
+  let diag = arena.take_diagnostics().expect("diag");
+  assert_eq!(diag.oom_events(), 0);
+  assert_eq!(diag.fallback_events(), 0);
+
+  let mut counted = DeallocCountingTarget {
+    inner: &mut arena,
+    deallocs: 0,
+  };
+  let neg = run_w2_iter_timed(&mut counted, table, W2_TABLE_LEN, W2_STEPS, true);
+  assert!(
+    neg.is_err(),
+    "{name} index-2131 prepopulation-tail corruption must be rejected"
+  );
+  assert_eq!(
+    counted.deallocs, 0,
+    "{name} index-2131 corruption must be rejected before first victim deallocation"
+  );
+  free_table(&mut arena, table);
+  assert_eq!(arena.stats().expect("stats").region_live_allocs(), 0);
+}
+
 fn run_verify() {
   let mut table = Vec::with_capacity(W2_TABLE_LEN);
 
   verify_slab_variant::<IntrusiveFreelist>("LocalSlab[Freelist]", &mut table);
   verify_slab_variant::<BitmapTracker>("LocalSlab[Bitmap]", &mut table);
+  verify_hybrid_variant::<IntrusiveFreelist>("LocalHybrid[Freelist]", &mut table);
+  verify_hybrid_variant::<BitmapTracker>("LocalHybrid[Bitmap]", &mut table);
 
   #[cfg(all(not(miri), not(target_family = "wasm"), any(unix, windows)))]
   {
@@ -431,13 +515,14 @@ fn time_half_block<T: W2Target>(
   out
 }
 
-fn run_abba_for_tracker<T: FreeTracker>(contender: &str, max_blocks: usize, samples: usize) {
+fn run_abba_target<A: W2Target>(
+  rarena: &mut A,
+  check_clean: impl FnOnce(&mut A),
+  contender: &str,
+  max_blocks: usize,
+  samples: usize,
+) {
   let mut table = Vec::with_capacity(W2_TABLE_LEN);
-  let mut rarena =
-    LocalSlabArena::<DefaultSlabClasses, T, 16, 13, ReturnError, NoMetrics>::try_new(
-      make_rarena_opts(),
-    )
-    .expect("rarena slab init");
 
   let mut system = SystemTarget;
   #[cfg(all(not(miri), not(target_family = "wasm"), any(unix, windows)))]
@@ -464,7 +549,7 @@ fn run_abba_for_tracker<T: FreeTracker>(contender: &str, max_blocks: usize, samp
 
   for _ in 0..3 {
     assert_eq!(
-      run_w2_iter_timed(&mut rarena, &mut table, W2_TABLE_LEN, W2_STEPS, false)
+      run_w2_iter_timed(rarena, &mut table, W2_TABLE_LEN, W2_STEPS, false)
         .unwrap()
         .0,
       W2_REF_CHECKSUM
@@ -520,7 +605,7 @@ fn run_abba_for_tracker<T: FreeTracker>(contender: &str, max_blocks: usize, samp
     if blk > 0 {
       json.push(',');
     }
-    let a1 = time_half_block(&mut rarena, &mut table, samples);
+    let a1 = time_half_block(rarena, &mut table, samples);
     let (b1, b2) = match contender {
       #[cfg(all(not(miri), not(target_family = "wasm"), any(unix, windows)))]
       "mimalloc3" => (
@@ -550,7 +635,7 @@ fn run_abba_for_tracker<T: FreeTracker>(contender: &str, max_blocks: usize, samp
       ),
       other => panic!("unsupported contender: {other}"),
     };
-    let a2 = time_half_block(&mut rarena, &mut table, samples);
+    let a2 = time_half_block(rarena, &mut table, samples);
 
     json.push_str("{\"a1\":");
     push_f64_array(&mut json, &a1);
@@ -565,14 +650,60 @@ fn run_abba_for_tracker<T: FreeTracker>(contender: &str, max_blocks: usize, samp
 
   json.push_str("]}");
 
-  let st = rarena.stats().expect("stats");
-  assert_eq!(st.region_live_allocs(), 0);
-  assert_eq!(st.fallback_live_allocs(), 0);
-  let diag = rarena.take_diagnostics().expect("diag");
-  assert_eq!(diag.oom_events(), 0);
-  assert_eq!(diag.fallback_events(), 0);
+  check_clean(rarena);
 
   println!("{json}");
+}
+
+fn run_abba_for_tracker<T: FreeTracker>(contender: &str, max_blocks: usize, samples: usize) {
+  let mut rarena =
+    LocalSlabArena::<DefaultSlabClasses, T, 16, 13, ReturnError, NoMetrics>::try_new(
+      make_rarena_opts(),
+    )
+    .expect("rarena slab init");
+  run_abba_target(
+    &mut rarena,
+    |a| {
+      let st = a.stats().expect("stats");
+      assert_eq!(st.region_live_allocs(), 0);
+      assert_eq!(st.fallback_live_allocs(), 0);
+      let diag = a.take_diagnostics().expect("diag");
+      assert_eq!(diag.oom_events(), 0);
+      assert_eq!(diag.fallback_events(), 0);
+    },
+    contender,
+    max_blocks,
+    samples,
+  );
+}
+
+fn run_abba_for_hybrid<T: FreeTracker>(contender: &str, max_blocks: usize, samples: usize) {
+  let mut rarena = LocalHybridArena::<
+    DefaultSlabClasses,
+    T,
+    DefaultTlsfProfile,
+    16,
+    13,
+    true,
+    true,
+    ReturnError,
+    NoMetrics,
+  >::try_new(make_hybrid_opts())
+  .expect("rarena hybrid init");
+  run_abba_target(
+    &mut rarena,
+    |a| {
+      let st = a.stats().expect("stats");
+      assert_eq!(st.region_live_allocs(), 0);
+      assert_eq!(st.fallback_live_allocs(), 0);
+      let diag = a.take_diagnostics().expect("diag");
+      assert_eq!(diag.oom_events(), 0);
+      assert_eq!(diag.fallback_events(), 0);
+    },
+    contender,
+    max_blocks,
+    samples,
+  );
 }
 
 fn push_f64_array(out: &mut String, vals: &[f64]) {
@@ -714,6 +845,93 @@ fn run_callgrind_bitmap(detailed: bool) {
   }
 }
 
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn rarena_w2_hybrid_hot_nometrics(
+  arena: &mut LocalHybridArena<
+    '_,
+    DefaultSlabClasses,
+    IntrusiveFreelist,
+    DefaultTlsfProfile,
+    16,
+    13,
+    true,
+    true,
+    ReturnError,
+    NoMetrics,
+  >,
+  table: &mut Vec<W2Entry>,
+) -> u64 {
+  run_w2_iter_timed(arena, table, 512, 2_048, false)
+    .expect("callgrind nometrics W2 hybrid")
+    .0
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn rarena_w2_hybrid_hot_detailed(
+  arena: &mut LocalHybridArena<
+    '_,
+    DefaultSlabClasses,
+    IntrusiveFreelist,
+    DefaultTlsfProfile,
+    16,
+    13,
+    true,
+    true,
+    ReturnError,
+    DetailedMetrics,
+  >,
+  table: &mut Vec<W2Entry>,
+) -> u64 {
+  run_w2_iter_timed(arena, table, 512, 2_048, false)
+    .expect("callgrind detailed W2 hybrid")
+    .0
+}
+
+fn run_callgrind_hybrid(detailed: bool) {
+  let mut storage = vec![MaybeUninit::<u8>::uninit(); 16 * 1024 * 1024 + 65536];
+  let opts = Options::new()
+    .with_epoch(
+      EpochOptions::new()
+        .with_chunk_size(64 * 1024)
+        .with_initial_chunks(1),
+    )
+    .with_tlsf(TlsfOptions::new().with_span_size(512 * 1024));
+  let mut table = Vec::with_capacity(512);
+  if detailed {
+    let mut arena = LocalHybridArena::<
+      DefaultSlabClasses,
+      IntrusiveFreelist,
+      DefaultTlsfProfile,
+      16,
+      13,
+      true,
+      true,
+      ReturnError,
+      DetailedMetrics,
+    >::try_from_slice(&mut storage, opts)
+    .expect("hybrid arena");
+    let cks = black_box(rarena_w2_hybrid_hot_detailed(&mut arena, &mut table));
+    assert_ne!(cks, 0);
+  } else {
+    let mut arena = LocalHybridArena::<
+      DefaultSlabClasses,
+      IntrusiveFreelist,
+      DefaultTlsfProfile,
+      16,
+      13,
+      true,
+      true,
+      ReturnError,
+      NoMetrics,
+    >::try_from_slice(&mut storage, opts)
+    .expect("hybrid arena");
+    let cks = black_box(rarena_w2_hybrid_hot_nometrics(&mut arena, &mut table));
+    assert_ne!(cks, 0);
+  }
+}
+
 fn main() {
   let args: Vec<String> = std::env::args().skip(1).collect();
   if args.iter().any(|a| a == "--callgrind-nometrics") {
@@ -730,6 +948,14 @@ fn main() {
   }
   if args.iter().any(|a| a == "--callgrind-bitmap-detailed") {
     run_callgrind_bitmap(true);
+    return;
+  }
+  if args.iter().any(|a| a == "--callgrind-hybrid-nometrics") {
+    run_callgrind_hybrid(false);
+    return;
+  }
+  if args.iter().any(|a| a == "--callgrind-hybrid-detailed") {
+    run_callgrind_hybrid(true);
     return;
   }
   if args.iter().any(|a| a == "--abba-json") {
@@ -763,6 +989,8 @@ fn main() {
     match variant.as_str() {
       "freelist" => run_abba_for_tracker::<IntrusiveFreelist>(&contender, max_blocks, samples),
       "bitmap" => run_abba_for_tracker::<BitmapTracker>(&contender, max_blocks, samples),
+      "hybrid" => run_abba_for_hybrid::<IntrusiveFreelist>(&contender, max_blocks, samples),
+      "hybrid-bitmap" => run_abba_for_hybrid::<BitmapTracker>(&contender, max_blocks, samples),
       other => panic!("unsupported variant: {other}"),
     }
     return;
