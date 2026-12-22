@@ -23,15 +23,6 @@ fn loom_cfg_witness_active() {
   });
 }
 
-#[cfg(all(not(feature = "std"), not(all(loom, test))))]
-#[test]
-fn offset_varint_errors_remain_const_without_std() {
-  const DECODE: DecodeError = DecodeError::other("bad varint");
-  const ENCODE: EncodeError = EncodeError::other("short buf");
-  assert_eq!(DECODE, DecodeError::Other("bad varint"));
-  assert_eq!(ENCODE, EncodeError::Other("short buf"));
-}
-
 macro_rules! common_unit_tests {
   ($prefix: literal: $ty:ty {
     type Header = $header:ty;
@@ -1713,19 +1704,6 @@ macro_rules! common_unit_tests {
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
         );
-      });
-    }
-
-    #[test]
-    #[cfg(all(
-      feature = "memmap",
-      feature = "std",
-      not(target_family = "wasm"),
-      not(all(loom, test))
-    ))]
-    fn test_path_builder_operations() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::path_builder_operations::<$ty>($prefix);
       });
     }
 
@@ -4584,10 +4562,112 @@ mod persisted_freelist {
         reject(&path, opts, &bytes);
       }
     }
+    // A file has a free list or has none, for good.
+    for (stored, opened) in [
+      (Freelist::Optimistic, Freelist::None),
+      (Freelist::Pessimistic, Freelist::Discard),
+      (Freelist::None, Freelist::Pessimistic),
+      (Freelist::Discard, Freelist::Optimistic),
+      (Freelist::None, Freelist::Discard),
+    ] {
+      let bytes = image(OPTIONS.with_freelist(stored));
+      reject(&path, OPTIONS.with_freelist(opened), &bytes);
+    }
     let mut bytes = image(OPTIONS);
-    reject(&path, OPTIONS.with_freelist(Freelist::Pessimistic), &bytes);
     bytes[MAGIC_TEXT_OFFSET] ^= 1;
     reject(&path, OPTIONS, &bytes);
+  }
+
+  #[test]
+  fn a_v0_file_keeps_the_list_policy_that_it_was_made_with() {
+    fn check<A: Allocator>(path: &Path, stored: Freelist, opened: Freelist) {
+      let opts = OPTIONS.with_minimum_segment_size(1);
+      let mut bytes = image(opts.with_freelist(stored));
+      // Sorted as the stored policy demands: 40 and 16 bytes, or 16 and 40.
+      let (first, second) = if stored == Freelist::Optimistic {
+        ((32, 40), (80, 16))
+      } else {
+        ((80, 16), (32, 40))
+      };
+      link(&mut bytes, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, first.0);
+      link(&mut bytes, first.0 as usize, first.1, second.0);
+      link(&mut bytes, second.0 as usize, second.1, END);
+      fs::write(path, &bytes).unwrap();
+
+      {
+        // SAFETY: This private file is not accessed concurrently.
+        let arena = unsafe { opts.with_freelist(opened).map_mut::<A, _>(path) }.unwrap();
+        assert_eq!(arena.as_ref().freelist(), stored);
+        let mut fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+        // SAFETY: Keep the bump region full in the file.
+        unsafe { fill.detach() };
+
+        // The first node is the largest or the smallest. Its payload starts eight bytes behind it.
+        let block = arena.alloc_bytes(16).unwrap();
+        assert_eq!(block.offset(), first.0 as usize + 8);
+        drop(block);
+        arena.flush().unwrap();
+      }
+
+      // The order of the list still is the one that the stored policy demands.
+      // SAFETY: The arena above was dropped.
+      let arena = unsafe { Options::new().with_read(true).map::<A, _>(path) }.unwrap();
+      assert_eq!(arena.as_ref().freelist(), stored);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v0_policy");
+    for (stored, opened) in [
+      (Freelist::Optimistic, Freelist::Pessimistic),
+      (Freelist::Pessimistic, Freelist::Optimistic),
+    ] {
+      check::<unsync::Arena>(&path, stored, opened);
+      #[cfg(target_has_atomic = "64")]
+      check::<sync::Arena>(&path, stored, opened);
+    }
+  }
+
+  #[test]
+  fn the_stored_list_of_a_v0_file_is_ignored_on_request() {
+    fn check<A: Allocator>(path: &Path, policy: Freelist) {
+      // The one live block of the image is `[32..124)`.
+      let mut hostile = image(OPTIONS.with_freelist(policy));
+      link(&mut hostile, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
+      link(&mut hostile, 32, 84, END);
+      let mut damaged = hostile.clone();
+      link(&mut damaged, 32, 84, 32);
+
+      let handed_out = |file: &[u8], mode: RecoveryMode| {
+        fs::write(path, file).unwrap();
+        let opts = OPTIONS.with_freelist(policy).with_recovery_mode(mode);
+        // SAFETY: This private file is not accessed concurrently.
+        let arena = unsafe { opts.map_mut::<A, _>(path) }.unwrap();
+        let _fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
+        let block = arena.alloc_bytes(48).ok()?;
+        Some(block.offset())
+      };
+      assert_eq!(handed_out(&hostile, RecoveryMode::Strict), Some(40));
+      for file in [&hostile, &damaged] {
+        assert_eq!(handed_out(file, RecoveryMode::DiscardFreelist), None);
+
+        fs::write(path, file).unwrap();
+        let ignore = Options::new()
+          .with_read(true)
+          .with_recovery_mode(RecoveryMode::DiscardFreelist);
+        // SAFETY: This private file is not accessed concurrently.
+        let reader = unsafe { ignore.map::<A, _>(path) }.unwrap();
+        let stats = reader.stats();
+        assert_eq!((stats.freelist_nodes(), stats.freelist_bytes()), (0, 0));
+      }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v0_ignored_list");
+    for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
+      check::<unsync::Arena>(&path, policy);
+      #[cfg(target_has_atomic = "64")]
+      check::<sync::Arena>(&path, policy);
+    }
   }
 
   #[test]
@@ -6215,7 +6295,7 @@ pub(crate) fn sanity_check_errors<A: Allocator>(prefix: &str) {
   };
   assert!(result.is_err());
 
-  // Create arena with optimistic freelist, try to reopen with pessimistic via map_mut
+  // Create arena with a freelist, try to reopen without one via map_mut
   let p2 = dir
     .path()
     .join(std::format!("test_{prefix}_sanity_check_freelist"));
@@ -6230,15 +6310,16 @@ pub(crate) fn sanity_check_errors<A: Allocator>(prefix: &str) {
       .unwrap();
   }
 
-  // map_mut with wrong freelist should fail
-  let result = unsafe {
-    DEFAULT_ARENA_OPTIONS
-      .with_freelist(Freelist::Pessimistic)
-      .with_read(true)
-      .with_write(true)
-      .map_mut::<A, _>(&p2)
-  };
-  assert!(result.is_err());
+  for freelist in [Freelist::None, Freelist::Discard] {
+    let result = unsafe {
+      DEFAULT_ARENA_OPTIONS
+        .with_freelist(freelist)
+        .with_read(true)
+        .with_write(true)
+        .map_mut::<A, _>(&p2)
+    };
+    assert!(result.is_err());
+  }
 }
 
 #[cfg(all(
@@ -6329,7 +6410,7 @@ pub(crate) fn error_variants<A: Allocator>() {
   let s = std::format!("{e}");
   assert!(s.contains("42") && s.contains("10"));
 
-  // Exercise DecodeVarintError path via invalid LEB128 data
+  // Bytes that are no LEB128 value.
   {
     let a = Options::new().with_capacity(1024).alloc::<A>().unwrap();
     let mut buf = a.alloc_bytes(10).unwrap();
@@ -6340,10 +6421,10 @@ pub(crate) fn error_variants<A: Allocator>() {
     unsafe { buf.detach() };
     // SAFETY: Buffer was initialized above with 10 bytes and has no concurrent writers.
     let result = unsafe { a.get_u32_varint(buf.offset()) };
-    if let Err(Error::DecodeVarintError(e)) = result {
-      let s = std::format!("{e}");
-      let _ = s;
-    }
+    assert_eq!(
+      result,
+      Err(Error::DecodeVarint(DecodeVarintError::Overflow))
+    );
   }
 
   // Test std::error::Error trait
@@ -6703,119 +6784,6 @@ pub(crate) fn allocate_slow_path<A: Allocator>(l: A, max_segment_node_size: u32)
   }
 }
 
-#[cfg(all(
-  feature = "memmap",
-  feature = "std",
-  not(target_family = "wasm"),
-  not(all(loom, test))
-))]
-pub(crate) fn path_builder_operations<A: Allocator>(prefix: &str) {
-  let dir = tempfile::tempdir().unwrap();
-
-  // Test map_mut_with_path_builder
-  {
-    let p = dir
-      .path()
-      .join(std::format!("test_{prefix}_path_builder_mut"));
-    let arena = unsafe {
-      Options::new()
-        .with_capacity(1024)
-        .with_create_new(true)
-        .with_read(true)
-        .with_write(true)
-        .map_mut_with_path_builder::<A, _, std::io::Error>(|| Ok(p.clone()))
-        .unwrap()
-    };
-    let _ = arena.alloc_bytes(32).unwrap();
-    assert!(arena.path().is_some());
-  }
-
-  // Test map_with_path_builder
-  {
-    let p = dir
-      .path()
-      .join(std::format!("test_{prefix}_path_builder_read"));
-    // First create the file
-    unsafe {
-      let _arena = Options::new()
-        .with_capacity(1024)
-        .with_create_new(true)
-        .with_read(true)
-        .with_write(true)
-        .map_mut::<A, _>(&p)
-        .unwrap();
-    }
-    // Then open read-only with path builder
-    let arena = unsafe {
-      Options::new()
-        .with_read(true)
-        .map_with_path_builder::<A, _, std::io::Error>(|| Ok(p.clone()))
-        .unwrap()
-    };
-    assert!(arena.read_only());
-  }
-
-  // Test map_copy_with_path_builder
-  {
-    let p = dir
-      .path()
-      .join(std::format!("test_{prefix}_path_builder_copy"));
-    unsafe {
-      let _arena = Options::new()
-        .with_capacity(1024)
-        .with_create_new(true)
-        .with_read(true)
-        .with_write(true)
-        .map_mut::<A, _>(&p)
-        .unwrap();
-    }
-    let arena = unsafe {
-      Options::new()
-        .with_read(true)
-        .with_write(true)
-        .map_copy_with_path_builder::<A, _, std::io::Error>(|| Ok(p.clone()))
-        .unwrap()
-    };
-    let _ = arena.alloc_bytes(32).unwrap();
-  }
-
-  // Test map_copy_read_only_with_path_builder
-  {
-    let p = dir
-      .path()
-      .join(std::format!("test_{prefix}_path_builder_copy_ro"));
-    unsafe {
-      let _arena = Options::new()
-        .with_capacity(1024)
-        .with_create_new(true)
-        .with_read(true)
-        .with_write(true)
-        .map_mut::<A, _>(&p)
-        .unwrap();
-    }
-    let arena = unsafe {
-      Options::new()
-        .with_read(true)
-        .map_copy_read_only_with_path_builder::<A, _, std::io::Error>(|| Ok(p.clone()))
-        .unwrap()
-    };
-    assert!(arena.read_only());
-  }
-
-  // Test path_builder error propagation
-  {
-    let res = unsafe {
-      Options::new()
-        .with_capacity(1024)
-        .with_create_new(true)
-        .with_read(true)
-        .with_write(true)
-        .map_mut_with_path_builder::<A, _, &str>(|| Err("path builder error"))
-    };
-    assert!(res.is_err());
-  }
-}
-
 #[cfg(not(all(loom, test)))]
 pub(crate) fn bytes_slice_operations<A: Allocator>(a: A) {
   // Test put_slice
@@ -7083,57 +7051,41 @@ pub(crate) fn bytes_owned_write_io<A: Allocator>(a: A) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn mlock_operations<A: Allocator>(prefix: &str) {
-  let dir = tempfile::tempdir().unwrap();
-
-  // Test with lock_meta option on mmap_mut
-  let p = dir.path().join(std::format!("test_{prefix}_mlock"));
-  unsafe {
-    let arena = Options::new()
-      .with_capacity(4096)
-      .with_create_new(true)
-      .with_read(true)
-      .with_write(true)
-      .with_lock_meta(true)
-      .map_mut::<A, _>(&p)
-      .unwrap();
-
-    let _ = arena.alloc_bytes(32).unwrap();
-    // Arena will unlock on drop
-  }
-
-  // Test with lock_meta on map_anon
-  {
-    let arena = Options::new()
-      .with_capacity(4096)
-      .with_lock_meta(true)
-      .map_anon::<A>()
-      .unwrap();
-
-    let _ = arena.alloc_bytes(32).unwrap();
-  }
-
-  // Test with lock_meta on read-only map
-  {
-    let p2 = dir.path().join(std::format!("test_{prefix}_mlock_ro"));
-    unsafe {
-      let _arena = Options::new()
-        .with_capacity(4096)
-        .with_create_new(true)
-        .with_read(true)
-        .with_write(true)
-        .map_mut::<A, _>(&p2)
-        .unwrap();
+pub(crate) fn mlock_operations<A: Allocator + Debug>(prefix: &str) {
+  // The metadata lies in the map, and is locked or the constructor fails.
+  fn check<A: Allocator + Debug>(opened: std::io::Result<A>) {
+    if cfg!(windows) {
+      assert_eq!(opened.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+    } else {
+      // Dropping the arena unlocks it.
+      let _ = opened.unwrap();
     }
-    let arena = unsafe {
-      Options::new()
-        .with_read(true)
-        .with_lock_meta(true)
-        .map::<A, _>(&p2)
-        .unwrap()
-    };
-    assert!(arena.read_only());
   }
+
+  let dir = tempfile::tempdir().unwrap();
+  let p = dir.path().join(std::format!("test_{prefix}_mlock"));
+  let opts = Options::new()
+    .with_capacity(4096)
+    .with_read(true)
+    .with_write(true);
+  let lock = opts.with_lock_meta(true);
+
+  // SAFETY: Fresh exclusive temporary file.
+  check(unsafe { lock.with_create_new(true).map_mut::<A, _>(&p) });
+  // A file that cannot be locked is not created.
+  assert_eq!(p.exists(), !cfg!(windows));
+
+  // SAFETY: No other arena is open.
+  drop(unsafe { opts.with_create(true).map_mut::<A, _>(&p) }.unwrap());
+  // SAFETY: No other arena is open.
+  check(unsafe { lock.map_mut::<A, _>(&p) });
+  // SAFETY: No other arena is open.
+  check(unsafe { lock.map::<A, _>(&p) });
+  check(lock.with_unify(true).map_anon::<A>());
+
+  // No metadata lies in the map, and the option is ignored.
+  drop(lock.map_anon::<A>().unwrap());
+  drop(lock.alloc::<A>().unwrap());
 }
 
 #[cfg(not(all(loom, test)))]
@@ -8089,10 +8041,10 @@ pub(crate) fn error_mmap_display() {
   let _ = std::format!("{err}");
 }
 
-/// Exercises DecodeVarintError Display path.
+/// Exercises the display of a varint that cannot be decoded.
 #[cfg(all(not(all(loom, test)), feature = "std"))]
 pub(crate) fn error_varint_display() {
-  let err = Error::DecodeVarintError(varing::DecodeError::overflow());
+  let err = Error::from(DecodeVarintError::Overflow);
   let display = std::format!("{err}");
   assert!(!display.is_empty());
 }
@@ -8453,19 +8405,34 @@ pub(crate) fn mmap_mlock_munlock<A: Allocator>(prefix: &str) {
       .unwrap()
   };
 
-  // Test mlock/munlock on file-backed mmap
-  let data_offset = a.data_offset();
-  unsafe {
-    let _ = a.mlock(data_offset, 128);
-    let _ = a.munlock(data_offset, 128);
-  }
+  check_mlock(&a, a.data_offset(), 128);
 
   // Also test on read-only mmap
   drop(a);
   let a = unsafe { Options::new().with_read(true).map::<A, _>(&p).unwrap() };
+  check_mlock(&a, a.data_offset(), 64);
+}
+
+/// Locks and unlocks a range of an arena in a memory map.
+#[cfg(all(
+  feature = "memmap",
+  feature = "std",
+  not(target_family = "wasm"),
+  not(all(loom, test))
+))]
+fn check_mlock<A: Allocator>(a: &A, offset: usize, len: usize) {
+  use std::io::ErrorKind;
+
+  let kind = |res: std::io::Result<()>| res.err().map(|err| err.kind());
+  let on_windows = cfg!(windows).then_some(ErrorKind::Unsupported);
+  // SAFETY: The arena belongs to this test.
   unsafe {
-    let _ = a.mlock(a.data_offset(), 64);
-    let _ = a.munlock(a.data_offset(), 64);
+    assert_eq!(kind(a.mlock(offset, len)), on_windows);
+    assert_eq!(kind(a.munlock(offset, len)), on_windows);
+    assert_eq!(kind(a.mlock(offset, 0)), on_windows);
+    let out_of_bounds = on_windows.or(Some(ErrorKind::InvalidInput));
+    assert_eq!(kind(a.mlock(a.capacity(), 1)), out_of_bounds);
+    assert_eq!(kind(a.munlock(usize::MAX, 2)), out_of_bounds);
   }
 }
 
@@ -8657,7 +8624,7 @@ pub(crate) fn mmap_corrupt_magic_text<A: Allocator + Debug>(prefix: &str) {
   assert!(result.is_err());
 }
 
-/// Opens a previously-written arena file with a mismatched freelist setting.
+/// Opens an arena file that has a free list with a setting that has none.
 #[cfg(all(
   feature = "memmap",
   feature = "std",
@@ -8684,15 +8651,24 @@ pub(crate) fn mmap_corrupt_freelist<A: Allocator + Debug>(prefix: &str) {
     drop(arena);
   }
 
-  // Try to reopen with Pessimistic freelist - should get bad_freelist error
-  let result = unsafe {
-    Options::new()
-      .with_freelist(crate::offset::Freelist::Pessimistic)
-      .with_read(true)
-      .with_write(true)
-      .map_mut::<A, _>(&p)
-  };
-  assert!(result.is_err());
+  // A file that has a free list cannot be opened without one.
+  for freelist in [
+    crate::offset::Freelist::None,
+    crate::offset::Freelist::Discard,
+  ] {
+    let result = unsafe {
+      Options::new()
+        .with_freelist(freelist)
+        .with_read(true)
+        .with_write(true)
+        .map_mut::<A, _>(&p)
+    };
+    assert_eq!(
+      result.unwrap_err().kind(),
+      std::io::ErrorKind::InvalidData,
+      "{freelist:?}"
+    );
+  }
 }
 
 /// Exercises the range_out_of_bounds error path in memory.rs flush_range.
@@ -8937,7 +8913,7 @@ pub(crate) fn mmap_lock_meta<A: Allocator + Debug>(prefix: &str) {
       .with_create_new(true)
       .with_read(true)
       .with_write(true)
-      .with_lock_meta(true)
+      .with_lock_meta(cfg!(not(windows)))
       .map_mut::<A, _>(&p)
       .unwrap()
   };
@@ -8958,12 +8934,14 @@ pub(crate) fn mmap_mlock_munlock_anon<A: Allocator + Debug>() {
   let arena = Options::new().with_capacity(4096).map_anon::<A>().unwrap();
 
   let b = arena.alloc_bytes(100).unwrap();
-  let offset = b.offset();
-  let len = b.capacity();
+  check_mlock(&arena, b.offset(), b.capacity());
 
-  unsafe {
-    arena.mlock(offset, len).unwrap();
-    arena.munlock(offset, len).unwrap();
+  // An arena on the heap is locked nowhere.
+  let arena = Options::new().with_capacity(4096).alloc::<A>().unwrap();
+  // SAFETY: The arena belongs to this test.
+  let refused = unsafe { [arena.mlock(1, 100), arena.munlock(1, 100)] };
+  for res in refused {
+    assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
   }
 }
 
@@ -9108,6 +9086,70 @@ pub(crate) fn read_only_operations<A: Allocator + Debug>(prefix: &str) {
 
 #[cfg(not(all(loom, test)))]
 #[test]
+fn varint_errors_tell_what_is_missing() {
+  let arena = Options::new()
+    .with_capacity(256)
+    .alloc::<unsync::Arena>()
+    .unwrap();
+  let numbers = |err: InsufficientSpace| (err.requested().get(), err.available());
+
+  // There is room for one byte. 300 takes two.
+  let mut buf = arena.alloc_bytes(3).unwrap();
+  buf.put_u16_le(0).unwrap();
+  let space = buf.put_u32_varint(300).unwrap_err();
+  assert_eq!(numbers(space), (2, 1));
+  assert_eq!(buf.len(), 2);
+  let mut owned = arena.alloc_bytes_owned(1).unwrap();
+  assert_eq!(
+    numbers(owned.put_i128_varint(i128::MIN).unwrap_err()),
+    (19, 1)
+  );
+  let mut vacant = arena.alloc_uninit(1).unwrap();
+  assert_eq!(
+    numbers(vacant.put_u64_varint(u64::MAX).unwrap_err()),
+    (10, 1)
+  );
+  assert!(vacant.is_empty());
+
+  // The encoding goes on behind the last byte.
+  let mut buf = arena.alloc_bytes(2).unwrap();
+  buf.put_slice(&[0x80; 2]).unwrap();
+  let cut_off = buf.get_u32_varint().unwrap_err();
+  let DecodeVarintError::InsufficientData(data) = cut_off else {
+    panic!("{cut_off}");
+  };
+  assert_eq!((data.required(), data.available()), (None, 2));
+
+  // Three times seven bits, all set, are no `u16`.
+  let mut buf = arena.alloc_bytes(3).unwrap();
+  buf.put_slice(&[0xFF, 0xFF, 0x7F]).unwrap();
+  assert_eq!(buf.get_u16_varint(), Err(DecodeVarintError::Overflow));
+  // SAFETY: The three bytes were written above, and nothing writes to them.
+  assert_eq!(
+    unsafe { arena.get_u16_varint(buf.offset()) },
+    Err(Error::DecodeVarint(DecodeVarintError::Overflow))
+  );
+
+  let data = buf.get_slice(4).unwrap_err();
+  assert_eq!(data.required().map(NonZeroUsize::get), Some(4));
+  assert_eq!(data.available(), 3);
+
+  #[cfg(feature = "std")]
+  {
+    use std::io::{Error as IoError, ErrorKind};
+
+    assert_eq!(IoError::from(space).kind(), ErrorKind::WriteZero);
+    assert_eq!(IoError::from(data).kind(), ErrorKind::UnexpectedEof);
+    assert_eq!(IoError::from(cut_off).kind(), ErrorKind::UnexpectedEof);
+    assert_eq!(
+      IoError::from(DecodeVarintError::Overflow).kind(),
+      ErrorKind::InvalidData
+    );
+  }
+}
+
+#[cfg(not(all(loom, test)))]
+#[test]
 fn segregated_freelist_224_bins_partition_and_search() {
   use crate::offset::freelist::{
     FL_COUNT, NODE_V1_SIZE, SL_LEN, bin_bounds, mapping_insert, mapping_search,
@@ -9186,7 +9228,8 @@ fn in_memory_validate_existing_bytes_v1_and_v0_faults() {
 
   fn write_node_v1(buf: &mut [u8], off: usize, total_size: u32, prev_all: u32, next_all: u32) {
     write_u32(buf, off, total_size);
-    write_u32(buf, off + 4, prev_all);
+    // The low three bits count the bytes of the span in front of the node: none here.
+    write_u32(buf, off + 4, prev_all & !7);
     write_u32(buf, off + 8, next_all);
     write_u32(buf, off + 12, SENTINEL_SEGMENT_NODE_OFFSET);
   }
@@ -9207,7 +9250,7 @@ fn in_memory_validate_existing_bytes_v1_and_v0_faults() {
   assert_eq!(v.header_offset, 8);
   assert_eq!(v.data_offset, 56);
   assert_eq!(v.allocated, 256);
-  assert!(!v.freelist_corrupt);
+  assert!(!v.freelist_discarded);
 
   // Preamble faults: flipped endian bit, reserved preamble bit, unknown version.
   let mut bad_endian = clean.clone();
@@ -9351,8 +9394,45 @@ fn in_memory_validate_existing_bytes_v1_and_v0_faults() {
       false,
     )
     .unwrap();
-    assert!(recovered.freelist_corrupt);
+    assert!(recovered.freelist_discarded);
     assert_eq!(recovered.all_free_head, SENTINEL_SEGMENT_NODE_OFFSET);
     assert_eq!(recovered.allocated, 256);
+  }
+
+  // Whether a valid list is kept depends on the mode alone.
+  let mut listed = clean.clone();
+  write_u32(&mut listed, 8 + 12, 64);
+  write_u32(&mut listed, 8 + 16, 1);
+  write_u32(&mut listed, 8 + 20, 32);
+  write_node_v1(
+    &mut listed,
+    64,
+    32,
+    SENTINEL_SEGMENT_NODE_OFFSET,
+    SENTINEL_SEGMENT_NODE_OFFSET,
+  );
+  for (mode, discarded, head) in [
+    (RecoveryMode::Strict, false, 64),
+    (RecoveryMode::DiscardCorruptFreelist, false, 64),
+    (
+      RecoveryMode::DiscardFreelist,
+      true,
+      SENTINEL_SEGMENT_NODE_OFFSET,
+    ),
+  ] {
+    let image = validate_existing_bytes::<H0, H1>(
+      &listed,
+      0,
+      Some(Freelist::Optimistic),
+      0,
+      LegacyV0Policy::ReadOnlyOnly,
+      mode,
+      false,
+    )
+    .unwrap();
+    assert_eq!(
+      (image.freelist_discarded, image.all_free_head),
+      (discarded, head)
+    );
   }
 }

@@ -10,7 +10,7 @@ RUSTFLAGS="-Zsanitizer=address" \
 RUSTFLAGS="-Zsanitizer=address" \
   cargo test -p rarena-allocator --all-features --target "$TARGET" \
   --test mem_local --test mem_tlsf --test mem_slab --test mem_composite --test mem_sync --test mem_reentry --test mem_tls --test mem_tracing --test mem_leaks \
-  --test offset_uninit_msan --test offset_persistence --test offset_v0_compat
+  --test offset_uninit_msan --test offset_freelist --test offset_persistence --test offset_v0_compat
 
 echo "=== AddressSanitizer (TLSF + Slab invalidation and redzone hooks + negative controls) ==="
 RUSTFLAGS="-Zsanitizer=address --cfg rarena_asan_poison" \
@@ -25,7 +25,7 @@ RUSTFLAGS="-Zsanitizer=leak" \
 RUSTFLAGS="-Zsanitizer=leak" \
   cargo test -Zbuild-std -p rarena-allocator --release --all-features --target "$TARGET" \
   --test mem_local --test mem_tlsf --test mem_slab --test mem_composite --test mem_sync --test mem_reentry --test mem_tls --test mem_tracing \
-  --test offset_uninit_msan --test offset_persistence --test offset_v0_compat
+  --test offset_uninit_msan --test offset_freelist --test offset_persistence --test offset_v0_compat
 
 echo "=== MemorySanitizer ==="
 RUSTFLAGS="-Zsanitizer=memory -Zsanitizer-memory-track-origins" \
@@ -39,7 +39,7 @@ RUSTFLAGS="-Zsanitizer=memory -Zsanitizer-memory-track-origins" \
   --lib
 RUSTFLAGS="-Zsanitizer=memory -Zsanitizer-memory-track-origins" \
   cargo test -Zbuild-std -p rarena-allocator --release --no-default-features --features offset,std,memmap --target "$TARGET" \
-  --test offset_uninit_msan
+  --test offset_uninit_msan --test offset_freelist
 
 echo "=== MemorySanitizer negative control (offset_msan_neg) ==="
 msan_log="$(mktemp)"
@@ -64,4 +64,4 @@ RUSTFLAGS="-Zsanitizer=thread" \
 RUSTFLAGS="-Zsanitizer=thread" \
   cargo test -Zbuild-std -p rarena-allocator --all-features --target "$TARGET" \
   --test mem_local --test mem_tlsf --test mem_slab --test mem_composite --test mem_sync --test mem_reentry --test mem_tls --test mem_tracing \
-  --test offset_uninit_msan --test offset_persistence --test offset_v0_compat
+  --test offset_uninit_msan --test offset_freelist --test offset_persistence --test offset_v0_compat

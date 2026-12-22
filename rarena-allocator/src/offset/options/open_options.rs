@@ -1,18 +1,35 @@
 use memmap2::MmapOptions;
 use std::{
   fs::{File, OpenOptions},
-  io,
+  io::{self, Read, Seek, SeekFrom},
   path::Path,
 };
 
 use super::{Allocator, Options};
 use crate::offset::memory::header_meta_for_version;
 
+/// Whether `file` has nothing but zeros in `[start..start + len)`, as far as it goes.
+fn is_zero(mut file: &File, start: u64, len: u64) -> io::Result<bool> {
+  file.seek(SeekFrom::Start(start))?;
+  let mut rest = file.take(len);
+  let mut buf = [0u8; 16 * 1024];
+  loop {
+    match rest.read(&mut buf) {
+      Ok(0) => return Ok(true),
+      Ok(n) if buf[..n].iter().any(|&byte| byte != 0) => return Ok(false),
+      Ok(_) => {}
+      Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+      Err(err) => return Err(err),
+    }
+  }
+}
+
 impl Options {
-  /// Sets whether to `mlock` the unified arena metadata prefix (`[reserved .. data_offset)`)
-  /// into RAM on Unix targets.
+  /// Sets whether to lock the metadata of the arena, `[reserved..data_offset)`, in RAM (`mlock`).
   ///
-  /// Defaults to `false`. Ignored on Windows, heap-backed arenas, and non-unified anonymous maps.
+  /// Defaults to `false`. Ignored for an arena on the heap and for an anonymous memory map without
+  /// the unified layout, because no metadata lies in the map there. On Windows, every other
+  /// constructor fails with `ErrorKind::Unsupported`.
   #[inline]
   pub const fn with_lock_meta(mut self, lock_meta: bool) -> Self {
     self.lock_meta = lock_meta;
@@ -72,6 +89,11 @@ impl Options {
   }
 
   /// Sets the option to create a new file if missing, or open it if it already exists.
+  ///
+  /// If a [capacity](Options::with_capacity) is set, a file that holds nothing yet counts as
+  /// missing: it has nothing but zeros where the arena goes, or ends before that. A loss of power
+  /// can leave such a file behind while an arena is created. Only a file that begins like this is
+  /// read as far as the arena would go.
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
@@ -289,8 +311,11 @@ impl Options {
   /// Opens a read-only allocator backed by a file memory map.
   ///
   /// ## Safety
-  /// All file-backed memory map constructors are `unsafe` because external modification of the
-  /// underlying file while mapped causes undefined behavior.
+  /// - Nothing may change the file from outside while it is mapped. The arena hands out references
+  ///   to its bytes.
+  /// - The content of the file must be trusted, or checked by the caller. Opening checks the header
+  ///   of the arena, and nothing that the application has stored. In a file that is not trusted,
+  ///   check every offset against [`allocated`](Allocator::allocated) before it is used.
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
@@ -301,29 +326,10 @@ impl Options {
     constructor!(self.map(p))
   }
 
-  /// Opens a read-only allocator backed by a file memory map using a path builder.
-  ///
-  /// ## Safety
-  /// See [`Options::map`].
-  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  #[cfg_attr(
-    docsrs,
-    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
-  )]
-  pub unsafe fn map_with_path_builder<A: Allocator, PB, E>(
-    self,
-    path_builder: PB,
-  ) -> Result<A, either::Either<E, std::io::Error>>
-  where
-    PB: FnOnce() -> Result<std::path::PathBuf, E>,
-  {
-    constructor!(self.map_with_path_builder(path_builder))
-  }
-
   /// Opens a writable copy-on-write allocator backed by a file memory map.
   ///
   /// ## Safety
-  /// See [`Options::map`].
+  /// See [`Options::map_mut`].
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -335,26 +341,6 @@ impl Options {
     path: P,
   ) -> std::io::Result<A> {
     constructor!(self.map_copy(path))
-  }
-
-  /// Opens a writable copy-on-write allocator backed by a file memory map using a path builder.
-  ///
-  /// ## Safety
-  /// See [`Options::map`].
-  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  #[cfg_attr(
-    docsrs,
-    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
-  )]
-  #[inline]
-  pub unsafe fn map_copy_with_path_builder<A: Allocator, PB, E>(
-    self,
-    path_builder: PB,
-  ) -> Result<A, either::Either<E, std::io::Error>>
-  where
-    PB: FnOnce() -> Result<std::path::PathBuf, E>,
-  {
-    constructor!(self.map_copy_with_path_builder(path_builder))
   }
 
   /// Opens a read-only copy-on-write allocator backed by a file memory map.
@@ -374,29 +360,17 @@ impl Options {
     constructor!(self.map_copy_read_only(path))
   }
 
-  /// Opens a read-only copy-on-write allocator backed by a file memory map using a path builder.
-  ///
-  /// ## Safety
-  /// See [`Options::map`].
-  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  #[cfg_attr(
-    docsrs,
-    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
-  )]
-  pub unsafe fn map_copy_read_only_with_path_builder<A: Allocator, PB, E>(
-    self,
-    path_builder: PB,
-  ) -> Result<A, either::Either<E, std::io::Error>>
-  where
-    PB: FnOnce() -> Result<std::path::PathBuf, E>,
-  {
-    constructor!(self.map_copy_read_only_with_path_builder(path_builder))
-  }
-
   /// Creates or opens a writable allocator backed by a file memory map.
   ///
+  /// The header of a new arena is on disk when this returns.
+  ///
   /// ## Safety
-  /// See [`Options::map`].
+  /// As for [`Options::map`]. This arena also hands out the bytes that the freelist in the file
+  /// names. The list is checked for being a list, not for being free: a hostile file can name bytes
+  /// that the application still refers to, and they are then handed out twice. Open a file that is
+  /// not trusted with
+  /// [`RecoveryMode::DiscardFreelist`](crate::offset::RecoveryMode::DiscardFreelist), which ignores
+  /// the list.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -408,26 +382,6 @@ impl Options {
     path: P,
   ) -> std::io::Result<A> {
     constructor!(self.map_mut(path))
-  }
-
-  /// Creates or opens a writable allocator backed by a file memory map using a path builder.
-  ///
-  /// ## Safety
-  /// See [`Options::map`].
-  #[inline]
-  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  #[cfg_attr(
-    docsrs,
-    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
-  )]
-  pub unsafe fn map_mut_with_path_builder<A: Allocator, PB, E>(
-    self,
-    path_builder: PB,
-  ) -> Result<A, either::Either<E, std::io::Error>>
-  where
-    PB: FnOnce() -> Result<std::path::PathBuf, E>,
-  {
-    constructor!(self.map_mut_with_path_builder(path_builder))
   }
 }
 
@@ -445,6 +399,35 @@ impl Options {
       open_opts.append(true);
     }
     open_opts
+  }
+
+  /// Whether an arena of the configured format fits into the configured capacity.
+  fn fits_new_arena<H0, H1>(&self) -> bool {
+    self.capacity.is_some_and(|cap| {
+      header_meta_for_version::<H0, H1>(self.reserved as usize, true, self.format_version)
+        .is_some_and(|(_, prefix)| prefix <= cap as usize)
+    })
+  }
+
+  /// Whether an arena can be created in `file` although it exists, because it holds nothing yet.
+  ///
+  /// A new file gets its length before its header. A loss of power between the two leaves zeros.
+  /// Any other byte in the place of the arena can be data.
+  ///
+  /// Callers must have already validated `offset + capacity` overflow.
+  pub(crate) fn is_blank<H0, H1>(&self, file: &File) -> io::Result<bool> {
+    let Some(capacity) = self.capacity else {
+      return Ok(false);
+    };
+    if !self.create || !self.read || !self.fits_new_arena::<H0, H1>() {
+      return Ok(false);
+    }
+    let reserved = u64::from(self.reserved);
+    // The header first: it ends the search at once in a file that has an arena.
+    Ok(
+      is_zero(file, self.offset + reserved, u64::from(capacity) - reserved)?
+        && is_zero(file, self.offset, reserved)?,
+    )
   }
 
   /// Opens or creates the target file, returning `(is_new, file)`.
@@ -505,12 +488,7 @@ impl Options {
     if self.create {
       // Only attempt atomic creation when the configured capacity can hold a valid prefix for
       // `self.format_version`, avoiding orphan 0-byte files when opening existing smaller files.
-      let can_create_new = self.capacity.is_some_and(|cap| {
-        header_meta_for_version::<H0, H1>(self.reserved as usize, true, self.format_version)
-          .is_some_and(|(_, prefix)| prefix <= cap as usize)
-      });
-
-      if can_create_new {
+      if self.fits_new_arena::<H0, H1>() {
         let mut create_opts = self.base_open_options();
         create_opts.create_new(true);
         match create_opts.open(path) {

@@ -93,7 +93,8 @@ macro_rules! impl_leb128_utils_for_allocator {
     };
 
     paste::paste! {
-      varing::[< decode_ $ty _varint >](buf).map_err(Into::into)
+      varing::[< decode_ $ty _varint >](buf)
+        .map_err(|err| Error::DecodeVarint(DecodeVarintError::from_varing(err)))
     }
   }};
 }
@@ -117,6 +118,24 @@ macro_rules! define_leb128_utils {
 
 /// Unified interface implemented by [`sync::Arena`](crate::offset::sync::Arena) and
 /// [`unsync::Arena`](crate::offset::unsync::Arena).
+///
+/// # Order of writes in a file
+///
+/// The system writes the pages of a mapped file in any order. After a loss of power, each page
+/// that was not flushed is found in its old or in its new state. The arena survives that, but an
+/// object is only as safe as the order in which it was made reachable:
+///
+/// - **To add an object:** write it, then call `flush_header_and_range` for its range. Only when
+///   that has returned, write the reference that makes it reachable, and flush that with
+///   `flush_range`. If the reference can reach the disk before the header, the arena can come back
+///   without the object: it then lies behind the end of the arena, and the next allocation
+///   overwrites it.
+/// - **To free an object:** remove the last reference to it and flush that. Only then free it. A
+///   freed range is written to at once, by the free list or by its next owner.
+///
+/// On macOS, a flush ends in the cache of the drive, and a loss of power can keep a later write
+/// and lose an earlier one. To keep the order there, follow each flush with
+/// `std::fs::File::sync_all` on the same file.
 pub trait Allocator: sealed::Sealed {
   /// The path handle type of the allocator.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -345,9 +364,14 @@ pub trait Allocator: sealed::Sealed {
     unsafe { core::slice::from_raw_parts(self.raw_ptr().add(offset), len) }
   }
 
-  /// Deallocates `[offset..offset + size)`, returning `true` if reclaimed or accounted.
+  /// Gives `[offset..offset + size)` back to the arena.
   ///
-  /// Immediately returns `false` when `self.read_only()` or `size == 0`.
+  /// Returns `true` if the bytes were reclaimed, or counted as [`discarded`](Self::discarded)
+  /// because they are too few for the free list. Do not count them again. Returns `false`, and
+  /// does nothing, when `self.read_only()` or `size == 0`.
+  ///
+  /// The bytes are overwritten at once. In a file, the last reference to them must have been
+  /// removed and flushed before: see [the order of writes](Allocator#order-of-writes-in-a-file).
   ///
   /// # Safety
   /// - `[offset..offset + size)` must be an exclusively owned live allocation not deallocated twice.
@@ -369,6 +393,30 @@ pub trait Allocator: sealed::Sealed {
   #[inline]
   fn flush(&self) -> std::io::Result<()> {
     self.as_ref().flush()
+  }
+
+  /// Writes the whole arena to its file, waits until the file has it, and lets go of this handle.
+  ///
+  /// Dropping the last handle writes the file as well, but an error of that is lost. `close`
+  /// reports it.
+  ///
+  /// Other handles go on: clones, owned buffers and owned sub-bumps. The file then has what the
+  /// arena held when `close` was called. What is written later has to be flushed again.
+  ///
+  /// There is nothing to write for an arena that no file keeps, and `close` returns `Ok`: one on the
+  /// heap or in an anonymous memory map, a read-only or a copy-on-write one, and one that removes
+  /// its file ([`remove_on_drop`](Self::remove_on_drop)).
+  ///
+  /// # Errors
+  /// Returns the error of the system. The file may lack any of the bytes that were not flushed
+  /// before. This handle is gone in this case too.
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
+  fn close(self) -> std::io::Result<()> {
+    self.as_ref().persist()
   }
 
   /// Asynchronously flushes the memory-mapped file to disk.
@@ -405,6 +453,8 @@ pub trait Allocator: sealed::Sealed {
   }
 
   /// Flushes the arena metadata prefix `[reserved..data_offset)` to disk.
+  ///
+  /// See [the order of writes](Allocator#order-of-writes-in-a-file).
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -427,6 +477,10 @@ pub trait Allocator: sealed::Sealed {
   }
 
   /// Flushes both the arena metadata prefix `[reserved..data_offset)` and `[offset..offset + len)`.
+  ///
+  /// The two can reach the disk in any order. This is the step between writing an object and
+  /// writing the reference to it, not a way to flush that reference: see
+  /// [the order of writes](Allocator#order-of-writes-in-a-file).
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -786,7 +840,12 @@ pub trait Allocator: sealed::Sealed {
   )]
   fn path(&self) -> Option<&Self::Path>;
 
-  /// Locks `[offset..offset + len)` into RAM (`mlock` on Unix; no-op on Windows).
+  /// Locks the pages of `[offset..offset + len)` in RAM, so that the system does not swap them out.
+  ///
+  /// # Errors
+  /// - `ErrorKind::Unsupported` on Windows, and for an arena on the heap.
+  /// - `ErrorKind::InvalidInput` for a range that is out of bounds.
+  /// - The error of the system, for example if the process may not lock that much memory.
   ///
   /// # Safety
   /// Caller owns the mapped memory region.
@@ -800,7 +859,10 @@ pub trait Allocator: sealed::Sealed {
     unsafe { self.as_ref().mlock(offset, len) }
   }
 
-  /// Unlocks `[offset..offset + len)` from RAM (`munlock` on Unix; no-op on Windows).
+  /// Unlocks the pages of `[offset..offset + len)` that [`mlock`](Self::mlock) locked.
+  ///
+  /// # Errors
+  /// As for [`mlock`](Self::mlock).
   ///
   /// # Safety
   /// Caller owns the mapped memory region.

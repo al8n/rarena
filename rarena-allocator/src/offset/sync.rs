@@ -129,6 +129,15 @@ mod sealed {
       self.discarded.store(0, Ordering::Release);
     }
 
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+    #[inline]
+    fn discard_freelist_in_place(&self) {
+      self.sentinel.store(
+        encode_segment_node(SENTINEL_SEGMENT_NODE_SIZE, SENTINEL_SEGMENT_NODE_OFFSET),
+        Ordering::Release,
+      );
+    }
+
     #[cfg(all(loom, test))]
     #[inline]
     fn loom_snapshot(&self) -> (u64, u32) {
@@ -184,7 +193,7 @@ mod sealed {
 
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     #[inline]
-    fn discard_corrupt_freelist_in_place(&self) {
+    fn discard_freelist_in_place(&self) {
       self
         .all_free_head
         .store(SENTINEL_SEGMENT_NODE_OFFSET, Ordering::Release);
@@ -263,6 +272,14 @@ mod sealed {
       self
         .state_flags
         .fetch_and(!DIRTY_FREELIST_FLAG, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn try_release_tail(&self, start: u32, end: u32) -> bool {
+      self
+        .allocated
+        .compare_exchange(end, start, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
     }
   }
 }
@@ -583,7 +600,7 @@ impl Sealed for Arena {
       return true;
     }
 
-    if !matches!(self.freelist, Freelist::Optimistic | Freelist::Pessimistic) {
+    if !self.freelist.has_list() {
       return false;
     }
 
@@ -764,7 +781,7 @@ impl Allocator for Arena {
           let h = self.header_v1();
           let discarded = h.discarded.load(Ordering::Acquire);
           let min_seg = h.min_segment_size.load(Ordering::Acquire);
-          let (nodes, bytes) = if self.as_ref().freelist_corrupt_discarded() {
+          let (nodes, bytes) = if self.as_ref().freelist_discarded() {
             (0, 0)
           } else {
             (
@@ -778,12 +795,11 @@ impl Allocator for Arena {
           let h = self.header_v0();
           let discarded = h.discarded.load(Ordering::Acquire);
           let min_seg = h.min_segment_size.load(Ordering::Acquire);
-          let (nodes, bytes) =
-            if matches!(self.freelist, Freelist::Optimistic | Freelist::Pessimistic) {
-              self.v0_freelist_stats_locked()
-            } else {
-              (0, 0)
-            };
+          let (nodes, bytes) = if self.freelist.has_list() && !self.as_ref().freelist_discarded() {
+            self.v0_freelist_stats_locked()
+          } else {
+            (0, 0)
+          };
           (discarded, nodes, bytes, min_seg)
         }
       };
@@ -891,12 +907,12 @@ impl Allocator for Arena {
               drop(guard);
               return true;
             }
-            let Some((aligned_off, pad, usable)) = candidate else {
+            let Some((node_off, lead, total_size)) = candidate else {
               self.add_discarded(size);
               drop(guard);
               #[cfg(feature = "tracing")]
               tracing::debug!("discard {size} bytes");
-              return false;
+              return true;
             };
             self.with_segregated_index(|idx| {
               freelist::commit_v1_segment(
@@ -906,9 +922,9 @@ impl Allocator for Arena {
                 self.flag.contains(MemoryFlags::ON_DISK),
                 self.header_v1(),
                 idx,
-                aligned_off,
-                pad,
-                usable,
+                node_off,
+                lead,
+                total_size,
               );
             });
             drop(guard);
@@ -931,7 +947,7 @@ impl Allocator for Arena {
               drop(guard);
               #[cfg(feature = "tracing")]
               tracing::debug!("discard {size} bytes");
-              return false;
+              return true;
             };
             guard.insert_segment_v0(segment);
             drop(guard);
@@ -1318,7 +1334,7 @@ impl Arena {
           let remaining = self.remaining() as u32;
           self
             .with_segregated_index(|idx| {
-              freelist::pop_v1(
+              freelist::pop_or_merge_v1(
                 self.ptr,
                 self.data_offset,
                 self.cap,
@@ -1641,6 +1657,8 @@ impl FreelistGuard<'_> {
   }
 }
 
+/// The last handle lets go of the memory. An arena that is kept in a file is written to it, but an
+/// error of that is lost: `Allocator::close` reports it.
 impl Drop for Arena {
   fn drop(&mut self) {
     // SAFETY: Arc-style reference-counted teardown of the shared `Memory` allocation.

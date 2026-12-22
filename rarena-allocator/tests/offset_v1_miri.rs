@@ -237,6 +237,22 @@ fn sub_bump_generation_invalidation_clamping_oversized_and_shared_clones() {
 }
 
 #[test]
+fn a_sub_bump_names_its_arena() {
+  let arena = Options::new()
+    .with_capacity(256)
+    .alloc::<unsync::Arena>()
+    .unwrap();
+  let chunk = NonZeroU32::new(32).unwrap();
+
+  // The reference lives as long as the arena, not only as long as the sub-bump.
+  let named = arena.sub_bump(chunk).unwrap().arena();
+  assert!(core::ptr::eq(named, &arena));
+
+  let owned = arena.sub_bump_owned(chunk).unwrap();
+  assert_eq!(owned.arena().raw_ptr(), arena.raw_ptr());
+}
+
+#[test]
 fn segregated_freelist_overaligned_multi_bin_walk_and_conservation() {
   // Multi-bin align > 8 test: req = 32, align = 64 with free nodes at (off=72, sz=36) and (off=128, sz=72).
   for fl in [Freelist::Optimistic, Freelist::Pessimistic] {
@@ -489,5 +505,8 @@ fn object_guards_propagate_unwind_safety_for_sync_arena() {
 #[test]
 #[should_panic]
 fn measure_v1_freelist_steps_rejects_huge_count_without_truncation() {
-  let _ = rarena_allocator::offset::measure_v1_freelist_steps(usize::MAX, Freelist::Optimistic);
+  let _ = rarena_allocator::offset::__private::measure_v1_freelist_steps(
+    usize::MAX,
+    Freelist::Optimistic,
+  );
 }

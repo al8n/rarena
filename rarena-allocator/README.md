@@ -78,8 +78,12 @@ let arena = unsafe {
         .unwrap()
 };
 
-let mut bytes = arena.alloc_bytes(100).unwrap();
-bytes.fill(1);
+let mut record = arena.alloc_uninit(5).unwrap();
+record.put_slice(b"hello").unwrap();
+let offset = record.commit().offset() as usize;
+
+// Write everything to the file. Dropping the arena does that too, but cannot report an error.
+arena.close().unwrap();
 
 // Reopen later to recover the data
 let arena = unsafe {
@@ -89,11 +93,12 @@ let arena = unsafe {
         .map_mut::<rarena_allocator::offset::sync::Arena, _>("my_arena.db")
         .unwrap()
 };
+assert_eq!(unsafe { arena.get_bytes(offset, 5) }, b"hello");
 ```
 
 ## Freelist Strategies
 
-The allocation policy first tries the main (bump) allocator, which is increase-only and very fast. When the main memory is exhausted, the arena falls back to a freelist of previously deallocated segments.
+The allocation policy first tries the main (bump) allocator, which is increase-only and very fast. When the main memory is exhausted, the arena falls back to a freelist of previously deallocated segments. Before an allocation fails, free segments that touch each other are joined, and the arena tries once more.
 
 1. **None**
 
@@ -101,7 +106,7 @@ The allocation policy first tries the main (bump) allocator, which is increase-o
 
 2. **Optimistic**
 
-   A lock-free linked list ordered by segment size (descending). Allocation always pops the head (largest) segment.
+   Takes the largest free segment. This splits the largest one for every request, so an arena that keeps replacing its objects soon has no large segment left. Use it when little is freed.
 
    ```text
    freelist: 100 -> 96 -> 50
@@ -110,9 +115,9 @@ The allocation policy first tries the main (bump) allocator, which is increase-o
    result:   96 -> 80 -> 50
    ```
 
-3. **Pessimistic**
+3. **Pessimistic** (the default)
 
-   A lock-free linked list ordered by segment size (ascending). Allocation finds the smallest segment that fits (best-fit).
+   Takes the smallest free segment that fits (best-fit).
 
    ```text
    freelist: 42 -> 84 -> 100

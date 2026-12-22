@@ -111,10 +111,13 @@ macro_rules! vacant_put_varint {
       #[doc = stringify!($ty)]
       #[doc = "` encoded as LEB128 into the spare capacity."]
       #[inline]
-      pub fn $name(&mut self, value: $ty) -> Result<NonZeroUsize, varing::ConstEncodeError> {
+      pub fn $name(&mut self, value: $ty) -> Result<NonZeroUsize, InsufficientSpace> {
         let mut tmp = [0u8; 19];
-        let max_len = (self.remaining() as usize).min(tmp.len());
-        let n = varing::[<encode_ $ty _varint_to>](value, &mut tmp[..max_len])?;
+        let available = self.remaining() as usize;
+        let max_len = available.min(tmp.len());
+        let n = varing::[<encode_ $ty _varint_to>](value, &mut tmp[..max_len]).map_err(|_| {
+          InsufficientSpace::new(varing::[<encoded_ $ty _varint_len>](value), available)
+        })?;
         self
           .put_slice(&tmp[..n.get()])
           .expect("varint length validated against remaining capacity");

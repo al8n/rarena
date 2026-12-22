@@ -3,7 +3,7 @@ use core::cell::Cell;
 #[cfg(target_has_atomic = "64")]
 use super::common::AtomicU64;
 use super::{
-  Error, Freelist, Meta,
+  Allocator, BytesMut, BytesRefMut, Error, Freelist, Meta, Owned, RefMut,
   common::{AtomicUsize, Ordering, UnsafeCell, UnsafeCellExt},
   memory::Memory,
 };
@@ -142,6 +142,8 @@ pub trait HeaderV0Ops: Sized {
   fn load_allocated(&self) -> u32;
   fn load_min_segment_size(&self) -> u32;
   fn reset_in_place(&self, data_offset: u32, min_segment_size: u32);
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  fn discard_freelist_in_place(&self);
   #[cfg(all(loom, test))]
   fn loom_snapshot(&self) -> (u64, u32);
 }
@@ -152,10 +154,18 @@ pub trait HeaderV1Ops: Sized {
   fn load_min_segment_size(&self) -> u32;
   fn reset_in_place(&self, data_offset: u32, min_segment_size: u32);
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  fn discard_corrupt_freelist_in_place(&self);
+  fn discard_freelist_in_place(&self);
   #[cfg(all(loom, test))]
   fn loom_snapshot(&self) -> (u32, u32, u32, u32, u32, u32, u32, u32, [u8; 8]);
 }
+
+/// Sealed trait preventing external implementations of [`Buffer`](super::Buffer).
+pub trait SealedBuffer {}
+
+impl<A: Allocator> SealedBuffer for BytesMut<A> {}
+impl<A: Allocator> SealedBuffer for BytesRefMut<'_, A> {}
+impl<T, A: Allocator> SealedBuffer for Owned<T, A> {}
+impl<T, A: Allocator> SealedBuffer for RefMut<'_, T, A> {}
 
 /// Sealed trait preventing external implementations of [`Allocator`](super::Allocator).
 #[allow(private_bounds)]

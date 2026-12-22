@@ -28,16 +28,19 @@ pub use bytes::*;
 pub use contiguous::{
   ContiguousLayout, ContiguousPublished, ContiguousReservation, LayoutPart, MAX_CONTIGUOUS_PARTS,
 };
-pub use either;
 pub use error::*;
-#[doc(hidden)]
-pub use freelist::measure_v1_freelist_steps;
 pub use object::*;
 pub use options::*;
 pub use read_only::ReadOnlyView;
 pub use stats::OffsetStats;
 pub use sub_bump::{SubBump, SubBumpOwned, SubBumpStats};
 pub use vacant::{PublishedSpan, VacantBuffer, VacantBufferOwned, VacantSlice};
+
+/// For the benchmarks and tests of this crate. Not part of its interface.
+#[doc(hidden)]
+pub mod __private {
+  pub use super::freelist::measure_v1_freelist_steps;
+}
 
 #[cold]
 #[inline(never)]
@@ -132,7 +135,9 @@ bitflags::bitflags! {
 }
 
 /// A memory chunk allocated from an `offset` [`Allocator`].
-pub trait Buffer {
+///
+/// This trait is sealed: the buffers of this module implement it, and no other type can.
+pub trait Buffer: sealed::SealedBuffer {
   /// Returns how many accessible bytes the buffer occupies.
   fn capacity(&self) -> usize;
 
@@ -439,10 +444,13 @@ macro_rules! put_varint {
     paste::paste! {
       #[doc = "Put a `" $ty "` value into the buffer in LEB128 format, returning bytes written."]
       #[inline]
-      pub fn $name(&mut self, value: $ty) -> Result<NonZeroUsize, varing::ConstEncodeError> {
+      pub fn $name(&mut self, value: $ty) -> Result<NonZeroUsize, InsufficientSpace> {
         let mut tmp = [0u8; 19];
-        let max_len = (self.capacity() - self.len).min(tmp.len());
-        let len = varing::[< encode_ $ty _varint_to >](value, &mut tmp[..max_len])?;
+        let available = self.capacity() - self.len;
+        let max_len = available.min(tmp.len());
+        let len = varing::[< encode_ $ty _varint_to >](value, &mut tmp[..max_len]).map_err(|_| {
+          InsufficientSpace::new(varing::[< encoded_ $ty _varint_len >](value), available)
+        })?;
         // SAFETY: `len.get() <= max_len <= self.capacity() - self.len`.
         unsafe {
           core::ptr::copy_nonoverlapping(
@@ -756,9 +764,8 @@ macro_rules! get_varint {
     paste::paste! {
       #[doc = "Decodes a `" $ty "` value in LEB128 format from the initialized prefix."]
       #[inline]
-      pub fn $name(&self) -> Result<(NonZeroUsize, $ty), varing::ConstDecodeError> {
-        varing::[< decode_ $ty _varint >](self)
-          .map(|(bytes, value)| (bytes, value as $ty))
+      pub fn $name(&self) -> Result<(NonZeroUsize, $ty), DecodeVarintError> {
+        varing::[< decode_ $ty _varint >](self).map_err(DecodeVarintError::from_varing)
       }
 
       #[doc = "Decodes a `" $ty "` value in LEB128 format from the initialized prefix, panicking on error."]

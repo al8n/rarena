@@ -510,6 +510,12 @@ impl<'a, A: Allocator> SubBump<'a, A> {
     self.state.alloc_contiguous(self.arena, layout)
   }
 
+  /// Returns the arena that the chunks come from.
+  #[inline]
+  pub const fn arena(&self) -> &'a A {
+    self.arena
+  }
+
   /// Returns any unused local chunk remainder back to the parent arena.
   ///
   /// Returns the number of bytes flushed (`0` if empty or invalidated by a generation change).
@@ -609,6 +615,12 @@ impl<A: Allocator> SubBumpOwned<A> {
     layout: &ContiguousLayout,
   ) -> Result<ContiguousReservation<'_, A>, Error> {
     self.state.alloc_contiguous(&self.arena, layout)
+  }
+
+  /// Returns the arena that the chunks come from.
+  #[inline]
+  pub const fn arena(&self) -> &A {
+    &self.arena
   }
 
   /// Returns any unused local chunk remainder back to the parent arena.

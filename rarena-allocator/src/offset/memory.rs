@@ -63,7 +63,7 @@ pub(crate) struct Memory<R, P: PathRefCounter, H0, H1, G> {
   pub(crate) segregated_index: Option<Box<UnsafeCell<SegregatedIndex>>>,
   format_version: FormatVersion,
   effective_page_align_cap: u32,
-  freelist_corrupt_discarded: bool,
+  freelist_discarded: bool,
   unify: bool,
   magic_version: u16,
   freelist: Freelist,
@@ -107,6 +107,23 @@ fn mmap_copy_read_only(
 }
 
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+const LOCK_ON_WINDOWS: &str = "locking memory in RAM is not supported on Windows";
+
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+fn lock_unsupported(reason: &'static str) -> std::io::Error {
+  std::io::Error::new(std::io::ErrorKind::Unsupported, reason)
+}
+
+/// Refuses `lock_meta` for a file where nothing can be locked, before the file is touched.
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+fn check_lock_meta(opts: &Options) -> std::io::Result<()> {
+  if cfg!(windows) && opts.lock_meta() {
+    return Err(lock_unsupported(LOCK_ON_WINDOWS));
+  }
+  Ok(())
+}
+
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 #[inline]
 unsafe fn mlock_slice(bytes: &[u8]) -> std::io::Result<()> {
   #[cfg(not(windows))]
@@ -123,7 +140,7 @@ unsafe fn mlock_slice(bytes: &[u8]) -> std::io::Result<()> {
   #[cfg(windows)]
   {
     let _ = bytes;
-    Ok(())
+    Err(lock_unsupported(LOCK_ON_WINDOWS))
   }
 }
 
@@ -141,7 +158,7 @@ pub(crate) struct ValidatedImage {
   pub(crate) allocated: usize,
   pub(crate) all_free_head: u32,
   pub(crate) page_alignment_cap: u32,
-  pub(crate) freelist_corrupt: bool,
+  pub(crate) freelist_discarded: bool,
 }
 
 #[cfg(all(
@@ -190,9 +207,11 @@ pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
   let preamble_flags = preamble[PREAMBLE_FLAGS_OFFSET];
   let stored_freelist = Freelist::try_from(preamble[FREELIST_OFFSET]).map_err(invalid_data)?;
 
-  if let Some(expected) = expected_freelist
-    && stored_freelist != expected
-  {
+  // A file has a free list or has none, for good. Under which policy it is used is up to the
+  // arena that opens it.
+  if expected_freelist.is_some_and(|expected| {
+    expected != stored_freelist && !(expected.has_list() && stored_freelist.has_list())
+  }) {
     return Err(bad_freelist());
   }
 
@@ -359,7 +378,7 @@ pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
         ));
       }
 
-      let freelist_corrupt = match stored_freelist {
+      let freelist_discarded = match stored_freelist {
         Freelist::None | Freelist::Discard => {
           if all_free_head != SENTINEL_SEGMENT_NODE_OFFSET
             || freelist_count != 0
@@ -374,19 +393,23 @@ pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
           false
         }
         Freelist::Optimistic | Freelist::Pessimistic => {
-          match validate_freelist_v1(
-            &existing[..allocated_usize],
-            data_offset,
-            all_free_head,
-            freelist_count,
-            freelist_bytes,
-            state_flags,
-          ) {
-            Ok(()) => false,
-            Err(err) => match recovery_mode {
-              RecoveryMode::Strict => return Err(err),
-              RecoveryMode::DiscardCorruptFreelist => true,
-            },
+          let validate = || {
+            validate_freelist_v1(
+              &existing[..allocated_usize],
+              data_offset,
+              all_free_head,
+              freelist_count,
+              freelist_bytes,
+              state_flags,
+            )
+          };
+          match recovery_mode {
+            RecoveryMode::Strict => {
+              validate()?;
+              false
+            }
+            RecoveryMode::DiscardCorruptFreelist => validate().is_err(),
+            RecoveryMode::DiscardFreelist => true,
           }
         }
       };
@@ -398,13 +421,13 @@ pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
         header_align: mem::align_of::<H1>(),
         data_offset,
         allocated: allocated_usize,
-        all_free_head: if freelist_corrupt {
+        all_free_head: if freelist_discarded {
           SENTINEL_SEGMENT_NODE_OFFSET
         } else {
           all_free_head
         },
         page_alignment_cap,
-        freelist_corrupt,
+        freelist_discarded,
       })
     }
     V0_VERSION => {
@@ -460,10 +483,9 @@ pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
         ));
       }
 
-      if matches!(
-        stored_freelist,
-        Freelist::Optimistic | Freelist::Pessimistic
-      ) {
+      let freelist_discarded =
+        stored_freelist.has_list() && recovery_mode == RecoveryMode::DiscardFreelist;
+      if stored_freelist.has_list() && !freelist_discarded {
         validate_freelist_v0(
           &existing[..allocated],
           data_offset,
@@ -481,7 +503,7 @@ pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
         allocated,
         all_free_head: SENTINEL_SEGMENT_NODE_OFFSET,
         page_alignment_cap: *PAGE_SIZE,
-        freelist_corrupt: false,
+        freelist_discarded,
       })
     }
     other => Err(invalid_data(VersionMismatch::new(V1_VERSION, other))),
@@ -519,7 +541,8 @@ fn validate_freelist_v1(
     return Ok(());
   }
 
-  let read_node = |offset: u32| -> std::io::Result<(u32, u32, u32, usize)> {
+  // The span of the node, its predecessor and its successor.
+  let read_node = |offset: u32| -> std::io::Result<(core::ops::Range<usize>, u32, u32)> {
     let invalid = || IoError::new(ErrorKind::InvalidData, "invalid v1 freelist node");
     let off = offset as usize;
     if off < data_offset || !off.is_multiple_of(8) {
@@ -530,17 +553,21 @@ fn validate_freelist_v1(
       .filter(|&e| e <= allocated.len())
       .ok_or_else(invalid)?;
     let total_size = read_u32_ne(allocated, off);
-    let prev_all = read_u32_ne(allocated, off + 4);
+    let (prev_all, lead) = freelist::split_prev_and_lead(read_u32_ne(allocated, off + 4));
     let next_all = read_u32_ne(allocated, off + 8);
     let _ = hdr_end;
     if total_size < 16 {
       return Err(invalid());
     }
+    let span_start = off
+      .checked_sub(lead as usize)
+      .filter(|&start| start >= data_offset)
+      .ok_or_else(invalid)?;
     let span_end = off
       .checked_add(total_size as usize)
       .filter(|&e| e <= allocated.len())
       .ok_or_else(invalid)?;
-    Ok((total_size, prev_all, next_all, span_end))
+    Ok((span_start..span_end, prev_all, next_all))
   };
 
   // Floyd cycle detection before allocating any Vec storage.
@@ -580,7 +607,7 @@ fn validate_freelist_v1(
   let mut walked_count = 0u32;
   let mut walked_bytes = 0u64;
   while cur != SENTINEL_SEGMENT_NODE_OFFSET {
-    let (total_size, prev_all, next_all, _) = read_node(cur)?;
+    let (span, prev_all, next_all) = read_node(cur)?;
     if prev_all != expected_prev {
       return Err(IoError::new(
         ErrorKind::InvalidData,
@@ -590,7 +617,7 @@ fn validate_freelist_v1(
     walked_count = walked_count
       .checked_add(1)
       .ok_or_else(|| IoError::new(ErrorKind::InvalidData, "v1 freelist count overflow"))?;
-    walked_bytes += u64::from(total_size);
+    walked_bytes += span.len() as u64;
     expected_prev = cur;
     cur = next_all;
   }
@@ -616,8 +643,8 @@ fn validate_freelist_v1(
     .map_err(|_| ErrorKind::OutOfMemory)?;
   let mut cur = all_free_head;
   while cur != SENTINEL_SEGMENT_NODE_OFFSET {
-    let (_, _, next_all, span_end) = read_node(cur)?;
-    extents.push((cur as usize, span_end));
+    let (span, _, next_all) = read_node(cur)?;
+    extents.push((span.start, span.end));
     cur = next_all;
   }
   extents.sort_unstable_by_key(|&(start, _)| start);
@@ -781,8 +808,8 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   }
 
   #[inline]
-  pub(crate) const fn freelist_corrupt_discarded(&self) -> bool {
-    self.freelist_corrupt_discarded
+  pub(crate) const fn freelist_discarded(&self) -> bool {
+    self.freelist_discarded
   }
 
   #[inline]
@@ -1185,7 +1212,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       segregated_index,
       format_version: version,
       effective_page_align_cap: u32::MAX,
-      freelist_corrupt_discarded: false,
+      freelist_discarded: false,
       unify,
       magic_version: opts.magic_version(),
       freelist: opts.freelist(),
@@ -1206,35 +1233,11 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  pub(crate) fn map_mut_with_path_builder<PB, E>(
-    path_builder: PB,
-    opts: Options,
-  ) -> Result<Self, either::Either<E, std::io::Error>>
-  where
-    PB: FnOnce() -> Result<std::path::PathBuf, E>,
-  {
-    let path = path_builder().map_err(either::Either::Left)?;
-    Self::map_mut_in(path, opts, false, mmap_mut).map_err(either::Either::Right)
-  }
-
-  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_copy<P: AsRef<std::path::Path>>(
     path: P,
     opts: Options,
   ) -> std::io::Result<Self> {
     Self::map_mut_in(path.as_ref().to_path_buf(), opts, true, mmap_copy)
-  }
-
-  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  pub(crate) fn map_copy_with_path_builder<PB, E>(
-    path_builder: PB,
-    opts: Options,
-  ) -> Result<Self, either::Either<E, std::io::Error>>
-  where
-    PB: FnOnce() -> Result<std::path::PathBuf, E>,
-  {
-    let path = path_builder().map_err(either::Either::Left)?;
-    Self::map_mut_in(path, opts, true, mmap_copy).map_err(either::Either::Right)
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -1261,6 +1264,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     let reserved = opts.reserved() as usize;
 
     // 1. Version-independent pre-open validation.
+    check_lock_meta(&opts)?;
     if (opts.reserved() as u64)
       .checked_add(PREAMBLE_SIZE as u64)
       .is_none_or(|e| e > u32::MAX as u64)
@@ -1296,12 +1300,13 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     }
 
     // 2. Atomic open / create / truncate.
-    let (is_new, file) = opts.open::<H0, H1, _>(path.as_path())?;
+    let (created, file) = opts.open::<H0, H1, _>(path.as_path())?;
+    let is_new = created || opts.is_blank::<H0, H1>(&file)?;
     let file_size = file.metadata()?.len();
     let original_available = file_size.saturating_sub(opts.offset);
 
     let min_segment_size = opts.minimum_segment_size();
-    let freelist = opts.freelist();
+    let mut freelist = opts.freelist();
     let magic_version = opts.magic_version();
     let should_lock_meta = opts.lock_meta();
 
@@ -1373,7 +1378,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       allocated,
       all_free_head,
       page_alignment_cap,
-      freelist_corrupt,
+      freelist_discarded,
     ) = if is_new {
       let ver = opts.format_version();
       let Some((hdr_off, data_off)) = header_meta_for_version::<H0, H1>(reserved, true, ver) else {
@@ -1420,6 +1425,10 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
           "invalid arena allocation boundary",
         ));
       }
+      if v.version == FormatVersion::V0 {
+        // The list of a v0 file is sorted by the policy that it was created with.
+        freelist = v.freelist;
+      }
       (
         v.version,
         v.header_offset,
@@ -1428,7 +1437,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
         v.allocated,
         v.all_free_head,
         v.page_alignment_cap,
-        v.freelist_corrupt,
+        v.freelist_discarded,
       )
     };
 
@@ -1480,11 +1489,17 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
           ptr::write_bytes(ptr.add(allocated), 0, existing_len - allocated);
         }
         match version {
-          FormatVersion::V0 => HeaderStorage::UnifiedV0(header_offset as u32),
+          FormatVersion::V0 => {
+            let hdr_ref = &*ptr.add(header_offset).cast::<H0>();
+            if freelist_discarded {
+              hdr_ref.discard_freelist_in_place();
+            }
+            HeaderStorage::UnifiedV0(header_offset as u32)
+          }
           FormatVersion::V1 => {
             let hdr_ref = &*ptr.add(header_offset).cast::<H1>();
-            if freelist_corrupt {
-              hdr_ref.discard_corrupt_freelist_in_place();
+            if freelist_discarded {
+              hdr_ref.discard_freelist_in_place();
             } else if let Some(ref mut idx_cell) = segregated_index {
               with_cell_mut(idx_cell, |idx| {
                 freelist::rebuild_index_from_all_free_v1(
@@ -1501,6 +1516,13 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
         }
       }
     };
+
+    if is_new {
+      // The header reaches the disk before anything else can, so that no loss of power leaves
+      // data without it. On macOS, the flush alone ends in the cache of the drive.
+      mmap.flush_range(reserved, data_offset - reserved)?;
+      file.sync_all()?;
+    }
 
     let effective_page_align_cap = match version {
       FormatVersion::V0 => *PAGE_SIZE,
@@ -1530,7 +1552,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       segregated_index,
       format_version: version,
       effective_page_align_cap,
-      freelist_corrupt_discarded: false,
+      freelist_discarded: false,
       unify: true,
       magic_version,
       freelist,
@@ -1542,32 +1564,8 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  pub(crate) fn map_with_path_builder<PB, E>(
-    path_builder: PB,
-    opts: Options,
-  ) -> Result<Self, either::Either<E, std::io::Error>>
-  where
-    PB: FnOnce() -> Result<std::path::PathBuf, E>,
-  {
-    let path = path_builder().map_err(either::Either::Left)?;
-    Self::map_in(path, opts, mmap).map_err(either::Either::Right)
-  }
-
-  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map<P: AsRef<std::path::Path>>(path: P, opts: Options) -> std::io::Result<Self> {
     Self::map_in(path.as_ref().to_path_buf(), opts, mmap)
-  }
-
-  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  pub(crate) fn map_copy_read_only_with_path_builder<PB, E>(
-    path_builder: PB,
-    opts: Options,
-  ) -> Result<Self, either::Either<E, std::io::Error>>
-  where
-    PB: FnOnce() -> Result<std::path::PathBuf, E>,
-  {
-    let path = path_builder().map_err(either::Either::Left)?;
-    Self::map_in(path, opts, mmap_copy_read_only).map_err(either::Either::Right)
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -1584,6 +1582,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     opts: Options,
     f: impl FnOnce(MmapOptions, &std::fs::File) -> std::io::Result<memmap2::Mmap>,
   ) -> std::io::Result<Self> {
+    check_lock_meta(&opts)?;
     if !opts.offset.is_multiple_of(8) {
       return Err(invalid_input("unaligned arena header"));
     }
@@ -1677,7 +1676,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       segregated_index: None,
       format_version: v.version,
       effective_page_align_cap,
-      freelist_corrupt_discarded: v.freelist_corrupt,
+      freelist_discarded: v.freelist_discarded,
       unify: true,
       magic_version,
       freelist: v.freelist,
@@ -1772,7 +1771,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       segregated_index,
       format_version: version,
       effective_page_align_cap: u32::MAX,
-      freelist_corrupt_discarded: false,
+      freelist_discarded: false,
       unify,
       magic_version,
       freelist,
@@ -1863,73 +1862,44 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  fn check_lockable(&self, offset: usize, len: usize) -> std::io::Result<()> {
+    if cfg!(windows) {
+      return Err(lock_unsupported(LOCK_ON_WINDOWS));
+    }
+    if matches!(self.backend, MemoryBackend::Vec(..)) {
+      return Err(lock_unsupported(
+        "an arena on the heap cannot be locked in RAM",
+      ));
+    }
+    let cap = self.cap as usize;
+    if offset.checked_add(len).is_none_or(|end| end > cap) {
+      return Err(range_out_of_bounds(offset, len, cap));
+    }
+    Ok(())
+  }
+
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) unsafe fn mlock(&self, offset: usize, len: usize) -> std::io::Result<()> {
+    self.check_lockable(offset, len)?;
     #[cfg(not(windows))]
-    {
-      let is_mapped = match &self.backend {
-        MemoryBackend::MmapMut { buf, .. } => !buf.is_null(),
-        MemoryBackend::Mmap { buf, .. } => !buf.is_null(),
-        MemoryBackend::AnonymousMmap { .. } => true,
-        MemoryBackend::Vec(_, _) => false,
-      };
-      if !is_mapped {
-        return Ok(());
-      }
-      let buf_len = self.cap as usize;
-
-      if offset.checked_add(len).is_none_or(|end| end > buf_len) {
-        return Err(range_out_of_bounds(offset, len, buf_len));
-      }
-      if len == 0 {
-        return Ok(());
-      }
-      // SAFETY: Checked `offset + len <= buf_len`; `self.ptr` points into the live mapping.
-      unsafe {
-        rustix::mm::mlock(self.ptr.add(offset) as _, len)
-          .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
-      }
+    if len > 0 {
+      // SAFETY: Checked `offset + len <= cap`; `self.ptr` points into the live mapping.
+      unsafe { rustix::mm::mlock(self.ptr.add(offset) as _, len) }
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
     }
-
-    #[cfg(windows)]
-    {
-      let _ = (offset, len);
-      Ok(())
-    }
+    Ok(())
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) unsafe fn munlock(&self, offset: usize, len: usize) -> std::io::Result<()> {
+    self.check_lockable(offset, len)?;
     #[cfg(not(windows))]
-    {
-      let is_mapped = match &self.backend {
-        MemoryBackend::MmapMut { buf, .. } => !buf.is_null(),
-        MemoryBackend::Mmap { buf, .. } => !buf.is_null(),
-        MemoryBackend::AnonymousMmap { .. } => true,
-        MemoryBackend::Vec(_, _) => false,
-      };
-      if !is_mapped {
-        return Ok(());
-      }
-      let buf_len = self.cap as usize;
-
-      if offset.checked_add(len).is_none_or(|end| end > buf_len) {
-        return Err(range_out_of_bounds(offset, len, buf_len));
-      }
-      if len == 0 {
-        return Ok(());
-      }
-      // SAFETY: Checked `offset + len <= buf_len`; `self.ptr` points into the live mapping.
-      unsafe {
-        rustix::mm::munlock(self.ptr.add(offset) as _, len)
-          .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
-      }
+    if len > 0 {
+      // SAFETY: Checked `offset + len <= cap`; `self.ptr` points into the live mapping.
+      unsafe { rustix::mm::munlock(self.ptr.add(offset) as _, len) }
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
     }
-
-    #[cfg(windows)]
-    {
-      let _ = (offset, len);
-      Ok(())
-    }
+    Ok(())
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -1938,6 +1908,26 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       MemoryBackend::MmapMut { buf: mmap, .. } if !mmap.is_null() => {
         // SAFETY: Live `MmapMut` owned by `self`.
         unsafe { (&**mmap).flush() }
+      }
+      _ => Ok(()),
+    }
+  }
+
+  /// Writes the whole arena to its file and waits until the file has it.
+  ///
+  /// Does nothing for an arena that no file keeps: one without a file, a read-only or a
+  /// copy-on-write one, and one whose file goes with it.
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  pub(crate) fn persist(&self) -> std::io::Result<()> {
+    match &self.backend {
+      MemoryBackend::MmapMut {
+        file: Some(file),
+        remove_on_drop,
+        is_copy: false,
+        ..
+      } if !remove_on_drop.load(Ordering::Acquire) => {
+        self.flush()?;
+        file.sync_all()
       }
       _ => Ok(()),
     }

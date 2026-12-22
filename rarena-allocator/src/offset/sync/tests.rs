@@ -1119,10 +1119,10 @@ mod loom_offset_v1 {
     while cur != SENTINEL_SEGMENT_NODE_OFFSET {
       // SAFETY: Validated v1 node offset under `FreelistGuard`.
       let node = unsafe { ptr::read(arena.ptr.add(cur as usize).cast::<freelist::NodeV1>()) };
-      assert_eq!(node.prev_all, prev);
+      assert_eq!(node.prev_all(), prev);
       assert!(node.total_size >= freelist::NODE_V1_SIZE);
       all_nodes.push((cur, node.total_size));
-      all_bytes += node.total_size;
+      all_bytes += node.span_size();
       prev = cur;
       cur = node.next_all;
     }

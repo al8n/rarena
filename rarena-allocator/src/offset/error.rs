@@ -1,6 +1,162 @@
-pub use varing::{
-  ConstDecodeError, ConstEncodeError, DecodeError, EncodeError, InsufficientData, InsufficientSpace,
-};
+use core::num::NonZeroUsize;
+
+/// A buffer holds fewer initialized bytes than an operation reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InsufficientData {
+  required: Option<NonZeroUsize>,
+  available: usize,
+}
+
+impl InsufficientData {
+  #[inline]
+  pub(crate) const fn with_required(required: NonZeroUsize, available: usize) -> Self {
+    debug_assert!(required.get() > available);
+    Self {
+      required: Some(required),
+      available,
+    }
+  }
+
+  /// Returns the number of bytes that the operation reads.
+  ///
+  /// `None` for a varint that is cut off: its length shows only in its last byte.
+  #[inline]
+  pub const fn required(&self) -> Option<NonZeroUsize> {
+    self.required
+  }
+
+  /// Returns the number of bytes that are there.
+  #[inline]
+  pub const fn available(&self) -> usize {
+    self.available
+  }
+}
+
+impl core::fmt::Display for InsufficientData {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match self.required {
+      Some(required) => write!(
+        f,
+        "not enough data: {required} bytes required, but only {} available",
+        self.available
+      ),
+      None => write!(
+        f,
+        "not enough data: only {} bytes available",
+        self.available
+      ),
+    }
+  }
+}
+
+impl core::error::Error for InsufficientData {}
+
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+impl From<InsufficientData> for std::io::Error {
+  #[inline]
+  fn from(err: InsufficientData) -> Self {
+    Self::new(std::io::ErrorKind::UnexpectedEof, err)
+  }
+}
+
+/// A buffer has less room left than an operation writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InsufficientSpace {
+  requested: NonZeroUsize,
+  available: usize,
+}
+
+impl InsufficientSpace {
+  #[inline]
+  pub(crate) const fn new(requested: NonZeroUsize, available: usize) -> Self {
+    debug_assert!(requested.get() > available);
+    Self {
+      requested,
+      available,
+    }
+  }
+
+  /// Returns the number of bytes that the operation writes.
+  #[inline]
+  pub const fn requested(&self) -> NonZeroUsize {
+    self.requested
+  }
+
+  /// Returns the number of bytes that there is room for.
+  #[inline]
+  pub const fn available(&self) -> usize {
+    self.available
+  }
+}
+
+impl core::fmt::Display for InsufficientSpace {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    write!(
+      f,
+      "not enough space: {} bytes requested, but only {} available",
+      self.requested, self.available
+    )
+  }
+}
+
+impl core::error::Error for InsufficientSpace {}
+
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+impl From<InsufficientSpace> for std::io::Error {
+  #[inline]
+  fn from(err: InsufficientSpace) -> Self {
+    Self::new(std::io::ErrorKind::WriteZero, err)
+  }
+}
+
+/// A LEB128 varint cannot be decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DecodeVarintError {
+  /// The bytes end before the encoding does.
+  InsufficientData(InsufficientData),
+  /// The bytes are no valid encoding of a value of this type.
+  Overflow,
+}
+
+impl DecodeVarintError {
+  // Not a `From`, which would put `varing` into the interface of this crate.
+  #[inline]
+  pub(crate) fn from_varing(err: varing::ConstDecodeError) -> Self {
+    match err {
+      varing::ConstDecodeError::InsufficientData(err) => Self::InsufficientData(InsufficientData {
+        required: err.required(),
+        available: err.available(),
+      }),
+      _ => Self::Overflow,
+    }
+  }
+}
+
+impl core::fmt::Display for DecodeVarintError {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match self {
+      Self::InsufficientData(err) => err.fmt(f),
+      Self::Overflow => f.write_str("the bytes are no valid varint of the requested type"),
+    }
+  }
+}
+
+impl core::error::Error for DecodeVarintError {}
+
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+impl From<DecodeVarintError> for std::io::Error {
+  #[inline]
+  fn from(err: DecodeVarintError) -> Self {
+    match err {
+      DecodeVarintError::InsufficientData(err) => err.into(),
+      DecodeVarintError::Overflow => Self::new(std::io::ErrorKind::InvalidData, err),
+    }
+  }
+}
 
 #[cfg(all(
   feature = "std",
@@ -194,22 +350,15 @@ pub enum Error {
     allocated: usize,
   },
   /// Returned when decoding a LEB128 value fails.
-  DecodeVarintError(varing::DecodeError),
+  DecodeVarint(DecodeVarintError),
   /// Layout validation failed.
   Layout(LayoutError),
 }
 
-impl From<varing::DecodeError> for Error {
+impl From<DecodeVarintError> for Error {
   #[inline]
-  fn from(e: varing::DecodeError) -> Self {
-    Self::DecodeVarintError(e)
-  }
-}
-
-impl From<varing::ConstDecodeError> for Error {
-  #[inline]
-  fn from(e: varing::ConstDecodeError) -> Self {
-    Self::DecodeVarintError(e.into())
+  fn from(e: DecodeVarintError) -> Self {
+    Self::DecodeVarint(e)
   }
 }
 
@@ -240,7 +389,7 @@ impl core::fmt::Display for Error {
         f,
         "Index out of bounds: offset {offset} is out of range, the current allocated size is {allocated}"
       ),
-      Self::DecodeVarintError(e) => e.fmt(f),
+      Self::DecodeVarint(e) => e.fmt(f),
       Self::Layout(e) => e.fmt(f),
     }
   }
