@@ -80,6 +80,22 @@ impl HugePagePolicy {
     }
     None
   }
+
+  /// The exponent of the page size, if the policy names one.
+  #[cfg(all(
+    feature = "offset",
+    feature = "memmap",
+    feature = "std",
+    not(target_family = "wasm")
+  ))]
+  pub(crate) const fn explicit_shift(self) -> Option<u8> {
+    match self {
+      Self::None | Self::Transparent => None,
+      Self::Explicit2MiB => Some(21),
+      Self::Explicit1GiB => Some(30),
+      Self::ExplicitShift(shift) => Some(shift),
+    }
+  }
 }
 
 /// Fallback behavior when explicit huge pages / large pages cannot be reserved.

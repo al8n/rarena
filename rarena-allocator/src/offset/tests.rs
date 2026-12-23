@@ -6949,6 +6949,9 @@ pub(crate) fn options_getters() {
   assert!(opts.unify());
   assert_eq!(opts.magic_version(), 42);
   assert_eq!(opts.freelist(), Freelist::Pessimistic);
+  assert_eq!(opts.prefault(), PreFault::None);
+  let prefault = PreFault::Bytes(4096);
+  assert_eq!(opts.with_prefault(prefault).prefault(), prefault);
 
   // Test maybe_capacity
   let opts2 = opts.maybe_capacity(None);
@@ -6975,8 +6978,9 @@ pub(crate) fn options_getters() {
       .with_create_new(true)
       .with_offset(100)
       .with_stack(true)
-      .with_huge(Some(21))
-      .with_populate(true);
+      .with_huge_pages(HugePagePolicy::Transparent)
+      .with_huge_page_fallback(HugePageFallback::Error)
+      .with_mlock(true);
 
     assert!(opts.lock_meta());
     assert!(opts.read());
@@ -6987,8 +6991,13 @@ pub(crate) fn options_getters() {
     assert!(opts.create_new());
     assert_eq!(opts.offset(), 100);
     assert!(opts.stack());
-    assert_eq!(opts.huge(), Some(21));
-    assert!(opts.populate());
+    assert_eq!(opts.huge_pages(), HugePagePolicy::Transparent);
+    assert_eq!(opts.huge_page_fallback(), HugePageFallback::Error);
+    assert!(opts.mlock());
+
+    assert_eq!(default_opts.huge_pages(), HugePagePolicy::None);
+    assert_eq!(default_opts.huge_page_fallback(), HugePageFallback::Regular);
+    assert!(!default_opts.mlock());
   }
 
   // Test Debug impl on Options

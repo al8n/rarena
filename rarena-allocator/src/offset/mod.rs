@@ -9,6 +9,7 @@ pub(crate) mod freelist;
 mod memory;
 mod object;
 mod options;
+mod pages;
 mod read_only;
 mod sealed;
 mod stats;
@@ -23,6 +24,7 @@ mod tests;
 
 use core::{mem, num::NonZeroUsize};
 
+pub use crate::page_policy::{HugePageFallback, HugePagePolicy, PreFault};
 pub use allocator::Allocator;
 pub use bytes::*;
 pub use contiguous::{

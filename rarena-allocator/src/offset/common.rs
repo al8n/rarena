@@ -96,12 +96,18 @@ impl Drop for AlignedVec {
 }
 
 impl AlignedVec {
-  /// Returns `None` if there is no memory for `capacity` bytes at a multiple of `align`.
+  /// The pages of the first `resident` bytes are brought into RAM.
   ///
-  /// That holds for every capacity above `isize::MAX`, for one that would exceed it when it is
-  /// rounded up to `align`, and for 0, which the global allocator does not take.
+  /// Returns `None` if there is no memory for `capacity` bytes at a multiple of `align`. That holds
+  /// for every capacity above `isize::MAX`, for one that would exceed it when it is rounded up to
+  /// `align`, and for 0, which the global allocator does not take.
   #[inline]
-  pub(super) fn try_new(capacity: usize, align: usize, zeroed: bool) -> Option<Self> {
+  pub(super) fn try_new(
+    capacity: usize,
+    align: usize,
+    zeroed: bool,
+    resident: usize,
+  ) -> Option<Self> {
     let layout = Layout::from_size_align(capacity, align).ok()?;
     if layout.size() == 0 {
       return None;
@@ -114,11 +120,13 @@ impl AlignedVec {
         alloc(layout)
       }
     };
-    Some(Self {
+    let vec = Self {
       ptr: ptr::NonNull::new(ptr)?,
       cap: capacity,
       align,
-    })
+    };
+    // SAFETY: These are bytes of the new block, which nobody else knows yet, and zeros stay zeros.
+    unsafe { super::pages::touch(vec.ptr.as_ptr(), resident.min(capacity)) }.then_some(vec)
   }
 
   #[inline]

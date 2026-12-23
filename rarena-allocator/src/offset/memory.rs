@@ -6,12 +6,15 @@ use std::boxed::Box;
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 use memmap2::MmapOptions;
 
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+use super::pages::{AnonMap, LOCK_ON_WINDOWS, lock, settle_file, unsupported};
 use super::{
   common::*,
   freelist::SegregatedIndex,
   sealed::{GenerationCounter, HeaderV0Ops, HeaderV1Ops, PathRefCounter, RefCounter},
   *,
 };
+use crate::page_policy::bounded_prefault_end;
 
 pub(crate) enum HeaderStorage<H0, H1> {
   UnifiedV0(u32),
@@ -40,10 +43,7 @@ enum MemoryBackend<P: PathRefCounter> {
     remove_on_drop: AtomicBool,
   },
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  AnonymousMmap {
-    buf: memmap2::MmapMut,
-    opts: Options,
-  },
+  AnonymousMmap { map: AnonMap, opts: Options },
 }
 
 pub(crate) struct Memory<R, P: PathRefCounter, H0, H1, G> {
@@ -70,9 +70,7 @@ pub(crate) struct Memory<R, P: PathRefCounter, H0, H1, G> {
   read_only: bool,
   max_retries: u8,
   zeroed: bool,
-
-  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  lock_meta: bool,
+  prefault: PreFault,
 }
 
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -106,42 +104,18 @@ fn mmap_copy_read_only(
   unsafe { mmap_options.map_copy_read_only(file) }
 }
 
+/// Refuses options that the map of a file cannot meet, before the file is touched.
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-const LOCK_ON_WINDOWS: &str = "locking memory in RAM is not supported on Windows";
-
-#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-fn lock_unsupported(reason: &'static str) -> std::io::Error {
-  std::io::Error::new(std::io::ErrorKind::Unsupported, reason)
-}
-
-/// Refuses `lock_meta` for a file where nothing can be locked, before the file is touched.
-#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-fn check_lock_meta(opts: &Options) -> std::io::Result<()> {
-  if cfg!(windows) && opts.lock_meta() {
-    return Err(lock_unsupported(LOCK_ON_WINDOWS));
+fn check_file_options(opts: &Options) -> std::io::Result<()> {
+  if cfg!(windows) && (opts.lock_meta() || opts.mlock()) {
+    return Err(unsupported(LOCK_ON_WINDOWS));
+  }
+  if opts.insists_on_huge_pages() {
+    return Err(unsupported(
+      "a file cannot be mapped over explicit huge pages",
+    ));
   }
   Ok(())
-}
-
-#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-#[inline]
-unsafe fn mlock_slice(bytes: &[u8]) -> std::io::Result<()> {
-  #[cfg(not(windows))]
-  {
-    if bytes.is_empty() {
-      return Ok(());
-    }
-    // SAFETY: Caller owns the mapped slice passed to `mlock`.
-    unsafe {
-      rustix::mm::mlock(bytes.as_ptr() as _, bytes.len())
-        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
-    }
-  }
-  #[cfg(windows)]
-  {
-    let _ = bytes;
-    Err(lock_unsupported(LOCK_ON_WINDOWS))
-  }
 }
 
 #[cfg(all(
@@ -941,10 +915,12 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     }
     match &mut self.backend {
       MemoryBackend::Vec(aligned_vec, _) => {
-        let new =
-          AlignedVec::try_new(size, aligned_vec.align, self.zeroed).ok_or(Error::OutOfMemory {
+        let resident = bounded_prefault_end(self.data_offset, self.prefault, size);
+        let new = AlignedVec::try_new(size, aligned_vec.align, self.zeroed, resident).ok_or(
+          Error::OutOfMemory {
             requested: size_u32,
-          })?;
+          },
+        )?;
         // SAFETY: `allocated <= size` and both buffers are disjoint.
         unsafe {
           let ptr = new.ptr.as_ptr();
@@ -963,15 +939,14 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn truncate(&mut self, allocated: usize, size: usize) -> std::io::Result<()> {
     let mut size_u32 = validate_mmap_capacity(size as u64, self.data_offset as u64)?;
-    let should_lock_meta = self.lock_meta && self.unify;
-    let reserved = self.reserved;
     let data_offset = self.data_offset;
     let zeroed = self.zeroed;
 
     match &mut self.backend {
       MemoryBackend::Vec(aligned_vec, _) => {
+        let resident = bounded_prefault_end(data_offset, self.prefault, size);
         // An error of this kind needs no memory itself.
-        let new = AlignedVec::try_new(size, aligned_vec.align, zeroed)
+        let new = AlignedVec::try_new(size, aligned_vec.align, zeroed, resident)
           .ok_or(std::io::ErrorKind::OutOfMemory)?;
         // SAFETY: `allocated <= size` and old/new heap allocations are disjoint.
         unsafe {
@@ -1010,26 +985,11 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
             file_ref.set_len(target_len)?;
           }
           let mut mmap = mmap_mut(opts.with_capacity(size_u32).to_mmap_options(), file_ref)?;
-          if should_lock_meta {
-            // SAFETY: Lock metadata prefix strictly before deriving `as_mut_ptr()` and `Box::into_raw`.
-            unsafe { mlock_slice(&mmap[reserved..data_offset])? };
-          }
+          settle_file(&mmap, opts, data_offset)?;
           let ptr = mmap.as_mut_ptr();
           let new_buf = Box::into_raw(Box::new(mmap));
 
           if !buf.is_null() {
-            if should_lock_meta {
-              // SAFETY: Unlock old metadata prefix before unmapping on Unix.
-              unsafe {
-                let old_ref = &**buf;
-                if data_offset <= old_ref.len() {
-                  let _ = rustix::mm::munlock(
-                    old_ref.as_ptr().add(reserved) as _,
-                    data_offset - reserved,
-                  );
-                }
-              }
-            }
             // SAFETY: Caller holds `&mut Memory` with `refs == 1`; old mapping is replaced by `new_buf`.
             let old = unsafe { Box::from_raw(*buf) };
             *buf = new_buf;
@@ -1068,7 +1028,9 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
             return Err(restore_or_abort(err));
           }
 
-          let mut mmap = match mmap_mut(opts.with_capacity(size_u32).to_mmap_options(), file_ref) {
+          let mapped = mmap_mut(opts.with_capacity(size_u32).to_mmap_options(), file_ref)
+            .and_then(|mmap| settle_file(&mmap, opts, data_offset).map(|()| mmap));
+          let mut mmap = match mapped {
             Ok(m) => m,
             Err(err) => return Err(restore_or_abort(err)),
           };
@@ -1078,29 +1040,14 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
         }
       }
       MemoryBackend::Mmap { .. } => return Ok(()),
-      MemoryBackend::AnonymousMmap { buf, opts } => {
-        let opts = opts.with_capacity(size_u32).for_anon()?;
-        size_u32 = validate_mmap_capacity(u64::from(opts.capacity()), data_offset as u64)?;
-        let mut new = opts.to_mmap_options().map_anon()?;
-        if should_lock_meta {
-          // SAFETY: Lock metadata prefix strictly before deriving `as_mut_ptr()`.
-          unsafe { mlock_slice(&new[reserved..data_offset])? };
-        }
+      MemoryBackend::AnonymousMmap { map, opts } => {
+        let mut new = AnonMap::new(&opts.with_capacity(size_u32), data_offset)?;
+        size_u32 = new.cap();
         let new_ptr = new.as_mut_ptr();
-        // SAFETY: Copy raw bytes (never forming `&[u8]` over potentially uninitialized regions).
-        unsafe {
-          ptr::copy_nonoverlapping(buf.as_ptr(), new_ptr, allocated);
-        }
-        if should_lock_meta {
-          #[cfg(not(windows))]
-          unsafe {
-            if data_offset <= buf.len() {
-              let _ = rustix::mm::munlock(buf.as_ptr().add(reserved) as _, data_offset - reserved);
-            }
-          }
-        }
+        // SAFETY: `allocated` bytes fit into both maps, which are disjoint.
+        unsafe { ptr::copy_nonoverlapping(self.ptr, new_ptr, allocated) };
         self.ptr = new_ptr;
-        *buf = new;
+        *map = new;
       }
     }
 
@@ -1120,6 +1067,14 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  pub(crate) fn huge_pages(&self) -> HugePagePolicy {
+    match &self.backend {
+      MemoryBackend::AnonymousMmap { map, .. } => map.huge_pages(),
+      _ => HugePagePolicy::None,
+    }
+  }
+
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[inline]
   pub(crate) fn set_remove_on_drop(&self, val: bool) {
     match &self.backend {
@@ -1134,6 +1089,11 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   }
 
   pub(crate) fn alloc(opts: Options) -> Result<Self, Error> {
+    #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+    if opts.mlock() || opts.insists_on_huge_pages() {
+      return Err(Error::Io(std::io::ErrorKind::Unsupported));
+    }
+
     let vec_cap = opts.capacity();
     let version = opts.format_version();
     let hdr_align = match version {
@@ -1147,7 +1107,8 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     let (header_offset, data_offset) =
       check_capacity_for_version::<H0, H1>(reserved, unify, version, vec_cap as usize)?;
 
-    let mut vec = AlignedVec::try_new(vec_cap as usize, alignment, opts.zeroed())
+    let resident = bounded_prefault_end(data_offset, opts.prefault(), vec_cap as usize);
+    let mut vec = AlignedVec::try_new(vec_cap as usize, alignment, opts.zeroed(), resident)
       .ok_or(Error::OutOfMemory { requested: vec_cap })?;
     let ptr = vec.as_mut_ptr();
 
@@ -1218,8 +1179,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       read_only: false,
       max_retries: opts.maximum_retries(),
       zeroed: opts.zeroed(),
-      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-      lock_meta: false,
+      prefault: opts.prefault(),
     })
   }
 
@@ -1263,7 +1223,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     let reserved = opts.reserved() as usize;
 
     // 1. Version-independent pre-open validation.
-    check_lock_meta(&opts)?;
+    check_file_options(&opts)?;
     if (opts.reserved() as u64)
       .checked_add(PREAMBLE_SIZE as u64)
       .is_none_or(|e| e > u32::MAX as u64)
@@ -1307,7 +1267,6 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     let min_segment_size = opts.minimum_segment_size();
     let mut freelist = opts.freelist();
     let magic_version = opts.magic_version();
-    let should_lock_meta = opts.lock_meta();
 
     if !is_new {
       let min_preamble = (reserved as u64) + (PREAMBLE_SIZE as u64);
@@ -1355,7 +1314,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       file.set_len(target_len)?;
     }
 
-    // 4. Final mapping, validation, pre-`Box::into_raw` `mlock`, and post-`Deref` `as_mut_ptr()`.
+    // 4. Final mapping, validation, and post-`Deref` `as_mut_ptr()`.
     let mmap_opts = if !allow_file_extend {
       let mapped_len = opts
         .capacity
@@ -1444,13 +1403,9 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       return Err(invalid_input("unaligned arena header"));
     }
 
-    if should_lock_meta {
-      // SAFETY: Lock `[reserved..data_offset)` strictly before `mmap.as_mut_ptr()` and
-      // `Box::into_raw` so errors drop `mmap` cleanly and no `Deref` follows `as_mut_ptr()`.
-      unsafe { mlock_slice(&mmap[reserved..data_offset])? };
-    }
+    settle_file(&mmap, &opts, data_offset)?;
 
-    // Derive root mutable pointer strictly after all `&mmap[..]` validation slices and `mlock`.
+    // Derive root mutable pointer strictly after every `&mmap[..]`.
     let ptr = mmap.as_mut_ptr();
     let mut segregated_index = Self::init_segregated_index(version, freelist, false);
 
@@ -1558,7 +1513,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       read_only: false,
       max_retries: opts.maximum_retries(),
       zeroed: opts.zeroed(),
-      lock_meta: should_lock_meta,
+      prefault: opts.prefault(),
     })
   }
 
@@ -1581,7 +1536,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     opts: Options,
     f: impl FnOnce(MmapOptions, &std::fs::File) -> std::io::Result<memmap2::Mmap>,
   ) -> std::io::Result<Self> {
-    check_lock_meta(&opts)?;
+    check_file_options(&opts)?;
     if !opts.offset.is_multiple_of(8) {
       return Err(invalid_input("unaligned arena header"));
     }
@@ -1610,9 +1565,6 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     validate_mmap_capacity(mapped_len, min_preamble)?;
 
     let mut mmap_opts = MmapOptions::new();
-    if opts.populate() {
-      mmap_opts.populate();
-    }
     if offset > 0 {
       mmap_opts.offset(offset);
     }
@@ -1638,11 +1590,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       return Err(invalid_input("unaligned arena header"));
     }
 
-    let should_lock_meta = opts.lock_meta();
-    if should_lock_meta {
-      // SAFETY: Lock `[reserved..data_offset)` strictly before `Box::into_raw`.
-      unsafe { mlock_slice(&mmap[reserved..v.data_offset])? };
-    }
+    settle_file(&mmap, &opts, v.data_offset)?;
 
     let ptr = mmap.as_ptr() as *mut u8;
     let header_storage = match v.version {
@@ -1682,7 +1630,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       read_only: true,
       max_retries: opts.maximum_retries(),
       zeroed: opts.zeroed(),
-      lock_meta: should_lock_meta,
+      prefault: opts.prefault(),
     })
   }
 
@@ -1696,16 +1644,8 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     else {
       return Err(invalid_input("file is not in a valid layout"));
     };
-    // Before anything is mapped: a map of huge pages is given back only as a whole.
-    let opts = opts.for_anon()?;
-    let cap = validate_mmap_capacity(u64::from(opts.capacity()), data_offset as u64)?;
-    let mut mmap = opts.to_mmap_options().map_anon()?;
-
-    let should_lock_meta = opts.lock_meta() && unify;
-    if should_lock_meta {
-      // SAFETY: Lock metadata prefix strictly before deriving `as_mut_ptr()`.
-      unsafe { mlock_slice(&mmap[reserved..data_offset])? };
-    }
+    let mut map = AnonMap::new(&opts, data_offset)?;
+    let ptr = map.as_mut_ptr();
 
     let freelist = opts.freelist();
     let min_segment_size = opts.minimum_segment_size();
@@ -1713,8 +1653,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
 
     // Anonymous OS mappings are demand-zeroed; write only `[0..data_offset)` without eagerly
     // faulting unused pages above `data_offset`.
-    let ptr = mmap.as_mut_ptr();
-    // SAFETY: `data_offset <= map_cap` and anonymous mmap base is OS page-aligned (`>= 4096`).
+    // SAFETY: `data_offset <= map.cap()` and the arena begins at an OS page (`>= 4096`).
     let header_storage = unsafe {
       if unify {
         write_preamble(
@@ -1758,13 +1697,13 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       #[cfg(target_has_atomic = "64")]
       freelist_locked: crossbeam_utils::CachePadded::new(AtomicBool::new(false)),
       reserved,
-      cap,
+      cap: map.cap(),
       data_offset,
       header_offset,
       flag: MemoryFlags::MMAP,
       header_storage,
       ptr,
-      backend: MemoryBackend::AnonymousMmap { buf: mmap, opts },
+      backend: MemoryBackend::AnonymousMmap { map, opts },
       segregated_index,
       format_version: version,
       effective_page_align_cap: u32::MAX,
@@ -1775,7 +1714,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       read_only: false,
       max_retries: opts.maximum_retries(),
       zeroed: opts.zeroed(),
-      lock_meta: should_lock_meta,
+      prefault: opts.prefault(),
     })
   }
 
@@ -1861,12 +1800,10 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   fn check_lockable(&self, offset: usize, len: usize) -> std::io::Result<()> {
     if cfg!(windows) {
-      return Err(lock_unsupported(LOCK_ON_WINDOWS));
+      return Err(unsupported(LOCK_ON_WINDOWS));
     }
     if matches!(self.backend, MemoryBackend::Vec(..)) {
-      return Err(lock_unsupported(
-        "an arena on the heap cannot be locked in RAM",
-      ));
+      return Err(unsupported("an arena on the heap cannot be locked in RAM"));
     }
     let cap = self.cap as usize;
     if offset.checked_add(len).is_none_or(|end| end > cap) {
@@ -1878,13 +1815,8 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) unsafe fn mlock(&self, offset: usize, len: usize) -> std::io::Result<()> {
     self.check_lockable(offset, len)?;
-    #[cfg(not(windows))]
-    if len > 0 {
-      // SAFETY: Checked `offset + len <= cap`; `self.ptr` points into the live mapping.
-      unsafe { rustix::mm::mlock(self.ptr.add(offset) as _, len) }
-        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
-    }
-    Ok(())
+    // SAFETY: Checked `offset + len <= cap`; `self.ptr` points into the live mapping.
+    unsafe { lock(self.ptr.add(offset), len) }
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -2056,7 +1988,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     &self.refs
   }
 
-  /// Releases file mappings and OS metadata locks on final arena drop.
+  /// Releases file mappings on final arena drop.
   ///
   /// # Safety
   /// Must be called exclusively from the last live `Arena`'s `Drop` implementation.
@@ -2073,11 +2005,6 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
           ptr::drop_in_place(self.ptr.add(*off as usize).cast::<H1>());
         }
         HeaderStorage::HeapV0(_) | HeaderStorage::HeapV1(_) => {}
-      }
-
-      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-      if self.lock_meta && self.unify {
-        let _ = self.munlock(self.reserved, self.data_offset - self.reserved);
       }
 
       #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -2146,7 +2073,7 @@ pub(super) fn validate_mmap_capacity_with_max(
 
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 #[inline]
-fn validate_mmap_capacity(cap: u64, prefix_size: u64) -> std::io::Result<u32> {
+pub(super) fn validate_mmap_capacity(cap: u64, prefix_size: u64) -> std::io::Result<u32> {
   validate_mmap_capacity_with_max(cap, prefix_size, isize::MAX as u64)
 }
 
