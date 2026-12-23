@@ -342,6 +342,11 @@ impl Default for SlabOptions {
 pub struct SyncOptions {
   /// Maximum number of dynamic thread-owned shards (`1..=4095`).
   ///
+  /// Every shard takes memory from the arena in units of its own: a TLSF span, an epoch chunk, and a
+  /// granule for each size class that its thread uses. All shards together need the sum of these,
+  /// times `max_shards`. A thread that finds no room for a whole span or chunk gets one that is only
+  /// as long as its first block needs.
+  ///
   /// An additional permanent shared overflow shard (`index = max_shards`) always exists for
   /// threads beyond this count, non-native-TLS or `no_std + alloc` callers, and thread-teardown
   /// callers.
@@ -350,8 +355,15 @@ pub struct SyncOptions {
   /// `allocate` before proceeding (`0` disables opportunistic fast-path draining; slow paths,
   /// `stats`, `purge`, scavenge, and `Drop` always drain completely).
   remote_drain_batch: u16,
-  /// Whether pool or `EpochOptions::max_chunks` exhaustion automatically runs one coalesced
-  /// cross-shard scavenge pass before failing or invoking `FallbackGlobal`.
+  /// Whether an allocation that finds no room, or that `EpochOptions::max_chunks` rules out, makes a
+  /// pass over all shards and tries once more. The pass gives everything back that no block needs:
+  /// what other threads have freed, the empty pages, spans and chunks that a shard keeps, and the
+  /// shards of threads that have ended.
+  ///
+  /// A pass takes the lock of every shard. With `ReturnError` there is one for each refusal, so a
+  /// cache that is always full, and drops an entry whenever it is refused a block, can be faster
+  /// without. With `FallbackGlobal`, a pass that did not help is followed by 63 such allocations that
+  /// go to the global allocator at once, or fewer if a thread ends.
   scavenge_on_oom: bool,
 }
 

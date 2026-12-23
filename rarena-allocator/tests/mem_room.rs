@@ -11,12 +11,13 @@ use core::{
   alloc::{Allocator, Layout},
   ptr::NonNull,
 };
+use std::{sync::Barrier, thread};
 
 use rarena_allocator::mem::{
   ArenaStats, BackingKind, DiagnosticsSnapshot, EpochOptions, InitError, LocalEpochArena,
   LocalHybridArena, LocalSlabArena, LocalSlabEpochArena, LocalSlabTlsfArena, LocalTlsfEpochArena,
-  MemoryOptions, Options, PoolStats, PurgeMode, SyncHybridArena, SyncSlabTlsfArena, SyncTlsfArena,
-  SyncTlsfEpochArena, TlsfOptions,
+  MemoryOptions, Options, PoolStats, PurgeMode, SyncHybridArena, SyncSlabArena, SyncSlabEpochArena,
+  SyncSlabTlsfArena, SyncTlsfArena, SyncTlsfEpochArena, TlsfOptions,
 };
 
 const KIB: usize = 1 << 10;
@@ -26,6 +27,10 @@ const CAPACITY: usize = if cfg!(miri) { 8 * MIB } else { 64 * MIB };
 
 /// What the tests need of an arena, local or shared.
 trait Arena: Allocator + Sized {
+  /// How often a refused allocation looks for free memory if there is none. A local arena knows that. A
+  /// shared one has to look into every shard.
+  const PASSES_IN_VAIN: u64;
+
   fn try_new(opts: Options) -> Result<Self, InitError>;
   fn stats(&self) -> ArenaStats;
   fn take_diagnostics(&self) -> DiagnosticsSnapshot;
@@ -98,8 +103,10 @@ macro_rules! infallible {
 }
 
 macro_rules! impl_arena {
-  ($($name:ident => $unwrap:ident),+ $(,)?) => {$(
+  ($unwrap:ident, $passes:literal: $($name:ident),+ $(,)?) => {$(
     impl Arena for $name<'static> {
+      const PASSES_IN_VAIN: u64 = $passes;
+
       fn try_new(opts: Options) -> Result<Self, InitError> {
         $name::try_new(opts)
       }
@@ -130,19 +137,32 @@ macro_rules! impl_epoch_arena {
 }
 
 impl_arena!(
-  LocalSlabArena => fallible,
-  LocalEpochArena => fallible,
-  LocalSlabEpochArena => fallible,
-  LocalSlabTlsfArena => fallible,
-  LocalTlsfEpochArena => fallible,
-  LocalHybridArena => fallible,
-  SyncTlsfArena => infallible,
-  SyncSlabTlsfArena => infallible,
-  SyncTlsfEpochArena => infallible,
-  SyncHybridArena => infallible,
+  fallible, 0:
+  LocalSlabArena,
+  LocalEpochArena,
+  LocalSlabEpochArena,
+  LocalSlabTlsfArena,
+  LocalTlsfEpochArena,
+  LocalHybridArena,
 );
 
-impl_epoch_arena!(LocalSlabEpochArena, LocalTlsfEpochArena, LocalHybridArena);
+impl_arena!(
+  infallible, 1:
+  SyncSlabArena,
+  SyncTlsfArena,
+  SyncSlabEpochArena,
+  SyncSlabTlsfArena,
+  SyncTlsfEpochArena,
+  SyncHybridArena,
+);
+
+impl_epoch_arena!(
+  LocalSlabEpochArena,
+  LocalTlsfEpochArena,
+  LocalHybridArena,
+  SyncTlsfEpochArena,
+  SyncHybridArena,
+);
 
 /// Runs a function as a test for each arena that is named after it.
 macro_rules! test_for {
@@ -168,23 +188,46 @@ test_for!(
   composite_serves_beside_survivors:
     local_slab_tlsf LocalSlabTlsfArena,
     local_tlsf_epoch LocalTlsfEpochArena,
-    local_hybrid LocalHybridArena;
+    local_hybrid LocalHybridArena,
+    shared_tlsf SyncTlsfArena,
+    shared_slab_tlsf SyncSlabTlsfArena,
+    shared_tlsf_epoch SyncTlsfEpochArena,
+    shared_hybrid SyncHybridArena;
   epoch_view_serves_from_single_granules:
     local_tlsf_epoch LocalTlsfEpochArena,
-    local_hybrid LocalHybridArena;
+    local_hybrid LocalHybridArena,
+    shared_tlsf_epoch SyncTlsfEpochArena,
+    shared_hybrid SyncHybridArena;
   size_between_span_and_threshold:
     local_slab_tlsf LocalSlabTlsfArena,
     local_tlsf_epoch LocalTlsfEpochArena,
-    local_hybrid LocalHybridArena;
+    local_hybrid LocalHybridArena,
+    shared_tlsf SyncTlsfArena,
+    shared_slab_tlsf SyncSlabTlsfArena,
+    shared_tlsf_epoch SyncTlsfEpochArena,
+    shared_hybrid SyncHybridArena;
+  every_thread_gets_a_block:
+    shared_tlsf SyncTlsfArena,
+    shared_slab_tlsf SyncSlabTlsfArena,
+    shared_tlsf_epoch SyncTlsfEpochArena,
+    shared_hybrid SyncHybridArena;
   empty_arena_serves_half_of_itself:
     local_slab_tlsf LocalSlabTlsfArena,
     local_tlsf_epoch LocalTlsfEpochArena,
-    local_hybrid LocalHybridArena;
+    local_hybrid LocalHybridArena,
+    shared_tlsf SyncTlsfArena,
+    shared_slab_tlsf SyncSlabTlsfArena,
+    shared_tlsf_epoch SyncTlsfEpochArena,
+    shared_hybrid SyncHybridArena;
   a_cached_page_serves_another_size:
     local_slab LocalSlabArena,
     local_slab_tlsf LocalSlabTlsfArena,
     local_slab_epoch LocalSlabEpochArena,
-    local_hybrid LocalHybridArena;
+    local_hybrid LocalHybridArena,
+    shared_slab SyncSlabArena,
+    shared_slab_tlsf SyncSlabTlsfArena,
+    shared_slab_epoch SyncSlabEpochArena,
+    shared_hybrid SyncHybridArena;
   an_empty_chunk_serves_another_size:
     local_epoch LocalEpochArena,
     local_slab_epoch LocalSlabEpochArena,
@@ -193,7 +236,11 @@ test_for!(
   the_last_search_looks_at_every_run:
     local_slab_tlsf LocalSlabTlsfArena,
     local_tlsf_epoch LocalTlsfEpochArena,
-    local_hybrid LocalHybridArena;
+    local_hybrid LocalHybridArena,
+    shared_tlsf SyncTlsfArena,
+    shared_slab_tlsf SyncSlabTlsfArena,
+    shared_tlsf_epoch SyncTlsfEpochArena,
+    shared_hybrid SyncHybridArena;
 );
 
 fn options(capacity: usize) -> Options {
@@ -328,6 +375,32 @@ fn size_between_span_and_threshold<A: Arena>() {
   assert_eq!(arena.take_diagnostics().scavenge_calls(), 0);
 }
 
+/// The arena has fewer whole spans than there are threads.
+fn every_thread_gets_a_block<A: Arena + Sync>() {
+  let counts = if cfg!(miri) { [2, 4] } else { [16, 40] };
+  for threads in counts {
+    let arena = A::try_new(options(CAPACITY)).unwrap();
+    let barrier = Barrier::new(threads);
+    let refused = thread::scope(|scope| {
+      let one = || {
+        barrier.wait();
+        let block = arena.alloc(10 * KIB);
+        // Nobody frees before all have asked.
+        barrier.wait();
+        let refused = block.is_none();
+        if let Some(block) = block {
+          arena.free(block);
+        }
+        refused
+      };
+      let all: Vec<_> = (0..threads).map(|_| scope.spawn(one)).collect();
+      let refused = all.into_iter().map(|thread| thread.join().unwrap());
+      refused.filter(|&refused| refused).count()
+    });
+    assert_eq!(refused, 0, "of {threads} threads");
+  }
+}
+
 /// Three spans are filled and emptied. Two of them stay with their engine until something else needs
 /// the memory.
 fn empty_arena_serves_half_of_itself<A: Arena>() {
@@ -381,7 +454,7 @@ fn a_cached_page_serves_another_size<A: Arena>() {
   // Nothing is cached any more, and the arena is full.
   assert!(arena.alloc(8 * KIB).is_none());
   let diagnostics = arena.take_diagnostics();
-  assert_eq!(diagnostics.scavenge_calls(), 0);
+  assert_eq!(diagnostics.scavenge_calls(), A::PASSES_IN_VAIN);
   assert_eq!(diagnostics.oom_events(), 1);
   for block in blocks.into_iter().chain([other]) {
     arena.free(block);

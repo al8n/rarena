@@ -402,8 +402,8 @@ def strip_metrics_from_sync_rs(source: str) -> str:
         r"(?P<body>(?:(?P=i) [^\n]*\n)+)(?P=i)\}\n(?!\s*else\b)"
     )
     out, n_guards = guard_pat.subn(remove_sync_guard, out)
-    if n_guards != 24:
-        raise ValueError(f"Expected 24 metrics guards in sync.rs, removed {n_guards}")
+    if n_guards != 23:
+        raise ValueError(f"Expected 23 metrics guards in sync.rs, removed {n_guards}")
 
     cell_start = out.index("impl<'a, C: Config> SyncCell<'a, C> {")
     cell_tail = out[cell_start:]
