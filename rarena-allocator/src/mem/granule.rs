@@ -213,6 +213,8 @@ impl MetadataLayout {
       return Err(InitError::CapacityTooSmall);
     }
     let num_data_granules = (total as u32) - reserved;
+    let descriptor_granules =
+      descriptor_granules(num_data_granules, directories as u32, page_shift).ok_or(overflow)?;
     Ok(Self {
       dir_bytes_each,
       directories,
@@ -220,7 +222,7 @@ impl MetadataLayout {
       pagemap_off,
       metadata_reserved_bytes: granules_to_bytes(reserved, page_shift).ok_or(overflow)?,
       num_data_granules,
-      descriptor_granules: descriptor_granules(num_data_granules, directories as u32, page_shift),
+      descriptor_granules,
     })
   }
 
@@ -390,6 +392,8 @@ pub struct GranulePool<C> {
   free_count: u32,
   /// How many runs of a bin a search looks at, if not every run of the bin is long enough.
   scan_limit: usize,
+  /// Frees of a pointer that no engine knows.
+  pub(crate) ignored_frees: u64,
   #[cfg(rarena_asan_poison)]
   poison: bool,
   _config: PhantomData<C>,
@@ -426,6 +430,7 @@ impl<C: Config> GranulePool<C> {
       bins: RunIndex::EMPTY,
       free_count: 0,
       scan_limit: PARTIAL_BIN_SCAN_LIMIT,
+      ignored_frees: 0,
       #[cfg(rarena_asan_poison)]
       poison,
       _config: PhantomData,
@@ -532,6 +537,13 @@ impl<C: Config> GranulePool<C> {
   #[cfg(test)]
   pub(crate) fn slab_id_for_addr(&self, addr: usize) -> Option<u32> {
     self.page_entry_for_addr(addr)?.1.slab_id()
+  }
+
+  /// Counts a free that does nothing, because the page map names no owner.
+  #[cold]
+  #[inline(never)]
+  pub(crate) fn ignore_free(&mut self) {
+    self.ignored_frees = self.ignored_frees.saturating_add(1);
   }
 
   #[inline]

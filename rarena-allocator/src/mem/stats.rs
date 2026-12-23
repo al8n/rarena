@@ -199,6 +199,9 @@ pub struct DiagnosticsSnapshot {
   pub(crate) scavenge_calls: u64,
   /// Shard-binding misses that routed to the permanent overflow shard due to shard exhaustion.
   pub(crate) shard_overflow_events: u64,
+  /// Frees of a pointer that no engine of the arena knows. They did nothing. An arena that is one
+  /// TLSF span cannot tell.
+  pub(crate) ignored_frees: u64,
 }
 
 /// Point-in-time arena statistics snapshot returned by `stats()`.
@@ -220,6 +223,8 @@ pub struct ArenaStats {
   pub(crate) region_live_allocs: usize,
   /// Mandatory non-resettable count of currently live `FallbackGlobal` allocations.
   pub(crate) fallback_live_allocs: usize,
+  /// The bytes of these allocations: by so much does the arena exceed its capacity now.
+  pub(crate) fallback_live_bytes: usize,
   /// Mandatory non-resettable count of in-region frees retained during reentrancy.
   pub(crate) retained_region_frees: usize,
   /// Mandatory non-resettable count of `FallbackGlobal` frees retained during reentrancy.
@@ -475,7 +480,11 @@ impl DiagnosticsCounters {
   }
 
   #[inline]
-  pub(crate) fn take(&mut self, reentry_rejected_events: u64) -> DiagnosticsSnapshot {
+  pub(crate) fn take(
+    &mut self,
+    reentry_rejected_events: u64,
+    ignored_frees: u64,
+  ) -> DiagnosticsSnapshot {
     let snap = DiagnosticsSnapshot {
       oom_events: self.oom_events,
       fallback_events: self.fallback_events,
@@ -484,6 +493,7 @@ impl DiagnosticsCounters {
       reentry_rejected_events,
       scavenge_calls: self.scavenge_calls,
       shard_overflow_events: 0,
+      ignored_frees,
     };
     self.oom_events = 0;
     self.fallback_events = 0;

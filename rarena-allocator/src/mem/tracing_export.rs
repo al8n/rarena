@@ -14,10 +14,12 @@ pub fn emit_stats(stats: &ArenaStats) {
   let epoch_live = stats.epoch().map_or(0, |e| e.epoch_region_live_allocs());
   let epoch_ordinary = stats.epoch().map_or(0, |e| e.owned_ordinary_chunks());
   let epoch_oversize = stats.epoch().map_or(0, |e| e.owned_oversize_chunks());
+  let epoch_short = stats.epoch().map_or(0, |e| e.short_chunks());
   let tlsf_free_blocks = stats.tlsf().map_or(0, |t| t.free_blocks());
   let tlsf_free_bytes = stats.tlsf().map_or(0, |t| t.free_bytes());
   let tlsf_largest_free_block_bytes = stats.tlsf().map_or(0, |t| t.largest_free_block_bytes());
   let tlsf_active_spans = stats.tlsf().map_or(0, |t| t.active_spans());
+  let tlsf_short_spans = stats.tlsf().map_or(0, |t| t.short_spans());
   let tlsf_empty_cached_spans = stats.tlsf().map_or(0, |t| t.empty_cached_spans());
   let slab_partial_pages = stats.slab().map_or(0, |s| s.partial_pages());
   let slab_full_pages = stats.slab().map_or(0, |s| s.full_pages());
@@ -41,15 +43,18 @@ pub fn emit_stats(stats: &ArenaStats) {
     locked_bytes = pool.locked_bytes(),
     region_live_allocs = stats.region_live_allocs(),
     fallback_live_allocs = stats.fallback_live_allocs(),
+    fallback_live_bytes = stats.fallback_live_bytes(),
     retained_region_frees = stats.retained_region_frees(),
     retained_fallback_frees = stats.retained_fallback_frees(),
     epoch_region_live_allocs = epoch_live,
     epoch_ordinary_chunks = epoch_ordinary,
     epoch_oversize_chunks = epoch_oversize,
+    epoch_short_chunks = epoch_short,
     tlsf_free_blocks = tlsf_free_blocks,
     tlsf_free_bytes = tlsf_free_bytes,
     tlsf_largest_free_block_bytes = tlsf_largest_free_block_bytes,
     tlsf_active_spans = tlsf_active_spans,
+    tlsf_short_spans = tlsf_short_spans,
     tlsf_empty_cached_spans = tlsf_empty_cached_spans,
     slab_partial_pages = slab_partial_pages,
     slab_full_pages = slab_full_pages,
@@ -106,6 +111,7 @@ pub fn emit_diagnostics(diag: &DiagnosticsSnapshot) {
     reentry_rejected_events = diag.reentry_rejected_events(),
     scavenge_calls = diag.scavenge_calls(),
     shard_overflow_events = diag.shard_overflow_events(),
+    ignored_frees = diag.ignored_frees(),
     "rarena diagnostics snapshot"
   );
 }
