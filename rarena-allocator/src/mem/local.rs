@@ -701,7 +701,13 @@ pub(super) trait Entry: Sized {
       return Ok(NonNull::slice_from_raw_parts(layout.dangling_ptr(), 0));
     }
     self
-      .with_access(None, |access| access.allocate(layout, zeroed))
+      .with_access(
+        None,
+        // Here and in the free below. Without the attribute, whether LLVM inlines the hot path depends on
+        // how much code stands behind it.
+        #[inline(always)]
+        |access| access.allocate(layout, zeroed),
+      )
       .map_err(|_| AllocError)?
   }
 
@@ -709,7 +715,11 @@ pub(super) trait Entry: Sized {
   unsafe fn deallocate_impl(&self, ptr: NonNull<u8>, old: Layout) {
     if old.size() != 0 {
       // SAFETY: the caller supplied a live allocation with a fitting layout.
-      let _ = self.with_access(Some(ptr), |access| unsafe { access.deallocate(ptr, old) });
+      let _ = self.with_access(
+        Some(ptr),
+        #[inline(always)]
+        |access| unsafe { access.deallocate(ptr, old) },
+      );
     }
   }
 
