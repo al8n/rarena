@@ -14,6 +14,8 @@ use super::{
   options::{BackingKind, EpochOptions, MemoryOptions, Options},
   region::{Region, run_physical_purge_with_advisor},
 };
+#[cfg(all(feature = "std", target_os = "linux", not(miri)))]
+use crate::page_policy::transparent;
 use crate::page_policy::{
   HugePageFallback, HugePagePolicy, PreFault, bounded_prefault_end, is_valid_explicit_shift,
 };
@@ -746,6 +748,32 @@ fn c5_prefault_saturation_and_modeled_physical_purge() {
   assert_eq!(unsup.scanned_free_bytes(), 4 * 4096);
   assert_eq!(unsup.skipped_bytes(), 4 * 4096);
   assert_eq!(unsup.advised_attempted_bytes(), 0);
+}
+
+#[cfg(all(feature = "std", target_os = "linux", not(miri)))]
+#[test]
+fn a_transparent_window_begins_at_a_huge_page() {
+  const GRANULE: usize = 64 << 10;
+  let huge = transparent::page_size();
+  let map = |len| {
+    let opts = MemoryOptions::new()
+      .with_virtual_capacity(len)
+      .with_huge_pages(HugePagePolicy::Transparent);
+    Region::try_new(opts, GRANULE).unwrap()
+  };
+  // They live at the same time, or each could begin where the one before it was.
+  let regions = [huge, huge + GRANULE, 2 * huge - GRANULE, 3 * huge].map(|len| (len, map(len)));
+  for (len, region) in &regions {
+    assert_eq!(region.usable_base.addr().get() % huge, 0, "{len} bytes");
+    assert_eq!((region.raw_len, region.usable_len), (*len, *len));
+  }
+
+  // A shorter one has no room for a huge page.
+  let short = map(huge - GRANULE);
+  assert_eq!(
+    (short.raw_len, short.usable_len),
+    (huge - GRANULE, huge - GRANULE)
+  );
 }
 
 #[test]

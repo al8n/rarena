@@ -259,7 +259,7 @@ jobs:
           sudo sysctl vm.nr_hugepages=16
           for transparent in madvise never; do
             sudo tee /sys/kernel/mm/transparent_hugepage/enabled <<< "$transparent"
-            cargo test -p rarena-allocator --all-features --test offset_pages -- --ignored --test-threads=1
+            cargo test -p rarena-allocator --all-features --test offset_pages --test mem_pages -- --ignored --test-threads=1
           done
 
   no-panic:

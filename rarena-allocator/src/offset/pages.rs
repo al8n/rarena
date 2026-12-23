@@ -79,8 +79,6 @@ pub(super) unsafe fn touch(ptr: *mut u8, len: usize) -> Result<(), TouchError> {
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 mod map {
   use std::io;
-  #[cfg(target_os = "linux")]
-  use std::{fs, sync::LazyLock};
 
   use memmap2::{MmapMut, MmapOptions};
 
@@ -88,25 +86,11 @@ mod map {
     super::{Options, invalid_input, memory::validate_mmap_capacity},
     one_in_each_page, touch,
   };
+  #[cfg(target_os = "linux")]
+  use crate::page_policy::transparent;
   use crate::page_policy::{HugePageFallback, HugePagePolicy, bounded_prefault_end};
 
   pub(crate) const LOCK_ON_WINDOWS: &str = "locking memory in RAM is not supported on Windows";
-
-  /// The size of a transparent huge page. It depends on the processor and on the ordinary page: 2 MiB
-  /// for pages of 4 KiB, 32 MiB on AArch64 for pages of 16 KiB.
-  #[cfg(target_os = "linux")]
-  static TRANSPARENT: LazyLock<usize> = LazyLock::new(|| {
-    transparent_setting("hpage_pmd_size")
-      .ok()
-      .and_then(|size| size.trim().parse().ok())
-      .filter(|size: &usize| size.is_power_of_two() && *size > super::page_size())
-      .unwrap_or(2 << 20)
-  });
-
-  #[cfg(target_os = "linux")]
-  fn transparent_setting(name: &str) -> io::Result<String> {
-    fs::read_to_string(format!("/sys/kernel/mm/transparent_hugepage/{name}"))
-  }
 
   pub(crate) fn unsupported(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, reason)
@@ -300,7 +284,7 @@ mod map {
     #[cfg(target_os = "linux")]
     fn transparent(opts: &Options, cap: u32) -> io::Result<Self> {
       let len = cap as usize;
-      let huge = *TRANSPARENT;
+      let huge = transparent::page_size();
       if len < huge {
         return Self::regular(opts, cap);
       }
@@ -402,10 +386,10 @@ mod map {
   #[cfg(target_os = "linux")]
   fn transparent_pages_are_on() -> bool {
     // From Linux 6.8 on, each size has a setting of its own, which can refer to the common one.
-    let own = transparent_setting(&format!("hugepages-{}kB/enabled", *TRANSPARENT >> 10));
-    let enabled = match own {
+    let own = format!("hugepages-{}kB/enabled", transparent::page_size() >> 10);
+    let enabled = match transparent::setting(&own) {
       Ok(own) if !own.contains("[inherit]") => Ok(own),
-      _ => transparent_setting("enabled"),
+      _ => transparent::setting("enabled"),
     };
     enabled.is_ok_and(|enabled| !enabled.contains("[never]"))
   }

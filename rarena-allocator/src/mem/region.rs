@@ -16,6 +16,8 @@ use super::{
 };
 #[cfg(any(feature = "std", test))]
 use super::{math::granule_range_bytes, stats::PurgeReport};
+#[cfg(all(feature = "std", target_os = "linux"))]
+use crate::page_policy::transparent;
 #[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
 use crate::page_policy::{HugePageFallback, HugePagePolicy, is_valid_explicit_shift};
 use crate::page_policy::{PreFault, bounded_prefault_end};
@@ -26,7 +28,8 @@ enum RegionBacking {
   AlignedHeap(Layout),
   #[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
   Mapped {
-    can_release: bool,
+    /// Whether the map consists of explicit huge pages.
+    explicit: bool,
   },
 }
 
@@ -145,11 +148,19 @@ impl Region<'static> {
       return Err(InitError::UnsupportedOption);
     }
     let usable_len = aligned_len(opts.virtual_capacity(), release_granularity.max(align))?;
-    let raw_len = usable_len
-      .checked_add(align.saturating_sub(base_align))
-      .filter(|&len| len <= isize::MAX as usize)
-      .ok_or(InitError::AllocationFailed)?;
-    let raw_base = vm::reserve(raw_len, explicit, opts.huge_pages())?;
+    let reserve = |align: usize| -> Result<_, InitError> {
+      let raw_len = usable_len
+        .checked_add(align.saturating_sub(base_align))
+        .filter(|&len| len <= isize::MAX as usize)
+        .ok_or(InitError::AllocationFailed)?;
+      let raw_base = vm::reserve(raw_len, explicit, opts.huge_pages())?;
+      Ok((raw_base, raw_len, align))
+    };
+    let preferred = Self::preferred_align(opts, usable_len, align);
+    let (raw_base, raw_len, align) = match reserve(preferred) {
+      Err(_) if preferred != align => reserve(align),
+      reservation => reservation,
+    }?;
     // Establish ownership before any further fallible arithmetic or OS operation.
     let mut region = Self {
       raw_base,
@@ -161,9 +172,7 @@ impl Region<'static> {
       locked_len: 0,
       release_granularity,
       hugepage_fallback: false,
-      backing: RegionBacking::Mapped {
-        can_release: cfg!(target_os = "linux") || (cfg!(windows) && !explicit),
-      },
+      backing: RegionBacking::Mapped { explicit },
       leak_on_drop: false,
       _marker: PhantomData,
     };
@@ -196,6 +205,23 @@ impl Region<'static> {
       };
     }
     Ok(region)
+  }
+
+  /// The alignment for the start of a mapped window of `len` bytes, if there is room for it.
+  ///
+  /// The system puts a transparent huge page only where the window covers a whole one.
+  #[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
+  fn preferred_align(opts: MemoryOptions, len: usize, align: usize) -> usize {
+    #[cfg(target_os = "linux")]
+    if opts.huge_pages() == HugePagePolicy::Transparent {
+      let huge = transparent::page_size();
+      if len >= huge {
+        return align.max(huge);
+      }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (opts, len);
+    align
   }
 
   #[cfg(all(feature = "std", unix, not(target_family = "wasm")))]
@@ -272,9 +298,25 @@ impl<'a> Region<'a> {
     }
     // SAFETY: this exclusive window contains the checked metadata prefix, with no live users.
     unsafe { self.usable_base.as_ptr().write_bytes(0, meta) };
-    let end = bounded_prefault_end(meta, opts.prefault(), self.usable_len);
+    let mut end = bounded_prefault_end(meta, opts.prefault(), self.usable_len);
+    let locked = opts.mlock().then(|| match opts.prefault() {
+      PreFault::None | PreFault::All => self.usable_len,
+      PreFault::Bytes(_) => checked_align_up(end, self.release_granularity)
+        .unwrap_or(self.usable_len)
+        .min(self.usable_len),
+    });
+    // Explicit huge pages stay in RAM once they are there, and no limit counts them. The system would
+    // only compare the size of a lock with the limit.
+    let explicit = self.has_explicit_pages();
+    if explicit && let Some(len) = locked {
+      end = len;
+    }
     if end > meta {
-      let page = os_page_size();
+      let page = if explicit {
+        self.release_granularity
+      } else {
+        os_page_size()
+      };
       if !page.is_power_of_two() {
         return Err(InitError::UnsupportedOption);
       }
@@ -287,16 +329,21 @@ impl<'a> Region<'a> {
         off = off.saturating_add(page - (ptr.addr().get() & (page - 1)));
       }
     }
-    if opts.mlock() {
-      let len = match opts.prefault() {
-        PreFault::None | PreFault::All => self.usable_len,
-        PreFault::Bytes(_) => checked_align_up(end, self.release_granularity)
-          .unwrap_or(self.usable_len)
-          .min(self.usable_len),
-      };
-      self.lock(len)?;
+    match locked {
+      Some(len) if explicit => self.locked_len = len,
+      Some(len) => self.lock(len)?,
+      None => {}
     }
     Ok(())
+  }
+
+  /// Whether the window consists of explicit huge pages.
+  fn has_explicit_pages(&self) -> bool {
+    #[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
+    if let RegionBacking::Mapped { explicit } = self.backing {
+      return explicit;
+    }
+    false
   }
 
   fn lock(&mut self, len: usize) -> Result<(), InitError> {
@@ -333,7 +380,11 @@ impl<'a> Region<'a> {
   pub(crate) fn release_granularity(&self) -> Option<usize> {
     match self.backing {
       #[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
-      RegionBacking::Mapped { can_release: true } => Some(self.release_granularity),
+      RegionBacking::Mapped { explicit }
+        if cfg!(target_os = "linux") || (cfg!(windows) && !explicit) =>
+      {
+        Some(self.release_granularity)
+      }
       _ => None,
     }
   }

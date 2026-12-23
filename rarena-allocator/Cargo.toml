@@ -66,7 +66,7 @@ varing = { version = "0.14", default-features = false, optional = true }
 vitrina = { version = "0.1", default-features = false, optional = true, features = ["derive"] }
 
 [target.'cfg(all(unix, not(target_family = "wasm")))'.dependencies]
-rustix = { version = "1", default-features = false, optional = true, features = ["mm", "param", "thread", "use-libc-auxv"] }
+rustix = { version = "1", default-features = false, optional = true, features = ["fs", "mm", "param", "thread", "use-libc-auxv"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", default-features = false, optional = true, features = ["Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading"] }
