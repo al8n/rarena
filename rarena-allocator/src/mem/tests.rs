@@ -10,12 +10,12 @@ use super::{
     DESC_NONE, DescriptorPool, FaultPoint, GranuleBin, GranuleSpanPool, MetadataLayout, TagMode,
     map_granule_insert, map_granule_search,
   },
-  math::{MAX_GRANULES, bounded_prefault_end, granule_size, metas_per_granule},
-  options::{
-    BackingKind, EpochOptions, HugePageFallback, HugePagePolicy, MemoryOptions, Options, PreFault,
-    is_valid_explicit_shift,
-  },
+  math::{MAX_GRANULES, granule_size, metas_per_granule},
+  options::{BackingKind, EpochOptions, MemoryOptions, Options},
   region::{Region, run_physical_purge_with_advisor},
+};
+use crate::page_policy::{
+  HugePageFallback, HugePagePolicy, PreFault, bounded_prefault_end, is_valid_explicit_shift,
 };
 
 #[repr(C, align(4096))]

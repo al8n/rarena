@@ -13,6 +13,12 @@
 ))]
 extern crate alloc as std;
 
+#[cfg(any(
+  feature = "mem",
+  all(feature = "offset", any(feature = "std", feature = "alloc"))
+))]
+mod page_policy;
+
 /// Virtual-memory and local/TLS arena allocators (`v0.8` `core::alloc::Allocator` surface).
 #[cfg(feature = "mem")]
 #[cfg_attr(docsrs, doc(cfg(feature = "mem")))]

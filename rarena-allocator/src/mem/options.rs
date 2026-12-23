@@ -10,6 +10,9 @@ use super::{
   sealed,
   stats::{DetailedMetricsStorage, MetricsTracker, NoMetricsStorage},
 };
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+use crate::page_policy::is_valid_explicit_shift;
+use crate::page_policy::{HugePageFallback, HugePagePolicy, PreFault};
 
 /// Sealed out-of-memory policy controlling whether exhausted region allocations return an error
 /// or fall back to `std::alloc::Global`.
@@ -85,70 +88,6 @@ pub enum BackingKind {
   AnonymousMmap,
   /// Aligned heap allocation via the global allocator (`alloc` or `std`).
   AlignedHeap,
-}
-
-/// Prefaulting policy applied during arena initialization after zeroing the metadata prefix.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum PreFault {
-  /// Do not prefault data pages at initialization.
-  None,
-  /// Prefault up to the specified number of bytes past the metadata prefix.
-  Bytes(usize),
-  /// Prefault the entire usable window.
-  All,
-}
-
-/// OS huge-page / large-page reservation policy for `AnonymousMmap` backings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[non_exhaustive]
-pub enum HugePagePolicy {
-  /// Regular OS pages.
-  None,
-  /// Transparent huge pages (`MADV_HUGEPAGE` on Linux; ignored on platforms without THP).
-  Transparent,
-  /// Explicit 2 MiB huge pages (`MAP_HUGETLB | MAP_HUGE_2MB` on Linux, `MEM_LARGE_PAGES` on Windows).
-  Explicit2MiB,
-  /// Explicit 1 GiB huge pages (`MAP_HUGETLB | MAP_HUGE_1GB` on Linux).
-  Explicit1GiB,
-  /// Explicit OS huge pages of size `1usize << shift` bytes (`MAP_HUGETLB | (shift << 26)` on
-  /// Linux; matches `GetLargePageMinimum()` on Windows).
-  ///
-  /// Valid shifts satisfy `12 <= shift`, `(shift as u32) < usize::BITS - 1`, and `shift <= 63`.
-  ExplicitShift(u8),
-}
-
-#[inline]
-pub(crate) const fn is_valid_explicit_shift(shift: u8) -> bool {
-  shift >= 12 && (shift as u32) < usize::BITS - 1 && shift <= 63
-}
-
-impl HugePagePolicy {
-  /// Constructs an explicit huge-page policy for a power-of-two size in bytes.
-  ///
-  /// Returns `None` if `bytes` is not a power of two, is smaller than `4096`, or exceeds
-  /// `isize::MAX`.
-  #[inline]
-  pub const fn explicit_bytes(bytes: usize) -> Option<Self> {
-    if bytes.is_power_of_two() && bytes >= 4096 && bytes <= (isize::MAX as usize) {
-      let shift = bytes.trailing_zeros() as u8;
-      if is_valid_explicit_shift(shift) {
-        return Some(Self::ExplicitShift(shift));
-      }
-    }
-    None
-  }
-}
-
-/// Fallback behavior when explicit huge pages / large pages cannot be reserved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum HugePageFallback {
-  /// Fall back to regular OS pages and increment `hugepage_fallback_events`.
-  Regular,
-  /// Fail initialization with [`InitError::HugePageUnsupported`].
-  Error,
 }
 
 /// Purge mode for `purge(mode)`.
