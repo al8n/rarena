@@ -941,13 +941,10 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     }
     match &mut self.backend {
       MemoryBackend::Vec(aligned_vec, _) => {
-        if size > AlignedVec::max_capacity(aligned_vec.align) {
-          return Err(Error::InsufficientSpace {
+        let new =
+          AlignedVec::try_new(size, aligned_vec.align, self.zeroed).ok_or(Error::OutOfMemory {
             requested: size_u32,
-            available: self.cap,
-          });
-        }
-        let new = AlignedVec::new_with_align(size, aligned_vec.align, self.zeroed);
+          })?;
         // SAFETY: `allocated <= size` and both buffers are disjoint.
         unsafe {
           let ptr = new.ptr.as_ptr();
@@ -965,7 +962,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn truncate(&mut self, allocated: usize, size: usize) -> std::io::Result<()> {
-    let size_u32 = validate_mmap_capacity(size as u64, self.data_offset as u64)?;
+    let mut size_u32 = validate_mmap_capacity(size as u64, self.data_offset as u64)?;
     let should_lock_meta = self.lock_meta && self.unify;
     let reserved = self.reserved;
     let data_offset = self.data_offset;
@@ -973,10 +970,9 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
 
     match &mut self.backend {
       MemoryBackend::Vec(aligned_vec, _) => {
-        if size > AlignedVec::max_capacity(aligned_vec.align) {
-          return Err(invalid_input("arena capacity exceeds maximum aligned size"));
-        }
-        let new = AlignedVec::new_with_align(size, aligned_vec.align, zeroed);
+        // An error of this kind needs no memory itself.
+        let new = AlignedVec::try_new(size, aligned_vec.align, zeroed)
+          .ok_or(std::io::ErrorKind::OutOfMemory)?;
         // SAFETY: `allocated <= size` and old/new heap allocations are disjoint.
         unsafe {
           let ptr = new.ptr.as_ptr();
@@ -1083,7 +1079,9 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       }
       MemoryBackend::Mmap { .. } => return Ok(()),
       MemoryBackend::AnonymousMmap { buf, opts } => {
-        let mut new = opts.with_capacity(size_u32).to_mmap_options().map_anon()?;
+        let opts = opts.with_capacity(size_u32).for_anon()?;
+        size_u32 = validate_mmap_capacity(u64::from(opts.capacity()), data_offset as u64)?;
+        let mut new = opts.to_mmap_options().map_anon()?;
         if should_lock_meta {
           // SAFETY: Lock metadata prefix strictly before deriving `as_mut_ptr()`.
           unsafe { mlock_slice(&new[reserved..data_offset])? };
@@ -1149,7 +1147,8 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     let (header_offset, data_offset) =
       check_capacity_for_version::<H0, H1>(reserved, unify, version, vec_cap as usize)?;
 
-    let mut vec = AlignedVec::new_with_align(vec_cap as usize, alignment, opts.zeroed());
+    let mut vec = AlignedVec::try_new(vec_cap as usize, alignment, opts.zeroed())
+      .ok_or(Error::OutOfMemory { requested: vec_cap })?;
     let ptr = vec.as_mut_ptr();
 
     // SAFETY: `data_offset <= vec.cap` and `header_offset` is aligned for the chosen header type.
@@ -1697,12 +1696,10 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     else {
       return Err(invalid_input("file is not in a valid layout"));
     };
-    if let Some(cap) = opts.capacity {
-      validate_mmap_capacity(cap as u64, data_offset as u64)?;
-    }
-
+    // Before anything is mapped: a map of huge pages is given back only as a whole.
+    let opts = opts.for_anon()?;
+    let cap = validate_mmap_capacity(u64::from(opts.capacity()), data_offset as u64)?;
     let mut mmap = opts.to_mmap_options().map_anon()?;
-    let map_cap_u32 = validate_mmap_capacity(mmap.len() as u64, data_offset as u64)?;
 
     let should_lock_meta = opts.lock_meta() && unify;
     if should_lock_meta {
@@ -1761,7 +1758,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       #[cfg(target_has_atomic = "64")]
       freelist_locked: crossbeam_utils::CachePadded::new(AtomicBool::new(false)),
       reserved,
-      cap: map_cap_u32,
+      cap,
       data_offset,
       header_offset,
       flag: MemoryFlags::MMAP,

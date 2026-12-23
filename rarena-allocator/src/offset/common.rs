@@ -96,45 +96,34 @@ impl Drop for AlignedVec {
 }
 
 impl AlignedVec {
+  /// Returns `None` if there is no memory for `capacity` bytes at a multiple of `align`.
+  ///
+  /// That holds for every capacity above `isize::MAX`, for one that would exceed it when it is
+  /// rounded up to `align`, and for 0, which the global allocator does not take.
   #[inline]
-  pub(super) fn new_with_align(capacity: usize, align: usize, zeroed: bool) -> Self {
-    assert!(align.is_power_of_two(), "`align` must be a power of two");
-    assert!(capacity > 0, "`capacity` must be greater than zero");
-    assert!(
-      capacity <= Self::max_capacity(align),
-      "`capacity` cannot exceed isize::MAX - {}",
-      align - 1
-    );
-
-    // SAFETY: `align` is a power of two and `0 < capacity <= isize::MAX - (align - 1)`.
+  pub(super) fn try_new(capacity: usize, align: usize, zeroed: bool) -> Option<Self> {
+    let layout = Layout::from_size_align(capacity, align).ok()?;
+    if layout.size() == 0 {
+      return None;
+    }
+    // SAFETY: The size of `layout` is not 0.
     let ptr = unsafe {
-      let layout = Layout::from_size_align_unchecked(capacity, align);
-      let ptr = if zeroed {
+      if zeroed {
         alloc_zeroed(layout)
       } else {
         alloc(layout)
-      };
-      if ptr.is_null() {
-        std::alloc::handle_alloc_error(layout);
       }
-      ptr::NonNull::new_unchecked(ptr)
     };
-
-    Self {
-      ptr,
+    Some(Self {
+      ptr: ptr::NonNull::new(ptr)?,
       cap: capacity,
       align,
-    }
-  }
-
-  #[inline]
-  pub(super) const fn max_capacity(align: usize) -> usize {
-    isize::MAX as usize - (align - 1)
+    })
   }
 
   #[inline]
   pub(super) const fn layout(&self) -> Layout {
-    // SAFETY: `self.align` and `self.cap` were validated at construction.
+    // SAFETY: `try_new` made a `Layout` of these two.
     unsafe { Layout::from_size_align_unchecked(self.cap, self.align) }
   }
 

@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::{Allocator, Options};
-use crate::offset::memory::header_meta_for_version;
+use crate::offset::{invalid_input, memory::header_meta_for_version};
 
 /// Whether `file` has nothing but zeros in `[start..start + len)`, as far as it goes.
 fn is_zero(mut file: &File, start: u64, len: u64) -> io::Result<bool> {
@@ -141,7 +141,16 @@ impl Options {
     self
   }
 
-  /// Configures an anonymous memory map to use huge pages on Linux.
+  /// Maps an anonymous arena over huge pages of `2^page_bits` bytes on Linux (`MAP_HUGETLB`).
+  ///
+  /// - `page_bits` must be from 12 to 31. The system has only the sizes that the processor knows:
+  ///   2 MiB (21) and mostly 1 GiB (30) on x86-64; 64 KiB (16), 2 MiB (21), 32 MiB (25) and 1 GiB
+  ///   (30) on AArch64 with pages of 4 KiB. `/sys/kernel/mm/hugepages/` lists them.
+  /// - The pages must have been set aside for the whole system, for example with
+  ///   `sysctl vm.nr_hugepages=16`. Without enough of them, creating the arena fails.
+  /// - The capacity is rounded up to whole pages, and the arena can use all of it.
+  ///
+  /// It changes nothing for an arena on the heap or over a file, nor on other systems.
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
@@ -291,6 +300,9 @@ impl Options {
 
 impl Options {
   /// Creates a new allocator backed by an anonymous memory map.
+  ///
+  /// It fails with `ErrorKind::InvalidInput` if the capacity does not hold the data of the arena
+  /// itself, so a capacity is required.
   ///
   /// ## Example
   ///
@@ -513,6 +525,33 @@ impl Options {
     }
 
     self.base_open_options().open(path).map(|f| (false, f))
+  }
+
+  /// These options with the capacity that an anonymous map gets, or an error if there is no such
+  /// map.
+  ///
+  /// With huge pages, the capacity is a multiple of the page. `mmap` rounds the length up by itself,
+  /// but `munmap` refuses a length that ends inside a page. A map cannot report that when it is
+  /// dropped, and its pages would stay taken until the process ends.
+  pub(crate) fn for_anon(mut self) -> io::Result<Self> {
+    let Some(page_bits) = self.huge else {
+      return Ok(self);
+    };
+    if !(12..=31).contains(&page_bits) {
+      return Err(invalid_input(format!(
+        "huge pages of 2^{page_bits} bytes: the exponent must be from 12 to 31"
+      )));
+    }
+    // Everywhere else the map has ordinary pages.
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+      let capacity = self.capacity().checked_next_multiple_of(1 << page_bits);
+      self.capacity = Some(capacity.ok_or_else(|| {
+        invalid_input(format!(
+          "arena capacity exceeds u32::MAX in whole huge pages of 2^{page_bits} bytes"
+        ))
+      })?);
+    }
+    Ok(self)
   }
 
   #[allow(clippy::wrong_self_convention)]

@@ -716,7 +716,10 @@ fn map_copy_rejects_truncate_without_unmapping_or_mutating_file() {
     let priv_span = vb.commit();
     let alloc_before = cow.allocated();
 
-    assert!(cow.try_truncate(8192).is_err());
+    assert_eq!(
+      cow.try_truncate(8192),
+      Err(Error::Io(ErrorKind::Unsupported))
+    );
     assert_eq!(
       cow.truncate(8192).unwrap_err().kind(),
       ErrorKind::Unsupported
