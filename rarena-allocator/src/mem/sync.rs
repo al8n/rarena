@@ -1154,7 +1154,6 @@ impl SyncDiagnostics {
       fallback_events: self.fallback_events.swap(0, Ordering::AcqRel),
       hugepage_fallback_events: self.hugepage_fallback_events.swap(0, Ordering::AcqRel),
       purge_calls: self.purge_calls.swap(0, Ordering::AcqRel),
-      reentry_rejected_events: 0,
       scavenge_calls: self.scavenge_calls.swap(0, Ordering::AcqRel),
       shard_overflow_events: self.shard_overflow_events.swap(0, Ordering::AcqRel),
       ignored_frees: self.ignored_frees.swap(0, Ordering::AcqRel),

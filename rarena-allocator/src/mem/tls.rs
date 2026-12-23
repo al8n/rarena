@@ -48,8 +48,8 @@ use std::{alloc::Global, thread::LocalKey};
 use super::{
   error::{DestroyError, InitError, ResetError, TlsControlError, TlsResetError},
   local::{
-    Access, Entry, LocalArenaBackend, LocalBorrowState, LocalEpochBackend, LocalSlabBackend,
-    LocalTlsfCompositeBackend, Observers,
+    Access, Entry, LocalArenaBackend, LocalCell, LocalEpochBackend, LocalSlabBackend,
+    LocalTlsfCompositeBackend,
   },
   losses,
   options::{Options, PurgeMode},
@@ -75,39 +75,15 @@ fn mark_terminated() {
   let _ = TEARDOWN_TERMINATED.try_with(|flag| flag.set(true));
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum TlsState {
-  Uninitialized,
-  Initializing,
-  Ready,
-  Borrowed,
-  PinnedExternal,
-  Closing,
-  Destroyed,
-  Retained,
-}
-
-impl From<LocalBorrowState> for TlsState {
-  #[inline]
-  fn from(value: LocalBorrowState) -> Self {
-    match value {
-      LocalBorrowState::Ready => Self::Ready,
-      LocalBorrowState::Borrowed => Self::Borrowed,
-      LocalBorrowState::PinnedExternal => Self::PinnedExternal,
-    }
-  }
-}
-
 /// Native thread-local owner used by the generated handle.
+///
+/// It changes only between two complete states: with an arena, and without one. Making an arena and
+/// dropping it can run code of a user, in a global allocator, and that code may use the handle.
 #[doc(hidden)]
 pub struct TlsSlot<A: LocalArenaBackend + 'static> {
-  state: Cell<TlsState>,
-  region_root_addr: Cell<usize>,
-  region_usable_len: Cell<usize>,
-  retained_region_frees: Cell<usize>,
-  retained_fallback_frees: Cell<usize>,
-  reentry_rejected_events: Cell<u64>,
-  arena: Cell<Option<NonNull<A>>>,
+  arena: Cell<Option<NonNull<LocalCell<A>>>>,
+  /// Whether the slot has ever held an arena.
+  used: Cell<bool>,
 }
 
 #[allow(
@@ -124,44 +100,20 @@ impl<A: LocalArenaBackend + 'static> TlsSlot<A> {
   /// `try_destroy()` to release an arena and allow subsequent reinitialization.
   pub const fn new() -> Self {
     Self {
-      state: Cell::new(TlsState::Uninitialized),
-      region_root_addr: Cell::new(0),
-      region_usable_len: Cell::new(0),
-      retained_region_frees: Cell::new(0),
-      retained_fallback_frees: Cell::new(0),
-      reentry_rejected_events: Cell::new(0),
       arena: Cell::new(None),
+      used: Cell::new(false),
     }
   }
 
+  /// The arena, for one operation.
   #[inline]
-  fn observers(&self) -> Observers<'_> {
-    Observers {
-      retained_region_frees: &self.retained_region_frees,
-      retained_fallback_frees: &self.retained_fallback_frees,
-      reentry_rejected_events: &self.reentry_rejected_events,
-    }
-  }
-
-  #[inline]
-  fn ready(&self, free: Option<NonNull<u8>>) -> Result<NonNull<A>, TlsControlError> {
-    match self.state.get() {
-      TlsState::Ready => self.arena.get().ok_or(TlsControlError::ThreadTeardown),
-      TlsState::Uninitialized | TlsState::Destroyed => Err(Self::without_arena()),
-      TlsState::Retained => Err(TlsControlError::ThreadTeardown),
-      TlsState::Borrowed | TlsState::PinnedExternal => {
-        self.observers().reject(
-          free,
-          self.region_root_addr.get(),
-          self.region_usable_len.get(),
-        );
-        Err(TlsControlError::InFlight)
-      }
-      TlsState::Initializing | TlsState::Closing => {
-        // No backend is attached in these states. There is no live range to classify.
-        self.observers().reject(None, 0, 0);
-        Err(TlsControlError::InFlight)
-      }
+  fn cell(&self) -> Result<&LocalCell<A>, TlsControlError> {
+    match self.arena.get() {
+      // SAFETY: `init` has written the cell. Only `release` frees it, after `try_destroy` has seen that
+      // no operation waits for `Global`, or when the thread ends. An operation that does not wait lets
+      // no other code run, so none can release the cell under it.
+      Some(cell) => Ok(unsafe { cell.as_ref() }),
+      None => Err(Self::without_arena()),
     }
   }
 
@@ -175,107 +127,77 @@ impl<A: LocalArenaBackend + 'static> TlsSlot<A> {
     }
   }
 
-  fn init(&self, opts: Options) -> Result<(), InitError> {
-    match self.state.get() {
-      TlsState::Uninitialized | TlsState::Destroyed => {}
-      TlsState::Ready => return Err(InitError::AlreadyInitialized),
-      TlsState::Retained => return Err(InitError::ThreadTeardown),
-      _ => {
-        self.observers().reject(None, 0, 0);
-        return Err(InitError::InFlight);
-      }
+  /// Whether the slot takes an arena now.
+  fn accepts(&self) -> Result<(), InitError> {
+    if self.arena.get().is_some() {
+      return Err(InitError::AlreadyInitialized);
     }
     if is_terminated() {
       return Err(InitError::ThreadTeardown);
     }
-    self.state.set(TlsState::Initializing);
-    let result = self.install(opts);
-    self.state.set(if result.is_ok() {
-      TlsState::Ready
-    } else {
-      TlsState::Uninitialized
-    });
-    result
+    Ok(())
   }
 
-  fn install(&self, opts: Options) -> Result<(), InitError> {
-    let arena = A::try_owned(opts, super::local::OwnerToken(()))?;
-    let (root, len) = arena.bounds();
-    // Reserve the Box storage fallibly. A failed allocation drops the unpublished
-    // arena while recursive calls still observe Initializing.
+  fn init(&self, opts: Options) -> Result<(), InitError> {
+    self.accepts()?;
+    let arena = LocalCell::new(A::try_owned(opts, super::local::OwnerToken(()))?);
+    // Fallible, where a `Box` would abort.
+    let layout = Layout::new::<LocalCell<A>>();
     let storage = Global
-      .allocate(Layout::new::<A>())
+      .allocate(layout)
       .map_err(|_| InitError::AllocationFailed)?
-      .cast::<A>();
-    // SAFETY: Global returned unique storage with precisely A's size and alignment.
+      .cast::<LocalCell<A>>();
+    // `Global` can have called code that has initialized the slot.
+    if let Err(err) = self.accepts() {
+      // SAFETY: `Global` returned the storage for this layout, and nobody else knows it.
+      unsafe { Global.deallocate(storage.cast(), layout) };
+      return Err(err);
+    }
+    // SAFETY: The storage is unique, with precisely this size and alignment.
     unsafe { storage.as_ptr().write(arena) };
-    self.region_root_addr.set(root.addr().get());
-    self.region_usable_len.set(len);
     self.arena.set(Some(storage));
+    self.used.set(true);
     Ok(())
   }
 
   fn try_destroy(&self) -> Result<(), DestroyError> {
-    let ptr = self.ready(None).map_err(|err| match err {
+    let cell = self.cell().map_err(|err| match err {
       TlsControlError::NotInitialized => DestroyError::NotInitialized,
-      TlsControlError::InFlight => DestroyError::InFlight,
       TlsControlError::ThreadTeardown => DestroyError::ThreadTeardown,
     })?;
-    // SAFETY: Ready owns an initialized, unborrowed backend. This read ends before detach.
-    let live_allocs = unsafe { ptr.as_ref() }.total_live_allocs();
-    if !self.observers().can_destroy(live_allocs) {
-      // Retained frees remain in the live gauges. They independently veto destruction
-      // but must not be added a second time to the number of live allocations.
+    if cell.global_calls.get() != 0 {
+      return Err(DestroyError::InFlight);
+    }
+    // SAFETY: No operation is under way, and no other code runs until this line is done.
+    let live_allocs = unsafe { &*cell.inner.get() }.total_live_allocs();
+    if live_allocs != 0 {
       return Err(DestroyError::Busy { live_allocs });
     }
-    self.close();
+    self.release();
     Ok(())
   }
 
-  fn close(&self) {
-    let ptr = self.arena.take();
-    self.state.set(TlsState::Closing);
-    if let Some(ptr) = ptr {
-      // SAFETY: the unique pointer from install was detached exactly once. Its
-      // allocation used Global with Layout::new::<A>(), and no users remain.
-      unsafe { drop(Box::from_raw(ptr.as_ptr())) };
+  /// Takes the arena out of the slot, and drops it only then. If one of its blocks is still live, its
+  /// memory is lost.
+  fn release(&self) {
+    if let Some(cell) = self.arena.take() {
+      // SAFETY: `init` wrote the cell into storage that `Global` returned for precisely this type, and
+      // nobody uses it any more.
+      drop(unsafe { Box::from_raw(cell.as_ptr()) });
     }
-    self.state.set(TlsState::Destroyed);
-  }
-
-  fn retain(&self) {
-    // A raw pointer has no destructor. Forget the box and everything it owns.
-    if self.arena.take().is_some() {
-      losses::record_region(self.region_usable_len.get());
-    }
-    self.state.set(TlsState::Retained);
   }
 }
 
 impl<A: LocalArenaBackend + 'static> Drop for TlsSlot<A> {
   /// The slots of a thread are dropped one after the other when it ends, and each
-  /// releases its own arena, unless one of its blocks is still alive. Like dropping
-  /// any `Box` in a thread-local, that may call the global allocator.
+  /// releases its own arena. Like dropping any `Box` in a thread-local, that may call
+  /// the global allocator.
   fn drop(&mut self) {
-    let state = self.state.get();
-    if state == TlsState::Uninitialized {
-      // A standalone slot, or a handle that was asked but never initialized.
-      return;
-    }
-    mark_terminated();
-    match state {
-      TlsState::Ready => {
-        if let Some(ptr) = self.arena.get()
-          // SAFETY: the Ready backend is attached and unborrowed during this read.
-          && self.observers().can_destroy(unsafe { ptr.as_ref() }.total_live_allocs())
-        {
-          self.close();
-        } else {
-          self.retain();
-        }
-      }
-      TlsState::Initializing | TlsState::Borrowed | TlsState::PinnedExternal => self.retain(),
-      TlsState::Uninitialized | TlsState::Closing | TlsState::Destroyed | TlsState::Retained => {}
+    // A standalone slot, or a handle that was asked but never initialized, says nothing about the
+    // thread.
+    if self.used.get() {
+      mark_terminated();
+      self.release();
     }
   }
 }
@@ -290,8 +212,8 @@ pub struct TlsKey<A: LocalArenaBackend + 'static> {
 // Even a const-initialized slot with Drop can call std's opaque TLS destructor
 // registration routine on first access. Confine the non-unwinding ABI to that
 // lookup. An unexpected unwind in std would abort here. The callback only takes
-// an address, so admission, arena operations and Box destruction all remain
-// outside this boundary and visible to the no-panic checks.
+// an address, so arena operations and Box destruction remain outside this
+// boundary and visible to the no-panic checks.
 //
 // The caller must pass a pointer derived from a &'static LocalKey<TlsSlot<A>>
 // with the same A as this invocation.
@@ -307,12 +229,11 @@ unsafe extern "C" fn lookup_slot<A: LocalArenaBackend + 'static>(
     .cast()
 }
 
-/// Counts the call if it was a free that found no arena. A free that came while the arena was in use
-/// is counted by the arena.
+/// Counts the call if it was a free, which has found no arena.
 #[cold]
 #[inline]
 fn refused(err: TlsControlError, free: Option<NonNull<u8>>) -> TlsControlError {
-  if free.is_some() && err != TlsControlError::InFlight {
+  if free.is_some() {
     losses::record_late_free();
   }
   err
@@ -329,10 +250,10 @@ fn with_tls_slot<A: LocalArenaBackend + 'static, U>(
   // SAFETY: On the supported native TLS targets, a successful lookup of our
   // private const slot points to stable storage on this thread until its TLS
   // destructor runs. That destructor cannot interleave with this synchronous
-  // call on the same thread. Explicit destruction only detaches the backend,
-  // never the slot. Reentry shares the slot via Cells and must still pass
-  // admission to access the backend. The pointer is neither cached nor sent
-  // across threads, and `f`'s result cannot borrow its short-lived argument.
+  // call on the same thread. Explicit destruction only detaches the arena,
+  // never the slot. Nested calls share the slot via Cells. The pointer is
+  // neither cached nor sent across threads, and `f`'s result cannot borrow
+  // its short-lived argument.
   let slot = unsafe { ptr.as_ref() }.ok_or(TlsControlError::ThreadTeardown)?;
   Ok(f(slot))
 }
@@ -363,7 +284,7 @@ impl<A: LocalArenaBackend + 'static> TlsKey<A> {
       .map_err(|_| InitError::ThreadTeardown)?
   }
 
-  /// Release the arena if no live or retained allocations remain, permitting reinitialization.
+  /// Release the arena if no live allocations remain, permitting reinitialization.
   #[inline]
   pub fn try_destroy(&self) -> Result<(), DestroyError> {
     self
@@ -374,7 +295,7 @@ impl<A: LocalArenaBackend + 'static> TlsKey<A> {
   /// Snapshot the calling thread's capacity, ownership gauges and optional metrics.
   #[inline]
   pub fn stats(&self) -> Result<ArenaStats, TlsControlError> {
-    self.with_access(None, |access| access.stats())
+    self.with_access(None, |access| access.backend().stats())
   }
 
   /// Drain diagnostic events while preserving ownership gauges and cumulative metrics.
@@ -419,13 +340,9 @@ impl<A: LocalEpochBackend + 'static> TlsKey<A> {
       .with_access(None, |access| access.backend().try_reset_all())
       .map_err(|err| match err {
         TlsControlError::NotInitialized => TlsResetError::NotInitialized,
-        TlsControlError::InFlight => TlsResetError::InFlight,
         TlsControlError::ThreadTeardown => TlsResetError::ThreadTeardown,
       })?
-      .map_err(|err| match err {
-        ResetError::InFlight => TlsResetError::InFlight,
-        ResetError::Busy { live_allocs } => TlsResetError::Busy { live_allocs },
-      })
+      .map_err(|ResetError::Busy { live_allocs }| TlsResetError::Busy { live_allocs })
   }
 }
 
@@ -451,15 +368,9 @@ impl<A: LocalTlsfCompositeBackend + 'static> TlsKey<A> {
 }
 
 impl<A: LocalArenaBackend + 'static> Entry for TlsKey<A> {
-  const NEED_STATE_GUARD: bool = A::FALLBACK_GLOBAL;
   const EPOCH_VIEW: bool = false;
   type Arena = A;
-  type State = TlsState;
   type Error = TlsControlError;
-  type Owner<'a>
-    = ()
-  where
-    Self: 'a;
 
   #[inline]
   fn with_access<U>(
@@ -468,24 +379,14 @@ impl<A: LocalArenaBackend + 'static> Entry for TlsKey<A> {
     f: impl FnOnce(&mut Access<'_, Self>) -> U,
   ) -> Result<U, TlsControlError> {
     self
-      .slot(|slot| {
-        let ptr = slot.ready(free)?;
-        // SAFETY: Ready guarantees the unique initialized box remains attached
-        // until admission ends. There is no callback between ready() and borrow().
-        // FallbackGlobal enters Borrowed before it may call Global. With ReturnError
-        // no operation calls Global or user code, as for the direct owners (`Entry`
-        // in local.rs), so no second access can begin and none has to be refused.
-        let mut access = unsafe { Access::<Self>::borrow(ptr, &slot.state, slot.observers(), ()) };
-        Ok(f(&mut access))
-      })
+      .slot(|slot| Ok(f(&mut Access::new(slot.cell()?))))
       .flatten()
       .map_err(|err| refused(err, free))
   }
 }
 
 // SAFETY: each key is thread-confined. Destruction refuses live allocations, and
-// thread exit retains their storage. One guard mediates every nonzero operation
-// that may call out of the arena.
+// thread exit keeps their storage.
 unsafe impl<A: LocalArenaBackend + 'static> Allocator for TlsKey<A> {
   super::local::allocator_methods!();
 }
@@ -498,15 +399,9 @@ pub struct TlsEpochKey<A: LocalEpochBackend + 'static> {
 }
 
 impl<A: LocalEpochBackend + 'static> Entry for TlsEpochKey<A> {
-  const NEED_STATE_GUARD: bool = A::FALLBACK_GLOBAL;
   const EPOCH_VIEW: bool = true;
   type Arena = A;
-  type State = TlsState;
   type Error = TlsControlError;
-  type Owner<'a>
-    = ()
-  where
-    Self: 'a;
 
   #[inline]
   fn with_access<U>(
@@ -514,23 +409,13 @@ impl<A: LocalEpochBackend + 'static> Entry for TlsEpochKey<A> {
     free: Option<NonNull<u8>>,
     f: impl FnOnce(&mut Access<'_, Self>) -> U,
   ) -> Result<U, TlsControlError> {
-    with_tls_slot(self.slot, |slot| {
-      let ptr = slot.ready(free)?;
-      // SAFETY: Ready guarantees the unique initialized box remains attached
-      // until admission ends. There is no callback between ready() and borrow().
-      // FallbackGlobal enters Borrowed before it may call Global. With ReturnError
-      // no operation calls Global or user code, as for the direct owners (`Entry`
-      // in local.rs), so no second access can begin and none has to be refused.
-      let mut access = unsafe { Access::<Self>::borrow(ptr, &slot.state, slot.observers(), ()) };
-      Ok(f(&mut access))
-    })
-    .flatten()
-    .map_err(|err| refused(err, free))
+    with_tls_slot(self.slot, |slot| Ok(f(&mut Access::new(slot.cell()?))))
+      .flatten()
+      .map_err(|err| refused(err, free))
   }
 }
 
-// SAFETY: `TlsEpochKey` is thread-confined and shares the exact same `TlsSlot` admission,
-// retention, and destruction state machine as its primary `TlsKey`.
+// SAFETY: `TlsEpochKey` is thread-confined and shares the exact same `TlsSlot` as its primary `TlsKey`.
 unsafe impl<A: LocalEpochBackend + 'static> Allocator for TlsEpochKey<A> {
   super::local::allocator_methods!();
 }
@@ -588,7 +473,7 @@ impl<H: TlsSlotOwner> TlsEpochHandle<H>
 where
   H::Backend: LocalEpochBackend,
 {
-  /// Snapshot the calling thread's arena, including any retained frees.
+  /// Snapshot the calling thread's arena.
   #[inline]
   pub fn stats(&self) -> Result<ArenaStats, TlsControlError> {
     H::__rarena_tls_key(TlsKeyToken(())).stats()
@@ -627,7 +512,7 @@ where
 
 // SAFETY: `TlsSlotOwner`'s safety contract guarantees `H::__rarena_tls_key` deterministically
 // returns the unique thread-confined `TlsKey` for `H`'s single `TlsSlot` without side effects or
-// unwinding, sharing its admission guard, retention counters, and destruction protocol.
+// unwinding, and shares its destruction protocol.
 unsafe impl<H: TlsSlotOwner> Allocator for TlsEpochHandle<H>
 where
   H::Backend: LocalEpochBackend,
@@ -894,12 +779,12 @@ macro_rules! define_tls_arena {
         Self::__rarena_key().init(opts)
       }
 
-      /// Destroy this thread's arena only if no live or retained allocations remain.
+      /// Destroy this thread's arena only if no live allocations remain.
       pub fn try_destroy() -> ::core::result::Result<(), $crate::mem::DestroyError> {
         Self::__rarena_key().try_destroy()
       }
 
-      /// Snapshot this thread's arena, including any retained frees.
+      /// Snapshot this thread's arena.
       pub fn stats() -> ::core::result::Result<$crate::mem::ArenaStats, $crate::mem::TlsControlError> {
         Self::__rarena_key().stats()
       }
@@ -965,7 +850,7 @@ macro_rules! define_tls_arena {
     }
 
     // SAFETY: each handle is bound to the same unique thread-local allocator
-    // and shares its admission, retention, and destruction protocol.
+    // and shares its destruction protocol.
     $(#[cfg($cfg)])*
     $(#[allow($allow)])*
     $(#[expect($expect)])*

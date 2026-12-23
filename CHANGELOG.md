@@ -59,6 +59,10 @@
   other threads are in the middle of.
 - `EpochOptions::initial_chunks` is no reserve any more. An arena gives an empty chunk back if it can
   serve a request only with that memory.
+- `ArenaStats::retained_region_frees` and `retained_fallback_frees`,
+  `DiagnosticsSnapshot::reentry_rejected_events`, their fields in the tracing events, and `InFlight` in
+  all errors but `DestroyError`. Nothing is retained or rejected any more, see below. `ControlError` has
+  no value: the control methods of a local arena always succeed.
 
 `mem`, FEATURES
 
@@ -77,6 +81,9 @@
   fits into no span gets granules of its own.
 - A local arena empties its caches before it refuses a request. An arena without a live block could
   refuse half of its capacity.
+- With `FallbackGlobal`, a global allocator may itself use the local arena that calls it, at any time. A
+  free that came at such a moment was dropped, and its block was lost. Only a request that the arena
+  would have to pass on to the global allocator again is refused.
 - A shared arena could refuse a block although the same thread had just freed enough, if another thread
   was looking for free memory at that moment.
 - A thread that finds every shard of a shared arena taken no longer looks for one at each allocation.

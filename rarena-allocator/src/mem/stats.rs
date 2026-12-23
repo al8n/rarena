@@ -192,8 +192,6 @@ pub struct DiagnosticsSnapshot {
   pub(crate) hugepage_fallback_events: u64,
   /// Completed `purge(mode)` calls returning `Ok(_)`.
   pub(crate) purge_calls: u64,
-  /// Non-ZST allocator or maintenance calls rejected due to an in-flight/occupied state.
-  pub(crate) reentry_rejected_events: u64,
   /// How often the arena has emptied its caches because it could not serve a request with them. For a
   /// shared arena, that is a pass over all shards. For a local one, it counts if it gave anything back.
   pub(crate) scavenge_calls: u64,
@@ -225,10 +223,6 @@ pub struct ArenaStats {
   pub(crate) fallback_live_allocs: usize,
   /// The bytes of these allocations: by so much does the arena exceed its capacity now.
   pub(crate) fallback_live_bytes: usize,
-  /// Mandatory non-resettable count of in-region frees retained during reentrancy.
-  pub(crate) retained_region_frees: usize,
-  /// Mandatory non-resettable count of `FallbackGlobal` frees retained during reentrancy.
-  pub(crate) retained_fallback_frees: usize,
   /// Optional detailed metrics (`None` under `NoMetrics`, `Some(...)` under `DetailedMetrics`).
   pub(crate) metrics: Option<MetricsSnapshot>,
 }
@@ -482,17 +476,12 @@ impl DiagnosticsCounters {
   }
 
   #[inline]
-  pub(crate) fn take(
-    &mut self,
-    reentry_rejected_events: u64,
-    ignored_frees: u64,
-  ) -> DiagnosticsSnapshot {
+  pub(crate) fn take(&mut self, ignored_frees: u64) -> DiagnosticsSnapshot {
     let snap = DiagnosticsSnapshot {
       oom_events: self.oom_events,
       fallback_events: self.fallback_events,
       hugepage_fallback_events: self.hugepage_fallback_events,
       purge_calls: self.purge_calls,
-      reentry_rejected_events,
       scavenge_calls: self.scavenge_calls,
       shard_overflow_events: 0,
       ignored_frees,

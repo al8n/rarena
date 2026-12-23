@@ -66,18 +66,14 @@ fn exercise_local_external_no_metrics(
   let _ = arena.advance_epoch();
   let _ = arena.reset_idle();
   let _ = arena.try_reset_all();
-  if let Ok(s) = arena.stats() {
-    acc = acc.wrapping_add(s.pool().usable_window_bytes());
-  }
-  if let Ok(d) = arena.take_diagnostics() {
-    acc = acc.wrapping_add(d.oom_events() as usize);
-  }
-  if let Ok(r) = arena.purge(PurgeMode::ToPool) {
-    acc = acc.wrapping_add(r.returned_to_pool_bytes());
-  }
-  if let Ok(r) = arena.purge(PurgeMode::ReleasePhysical) {
-    acc = acc.wrapping_add(r.scanned_free_bytes());
-  }
+  let Ok(s) = arena.stats();
+  acc = acc.wrapping_add(s.pool().usable_window_bytes());
+  let Ok(d) = arena.take_diagnostics();
+  acc = acc.wrapping_add(d.oom_events() as usize);
+  let Ok(r) = arena.purge(PurgeMode::ToPool);
+  acc = acc.wrapping_add(r.returned_to_pool_bytes());
+  let Ok(r) = arena.purge(PurgeMode::ReleasePhysical);
+  acc = acc.wrapping_add(r.scanned_free_bytes());
   acc
 }
 
@@ -120,11 +116,10 @@ fn exercise_local_external_detailed(
   let _ = arena.advance_epoch();
   let _ = arena.reset_idle();
   let _ = arena.try_reset_all();
-  if let Ok(s) = arena.stats() {
-    acc = acc.wrapping_add(s.total_live_allocs());
-    if let Some(m) = s.metrics() {
-      acc = acc.wrapping_add(m.alloc_count() as usize);
-    }
+  let Ok(s) = arena.stats();
+  acc = acc.wrapping_add(s.total_live_allocs());
+  if let Some(m) = s.metrics() {
+    acc = acc.wrapping_add(m.alloc_count() as usize);
   }
   let _ = arena.take_diagnostics();
   let _ = arena.purge(PurgeMode::ToPool);
@@ -166,9 +161,8 @@ fn exercise_local_owned_fallback(sz1: usize, sz2: usize, align: usize) -> usize 
     unsafe { arena.deallocate(p.cast(), cur) };
   }
   let _ = arena.purge(PurgeMode::ReleasePhysical);
-  if let Ok(s) = arena.stats() {
-    acc = acc.wrapping_add(s.pool().free_granules() as usize);
-  }
+  let Ok(s) = arena.stats();
+  acc = acc.wrapping_add(s.pool().free_granules() as usize);
   acc
 }
 
@@ -196,9 +190,8 @@ fn exercise_local_mmap(sz1: usize, align: usize) -> usize {
   }
   let _ = arena.advance_epoch();
   let _ = arena.reset_idle();
-  if let Ok(r) = arena.purge(PurgeMode::ReleasePhysical) {
-    acc = acc.wrapping_add(r.advised_attempted_bytes());
-  }
+  let Ok(r) = arena.purge(PurgeMode::ReleasePhysical);
+  acc = acc.wrapping_add(r.advised_attempted_bytes());
   acc
 }
 
@@ -247,18 +240,14 @@ fn exercise_tlsf_external_no_metrics(
     // SAFETY: p is live and fits l1.
     unsafe { arena.deallocate(p.cast(), l1) };
   }
-  if let Ok(s) = arena.stats() {
-    acc = acc.wrapping_add(s.pool().usable_window_bytes());
-  }
-  if let Ok(d) = arena.take_diagnostics() {
-    acc = acc.wrapping_add(d.oom_events() as usize);
-  }
-  if let Ok(r) = arena.purge(PurgeMode::ToPool) {
-    acc = acc.wrapping_add(r.returned_to_pool_bytes());
-  }
-  if let Ok(r) = arena.purge(PurgeMode::ReleasePhysical) {
-    acc = acc.wrapping_add(r.scanned_free_bytes());
-  }
+  let Ok(s) = arena.stats();
+  acc = acc.wrapping_add(s.pool().usable_window_bytes());
+  let Ok(d) = arena.take_diagnostics();
+  acc = acc.wrapping_add(d.oom_events() as usize);
+  let Ok(r) = arena.purge(PurgeMode::ToPool);
+  acc = acc.wrapping_add(r.returned_to_pool_bytes());
+  let Ok(r) = arena.purge(PurgeMode::ReleasePhysical);
+  acc = acc.wrapping_add(r.scanned_free_bytes());
   acc
 }
 
@@ -303,11 +292,10 @@ fn exercise_tlsf_external_detailed(
     // SAFETY: p is live and fits cur.
     unsafe { arena.deallocate(p.cast(), cur) };
   }
-  if let Ok(s) = arena.stats() {
-    acc = acc.wrapping_add(s.total_live_allocs());
-    if let Some(m) = s.metrics() {
-      acc = acc.wrapping_add(m.alloc_count() as usize);
-    }
+  let Ok(s) = arena.stats();
+  acc = acc.wrapping_add(s.total_live_allocs());
+  if let Some(m) = s.metrics() {
+    acc = acc.wrapping_add(m.alloc_count() as usize);
   }
   let _ = arena.take_diagnostics();
   let _ = arena.purge(PurgeMode::ToPool);
@@ -382,9 +370,8 @@ fn exercise_tlsf_mmap(sz1: usize, align: usize) -> usize {
     // SAFETY: p is live and fits l1.
     unsafe { arena.deallocate(p.cast(), l1) };
   }
-  if let Ok(r) = arena.purge(PurgeMode::ReleasePhysical) {
-    acc = acc.wrapping_add(r.advised_attempted_bytes());
-  }
+  let Ok(r) = arena.purge(PurgeMode::ReleasePhysical);
+  acc = acc.wrapping_add(r.advised_attempted_bytes());
   acc
 }
 
@@ -443,15 +430,12 @@ fn exercise_slab_external_freelist_no_metrics(
   {
     acc = acc.wrapping_add(sl.empty_cached_pages());
   }
-  if let Ok(d) = arena.take_diagnostics() {
-    acc = acc.wrapping_add(d.oom_events() as usize);
-  }
-  if let Ok(r) = arena.purge(PurgeMode::ToPool) {
-    acc = acc.wrapping_add(r.returned_to_pool_bytes());
-  }
-  if let Ok(r) = arena.purge(PurgeMode::ReleasePhysical) {
-    acc = acc.wrapping_add(r.scanned_free_bytes());
-  }
+  let Ok(d) = arena.take_diagnostics();
+  acc = acc.wrapping_add(d.oom_events() as usize);
+  let Ok(r) = arena.purge(PurgeMode::ToPool);
+  acc = acc.wrapping_add(r.returned_to_pool_bytes());
+  let Ok(r) = arena.purge(PurgeMode::ReleasePhysical);
+  acc = acc.wrapping_add(r.scanned_free_bytes());
   acc
 }
 
@@ -502,11 +486,10 @@ fn exercise_slab_external_bitmap_detailed(
     unsafe { arena.deallocate(p.cast(), cur) };
   }
   let _ = arena.set_slab_empty_page_cache_limit(0);
-  if let Ok(s) = arena.stats() {
-    acc = acc.wrapping_add(s.total_live_allocs());
-    if let Some(m) = s.metrics() {
-      acc = acc.wrapping_add(m.alloc_count() as usize);
-    }
+  let Ok(s) = arena.stats();
+  acc = acc.wrapping_add(s.total_live_allocs());
+  if let Some(m) = s.metrics() {
+    acc = acc.wrapping_add(m.alloc_count() as usize);
   }
   let _ = arena.take_diagnostics();
   let _ = arena.purge(PurgeMode::ToPool);
@@ -592,9 +575,8 @@ fn exercise_slab_mmap(sz1: usize, align: usize) -> usize {
     // SAFETY: p is live and fits l1.
     unsafe { arena.deallocate(p.cast(), l1) };
   }
-  if let Ok(r) = arena.purge(PurgeMode::ReleasePhysical) {
-    acc = acc.wrapping_add(r.advised_attempted_bytes());
-  }
+  let Ok(r) = arena.purge(PurgeMode::ReleasePhysical);
+  acc = acc.wrapping_add(r.advised_attempted_bytes());
   acc
 }
 
@@ -801,9 +783,8 @@ fn exercise_hybrid_owned_fallback(sz1: usize, sz2: usize, align: usize) -> usize
     unsafe { arena.epoch().deallocate(p.cast(), cur) };
   }
   let _ = arena.purge(PurgeMode::ReleasePhysical);
-  if let Ok(s) = arena.stats() {
-    acc = acc.wrapping_add(s.pool().free_granules() as usize);
-  }
+  let Ok(s) = arena.stats();
+  acc = acc.wrapping_add(s.pool().free_granules() as usize);
   acc
 }
 

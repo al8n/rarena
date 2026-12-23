@@ -275,7 +275,7 @@ impl<C: Config> EpochEngine<C> {
   #[inline]
   pub(crate) fn epoch_region_live_allocs(&self) -> usize {
     // Each nonzero allocation occupies at least one disjoint byte of the
-    // isize-bounded window, including any conservatively retained frees.
+    // isize-bounded window.
     self.active_live_allocs + self.inactive_live_allocs
   }
 

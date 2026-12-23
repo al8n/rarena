@@ -5,14 +5,13 @@ use core::{
   cell::{Cell, RefCell},
   ptr::{self, NonNull},
 };
-use std::alloc::System;
+use std::{alloc::System, rc::Rc};
 
 use rarena_allocator::mem::{
-  BackingKind, BitmapTracker, ControlError, DefaultSlabClasses, DefaultTlsfProfile,
-  DetailedMetrics, EpochOptions, FallbackGlobal, IntrusiveFreelist, LocalEpochArena,
-  LocalEpochArenaHandle, LocalHybridArena, LocalHybridEpochHandle, LocalHybridHandle,
-  LocalSlabArena, LocalSlabArenaHandle, LocalTlsfArena, LocalTlsfArenaHandle, MemoryOptions,
-  Options, PurgeMode, ResetError, TlsfOptions,
+  BackingKind, BitmapTracker, DefaultSlabClasses, DefaultTlsfProfile, DetailedMetrics,
+  EpochOptions, FallbackGlobal, IntrusiveFreelist, LocalEpochArena, LocalHybridArena,
+  LocalSlabArena, LocalTlsfArena, MemoryOptions, Options, PurgeMode, ResetError, SizeClassTable,
+  TlsfOptions,
 };
 
 struct HookAllocator;
@@ -96,119 +95,140 @@ unsafe impl GlobalAlloc for HookAllocator {
 #[global_allocator]
 static GLOBAL: HookAllocator = HookAllocator;
 
-type TestHandle = LocalEpochArenaHandle<'static, 12, true, true, FallbackGlobal, DetailedMetrics>;
-
-struct ReentryState {
-  handle: Option<TestHandle>,
-  reg_ptr: NonNull<u8>,
-  ran: bool,
+/// What the code that `Global` calls finds: the arena that waits for `Global`, a block in its region,
+/// and one that `Global` served earlier.
+struct Nested<A> {
+  arena: Rc<A>,
+  region: NonNull<u8>,
+  fallback: NonNull<u8>,
 }
 
-thread_local! {
-  static REENTRY_STATE: RefCell<Option<ReentryState>> = const { RefCell::new(None) };
+const SMALL: Layout = Layout::new::<[u64; 8]>();
+const MEDIUM: Layout = Layout::new::<[u64; 16]>();
+/// No region of these tests holds it.
+const LARGE: Layout = Layout::new::<[u64; 16 * 1024]>();
+
+/// While an arena waits for `Global`, code that `Global` calls allocates, resizes and frees in the same
+/// arena, and controls it. Only what the region cannot serve is refused.
+macro_rules! test_nested_calls {
+  ($($test:ident: $arena:ty, $capacity:expr, |$a:ident| $control:block;)+) => {$(
+    #[test]
+    fn $test() {
+      thread_local! {
+        static NESTED: RefCell<Option<Nested<$arena>>> = const { RefCell::new(None) };
+      }
+
+      fn hook() {
+        let Nested { arena, region, fallback } = NESTED.take().unwrap();
+        let block = arena.allocate(SMALL).unwrap();
+        // SAFETY: The block is live with the old layout, and the other two with theirs. Nobody else
+        // frees them.
+        let block = unsafe {
+          block.cast::<u64>().as_ptr().write(0x5A5A);
+          let block = arena.grow_zeroed(block.cast(), SMALL, MEDIUM).unwrap().cast::<u64>();
+          assert_eq!(block.as_ptr().read(), 0x5A5A);
+          arena.deallocate(region, SMALL);
+          arena.deallocate(fallback, LARGE);
+          assert!(arena.grow(block.cast(), MEDIUM, LARGE).is_err());
+          block
+        };
+        assert!(arena.allocate(LARGE).is_err());
+
+        let stats = arena.stats().unwrap();
+        assert_eq!((stats.region_live_allocs(), stats.fallback_live_allocs()), (1, 0));
+        assert_eq!(stats.metrics().unwrap().failed_alloc_count(), 2);
+        assert_eq!(arena.take_diagnostics().unwrap().oom_events(), 2);
+        arena.purge(PurgeMode::ToPool).unwrap();
+        let $a = &*arena;
+        let _ = $a;
+        $control
+        // SAFETY: The block is still live.
+        unsafe {
+          assert_eq!(block.as_ptr().read(), 0x5A5A);
+          arena.deallocate(block.cast(), MEDIUM);
+        }
+      }
+
+      let arena = Rc::new(<$arena>::try_new(options($capacity)).unwrap());
+      let region = arena.allocate(SMALL).unwrap().cast();
+      let fallback = arena.allocate(LARGE).unwrap().cast();
+      NESTED.set(Some(Nested { arena: Rc::clone(&arena), region, fallback }));
+      ON_ALLOC_HOOK.set(Some(hook));
+      let block = arena.allocate(LARGE).unwrap().cast::<u8>();
+      assert!(NESTED.take().is_none(), "nobody has called the hook");
+
+      let stats = arena.stats().unwrap();
+      assert_eq!((stats.region_live_allocs(), stats.fallback_live_allocs()), (0, 1));
+      assert_eq!(stats.fallback_live_bytes(), LARGE.size());
+      assert_eq!(arena.take_diagnostics().unwrap().fallback_events(), 1);
+      // The arena waits for nothing now, so `Global` serves it again.
+      let other = arena.allocate(LARGE).unwrap().cast::<u8>();
+      for block in [block, other] {
+        // SAFETY: Both blocks are live with this layout.
+        unsafe { arena.deallocate(block, LARGE) };
+      }
+      assert!(Rc::into_inner(arena).unwrap().try_destroy().is_ok());
+    }
+  )+};
 }
 
-#[test]
-fn c3_r64_reentry_during_pinned_external_and_handle_drop() {
-  let opts = Options::new()
+struct Small4K;
+impl SizeClassTable for Small4K {
+  const SLOTS: &'static [usize] = &[16, 32, 64, 128, 256, 512, 1024, 2048];
+}
+
+fn options(capacity: usize) -> Options {
+  Options::new()
     .with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AlignedHeap)
-        .with_virtual_capacity(4 * 4096),
+        .with_virtual_capacity(capacity),
     )
-    .with_epoch(
-      EpochOptions::new()
-        .with_chunk_size(4096)
-        .with_initial_chunks(1)
-        .with_max_chunks(Some(1)),
-    );
-  let arena =
-    LocalEpochArena::<12, true, true, FallbackGlobal, DetailedMetrics>::try_new(opts).unwrap();
-  let handle = arena.into_handle();
-  let l64 = Layout::from_size_align(64, 8).unwrap();
-  let reg = handle.allocate(l64).unwrap();
-
-  REENTRY_STATE.with(|c| {
-    *c.borrow_mut() = Some(ReentryState {
-      handle: Some(handle.clone()),
-      reg_ptr: reg.cast(),
-      ran: false,
-    });
-  });
-
-  fn non_retaining_hook() {
-    REENTRY_STATE.with(|cell| {
-      let mut guard = cell.borrow_mut();
-      let st = guard.as_mut().expect("state");
-      let h = st.handle.take().expect("extra clone");
-
-      let zst = Layout::from_size_align(0, 8).unwrap();
-      let l64 = Layout::from_size_align(64, 8).unwrap();
-      let l128 = Layout::from_size_align(128, 8).unwrap();
-
-      // Pure ZST succeeds with zero counter changes during PinnedExternal.
-      assert_eq!(h.allocate(zst).unwrap().len(), 0);
-      // SAFETY: zst has size 0.
-      unsafe {
-        h.deallocate(zst.dangling_ptr(), zst);
-        assert_eq!(h.grow(zst.dangling_ptr(), zst, zst).unwrap().len(), 0);
-        assert_eq!(h.shrink(zst.dangling_ptr(), zst, zst).unwrap().len(), 0);
-      }
-
-      // Nonzero alloc/grow/shrink(>0) rejected without touching DetailedMetrics::failed_alloc_count.
-      assert!(h.allocate(l64).is_err());
-      // SAFETY: reg_ptr is live with l64.
-      unsafe {
-        assert!(h.grow(st.reg_ptr, l64, l128).is_err());
-        assert!(
-          h.shrink(st.reg_ptr, l64, Layout::from_size_align(32, 8).unwrap())
-            .is_err()
-        );
-      }
-
-      // Maintenance ops return InFlight.
-      assert_eq!(h.stats(), Err(ControlError::InFlight));
-      assert_eq!(h.take_diagnostics(), Err(ControlError::InFlight));
-      assert_eq!(h.purge(PurgeMode::ToPool), Err(ControlError::InFlight));
-      assert_eq!(h.advance_epoch(), Err(ControlError::InFlight));
-      assert_eq!(h.reset_idle(), Err(ControlError::InFlight));
-      assert_eq!(h.try_reset_all(), Err(ResetError::InFlight));
-
-      // Drop this external handle clone while PinnedExternal is active.
-      drop(h);
-      st.ran = true;
-    });
-  }
-
-  ON_ALLOC_HOOK.with(|h| h.set(Some(non_retaining_hook)));
-  // Oversize (> 4 KiB with max_chunks = 1) triggers FallbackGlobal -> PinnedExternal!
-  let l8k = Layout::from_size_align(8192, 8).unwrap();
-  let fb_blk = handle.allocate(l8k).expect("fallback allocate");
-  let ran = REENTRY_STATE.with(|c| c.borrow_mut().take().unwrap().ran);
-  assert!(ran, "reentry hook must have executed during PinnedExternal");
-
-  let st = handle.stats().unwrap();
-  let m = st.metrics().unwrap();
-  assert_eq!(st.region_live_allocs(), 1);
-  assert_eq!(st.fallback_live_allocs(), 1);
-  assert_eq!(st.retained_region_frees(), 0);
-  assert_eq!(st.retained_fallback_frees(), 0);
-  // Pre-admission rejections MUST NOT increment failed_alloc_count!
-  assert_eq!(m.failed_alloc_count(), 0);
-  let diag = handle.take_diagnostics().unwrap();
-  assert_eq!(diag.oom_events(), 0);
-  assert_eq!(diag.fallback_events(), 1);
-  // 3 allocator rejections (alloc, grow, shrink) + 6 maintenance rejections = 9.
-  assert_eq!(diag.reentry_rejected_events(), 9);
-
-  // Clean up both blocks -> ZERO leaks!
-  // SAFETY: fb_blk and reg are live with l8k and l64.
-  unsafe {
-    handle.deallocate(fb_blk.cast(), l8k);
-    handle.deallocate(reg.cast(), l64);
-  }
-  assert_eq!(handle.stats().unwrap().total_live_allocs(), 0);
+    .with_epoch(EpochOptions::new().with_chunk_size(4096))
+    .with_tlsf(
+      TlsfOptions::new()
+        .with_span_size(4096)
+        .with_huge_direct_threshold(8192),
+    )
 }
+
+test_nested_calls!(
+  nested_calls_use_an_epoch_arena:
+    LocalEpochArena<'static, 12, true, true, FallbackGlobal, DetailedMetrics>,
+    4 * 4096,
+    |arena| {
+      arena.advance_epoch().unwrap();
+      arena.reset_idle().unwrap();
+      assert_eq!(arena.try_reset_all(), Err(ResetError::Busy { live_allocs: 1 }));
+    };
+  nested_calls_use_a_tlsf_arena:
+    LocalTlsfArena<'static, DefaultTlsfProfile, FallbackGlobal, DetailedMetrics>,
+    4096,
+    |arena| {};
+  nested_calls_use_a_slab_arena:
+    LocalSlabArena<
+      'static, DefaultSlabClasses, IntrusiveFreelist, 16, 13, FallbackGlobal, DetailedMetrics,
+    >,
+    256 * 1024,
+    |arena| {
+      arena.set_slab_empty_page_cache_limit(0).unwrap();
+    };
+  nested_calls_use_a_hybrid_arena:
+    LocalHybridArena<
+      'static, Small4K, IntrusiveFreelist, DefaultTlsfProfile, 12, 11, true, true, FallbackGlobal,
+      DetailedMetrics,
+    >,
+    12 * 4096,
+    |arena| {
+      arena.set_tlsf_empty_span_cache_limit(0).unwrap();
+      let view = arena.epoch();
+      let block = view.allocate(SMALL).unwrap();
+      view.advance_epoch().unwrap();
+      // SAFETY: The block is live, and either view frees it.
+      unsafe { arena.deallocate(block.cast(), SMALL) };
+      view.try_reset_all().unwrap();
+    };
+);
 
 #[test]
 fn r64_global_to_global_realloc_failure_increments_failed_and_oom() {
@@ -306,64 +326,63 @@ fn r64_global_to_global_realloc_failure_increments_failed_and_oom() {
   )
 ))]
 #[test]
-fn c8_tls_initializing_and_closing_reentry() {
+fn nested_calls_use_a_thread_local_handle() {
   use rarena_allocator::mem::{
     DestroyError, InitError, LocalEpochInner, TlsControlError, tls::define_tls_arena,
   };
 
-  define_tls_arena!(struct TlsReentry: LocalEpochInner<'static, 12, true, true, FallbackGlobal, DetailedMetrics>;);
+  define_tls_arena!(struct Scratch: LocalEpochInner<'static, 12, true, true, FallbackGlobal, DetailedMetrics>;);
+
+  /// The slot is still empty while `init` makes an arena, so the nested one comes first.
+  fn during_init() {
+    assert_eq!(Scratch::stats(), Err(TlsControlError::NotInitialized));
+    assert_eq!(Scratch::try_destroy(), Err(DestroyError::NotInitialized));
+    Scratch::init(options(4 * 4096)).unwrap();
+  }
+
+  /// The arena has no live block, but it waits for `Global`.
+  fn during_an_allocation() {
+    assert_eq!(Scratch::stats().unwrap().total_live_allocs(), 0);
+    assert_eq!(
+      Scratch::init(options(4 * 4096)),
+      Err(InitError::AlreadyInitialized)
+    );
+    assert_eq!(Scratch::try_destroy(), Err(DestroyError::InFlight));
+  }
+
+  /// The arena has left the slot before its memory goes back, so there is room for another one.
+  fn during_the_end() {
+    assert_eq!(Scratch::stats(), Err(TlsControlError::NotInitialized));
+    assert!(Scratch::new().allocate(SMALL).is_err());
+    Scratch::init(options(4 * 4096)).unwrap();
+  }
 
   std::thread::spawn(|| {
-    let opts = Options::new()
-      .with_memory(
-        MemoryOptions::new()
-          .with_backing(BackingKind::AlignedHeap)
-          .with_virtual_capacity(4 * 4096),
-      )
-      .with_epoch(EpochOptions::new().with_chunk_size(4096));
+    let handle = Scratch::new();
+    ON_ALLOC_HOOK.set(Some(during_init));
+    assert_eq!(
+      Scratch::init(options(4 * 4096)),
+      Err(InitError::AlreadyInitialized)
+    );
 
-    fn init_hook() {
-      let opts = Options::new()
-        .with_memory(
-          MemoryOptions::new()
-            .with_backing(BackingKind::AlignedHeap)
-            .with_virtual_capacity(4 * 4096),
-        )
-        .with_epoch(EpochOptions::new().with_chunk_size(4096));
-      let handle = TlsReentry::new();
-      let l64 = Layout::from_size_align(64, 8).unwrap();
-      assert_eq!(TlsReentry::init(opts), Err(InitError::InFlight));
-      assert_eq!(TlsReentry::try_destroy(), Err(DestroyError::InFlight));
-      assert_eq!(TlsReentry::stats(), Err(TlsControlError::InFlight));
-      assert!(handle.allocate(l64).is_err());
-      // Nonzero deallocate during Initializing is a no-op (no retained_*_frees!).
-      // SAFETY: slot is Initializing so no live arena is touched.
-      unsafe { handle.deallocate(l64.dangling_ptr(), l64) };
-    }
+    ON_ALLOC_HOOK.set(Some(during_an_allocation));
+    let block = handle.allocate(LARGE).unwrap();
+    assert!(ON_ALLOC_HOOK.get().is_none());
+    assert_eq!(
+      Scratch::try_destroy(),
+      Err(DestroyError::Busy { live_allocs: 1 })
+    );
+    // SAFETY: The block is live with this layout.
+    unsafe { handle.deallocate(block.cast(), LARGE) };
 
-    ON_ALLOC_HOOK.with(|h| h.set(Some(init_hook)));
-    TlsReentry::init(opts).expect("tls init");
-
-    let st = TlsReentry::stats().unwrap();
-    assert_eq!(st.retained_region_frees(), 0);
-    assert_eq!(st.retained_fallback_frees(), 0);
-    let diag = TlsReentry::take_diagnostics().unwrap();
-    assert_eq!(diag.reentry_rejected_events(), 5);
-
-    fn close_hook() {
-      let handle = TlsReentry::new();
-      let l64 = Layout::from_size_align(64, 8).unwrap();
-      assert_eq!(TlsReentry::try_destroy(), Err(DestroyError::InFlight));
-      assert_eq!(TlsReentry::stats(), Err(TlsControlError::InFlight));
-      assert!(handle.allocate(l64).is_err());
-    }
-
-    ON_DEALLOC_HOOK.with(|h| h.set(Some(close_hook)));
-    TlsReentry::try_destroy().expect("tls destroy");
-    assert_eq!(TlsReentry::stats(), Err(TlsControlError::NotInitialized));
+    ON_DEALLOC_HOOK.set(Some(during_the_end));
+    Scratch::try_destroy().unwrap();
+    assert_eq!(Scratch::stats().unwrap().total_live_allocs(), 0);
+    Scratch::try_destroy().unwrap();
+    assert_eq!(Scratch::stats(), Err(TlsControlError::NotInitialized));
   })
   .join()
-  .expect("worker thread panicked");
+  .unwrap();
 }
 
 #[test]
@@ -414,86 +433,16 @@ fn c10_w3_zero_harness_allocations_during_timed_window() {
 }
 
 #[test]
-fn c3_r64_tlsf_reentry_during_pinned_external_and_global_realloc_failure() {
-  type TlsfHandle =
-    LocalTlsfArenaHandle<'static, DefaultTlsfProfile, FallbackGlobal, DetailedMetrics>;
-
-  struct TlsfReentryState {
-    handle: Option<TlsfHandle>,
-    reg_ptr: NonNull<u8>,
-    ran: bool,
-  }
-
-  thread_local! {
-    static TLSF_REENTRY: RefCell<Option<TlsfReentryState>> = const { RefCell::new(None) };
-  }
-
-  let opts = Options::new().with_memory(
-    MemoryOptions::new()
-      .with_backing(BackingKind::AlignedHeap)
-      .with_virtual_capacity(4096),
-  );
-  let handle = LocalTlsfArena::<DefaultTlsfProfile, FallbackGlobal, DetailedMetrics>::try_new(opts)
-    .unwrap()
-    .into_handle();
+fn r64_tlsf_global_realloc_failure_increments_failed_and_oom() {
+  let handle =
+    LocalTlsfArena::<DefaultTlsfProfile, FallbackGlobal, DetailedMetrics>::try_new(options(4096))
+      .unwrap()
+      .into_handle();
   let l64 = Layout::from_size_align(64, 8).unwrap();
-  let reg = handle.allocate(l64).unwrap();
-
-  TLSF_REENTRY.with(|c| {
-    *c.borrow_mut() = Some(TlsfReentryState {
-      handle: Some(handle.clone()),
-      reg_ptr: reg.cast(),
-      ran: false,
-    });
-  });
-
-  fn tlsf_hook() {
-    TLSF_REENTRY.with(|cell| {
-      let mut guard = cell.borrow_mut();
-      let st = guard.as_mut().expect("state");
-      let h = st.handle.take().expect("extra clone");
-
-      let zst = Layout::from_size_align(0, 8).unwrap();
-      let l64 = Layout::from_size_align(64, 8).unwrap();
-      let l128 = Layout::from_size_align(128, 8).unwrap();
-      let l32 = Layout::from_size_align(32, 8).unwrap();
-
-      assert_eq!(h.allocate(zst).unwrap().len(), 0);
-      // SAFETY: zst has size 0.
-      unsafe {
-        h.deallocate(zst.dangling_ptr(), zst);
-        assert_eq!(h.grow(zst.dangling_ptr(), zst, zst).unwrap().len(), 0);
-        assert_eq!(h.shrink(zst.dangling_ptr(), zst, zst).unwrap().len(), 0);
-      }
-
-      assert!(h.allocate(l64).is_err());
-      // SAFETY: reg_ptr is live with l64.
-      unsafe {
-        assert!(h.grow(st.reg_ptr, l64, l128).is_err());
-        assert!(h.shrink(st.reg_ptr, l64, l32).is_err());
-      }
-      assert_eq!(h.stats(), Err(ControlError::InFlight));
-      assert_eq!(h.take_diagnostics(), Err(ControlError::InFlight));
-      assert_eq!(h.purge(PurgeMode::ToPool), Err(ControlError::InFlight));
-
-      drop(h);
-      st.ran = true;
-    });
-  }
-
-  ON_ALLOC_HOOK.with(|h| h.set(Some(tlsf_hook)));
   let l8k = Layout::from_size_align(8192, 8).unwrap();
+  let reg = handle.allocate(l64).unwrap();
   let fb = handle.allocate(l8k).expect("fallback alloc");
-  assert!(TLSF_REENTRY.with(|c| c.borrow_mut().take().unwrap().ran));
-
-  let st = handle.stats().unwrap();
-  let m = st.metrics().unwrap();
-  assert_eq!(st.region_live_allocs(), 1);
-  assert_eq!(st.fallback_live_allocs(), 1);
-  assert_eq!(m.failed_alloc_count(), 0);
-  let diag = handle.take_diagnostics().unwrap();
-  assert_eq!(diag.fallback_events(), 1);
-  assert_eq!(diag.reentry_rejected_events(), 6);
+  let _ = handle.take_diagnostics().unwrap();
 
   // Inject Global -> Global realloc failures and confirm failed_alloc_count & oom_events increment.
   let l16k = Layout::from_size_align(16384, 8).unwrap();
@@ -621,91 +570,10 @@ fn c10_w4_w5_zero_harness_allocations_rarena_and_rlsf() {
 }
 
 #[test]
-fn slab_reentry_during_pinned_external_and_zero_harness_allocs() {
+fn slab_zero_harness_allocs() {
   use rarena_allocator::mem::{NoMetrics, ReturnError};
 
-  type SlabHandle = LocalSlabArenaHandle<
-    'static,
-    DefaultSlabClasses,
-    IntrusiveFreelist,
-    16,
-    13,
-    FallbackGlobal,
-    DetailedMetrics,
-  >;
-
-  struct SlabReentry {
-    handle: Option<SlabHandle>,
-    ran: bool,
-  }
-
-  thread_local! {
-    static SLAB_REENTRY: RefCell<Option<SlabReentry>> = const { RefCell::new(None) };
-  }
-
-  let opts = Options::new().with_memory(
-    MemoryOptions::new()
-      .with_backing(BackingKind::AlignedHeap)
-      .with_virtual_capacity(256 * 1024),
-  );
-  let handle = LocalSlabArena::<
-    DefaultSlabClasses,
-    IntrusiveFreelist,
-    16,
-    13,
-    FallbackGlobal,
-    DetailedMetrics,
-  >::try_new(opts)
-  .unwrap()
-  .into_handle();
-
-  let l64 = Layout::from_size_align(64, 8).unwrap();
-  let l16k = Layout::from_size_align(16 * 1024, 8).unwrap();
-  let reg = handle.allocate(l64).unwrap();
-
-  SLAB_REENTRY.with(|c| {
-    *c.borrow_mut() = Some(SlabReentry {
-      handle: Some(handle.clone()),
-      ran: false,
-    });
-  });
-
-  fn slab_reentry_hook() {
-    SLAB_REENTRY.with(|c| {
-      let mut guard = c.borrow_mut();
-      let st = guard.as_mut().unwrap();
-      let h = st.handle.take().unwrap();
-      let zst = Layout::from_size_align(0, 8).unwrap();
-      let l64 = Layout::from_size_align(64, 8).unwrap();
-
-      assert_eq!(h.allocate(zst).unwrap().len(), 0);
-      assert!(h.allocate(l64).is_err());
-      assert_eq!(h.stats(), Err(ControlError::InFlight));
-      assert_eq!(h.purge(PurgeMode::ToPool), Err(ControlError::InFlight));
-      assert_eq!(
-        h.set_slab_empty_page_cache_limit(0),
-        Err(ControlError::InFlight)
-      );
-      drop(h);
-      st.ran = true;
-    });
-  }
-
-  ON_ALLOC_HOOK.with(|h| h.set(Some(slab_reentry_hook)));
-  let fb = handle.allocate(l16k).expect("fallback to Global");
-  assert!(SLAB_REENTRY.with(|c| c.borrow().as_ref().unwrap().ran));
-  assert_eq!(
-    handle.take_diagnostics().unwrap().reentry_rejected_events(),
-    4
-  );
-
-  // SAFETY: fb and reg are live with l16k and l64.
-  unsafe {
-    handle.deallocate(fb.cast(), l16k);
-    handle.deallocate(reg.cast(), l64);
-  }
-  assert_eq!(handle.stats().unwrap().total_live_allocs(), 0);
-
+  let opts = options(256 * 1024);
   for is_bitmap in [false, true] {
     let mut stack: Vec<(NonNull<u8>, Layout)> = Vec::with_capacity(64);
     let l128 = Layout::from_size_align(128, 8).unwrap();
@@ -768,132 +636,8 @@ fn slab_reentry_during_pinned_external_and_zero_harness_allocs() {
 }
 
 #[test]
-fn hybrid_cross_view_reentry_and_zero_harness_allocs() {
-  use rarena_allocator::mem::{NoMetrics, ReturnError, SizeClassTable};
-
-  struct Small4K;
-  impl SizeClassTable for Small4K {
-    const SLOTS: &'static [usize] = &[16, 32, 64, 128, 256, 512, 1024, 2048];
-  }
-
-  type HybridHandle = LocalHybridHandle<
-    'static,
-    Small4K,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    12,
-    11,
-    true,
-    true,
-    FallbackGlobal,
-    DetailedMetrics,
-  >;
-  type HybridEpoch = LocalHybridEpochHandle<
-    'static,
-    Small4K,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    12,
-    11,
-    true,
-    true,
-    FallbackGlobal,
-    DetailedMetrics,
-  >;
-
-  struct HybridReentry {
-    primary: Option<HybridHandle>,
-    epoch: Option<HybridEpoch>,
-    ran: bool,
-  }
-
-  thread_local! {
-    static HYBRID_REENTRY: RefCell<Option<HybridReentry>> = const { RefCell::new(None) };
-  }
-
-  let opts = Options::new()
-    .with_memory(
-      MemoryOptions::new()
-        .with_backing(BackingKind::AlignedHeap)
-        .with_virtual_capacity(12 * 4096),
-    )
-    .with_epoch(
-      EpochOptions::new()
-        .with_chunk_size(4096)
-        .with_initial_chunks(1),
-    )
-    .with_tlsf(
-      TlsfOptions::new()
-        .with_span_size(4096)
-        .with_huge_direct_threshold(8192),
-    );
-  let handle = LocalHybridArena::<
-    Small4K,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    12,
-    11,
-    true,
-    true,
-    FallbackGlobal,
-    DetailedMetrics,
-  >::try_new(opts)
-  .unwrap()
-  .into_handle();
-  let epoch_handle = handle.epoch();
-
-  let l64 = Layout::from_size_align(64, 8).unwrap();
-  let l64k = Layout::from_size_align(64 * 1024, 64).unwrap();
-  let reg = handle.allocate(l64).unwrap();
-
-  HYBRID_REENTRY.with(|c| {
-    *c.borrow_mut() = Some(HybridReentry {
-      primary: Some(handle.clone()),
-      epoch: Some(epoch_handle.clone()),
-      ran: false,
-    });
-  });
-
-  fn hybrid_reentry_hook() {
-    HYBRID_REENTRY.with(|c| {
-      let mut guard = c.borrow_mut();
-      let st = guard.as_mut().unwrap();
-      let p = st.primary.take().unwrap();
-      let e = st.epoch.take().unwrap();
-      let zst = Layout::from_size_align(0, 8).unwrap();
-      let l64 = Layout::from_size_align(64, 8).unwrap();
-
-      assert_eq!(p.allocate(zst).unwrap().len(), 0);
-      assert_eq!(e.allocate(zst).unwrap().len(), 0);
-      assert!(p.allocate(l64).is_err());
-      assert!(e.allocate(l64).is_err());
-      assert_eq!(p.stats(), Err(ControlError::InFlight));
-      assert_eq!(e.advance_epoch(), Err(ControlError::InFlight));
-      assert_eq!(e.try_reset_all(), Err(ResetError::InFlight));
-      assert_eq!(
-        p.set_tlsf_empty_span_cache_limit(0),
-        Err(ControlError::InFlight)
-      );
-      drop(e);
-      drop(p);
-      st.ran = true;
-    });
-  }
-
-  ON_ALLOC_HOOK.with(|h| h.set(Some(hybrid_reentry_hook)));
-  let fb = handle.allocate(l64k).expect("fallback to Global");
-  assert!(HYBRID_REENTRY.with(|c| c.borrow().as_ref().unwrap().ran));
-  assert_eq!(
-    handle.take_diagnostics().unwrap().reentry_rejected_events(),
-    6
-  );
-
-  // SAFETY: fb and reg are live with l64k and l64.
-  unsafe {
-    epoch_handle.deallocate(fb.cast(), l64k);
-    epoch_handle.deallocate(reg.cast(), l64);
-  }
-  assert_eq!(handle.stats().unwrap().total_live_allocs(), 0);
+fn hybrid_zero_harness_allocs() {
+  use rarena_allocator::mem::{NoMetrics, ReturnError};
 
   // Verify zero Global allocations across Slab, TLSF, HugeSpan, and Epoch in LocalHybridArena.
   let hot_opts = Options::new()
