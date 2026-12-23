@@ -165,7 +165,7 @@ pub trait Engine<C: Config>: Sized {
   /// Whether the arena has this engine.
   const PRESENT: bool = false;
 
-  /// The data granules that the engine needs for its first block, with its descriptors.
+  /// The granules that the engine needs for its first block, without its descriptors.
   #[inline(always)]
   fn min_granules(_opts: &Options) -> Result<usize, InitError> {
     Ok(0)
@@ -344,7 +344,7 @@ impl<C: Config> Engine<C> for SlabEngine<C> {
   const PRESENT: bool = true;
 
   fn min_granules(_opts: &Options) -> Result<usize, InitError> {
-    Self::min_data_granules()
+    Ok(1)
   }
 
   unsafe fn new(
@@ -463,7 +463,7 @@ impl<P: TlsfProfile, C: Config> Engine<C> for Spans<P, C> {
 
   fn min_granules(opts: &Options) -> Result<usize, InitError> {
     let span = opts.tlsf().span_granules::<P>(C::GRANULE_SHIFT)?;
-    SpanTlsf::<P, C>::min_data_granules(span)
+    Ok(span as usize)
   }
 
   unsafe fn new(
@@ -617,7 +617,7 @@ impl<C: Config> Engine<C> for EpochEngine<C> {
   const PRESENT: bool = true;
 
   fn min_granules(opts: &Options) -> Result<usize, InitError> {
-    Self::min_data_granules(opts.epoch())
+    Self::min_span_granules(opts.epoch())
   }
 
   unsafe fn new(

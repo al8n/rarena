@@ -8,7 +8,7 @@ use super::{
     engine::{Absent, Engine, EpochOf, SlabOf, Spans, SpansOf},
     error::InitError,
     local::Resize,
-    math::{bytes_to_granules_ceil, meta_granules_for_descriptors},
+    math::bytes_to_granules_ceil,
     options::Options,
     slab::SlabEngine,
     stats::ArenaStats,
@@ -26,7 +26,7 @@ type Allocated = Result<NonNull<[u8]>, ShardAllocErr>;
 /// The caller holds the lock of the shard. It resolves the owner of an address in the page map, and
 /// passes the pool that the shard was made with to every call.
 pub trait ShardEngine<C: Config>: Send + Sized {
-  /// The data granules that the engine needs for its first block, with its descriptors.
+  /// The granules that the engine needs for its first block, without its descriptors.
   fn min_granules(_opts: &Options) -> Result<usize, InitError> {
     Ok(0)
   }
@@ -193,7 +193,7 @@ impl<C: Config> ShardEngine<C> for Absent {
 
 impl<C: Config> ShardEngine<C> for SyncSlabShard<C> {
   fn min_granules(opts: &Options) -> Result<usize, InitError> {
-    // A shared arena has the same descriptors and pages as a local one.
+    // A shared arena has the same pages as a local one.
     <SlabEngine<C> as Engine<C>>::min_granules(opts)
   }
 
@@ -280,7 +280,7 @@ impl<C: Config> ShardEngine<C> for SyncSlabShard<C> {
 
 impl<P: TlsfProfile, C: Config> ShardEngine<C> for SyncTlsfShard<P, C> {
   fn min_granules(opts: &Options) -> Result<usize, InitError> {
-    // A shared arena has the same descriptors and spans as a local one.
+    // A shared arena has the same spans as a local one.
     <Spans<P, C> as Engine<C>>::min_granules(opts)
   }
 
@@ -371,11 +371,9 @@ impl<P: TlsfProfile, C: Config> ShardEngine<C> for SyncTlsfShard<P, C> {
 impl<C: Config> ShardEngine<C> for SyncEpochShard<C> {
   /// A shard takes its first chunk with its first block, whatever `initial_chunks` says.
   fn min_granules(opts: &Options) -> Result<usize, InitError> {
-    let chunk = bytes_to_granules_ceil(opts.epoch().chunk_size(), C::GRANULE_SHIFT)
-      .ok_or(InitError::InvalidOptions)?;
-    meta_granules_for_descriptors(1, C::GRANULE_SHIFT)
-      .and_then(|meta| meta.checked_add(chunk as usize))
-      .ok_or(InitError::CapacityTooSmall)
+    bytes_to_granules_ceil(opts.epoch().chunk_size(), C::GRANULE_SHIFT)
+      .map(|chunk| chunk as usize)
+      .ok_or(InitError::InvalidOptions)
   }
 
   fn new(
@@ -486,7 +484,7 @@ pub struct Shard<C: Config> {
 }
 
 impl<C: Config> Shard<C> {
-  /// The data granules that hold the first block of every engine.
+  /// The granules that hold the first block of every engine, without the descriptors.
   pub(super) fn min_granules(opts: &Options) -> Result<usize, InitError> {
     let slab = SlabShardOf::<C>::min_granules(opts)?;
     let spans = SpansShardOf::<C>::min_granules(opts)?;

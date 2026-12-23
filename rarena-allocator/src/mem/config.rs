@@ -72,6 +72,9 @@ pub trait Config: Sized + 'static {
   /// What happens to a request that the region cannot serve.
   const ON_EXHAUSTED: OnExhausted = OnExhausted::ReturnError;
   /// The size of a granule as a power of two, from 12 to 20.
+  ///
+  /// Each engine of an arena takes 64 bytes for each granule when the arena is made. With granules of
+  /// 64 KiB, that is 0.1% of the capacity, and with granules of 4 KiB 1.6%.
   const GRANULE_SHIFT: u32 = 16;
   /// The sizes of the slots, each larger than the one before: 1 to 64 multiples of
   /// [`MIN_GUARANTEED_ALIGN`], the last one a power of two and smaller than a granule.

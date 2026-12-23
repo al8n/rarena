@@ -15,9 +15,9 @@ use super::{
   config::Config,
   error::InitError,
   math::{
-    MAX_GRANULES, abs_align_pad, bytes_to_granules_ceil, checked_align_up, granule_range_bytes,
-    granule_size, granules_to_bytes, is_valid_page_shift, meta_granules_for_descriptors,
-    metas_per_granule,
+    MAX_GRANULES, abs_align_pad, bytes_to_granules_ceil, checked_align_up, descriptor_granules,
+    granule_range_bytes, granule_size, granules_to_bytes, is_valid_page_shift,
+    meta_granules_for_descriptors, metas_per_granule,
   },
 };
 #[cfg(test)]
@@ -166,13 +166,14 @@ impl TagMode {
 /// independent of the number of data granules left after subtracting it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MetadataLayout {
-  dir_len: usize,
   dir_bytes_each: usize,
   directories: usize,
   links_off: usize,
   pagemap_off: usize,
   pub(crate) metadata_reserved_bytes: usize,
   num_data_granules: u32,
+  /// The data granules that hold the descriptors of each engine.
+  descriptor_granules: u32,
 }
 
 impl MetadataLayout {
@@ -211,14 +212,15 @@ impl MetadataLayout {
     if reserved as usize >= total {
       return Err(InitError::CapacityTooSmall);
     }
+    let num_data_granules = (total as u32) - reserved;
     Ok(Self {
-      dir_len,
       dir_bytes_each,
       directories,
       links_off,
       pagemap_off,
       metadata_reserved_bytes: granules_to_bytes(reserved, page_shift).ok_or(overflow)?,
-      num_data_granules: (total as u32) - reserved,
+      num_data_granules,
+      descriptor_granules: descriptor_granules(num_data_granules, directories as u32, page_shift),
     })
   }
 
@@ -229,9 +231,17 @@ impl MetadataLayout {
     self.dir_bytes_each.checked_mul(index)
   }
 
-  #[inline]
+  #[cfg(test)]
   pub(crate) fn num_data_granules(&self) -> u32 {
     self.num_data_granules
+  }
+
+  /// The data granules that are left when every engine has its descriptors.
+  #[inline]
+  pub(crate) fn num_span_granules(&self) -> u32 {
+    self
+      .num_data_granules
+      .saturating_sub(self.descriptor_granules * self.directories as u32)
   }
 }
 
@@ -434,6 +444,12 @@ impl<C: Config> GranulePool<C> {
   #[inline]
   pub(crate) fn num_data_granules(&self) -> u32 {
     self.layout.num_data_granules
+  }
+
+  /// The data granules that are left when every engine has its descriptors.
+  #[inline]
+  pub(crate) fn num_span_granules(&self) -> u32 {
+    self.layout.num_span_granules()
   }
 
   #[inline]
@@ -1012,14 +1028,6 @@ impl<C: Config> GranulePool<C> {
   }
 }
 
-/// The ID, raw slot and any newly provisioned directory entry are private to
-/// one transaction. No typed descriptor exists until the final write.
-pub(crate) struct Reservation<T> {
-  pub(crate) id: u32,
-  slot: NonNull<T>,
-  fresh_meta: Option<(usize, u32)>,
-}
-
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FaultPoint {
@@ -1032,13 +1040,12 @@ pub(crate) enum FaultPoint {
 /// without destructors or user callbacks. A free slot contains only a u32 link.
 pub(crate) struct DescriptorPool<T> {
   directory: NonNull<*mut u8>,
-  dir_len: usize,
   slots_shift: u32,
-  max_ids: u32,
+  /// The slots, at least one for each granule that can be a span.
+  slots: u32,
   bump_next: u32,
-  bump_cap: u32,
   free_head: u32,
-  active_meta_granules: u32,
+  meta_granules: u32,
   marker: PhantomData<T>,
   #[cfg(test)]
   fault: Option<(FaultPoint, usize)>,
@@ -1047,11 +1054,14 @@ pub(crate) struct DescriptorPool<T> {
 }
 
 impl<T: Copy> DescriptorPool<T> {
+  /// Takes the granules for every descriptor that the engine can need. A span never waits for one
+  /// later, and none of them ends up between spans that could be one run.
+  ///
   /// # Safety
   /// The caller exclusively claims the zeroed directory for this engine and
   /// keeps its pool alive until after the descriptor pool is retired.
   pub(crate) unsafe fn new<C: Config>(
-    pool: &GranulePool<C>,
+    pool: &mut GranulePool<C>,
     directory: usize,
     tag_max_ids: u32,
   ) -> Result<Self, InitError> {
@@ -1065,21 +1075,33 @@ impl<T: Copy> DescriptorPool<T> {
       .layout
       .directory_offset(directory)
       .ok_or(InitError::InvalidOptions)?;
-    let slots = metas_per_granule(C::GRANULE_SHIFT);
-    let dir_len = pool.layout.dir_len;
-    let capacity = dir_len
-      .checked_mul(slots)
+    // SAFETY: The checked pointer-aligned directory range lies in the prefix.
+    let directory: NonNull<*mut u8> = unsafe { pool.root.byte_add(offset).cast() };
+    let meta_granules = pool.layout.descriptor_granules;
+    for entry in 0..meta_granules as usize {
+      let meta = pool
+        .alloc_granules_aligned(1, granule_size(C::GRANULE_SHIFT), TagMode::InternalMeta)
+        .ok_or(InitError::CapacityTooSmall)?;
+      // SAFETY: The directory has an entry for each granule of descriptors. The slots of this fresh
+      // granule remain untouched.
+      unsafe {
+        directory
+          .as_ptr()
+          .add(entry)
+          .write(pool.ptr_at(meta.offset).as_ptr())
+      };
+    }
+    let per_granule = metas_per_granule(C::GRANULE_SHIFT);
+    let slots = (meta_granules as usize)
+      .checked_mul(per_granule)
       .ok_or(InitError::ExceedsMaxGranules)?;
     Ok(Self {
-      // SAFETY: The checked pointer-aligned directory range lies in the prefix.
-      directory: unsafe { pool.root.byte_add(offset).cast() },
-      dir_len,
-      slots_shift: slots.trailing_zeros(),
-      max_ids: capacity.min(tag_max_ids as usize) as u32,
+      directory,
+      slots_shift: per_granule.trailing_zeros(),
+      slots: slots.min(tag_max_ids as usize) as u32,
       bump_next: 0,
-      bump_cap: 0,
       free_head: DESC_NONE,
-      active_meta_granules: 0,
+      meta_granules,
       marker: PhantomData,
       #[cfg(test)]
       fault: None,
@@ -1089,21 +1111,21 @@ impl<T: Copy> DescriptorPool<T> {
   }
 
   #[inline]
-  pub(crate) fn active_meta_granules(&self) -> u32 {
-    self.active_meta_granules
+  pub(crate) fn meta_granules(&self) -> u32 {
+    self.meta_granules
   }
 
   /// # Safety
-  /// The ID must belong to a provisioned directory entry. This does not imply
-  /// that any bytes of the slot itself have been initialized.
+  /// The ID must be below `slots`. This does not imply that any bytes of the slot itself have been
+  /// initialized.
   #[inline]
   unsafe fn slot(&self, id: u32) -> NonNull<T> {
     // Slots per granule is exactly 2^(GRANULE_SHIFT - 6). Use the quotient and
     // remainder directly, without a variable divide on the allocation path.
     let dir = (id >> self.slots_shift) as usize;
     let index = id as usize & ((1usize << self.slots_shift) - 1);
-    // SAFETY: The directory stores a root-derived, aligned granule pointer for
-    // each provisioned entry. A slot is exactly 64 bytes within its granule.
+    // SAFETY: The directory stores a root-derived, aligned pointer to each granule
+    // of slots. A slot is exactly 64 bytes within its granule.
     unsafe {
       let base = self.directory.as_ptr().add(dir).read();
       NonNull::new_unchecked(base.byte_add(index * SLOT_BYTES).cast())
@@ -1111,7 +1133,7 @@ impl<T: Copy> DescriptorPool<T> {
   }
 
   /// # Safety
-  /// The ID must belong to a provisioned directory entry for a pool of `C`.
+  /// The ID must be below `slots`, and the pool must be one of `C`.
   #[inline(always)]
   pub(crate) unsafe fn slot_ptr_const<C: Config>(&self, id: u32) -> NonNull<u8> {
     const {
@@ -1121,8 +1143,8 @@ impl<T: Copy> DescriptorPool<T> {
     let mask = (1usize << shift) - 1;
     let dir = (id >> shift) as usize;
     let index = (id as usize) & mask;
-    // SAFETY: The directory stores a root-derived, aligned granule pointer for
-    // each provisioned entry. A slot is exactly 64 bytes within its granule.
+    // SAFETY: The directory stores a root-derived, aligned pointer to each granule
+    // of slots. A slot is exactly 64 bytes within its granule.
     unsafe {
       let base = self.directory.as_ptr().add(dir).read();
       NonNull::new_unchecked(base.byte_add(index * SLOT_BYTES))
@@ -1153,100 +1175,40 @@ impl<T: Copy> DescriptorPool<T> {
     unsafe { self.slot_ptr_const::<C>(id).cast::<T>().as_mut() }
   }
 
-  pub(crate) fn reserve_id<C: Config>(
-    &mut self,
-    pool: &mut GranulePool<C>,
-  ) -> Result<Reservation<T>, AllocError> {
+  /// The ID that the next span gets. Nobody has it until [`Self::commit`].
+  #[inline]
+  fn next_id(&self) -> Option<u32> {
     if self.free_head != DESC_NONE {
-      let id = self.free_head;
-      // SAFETY: Each recycled ID is provisioned and starts with one initialized
-      // link word. Never read T or the rest of the detached FreeLink.
-      let slot = unsafe { self.slot(id) };
-      // SAFETY: Only the initialized first word of the free slot is read.
-      self.free_head = unsafe { slot.cast::<u32>().as_ptr().read() };
-      return Ok(Reservation {
-        id,
-        slot,
-        fresh_meta: None,
-      });
+      return Some(self.free_head);
     }
+    (self.bump_next < self.slots).then_some(self.bump_next)
+  }
 
-    let mut fresh_meta = None;
-    if self.bump_next == self.bump_cap {
-      let dir = (self.bump_cap >> self.slots_shift) as usize;
-      if dir >= self.dir_len || self.bump_cap >= self.max_ids {
-        return Err(AllocError);
-      }
-      let meta = pool
-        .alloc_granules_aligned(1, granule_size(C::GRANULE_SHIFT), TagMode::InternalMeta)
-        .ok_or(AllocError)?;
-      // SAFETY: This checked, freshly reserved granule is disjoint from the
-      // directory, and dir is in range. The slots themselves remain untouched.
-      unsafe {
-        self
-          .directory
-          .as_ptr()
-          .add(dir)
-          .write(pool.ptr_at(meta.offset).as_ptr())
-      };
-      self.bump_cap += (1usize << self.slots_shift) as u32;
-      self.active_meta_granules += 1;
-      fresh_meta = Some((dir, meta.start));
-    }
-    let id = self.bump_next;
-    self.bump_next += 1;
-    // SAFETY: The bump cursor was below the cap of the provisioned directory.
+  /// Write the descriptor of a span that has passed all checks.
+  ///
+  /// # Safety
+  /// `id` came from [`Self::next_id`], and nothing has changed since.
+  #[inline]
+  unsafe fn commit(&mut self, id: u32, value: T) {
+    // SAFETY: The next ID is below `slots`.
     let slot = unsafe { self.slot(id) };
-    Ok(Reservation {
-      id,
-      slot,
-      fresh_meta,
-    })
-  }
-
-  fn restore_link(&mut self, id: u32, slot: NonNull<T>) {
-    // SAFETY: These slots are exclusively detached or finalized. Initialize
-    // the first word before publishing the ID, including for a Fresh rollback.
-    unsafe { slot.cast::<u32>().as_ptr().write(self.free_head) };
-    self.free_head = id;
-  }
-
-  /// # Safety
-  /// The reservation is the sole outstanding reservation of this pool and
-  /// the transaction has already returned any data span it acquired.
-  pub(crate) unsafe fn rollback_id<C: Config>(
-    &mut self,
-    pool: &mut GranulePool<C>,
-    reservation: Reservation<T>,
-  ) {
-    if let Some((dir, g)) = reservation.fresh_meta {
-      // SAFETY: This was the last entry provisioned, with no committed slots.
-      unsafe { self.directory.as_ptr().add(dir).write(ptr::null_mut()) };
-      self.bump_next -= 1;
-      self.bump_cap -= (1usize << self.slots_shift) as u32;
-      self.active_meta_granules -= 1;
-      pool.set_page(g, PageMapEntry::UNASSIGNED);
-      pool.free_granules(g, 1);
+    if self.free_head == id {
+      // SAFETY: A free slot starts with one initialized link word. Never read T or the rest of it.
+      self.free_head = unsafe { slot.cast::<u32>().as_ptr().read() };
     } else {
-      self.restore_link(reservation.id, reservation.slot);
+      self.bump_next += 1;
     }
-  }
-
-  /// # Safety
-  /// The reservation belongs to this pool and its data span has been validated.
-  pub(crate) unsafe fn commit_write(&mut self, reserved: Reservation<T>, value: T) -> u32 {
-    // SAFETY: The exclusive reservation remains Fresh or a detached FreeLink.
-    // This single whole-slot write publishes the first and only Live value.
-    unsafe { ptr::write(reserved.slot.as_ptr(), value) };
+    // SAFETY: Nobody refers to the detached slot. This single whole-slot write publishes the first
+    // and only Live value.
+    unsafe { ptr::write(slot.as_ptr(), value) };
     #[cfg(test)]
     {
       self.live_constructions += 1;
     }
-    reserved.id
   }
 
   /// The callbacks are private engine logic. All fit checks belong in validate.
-  /// construct is infallible and called exactly once, after every rollback point.
+  /// construct is infallible and called exactly once, after everything that can fail.
   #[inline]
   pub(crate) fn acquire<C: Config, V: Copy>(
     &mut self,
@@ -1257,42 +1219,31 @@ impl<T: Copy> DescriptorPool<T> {
     validate: impl FnOnce(Span) -> Result<V, AllocError>,
     construct: impl FnOnce(Span, V) -> T,
   ) -> Result<(u32, V), AllocError> {
-    let reserved = self.reserve_id(pool)?;
+    let id = self.next_id().ok_or(AllocError)?;
     #[cfg(test)]
     if self.inject(FaultPoint::Reserved) {
-      // SAFETY: The sole reservation has not acquired a data span.
-      unsafe { self.rollback_id(pool, reserved) };
       return Err(AllocError);
     }
-    let Some(span) = pool.alloc_granules_aligned(count, align, tag(reserved.id)) else {
-      // SAFETY: Acquiring a data span failed without publishing any ownership.
-      unsafe { self.rollback_id(pool, reserved) };
-      return Err(AllocError);
-    };
+    let span = pool
+      .alloc_granules_aligned(count, align, tag(id))
+      .ok_or(AllocError)?;
     #[cfg(test)]
     if self.inject(FaultPoint::Acquired) {
       pool.release_span(span.start, span.count);
-      // SAFETY: The only acquired span was returned above.
-      unsafe { self.rollback_id(pool, reserved) };
       return Err(AllocError);
     }
     let Ok(value) = validate(span) else {
       pool.release_span(span.start, span.count);
-      // SAFETY: The only acquired span was returned above.
-      unsafe { self.rollback_id(pool, reserved) };
       return Err(AllocError);
     };
     #[cfg(test)]
     if self.inject(FaultPoint::Validated) {
       pool.release_span(span.start, span.count);
-      // SAFETY: The only acquired span was returned above.
-      unsafe { self.rollback_id(pool, reserved) };
       return Err(AllocError);
     }
 
-    // SAFETY: This reservation is still detached and its data span has passed
-    // all engine-specific checks. There is no fallible work after construction.
-    let id = unsafe { self.commit_write(reserved, construct(span, value)) };
+    // SAFETY: Only the pool has changed since `next_id`. There is no fallible work after this.
+    unsafe { self.commit(id, construct(span, value)) };
     Ok((id, value))
   }
 
@@ -1300,9 +1251,11 @@ impl<T: Copy> DescriptorPool<T> {
   /// The engine has finished all accesses to this Live descriptor and removed
   /// every membership that could subsequently observe the retired ID.
   pub(crate) unsafe fn retire_id(&mut self, id: u32) {
-    // SAFETY: A Live slot is provisioned. Its Copy value requires no drop.
+    // SAFETY: A Live ID is below `slots`. Its Copy value requires no drop.
     let slot = unsafe { self.slot(id) };
-    self.restore_link(id, slot);
+    // SAFETY: Nobody refers to the finalized slot any more. Its first word becomes the link.
+    unsafe { slot.cast::<u32>().as_ptr().write(self.free_head) };
+    self.free_head = id;
   }
 
   #[cfg(test)]
@@ -1333,9 +1286,9 @@ impl<T: Copy> DescriptorPool<T> {
   pub(crate) fn allocation_state(&self) -> (u32, u32, u32, u32) {
     (
       self.bump_next,
-      self.bump_cap,
+      self.slots,
       self.free_head,
-      self.active_meta_granules,
+      self.meta_granules,
     )
   }
 }
@@ -1364,7 +1317,7 @@ impl MetadataLayout {
 
   pub(crate) fn table_offsets(&self) -> (usize, usize, usize, usize) {
     (
-      self.dir_len,
+      self.dir_bytes_each / size_of::<*mut u8>(),
       self.dir_bytes_each,
       self.links_off,
       self.pagemap_off,

@@ -16,10 +16,7 @@ use super::{
   config::Config,
   error::{InitError, ResetError},
   granule::{DESC_NONE, DescriptorPool, GranulePool, Span, TagMode},
-  math::{
-    abs_align_pad, bytes_to_granules_ceil, granule_size, granules_to_bytes,
-    meta_granules_for_descriptors,
-  },
+  math::{abs_align_pad, bytes_to_granules_ceil, granule_size, granules_to_bytes},
   options::EpochOptions,
   stats::EpochStats,
 };
@@ -127,20 +124,16 @@ pub struct EpochEngine<C> {
 }
 
 impl<C: Config> EpochEngine<C> {
-  /// Minimum data granules needed to hold `opts.initial_chunks().max(1)` chunks plus their
-  /// descriptor metadata granules.
-  pub(crate) fn min_data_granules(opts: EpochOptions) -> Result<usize, InitError> {
+  /// The granules of the chunks that the engine starts with, or of its first one.
+  pub(crate) fn min_span_granules(opts: EpochOptions) -> Result<usize, InitError> {
     let chunks = opts.initial_chunks().max(1);
     if opts.max_chunks().is_some_and(|max| max < chunks) {
       return Err(InitError::InvalidOptions);
     }
     let pages = bytes_to_granules_ceil(opts.chunk_size(), C::GRANULE_SHIFT)
       .ok_or(InitError::InvalidOptions)?;
-    let descriptors =
-      meta_granules_for_descriptors(chunks, C::GRANULE_SHIFT).ok_or(InitError::CapacityTooSmall)?;
     chunks
       .checked_mul(pages as usize)
-      .and_then(|data| data.checked_add(descriptors))
       .ok_or(InitError::CapacityTooSmall)
   }
 
@@ -161,7 +154,7 @@ impl<C: Config> EpochEngine<C> {
   /// # Safety
   /// The directory and backing requirements of `new_with_directory` apply here as well.
   unsafe fn empty_with_directory(
-    pool: &GranulePool<C>,
+    pool: &mut GranulePool<C>,
     directory: usize,
     opts: EpochOptions,
     zero_on_free: bool,
@@ -244,7 +237,7 @@ impl<C: Config> EpochEngine<C> {
   #[inline]
   pub(crate) fn internal_meta_active_bytes(&self) -> usize {
     // These granules form a subset of the checked, live data window.
-    granules_to_bytes(self.descriptors.active_meta_granules(), C::GRANULE_SHIFT).unwrap_or(0)
+    granules_to_bytes(self.descriptors.meta_granules(), C::GRANULE_SHIFT).unwrap_or(0)
   }
 
   #[inline]
@@ -735,12 +728,10 @@ pub(crate) type EpochCore<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AU
   reason = "C4 hooks for generation wrap and acquisition rollback tests"
 )]
 impl<C: Config> EpochEngine<C> {
-  /// Validate the full bootstrap, including every descriptor page required by
-  /// eager initialization. A lazy arena must still be able to create one chunk.
+  /// Validate the full bootstrap. A lazy arena must still be able to create one chunk.
   pub(crate) fn layout(usable_len: usize, opts: EpochOptions) -> Result<MetadataLayout, InitError> {
     let layout = MetadataLayout::for_granules(C::GRANULE_SHIFT, usable_len, 1)?;
-    let minimum = Self::min_data_granules(opts)?;
-    if minimum > layout.num_data_granules() as usize {
+    if Self::min_span_granules(opts)? > layout.num_span_granules() as usize {
       return Err(InitError::CapacityTooSmall);
     }
     Ok(layout)
