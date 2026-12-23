@@ -559,7 +559,7 @@ fn c9_detailed_metrics_10_row_accounting_and_diagnostics() {
 #[cfg(all(feature = "std", not(target_family = "wasm"), not(miri)))]
 #[test]
 fn c5_mmap_prefault_mlock_hugepage_and_physical_purge() {
-  use rarena_allocator::mem::{ControlError, HugePageFallback, HugePagePolicy, PreFault};
+  use rarena_allocator::mem::{HugePageFallback, HugePagePolicy, PreFault};
 
   // PreFault::Bytes(usize::MAX) with meta > 0 saturates cleanly without overflow.
   let opts = Options::new()
@@ -723,8 +723,6 @@ fn c5_mmap_prefault_mlock_hugepage_and_physical_purge() {
       .hugepage_fallback_events(),
     1
   );
-
-  let _ = ControlError::InFlight;
 }
 
 // =============================================================================

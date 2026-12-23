@@ -24,8 +24,6 @@ pub enum InitError {
   MlockFailed,
   /// The thread-local arena slot is already initialized.
   AlreadyInitialized,
-  /// Another operation is currently in flight on the target thread-local slot.
-  InFlight,
   /// The thread is tearing down and its thread-local arena slot is permanently terminated.
   ThreadTeardown,
 }
@@ -44,7 +42,6 @@ impl fmt::Display for InitError {
       Self::AllocationFailed => f.write_str("backing memory reservation or allocation failed"),
       Self::MlockFailed => f.write_str("locking backing memory in RAM failed"),
       Self::AlreadyInitialized => f.write_str("thread-local arena slot is already initialized"),
-      Self::InFlight => f.write_str("another operation is currently in flight on this arena"),
       Self::ThreadTeardown => {
         f.write_str("thread-local arena slot is terminated during thread teardown")
       }
@@ -55,18 +52,14 @@ impl fmt::Display for InitError {
 impl core::error::Error for InitError {}
 
 /// Error returned by local arena control-plane operations (`stats`, `purge`, `reset_idle`, etc.).
+///
+/// It has no value: they always succeed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ControlError {
-  /// Another allocator or maintenance operation is currently in flight on this arena.
-  InFlight,
-}
+pub enum ControlError {}
 
 impl fmt::Display for ControlError {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match self {
-      Self::InFlight => f.write_str("arena operation is currently in flight"),
-    }
+  fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match *self {}
   }
 }
 
@@ -76,8 +69,6 @@ impl core::error::Error for ControlError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ResetError {
-  /// Another allocator or maintenance operation is currently in flight on this arena.
-  InFlight,
   /// One or more epoch allocations are still live.
   Busy {
     /// Number of currently live epoch allocations blocking full reset.
@@ -88,7 +79,6 @@ pub enum ResetError {
 impl fmt::Display for ResetError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
-      Self::InFlight => f.write_str("arena operation is currently in flight"),
       Self::Busy { live_allocs } => {
         write!(
           f,
@@ -107,8 +97,6 @@ impl core::error::Error for ResetError {}
 pub enum TlsControlError {
   /// The thread-local arena slot has not been initialized (or has been destroyed).
   NotInitialized,
-  /// Another allocator, initialization, or teardown operation is currently in flight.
-  InFlight,
   /// The thread is tearing down and its thread-local arena slot is permanently terminated.
   ThreadTeardown,
 }
@@ -117,7 +105,6 @@ impl fmt::Display for TlsControlError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::NotInitialized => f.write_str("thread-local arena slot is not initialized"),
-      Self::InFlight => f.write_str("thread-local arena operation is currently in flight"),
       Self::ThreadTeardown => {
         f.write_str("thread-local arena slot is terminated during thread teardown")
       }
@@ -133,8 +120,6 @@ impl core::error::Error for TlsControlError {}
 pub enum TlsResetError {
   /// The thread-local arena slot has not been initialized (or has been destroyed).
   NotInitialized,
-  /// Another allocator, initialization, or teardown operation is currently in flight.
-  InFlight,
   /// The thread is tearing down and its thread-local arena slot is permanently terminated.
   ThreadTeardown,
   /// One or more epoch allocations are still live.
@@ -148,7 +133,6 @@ impl fmt::Display for TlsResetError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::NotInitialized => f.write_str("thread-local arena slot is not initialized"),
-      Self::InFlight => f.write_str("thread-local arena operation is currently in flight"),
       Self::ThreadTeardown => {
         f.write_str("thread-local arena slot is terminated during thread teardown")
       }
@@ -170,13 +154,14 @@ impl core::error::Error for TlsResetError {}
 pub enum DestroyError {
   /// The thread-local arena slot has not been initialized (or has already been destroyed).
   NotInitialized,
-  /// Another allocator, initialization, or teardown operation is currently in flight.
+  /// The thread-local arena waits for the global allocator, which has called the code that wants to
+  /// destroy it.
   InFlight,
   /// The thread is tearing down and its thread-local arena slot is permanently terminated.
   ThreadTeardown,
-  /// Live or retained allocations prevent destroying the arena backing safely.
+  /// The arena has blocks that are still live.
   Busy {
-    /// Number of currently live (plus retained) allocations blocking destruction.
+    /// Number of currently live allocations blocking destruction.
     live_allocs: usize,
   },
   /// Other shared handles still reference the same concurrent arena (`strong_count >= 2`).
@@ -190,14 +175,14 @@ impl fmt::Display for DestroyError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::NotInitialized => f.write_str("thread-local arena slot is not initialized"),
-      Self::InFlight => f.write_str("thread-local arena operation is currently in flight"),
+      Self::InFlight => f.write_str("thread-local arena waits for the global allocator"),
       Self::ThreadTeardown => {
         f.write_str("thread-local arena slot is terminated during thread teardown")
       }
       Self::Busy { live_allocs } => {
         write!(
           f,
-          "cannot destroy arena while {live_allocs} allocation(s) remain live or retained"
+          "cannot destroy arena while {live_allocs} allocation(s) remain live"
         )
       }
       Self::SharedHandles { strong_count } => {
