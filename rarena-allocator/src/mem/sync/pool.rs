@@ -301,6 +301,8 @@ impl SyncMetadataLayout {
       return Err(InitError::CapacityTooSmall);
     }
     let num_data_granules = (total as u32) - reserved;
+    let descriptor_granules =
+      descriptor_granules(num_data_granules, directories as u32, page_shift).ok_or(overflow)?;
     Ok(Self {
       #[cfg(test)]
       dir_len,
@@ -310,7 +312,7 @@ impl SyncMetadataLayout {
       pagemap_off,
       metadata_reserved_bytes: granules_to_bytes(reserved, page_shift).ok_or(overflow)?,
       num_data_granules,
-      descriptor_granules: descriptor_granules(num_data_granules, directories as u32, page_shift),
+      descriptor_granules,
     })
   }
 

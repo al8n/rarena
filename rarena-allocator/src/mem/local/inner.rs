@@ -241,7 +241,10 @@ impl<'a, C: Config> LocalInner<'a, C> {
         // SAFETY: `addr` and `old` identify a live epoch block in `self.pool`.
         unsafe { self.epoch.deallocate(&mut self.pool, id, addr, old, freed) }
       }
-      _ => false,
+      _ => {
+        self.pool.ignore_free();
+        false
+      }
     }
   }
 
@@ -410,6 +413,10 @@ impl<C: Config> Backend for LocalInner<'_, C> {
     &mut self.counts
   }
 
+  fn take_ignored_frees(&mut self) -> u64 {
+    core::mem::take(&mut self.pool.ignored_frees)
+  }
+
   fn stats(&self) -> ArenaStats {
     let internal_meta = self
       .slab
@@ -419,6 +426,7 @@ impl<C: Config> Backend for LocalInner<'_, C> {
     let mut stats = ArenaStats {
       pool: build_pool_stats(&self.region, &self.pool, internal_meta),
       fallback_live_allocs: self.counts.fallback_live_allocs,
+      fallback_live_bytes: self.counts.fallback_live_bytes,
       metrics: self.counts.metrics.snapshot(),
       ..ArenaStats::default()
     };
@@ -516,6 +524,7 @@ impl<C: Config> Backend for LocalInner<'_, C> {
       return unsafe { self.epoch.deallocate(&mut self.pool, 0, addr, old, freed) };
     }
     let Some((granule, entry)) = self.pool.page_entry_for_addr(addr) else {
+      self.pool.ignore_free();
       return false;
     };
     if Self::SLAB {
@@ -524,11 +533,8 @@ impl<C: Config> Backend for LocalInner<'_, C> {
         // SAFETY: The page map names `id` for this live slot.
         return unsafe { self.slab.deallocate(&mut self.pool, id, addr, old, freed) };
       }
-      if Self::SPANS || Self::EPOCH {
-        // SAFETY: `entry` is the page map entry at `granule` for the live block at `addr`.
-        return unsafe { self.deallocate_other_cold(granule, entry, addr, old, freed) };
-      }
-      return false;
+      // SAFETY: `entry` is the page map entry at `granule` for the live block at `addr`.
+      return unsafe { self.deallocate_other_cold(granule, entry, addr, old, freed) };
     }
     // SAFETY: `entry` is the page map entry at `granule` for the live block at `addr`.
     unsafe { self.deallocate_other(granule, entry, addr, old, freed) }
@@ -782,6 +788,7 @@ impl<P: TlsfProfile, C: Config> Backend for LocalTlsf<'_, P, C> {
       tlsf: Some(tlsf),
       region_live_allocs: self.region_live_allocs,
       fallback_live_allocs: self.counts.fallback_live_allocs,
+      fallback_live_bytes: self.counts.fallback_live_bytes,
       metrics: self.counts.metrics.snapshot(),
       ..ArenaStats::default()
     }

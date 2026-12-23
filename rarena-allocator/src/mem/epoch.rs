@@ -648,8 +648,9 @@ impl<C: Config> EpochEngine<C> {
   #[cold]
   #[inline(never)]
   unsafe fn deallocate_inactive(&mut self, pool: &mut GranulePool<C>, addr: usize, old: Layout) {
-    let off = addr - pool.root_addr();
+    let off = addr.wrapping_sub(pool.root_addr());
     let Some(id) = pool.epoch_id(off) else {
+      pool.ignore_free();
       return;
     };
     if self.zero_on_free {
