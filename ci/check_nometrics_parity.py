@@ -78,7 +78,8 @@ EXPECTED_METRICS_GUARDS = (
     ("record_region_alloc",),
     ("record_fallback_alloc",),
     ("record_fallback_dealloc",),
-    ("record_region_dealloc", "record_tail_lifo_hit"),
+    ("record_tail_lifo_hit",),
+    ("record_region_dealloc",),
     ("record_global_to_global_realloc",),
     ("record_region_to_region_realloc", "record_tail_lifo_hit", "record_in_place_grow_hit"),
     ("record_tail_lifo_hit", "record_region_to_global_realloc", "record_region_to_region_realloc"),
@@ -94,9 +95,9 @@ EXPECTED_METRICS_BODIES = (
     "counts.metrics.record_fallback_dealloc();",
     """
     let counts = self.backend().counts_mut();
-    counts.metrics.record_region_dealloc(prev_phys);
     if tail_lifo_hit { counts.metrics.record_tail_lifo_hit(); }
     """,
+    "counts.metrics.record_region_dealloc(len);",
     "self.backend().counts_mut().metrics.record_global_to_global_realloc(new.size());",
     """
     let metrics = &mut self.backend().counts_mut().metrics;
@@ -122,13 +123,10 @@ def strip_metrics_from_local_rs(source: str) -> str:
     if out.count("  metrics: M,\n") != 1:
         raise ValueError("Expected exactly one Accounting metrics field")
     out = out.replace("  metrics: M,\n", "  _metrics: PhantomData<M>,\n", 1)
-    snapshot = "      metrics: self.counts.metrics.snapshot(),\n"
-    if out.count(snapshot) != 7:
-        raise ValueError("Expected exactly seven metrics snapshots")
-    out = out.replace(snapshot, "      metrics: None,\n")
 
-    # Remove the three metrics-only reads only in their expected methods,
-    # immediately before the corresponding backend operation.
+    # Remove the two metrics-only reads only in their expected methods,
+    # immediately before the corresponding backend operation. A free reads the
+    # length itself, and hands it to `freed`, whose body is a guard as well.
     read_pattern = re.compile(
         r"(?m)^    let prev_phys = if Self::METRICS_ENABLED \{\n"
         r"      // SAFETY: [^\n]+\n"
@@ -136,12 +134,13 @@ def strip_metrics_from_local_rs(source: str) -> str:
         r"    \} else \{\n      0\n    \};\n"
     )
     reads = list(read_pattern.finditer(out))
-    dealloc_action = (
+    dealloc_action, source_action = (
         "    let tail_lifo_hit = if E::EPOCH_VIEW {\n"
-        "      unsafe { self.backend().deallocate_epoch_region(off, old) }\n"
+        f"      unsafe {{ self.backend().deallocate_epoch_region(off, old, {freed}) }}\n"
         "    } else {\n"
-        "      unsafe { self.backend().deallocate_region(off, old) }\n"
+        f"      unsafe {{ self.backend().deallocate_region(off, old, {freed}) }}\n"
         "    };\n"
+        for freed in ("freed", "|_, _| {}")
     )
     resize_action = (
         "    let in_place = if E::EPOCH_VIEW {\n"
@@ -150,13 +149,12 @@ def strip_metrics_from_local_rs(source: str) -> str:
         "      unsafe { self.backend().resize_in_place(addr, old, new, kind) }\n"
         "    };\n"
     )
-    actions = (dealloc_action, resize_action, dealloc_action)
+    actions = (resize_action, source_action)
     functions = (
-        "  unsafe fn deallocate(&mut self, ptr: NonNull<u8>, old: Layout) {\n",
         "  unsafe fn resize(\n",
         "  unsafe fn relocate(\n",
     )
-    if len(reads) != 3 or [m.group(1) for m in reads] != ["off", "addr", "off"]:
+    if len(reads) != 2 or [m.group(1) for m in reads] != ["addr", "off"]:
         raise ValueError("Unexpected metrics-only physical-length reads")
     for match, function, action in zip(reads, functions, actions):
         start = out.find(function)
@@ -202,12 +200,10 @@ def strip_metrics_from_local_rs(source: str) -> str:
     out = out.replace(enabled, "", 1)
 
     # Keep the deallocation and resize results while discarding their metrics-only tail flags.
-    if out.count(dealloc_action) != 2:
-        raise ValueError("Expected two region deallocation results")
-    out = out.replace(
-        dealloc_action,
-        dealloc_action.replace("let tail_lifo_hit =", "let _ =", 1),
-    )
+    for action in (dealloc_action, source_action):
+        if out.count(action) != 1:
+            raise ValueError("Expected two region deallocation results")
+        out = out.replace(action, action.replace("let tail_lifo_hit =", "let _ =", 1))
     in_place_bind = "    if let Some((block, tail_lifo_hit)) = in_place {\n"
     if out.count(in_place_bind) != 1:
         raise ValueError("Expected one in-place resize binding")
@@ -215,17 +211,33 @@ def strip_metrics_from_local_rs(source: str) -> str:
 
     if re.search(r"\.\s*metrics\b|\bMETRICS_ENABLED\b|\btracks_metrics\b|\bprev_phys\b|\btail_lifo_hit\b", out):
         raise ValueError("Residual metrics instrumentation remained after stripping local.rs")
-    # Keep the backend declaration and 7 implementations intact, but reject any
-    # additional reads, including fully-qualified calls.
-    if (
-        len(re.findall(r"\blive_block_phys_len\b", out)) != 8
-        or len(re.findall(r"(?m)^  unsafe fn live_block_phys_len\(", out)) != 8
-    ):
-        raise ValueError("Residual or unexpected metrics-only reference: live_block_phys_len")
+    # Keep the declaration intact, but reject any read, including fully-qualified calls.
+    check_phys_len_items(out, 1)
     records = set(re.findall(r"\b(record_[a-zA-Z0-9_]+)\b", out))
     diagnostics = {"record_fallback", "record_hugepage_fallback", "record_oom", "record_purge"}
     if records - diagnostics or re.search(r"::\s*record_[a-zA-Z0-9_]+\b", out):
         raise ValueError(f"Unexpected recording calls remained: {sorted(records - diagnostics)}")
+    return out
+
+
+def check_phys_len_items(source: str, expected: int) -> None:
+    """Refuse every mention of `live_block_phys_len` but its declaration and implementations."""
+    if (
+        len(re.findall(r"\blive_block_phys_len\b", source)) != expected
+        or len(re.findall(r"(?m)^  unsafe fn live_block_phys_len\(", source)) != expected
+    ):
+        raise ValueError("Residual or unexpected metrics-only reference: live_block_phys_len")
+
+
+def strip_metrics_from_inner_rs(source: str) -> str:
+    """Produce the backends of the local arenas without the snapshot of a tracker."""
+    snapshot = "      metrics: self.counts.metrics.snapshot(),\n"
+    if source.count(snapshot) != 2:
+        raise ValueError("Expected exactly two metrics snapshots")
+    out = source.replace(snapshot, "      metrics: None,\n")
+    if re.search(r"\.\s*metrics\b|\bMETRICS_ENABLED\b|\brecord_(?!hugepage_fallback\b|purge\b)", out):
+        raise ValueError("Residual metrics instrumentation remained after stripping local/inner.rs")
+    check_phys_len_items(out, 2)
     return out
 
 
@@ -674,13 +686,14 @@ def run_selftest() -> int:
     assert "if new.size() > old.size()" not in stripped
     assert "self.backend().live_block_phys_len(" not in stripped
     assert stripped.count("#[allow(dead_code)]") == source.count("#[allow(dead_code)]")
-    assert stripped.count(
-        "    let _ = if E::EPOCH_VIEW {\n"
-        "      unsafe { self.backend().deallocate_epoch_region(off, old) }\n"
-        "    } else {\n"
-        "      unsafe { self.backend().deallocate_region(off, old) }\n"
-        "    };\n"
-    ) == 2
+    for freed in ("freed", "|_, _| {}"):
+        assert stripped.count(
+            "    let _ = if E::EPOCH_VIEW {\n"
+            f"      unsafe {{ self.backend().deallocate_epoch_region(off, old, {freed}) }}\n"
+            "    } else {\n"
+            f"      unsafe {{ self.backend().deallocate_region(off, old, {freed}) }}\n"
+            "    };\n"
+        ) == 1
     assert stripped.count("    if let Some((block, _)) = in_place {\n") == 1
     assert stripped.count("let counts = self.backend().counts_mut();") == (
         source.count("let counts = self.backend().counts_mut();") - 2
@@ -822,6 +835,22 @@ def run_selftest() -> int:
             print_callgrind_fn_diff("W3", nm, un, "base")
         assert "W3: no comparison by function:" in output.getvalue()
 
+    inner = (local_rs.parent / "local/inner.rs").read_text(encoding="utf-8")
+    assert strip_metrics_from_inner_rs(inner).count("      metrics: None,\n") == 2
+    for bad_inner in (
+        inner.replace("      metrics: self.counts.metrics.snapshot(),\n", "", 1),
+        inner + "\nself.counts.metrics.record_failed_alloc();\n",
+        inner + "\nTracker::record_new_metric();\n",
+        inner + "\nself.live_block_phys_len(addr, old);\n",
+    ):
+        assert bad_inner != inner
+        try:
+            strip_metrics_from_inner_rs(bad_inner)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("stripper accepted unexpected instrumentation in local/inner.rs")
+
     print("check_nometrics_parity.py selftest (local.rs): OK")
 
     sync_rs = pathlib.Path(__file__).resolve().parent.parent / "rarena-allocator/src/mem/sync.rs"
@@ -930,16 +959,13 @@ def main(argv: Sequence[str]) -> int:
         uninstr_dir,
         ignore=shutil.ignore_patterns(".git", "target", "wip"),
     )
-    uninstr_local = uninstr_dir / "rarena-allocator" / "src" / "mem" / "local.rs"
-    uninstr_local.write_text(
-        strip_metrics_from_local_rs(uninstr_local.read_text(encoding="utf-8")),
-        encoding="utf-8",
-    )
-    uninstr_sync = uninstr_dir / "rarena-allocator" / "src" / "mem" / "sync.rs"
-    uninstr_sync.write_text(
-        strip_metrics_from_sync_rs(uninstr_sync.read_text(encoding="utf-8")),
-        encoding="utf-8",
-    )
+    for name, strip in (
+        ("local.rs", strip_metrics_from_local_rs),
+        ("local/inner.rs", strip_metrics_from_inner_rs),
+        ("sync.rs", strip_metrics_from_sync_rs),
+    ):
+        path = uninstr_dir / "rarena-allocator" / "src" / "mem" / name
+        path.write_text(strip(path.read_text(encoding="utf-8")), encoding="utf-8")
 
     trees = {"head": repo_root, "stripped": uninstr_dir}
     if args.base_dir:
