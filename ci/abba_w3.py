@@ -3,7 +3,9 @@
 
 Implements:
 - Paired ABBA block ratio: R_i = ((A1 + A2) / 2) / ((B1 + B2) / 2)
-- Mandatory intra-block CV rejection (> 0.15) with hard cap of 3 rejected blocks per run
+- Mandatory intra-block CV rejection (> 0.15) with hard cap of 3 rejected blocks per run. A workload
+  with threads has none (--max-cv inf): there a single sample can wait for the scheduler, which says
+  nothing about the runner, and the medians of the blocks ignore it
 - Percentile bootstrap over geometric mean of N=10 block ratios with B=10,000 resamples
   and fixed SplitMix64 seed 0xB007_5747_0000_0001
 - Fail-closed conflicting-rerun tie-break (up to 2 fresh reruns on INCONCLUSIVE:
@@ -225,6 +227,13 @@ def run_selftest() -> int:
     assert res_recover["verdict"] == "PASS", res_recover
     assert res_recover["rejected_blocks"] == 3
 
+    # A workload with threads is judged by its medians alone
+    waited = {"a1": [10.0] * 99 + [5000.0], "b1": [40.0] * 100, "b2": [40.0] * 100, "a2": [10.0] * 100}
+    assert eval_single_run([waited] * 10, threshold=0.33, resamples=500)["verdict"] == "INCONCLUSIVE"
+    res_waited = eval_single_run([waited] * 10, threshold=0.33, max_cv=math.inf, resamples=500)
+    assert res_waited["verdict"] == "PASS" and res_waited["rejected_blocks"] == 0
+    assert abs(float(res_waited["geom_mean"]) - 0.25) < 1e-9
+
     # 5. Fail-closed tie-break tests
     assert resolve_rerun_verdicts("PASS", []) == "PASS"
     assert resolve_rerun_verdicts("FAIL", []) == "FAIL"
@@ -333,6 +342,10 @@ def main(argv: Sequence[str]) -> int:
     ap.add_argument("--threshold", type=float, default=None, help="Gate CI_hi threshold (omit for Informational)")
     ap.add_argument("--blocks", type=int, default=10, help="Required accepted ABBA blocks (default: 10)")
     ap.add_argument("--samples", type=int, default=100, help="Samples per half-block (default: 100)")
+    ap.add_argument(
+        "--max-cv", type=float, default=MAX_HALF_BLOCK_CV,
+        help="Reject a block if the samples of one of its halves vary more (default: 0.15)",
+    )
     ap.add_argument("--json-out", help="Optional path to write JSON evaluation report")
     ap.add_argument("--enforce", action="store_true", help="Exit non-zero if final verdict is FAIL")
     ap.add_argument("--tally", metavar="DIR", help="Only count the verdicts in the JSON reports of a directory")
@@ -356,7 +369,7 @@ def main(argv: Sequence[str]) -> int:
             raw = {"blocks": invoke_in_turns(args.bench_bin, args.base_bin, max_blocks, args.samples, args.variant)}
         else:
             raw = invoke_bench(args.bench_bin, args.contender, max_blocks, args.samples, args.variant)
-        evaluated = eval_single_run(raw["blocks"], args.threshold, required_blocks=args.blocks)
+        evaluated = eval_single_run(raw["blocks"], args.threshold, required_blocks=args.blocks, max_cv=args.max_cv)
         evaluated["checksum"] = raw.get("checksum")
         return evaluated
 
