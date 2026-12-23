@@ -675,6 +675,32 @@ fn pre_open_truncate_create_orphan_lock_meta_and_alignment_traps() {
 }
 
 #[test]
+fn an_arena_that_cannot_be_made_leaves_no_new_file() {
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join("arena");
+  // Without the right to read, the file can be created and not mapped.
+  let options = Options::new().with_capacity(4096).with_write(true);
+  for options in [
+    options.with_create_new(true),
+    options.with_create(true),
+    options.with_create(true).with_truncate(true),
+  ] {
+    // SAFETY: Nobody else knows the file.
+    let refused = unsafe { options.map_mut::<unsync::Arena, _>(&path) };
+    assert_eq!(refused.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    assert!(!path.exists());
+
+    // A file that was there stays.
+    fs::write(&path, b"something else").unwrap();
+    // SAFETY: As above.
+    let refused = unsafe { options.map_mut::<unsync::Arena, _>(&path) };
+    assert!(refused.is_err());
+    assert!(path.exists());
+    fs::remove_file(&path).unwrap();
+  }
+}
+
+#[test]
 fn map_copy_rejects_truncate_without_unmapping_or_mutating_file() {
   let dir = tempfile::tempdir().unwrap();
   let path = dir.path().join("cow_truncate.bin");
