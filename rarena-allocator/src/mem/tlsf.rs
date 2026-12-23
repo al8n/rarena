@@ -1492,7 +1492,7 @@ use super::granule::GranuleSpanPool;
 use super::{
   config::Config,
   granule::{DESC_NONE, DescriptorPool, GranulePool, Span, TagMode},
-  math::{granule_size, granules_to_bytes, meta_granules_for_descriptors},
+  math::{granule_size, granules_to_bytes},
   options::TlsfOptions,
 };
 #[cfg(any(feature = "std", test))]
@@ -1548,29 +1548,21 @@ pub(crate) type CompositeTlsf<P, const PAGE_SHIFT: u32> =
   SpanTlsf<P, Params<Hybrid, DefaultSlabClasses, IntrusiveFreelist, PAGE_SHIFT>>;
 
 impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
-  /// Minimum data granules required to hold one composite TLSF span plus one descriptor granule.
-  pub(crate) fn min_data_granules(span_granules: u32) -> Result<usize, InitError> {
-    meta_granules_for_descriptors(1, C::GRANULE_SHIFT)
-      .and_then(|meta| meta.checked_add(span_granules as usize))
-      .ok_or(InitError::CapacityTooSmall)
-  }
-
   /// # Safety
   /// The caller assigns the fresh, zeroed directory exclusively to this
   /// engine and keeps the pool and backing alive for its entire lifetime.
   /// All subsequent calls must pair this engine with that same pool.
   /// Manual poisoning requires an owned backing.
   pub(crate) unsafe fn new(
-    pool: &GranulePool<C>,
+    pool: &mut GranulePool<C>,
     directory: usize,
     options: TlsfOptions,
     zero_on_free: bool,
     #[cfg(rarena_asan_poison)] poison: bool,
   ) -> Result<Self, InitError> {
     let span_granules = options.span_granules::<P>(C::GRANULE_SHIFT)?;
-    // One additional granule holds the first descriptor. The composite
-    // owner also budgets for the other engines sharing the pool.
-    if span_granules >= pool.num_data_granules() {
+    // The composite owner also budgets for the other engines sharing the pool.
+    if span_granules > pool.num_span_granules() {
       return Err(InitError::CapacityTooSmall);
     }
     let usable_len = granules_to_bytes(pool.num_data_granules(), C::GRANULE_SHIFT)
@@ -1605,7 +1597,7 @@ impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
 
   #[inline]
   pub(crate) fn internal_meta_active_bytes(&self) -> usize {
-    granules_to_bytes(self.descriptors.active_meta_granules(), C::GRANULE_SHIFT).unwrap_or(0)
+    granules_to_bytes(self.descriptors.meta_granules(), C::GRANULE_SHIFT).unwrap_or(0)
   }
 
   /// The outer allocator handles empty layouts and admission.

@@ -27,6 +27,14 @@ pub(crate) const fn metas_per_granule(page_shift: u32) -> usize {
   granule_size(page_shift) >> 6
 }
 
+/// The granules that each of `engines` engines needs for its descriptors, out of `data` granules.
+///
+/// At worst, every granule that is left is a span of its own and all of them belong to one engine.
+#[inline]
+pub(crate) const fn descriptor_granules(data: u32, engines: u32, page_shift: u32) -> u32 {
+  data.div_ceil(metas_per_granule(page_shift) as u32 + engines)
+}
+
 /// Rounds `val` up to the next multiple of power-of-two `align`, returning `None` on overflow.
 #[inline]
 pub(crate) const fn checked_align_up(val: usize, align: usize) -> Option<usize> {

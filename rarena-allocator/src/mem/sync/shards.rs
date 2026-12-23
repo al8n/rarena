@@ -61,7 +61,7 @@ impl<C: Config> PoolState<C> {
     #[cfg(rarena_asan_poison)] poison: bool,
   ) -> Result<Self, InitError> {
     // SAFETY: Caller guarantees validated capacity and zeroed metadata prefix.
-    let granules = unsafe {
+    let mut granules = unsafe {
       SyncGranulePool::new(
         root,
         layout,
@@ -74,18 +74,18 @@ impl<C: Config> PoolState<C> {
     let epoch = <EpochOf<C> as Engine<C>>::PRESENT;
     let spans_dir = slab as usize;
     let epoch_dir = spans_dir + spans as usize;
-    let descriptors = || -> Result<_, InitError> {
+    let mut descriptors = || -> Result<_, InitError> {
       // SAFETY: Each descriptor pool gets a directory of its own in this fresh region.
       unsafe {
         Ok((
           slab
-            .then(|| SyncDescriptorPool::new(&granules, 0))
+            .then(|| SyncDescriptorPool::new(&mut granules, 0))
             .transpose()?,
           spans
-            .then(|| SyncDescriptorPool::new(&granules, spans_dir))
+            .then(|| SyncDescriptorPool::new(&mut granules, spans_dir))
             .transpose()?,
           epoch
-            .then(|| SyncDescriptorPool::new(&granules, epoch_dir))
+            .then(|| SyncDescriptorPool::new(&mut granules, epoch_dir))
             .transpose()?,
         ))
       }
@@ -100,11 +100,10 @@ impl<C: Config> PoolState<C> {
       }),
       Err(err) => {
         #[cfg(all(loom, test))]
-        {
-          let mut granules = granules;
-          // SAFETY: Rollback prior to publication.
-          unsafe { granules.drop_loom_atomics() };
-        }
+        // SAFETY: Rollback prior to publication.
+        unsafe {
+          granules.drop_loom_atomics()
+        };
         Err(err)
       }
     }
@@ -113,13 +112,13 @@ impl<C: Config> PoolState<C> {
   pub(crate) fn internal_meta_active_bytes(&self) -> usize {
     let mut granules = 0u32;
     if let Some(d) = &self.slab_descs {
-      granules = granules.saturating_add(d.active_meta_granules());
+      granules = granules.saturating_add(d.meta_granules());
     }
     if let Some(d) = &self.tlsf_descs {
-      granules = granules.saturating_add(d.active_meta_granules());
+      granules = granules.saturating_add(d.meta_granules());
     }
     if let Some(d) = &self.epoch_descs {
-      granules = granules.saturating_add(d.active_meta_granules());
+      granules = granules.saturating_add(d.meta_granules());
     }
     granules_to_bytes(granules, C::GRANULE_SHIFT).unwrap_or(0)
   }
@@ -173,7 +172,8 @@ pub enum ShardAllocErr {
 pub struct SyncSlabShard<C> {
   direct_meta: [Option<NonNull<u8>>; 257],
   partial_meta: [Option<NonNull<u8>>; MAX_SLAB_CLASSES],
-  first_meta_granule: Option<NonNull<u8>>,
+  /// The first granule of descriptors.
+  first_meta_granule: NonNull<u8>,
   partial_head: [u32; MAX_SLAB_CLASSES],
   full_head: [u32; MAX_SLAB_CLASSES],
   empty_head: [u32; MAX_SLAB_CLASSES],
@@ -199,7 +199,8 @@ impl<C: Config> SyncSlabShard<C> {
     Self {
       direct_meta: [None; 257],
       partial_meta: [None; MAX_SLAB_CLASSES],
-      first_meta_granule: None,
+      // SAFETY: The pool was made with at least one granule of descriptors.
+      first_meta_granule: unsafe { lookup_dir_slot(C::GRANULE_SHIFT, slab_dir, 0) },
       partial_head: [DESC_NONE; MAX_SLAB_CLASSES],
       full_head: [DESC_NONE; MAX_SLAB_CLASSES],
       empty_head: [DESC_NONE; MAX_SLAB_CLASSES],
@@ -237,13 +238,15 @@ impl<C: Config> SyncSlabShard<C> {
   /// `pid` must be a Live slab descriptor owned by this shard.
   #[inline(always)]
   unsafe fn meta_ptr(&self, pid: u32) -> NonNull<u8> {
-    if (pid as usize) < (1usize << (C::GRANULE_SHIFT - 6))
-      && let Some(base) = self.first_meta_granule
-    {
-      // SAFETY: Directory slot 0 is write-once immutable after publication and `pid` fits in it.
-      unsafe { base.byte_add((pid as usize) * core::mem::size_of::<SlabMeta>()) }
+    if (pid as usize) < (1usize << (C::GRANULE_SHIFT - 6)) {
+      // SAFETY: `pid` lies in the first granule of descriptors, which have 64 bytes each.
+      unsafe {
+        self
+          .first_meta_granule
+          .byte_add((pid as usize) * core::mem::size_of::<SlabMeta>())
+      }
     } else {
-      // SAFETY: `pid` was published to `slab_dir` with `Release` before entering this shard's lists.
+      // SAFETY: `pid` is a descriptor of this arena.
       unsafe { lookup_dir_slot::<u8>(C::GRANULE_SHIFT, self.slab_dir, pid) }
     }
   }
@@ -520,12 +523,6 @@ impl<C: Config> SyncSlabShard<C> {
         .map_err(|_| ShardAllocErr::PoolExhausted)
     })?;
     self.owned_pages += 1;
-
-    if self.first_meta_granule.is_none() && (pid as usize) < (1usize << (C::GRANULE_SHIFT - 6)) {
-      // SAFETY: `pid` lies in directory slot 0, which was just published with `Release`.
-      let base = unsafe { (&*self.slab_dir.as_ptr()).load(Ordering::Acquire) };
-      self.first_meta_granule = NonNull::new(base);
-    }
 
     // SAFETY: `pid` was just committed and belongs exclusively to this shard.
     let meta_ptr = unsafe { self.meta_ptr(pid) };
@@ -1543,7 +1540,7 @@ impl<C: Config> SyncEpochShard<C> {
   /// `id` must refer to a committed `Live` `SyncChunkMeta` owned by this shard.
   #[inline(always)]
   unsafe fn chunk_ptr(&self, id: u32) -> *mut SyncChunkMeta {
-    // SAFETY: `id` was published to `epoch_dir` with `Release`.
+    // SAFETY: `id` is a descriptor of this arena.
     unsafe { lookup_dir_slot::<SyncChunkMeta>(C::GRANULE_SHIFT, self.epoch_dir, id).as_ptr() }
   }
 
