@@ -18,6 +18,7 @@ use super::{
   granule::{DESC_NONE, DescriptorPool, GranulePool, Span, TagMode},
   math::{abs_align_pad, bytes_to_granules_ceil, granule_size, granules_to_bytes, run_for},
   options::EpochOptions,
+  scrub::scrub,
   stats::EpochStats,
 };
 #[cfg(test)]
@@ -80,15 +81,6 @@ fn placement(base: usize, cursor: usize, cap: usize, layout: Layout) -> Option<P
   let start = cursor.checked_add(abs_align_pad(base, cursor, layout.align())?)?;
   let end = start.checked_add(layout.size())?;
   (end <= cap).then_some(Placement { start, end })
-}
-
-/// # Safety
-/// The caller exclusively owns len bytes at the root-derived block.
-#[cold]
-#[inline(never)]
-unsafe fn scrub(block: NonNull<u8>, len: usize) {
-  // SAFETY: The caller relinquishes these bytes before their storage is reused.
-  unsafe { block.as_ptr().write_bytes(0, len) };
 }
 
 /// How long chunks are, in granules.
