@@ -136,7 +136,6 @@ mod unit {
       exhausted_shards: 1,
       overflow_live_allocs: 2,
       huge_live_allocs: 3,
-      stalled_queues_observed: 0,
     };
     assert_eq!(ZERO_STATS.max_shards(), 4);
     assert_eq!(ZERO_STATS.active_shards(), 1);
@@ -146,7 +145,6 @@ mod unit {
     assert_eq!(ZERO_STATS.exhausted_shards(), 1);
     assert_eq!(ZERO_STATS.overflow_live_allocs(), 2);
     assert_eq!(ZERO_STATS.huge_live_allocs(), 3);
-    assert_eq!(ZERO_STATS.stalled_queues_observed(), 0);
 
     assert_eq!(
       Options::new()
@@ -301,11 +299,10 @@ mod loom_models {
   };
 
   use super::super::{
-    Ordering, PopResult, REMOTE_NONE, REMOTE_STUB, SHARD_STATE_ABANDONED, SHARD_STATE_ACTIVE,
-    ShardSlot, SyncEpochArena, SyncSlabArena, SyncTlsfArena, mpsc_pop, mpsc_push_user,
-    pack_presence_word,
+    Ordering, REMOTE_NONE, SHARD_STATE_ABANDONED, SHARD_STATE_ACTIVE, ShardSlot, SyncEpochArena,
+    SyncSlabArena, SyncTlsfArena, pack_presence_word,
     pool::{AtomicBool, AtomicPtr, AtomicUsize},
-    tls_binding,
+    pop_remote, push_remote, tls_binding,
   };
   use crate::mem::{
     config::SizeClassTable,
@@ -342,69 +339,64 @@ mod loom_models {
     b
   }
 
-  #[test]
-  fn loom_l1_vyukov_mpsc_stalled_producer_and_stub_repush() {
+  /// Two threads push one block each, at the offsets 64 and 128.
+  ///
+  /// `f` gets the slot, the memory and the two threads.
+  fn with_two_pushes(
+    f: impl Fn(&ShardSlot<(), ()>, NonNull<u8>, [thread::JoinHandle<()>; 2]) + Sync + Send + 'static,
+  ) {
     #[repr(C, align(64))]
     struct Buf([u8; 256]);
 
-    builder().check(|| {
+    builder().check(move || {
       let mut buf = Box::new(Buf([0u8; 256]));
       let root = NonNull::new(buf.0.as_mut_ptr()).unwrap();
       let send_root = SendPtr(root);
       let slot: Arc<ShardSlot<(), ()>> = Arc::new(ShardSlot::new(()));
-
-      let s1 = Arc::clone(&slot);
-      let t1 = thread::spawn(move || {
-        mpsc_push_user(&s1, send_root.ptr(), 64);
+      let pushes = [64, 128].map(|off| {
+        let slot = Arc::clone(&slot);
+        // SAFETY: Only this thread knows the 64 bytes at `off`, and it gives them up.
+        thread::spawn(move || unsafe { push_remote(&slot, send_root.ptr(), off) })
       });
-
-      let s2 = Arc::clone(&slot);
-      let t2 = thread::spawn(move || {
-        mpsc_push_user(&s2, send_root.ptr(), 128);
-      });
-
-      let mut popped = Vec::new();
-      let mut saw_empty_or_drained = false;
-      for _ in 0..16 {
-        let mut inner = slot.lock.lock();
-        match mpsc_pop(&slot, &mut inner, root) {
-          PopResult::Node(off) => popped.push(off),
-          PopResult::Stalled => {
-            drop(inner);
-            thread::yield_now();
-          }
-          PopResult::Empty => {
-            if popped.len() == 2 {
-              saw_empty_or_drained = true;
-              break;
-            }
-            drop(inner);
-            thread::yield_now();
-          }
-        }
-      }
-
-      t1.join().unwrap();
-      t2.join().unwrap();
-
-      while popped.len() < 2 {
-        let mut inner = slot.lock.lock();
-        match mpsc_pop(&slot, &mut inner, root) {
-          PopResult::Node(off) => popped.push(off),
-          PopResult::Stalled | PopResult::Empty => break,
-        }
-      }
-      popped.sort_unstable();
-      assert_eq!(popped, vec![64, 128]);
-
-      let mut inner = slot.lock.lock();
-      assert_eq!(mpsc_pop(&slot, &mut inner, root), PopResult::Empty);
-      assert_eq!(inner.remote_head, REMOTE_STUB);
-      assert_eq!(slot.stub_next.0.load(Ordering::Acquire), REMOTE_NONE);
-      let _ = saw_empty_or_drained;
-      drop(inner);
+      f(&slot, root, pushes);
       drop(slot);
       drop(buf);
+    });
+  }
+
+  fn pop_all(slot: &ShardSlot<(), ()>, root: NonNull<u8>) -> Vec<usize> {
+    let mut inner = slot.lock.lock();
+    let popped = core::iter::from_fn(|| pop_remote(slot, &mut inner, root)).collect();
+    assert_eq!(inner.taken, REMOTE_NONE);
+    popped
+  }
+
+  #[test]
+  fn loom_l1_remote_stack_gives_each_block_once() {
+    with_two_pushes(|slot, root, pushes| {
+      // Take both blocks before the threads are joined. A join would order the push of a link before
+      // its read, whatever the exchanges do. Without the yield the model never tries this order.
+      let mut popped = Vec::new();
+      while popped.len() < 2 {
+        popped.extend(pop_all(slot, root));
+        thread::yield_now();
+      }
+      for push in pushes {
+        push.join().unwrap();
+      }
+      popped.extend(pop_all(slot, root));
+      popped.sort_unstable();
+      assert_eq!(popped, [64, 128]);
+      assert_eq!(slot.freed.0.load(Ordering::Relaxed), REMOTE_NONE);
+    });
+  }
+
+  #[test]
+  fn loom_l1b_a_finished_free_is_found_while_another_is_under_way() {
+    with_two_pushes(|slot, root, [finished, other]| {
+      finished.join().unwrap();
+      assert!(pop_all(slot, root).contains(&64));
+      other.join().unwrap();
     });
   }
 

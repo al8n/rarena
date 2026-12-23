@@ -1,4 +1,4 @@
-//! Sharded concurrent (`Send + Sync`) virtual-memory arenas, lock-free remote-free queues,
+//! Sharded concurrent (`Send + Sync`) virtual-memory arenas, lock-free remote-free stacks,
 //! borrowed views, and `Arc`-backed shared handles.
 
 mod lock;
@@ -50,10 +50,9 @@ use shards::{
   SyncTlsfShard, chunk_remote_frees,
 };
 
-// Sentinel offsets for the intrusive Vyukov MPSC remote-free queue.
-// Every live allocation lies at offset >= metadata_reserved_bytes >= 4096 and < usable_len <= isize::MAX.
+// The blocks that other threads have freed are named by their offsets. Every live allocation lies at
+// an offset >= metadata_reserved_bytes >= 4096 that is a multiple of a word, which leaves 0 and bit 0.
 const REMOTE_NONE: usize = 0;
-const REMOTE_STUB: usize = usize::MAX;
 const REMOTE_REALLOC_FLAG: usize = 1usize;
 
 // 64-bit ShardPresenceWord encoding: [wrap_epoch: 42b | pagemap_gen: 19b | state: 3b].
@@ -797,32 +796,30 @@ mod tls_binding {
 
 /// Owner-exclusive shard payload guarded by `ShardSlot::lock`.
 struct ShardInner<S, M> {
-  remote_head: usize,
+  /// The blocks that were taken from `ShardSlot::freed` and are not recycled yet.
+  taken: usize,
   drain_countdown: u16,
   engine: S,
   metrics: M,
 }
 
-/// 128-byte-aligned shard slot isolating the producer-contended `remote_tail` and `stub_next`
-/// cache lines from `lock` and `ShardInner`.
+/// A shard, and the stack of blocks that other threads have freed.
 ///
-/// `stub_next` deliberately resides outside `SyncLock<ShardInner<S, M>>` so holding `&mut
-/// ShardInner` under `lock` never asserts exclusive aliasing over concurrent lock-free producer
-/// stores to `stub_next`.
+/// The threads that free contend for the head of the stack, so it does not share a cache line with the
+/// lock. After construction, only read-modify-write operations change it: whoever takes the stack has
+/// synchronized with every push in it.
 #[repr(C, align(128))]
 struct ShardSlot<S, M> {
-  remote_tail: CachePad128<AtomicUsize>,
-  stub_next: CachePad128<AtomicUsize>,
+  freed: CachePad128<AtomicUsize>,
   lock: SyncLock<ShardInner<S, M>>,
 }
 
 impl<S, M: Default> ShardSlot<S, M> {
   fn new(engine: S) -> Self {
     Self {
-      remote_tail: CachePad128::new(AtomicUsize::new(REMOTE_STUB)),
-      stub_next: CachePad128::new(AtomicUsize::new(REMOTE_NONE)),
+      freed: CachePad128::new(AtomicUsize::new(REMOTE_NONE)),
       lock: SyncLock::new(ShardInner {
-        remote_head: REMOTE_STUB,
+        taken: REMOTE_NONE,
         drain_countdown: 0,
         engine,
         metrics: M::default(),
@@ -835,7 +832,6 @@ impl<S, M: Default> ShardSlot<S, M> {
 struct OwnedShards<S, M> {
   ptr: NonNull<ShardSlot<S, M>>,
   len: usize,
-  leaked: bool,
 }
 
 // SAFETY: `OwnedShards` owns a unique allocation of `Sync` `ShardSlot` elements.
@@ -871,11 +867,7 @@ impl<S, M: Default> OwnedShards<S, M> {
         }
       }
     }
-    Ok(Self {
-      ptr: base,
-      len,
-      leaked: false,
-    })
+    Ok(Self { ptr: base, len })
   }
 
   #[inline]
@@ -883,18 +875,10 @@ impl<S, M: Default> OwnedShards<S, M> {
     // SAFETY: All `self.len` elements are initialized and live for `&self`.
     unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
   }
-
-  #[inline]
-  fn leak(&mut self) {
-    self.leaked = true;
-  }
 }
 
 impl<S, M> Drop for OwnedShards<S, M> {
   fn drop(&mut self) {
-    if self.leaked {
-      return;
-    }
     if let Ok(layout) = Layout::array::<ShardSlot<S, M>>(self.len) {
       // SAFETY: All `self.len` slots were initialized by `try_new` and no threads remain.
       unsafe {
@@ -972,148 +956,96 @@ impl<S, M> LockedShards<'_, S, M> {
   }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PopResult {
-  Node(usize),
-  Empty,
-  Stalled,
-}
+/// The first word of a freed block. It names the block below it in the stack.
+#[cfg(not(all(loom, test)))]
+#[repr(transparent)]
+struct RemoteLink(usize);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DrainOutcome {
-  Empty,
-  Stalled,
-}
+/// The model checks that a link is read only after it was written.
+#[cfg(all(loom, test))]
+struct RemoteLink(loom::cell::UnsafeCell<usize>);
 
-#[inline(always)]
-fn mpsc_node_next<S, M>(slot: &ShardSlot<S, M>, root: NonNull<u8>, raw_id: usize) -> &AtomicUsize {
-  if raw_id == REMOTE_STUB {
-    &slot.stub_next.0
-  } else {
-    let off = raw_id & !REMOTE_REALLOC_FLAG;
-    // SAFETY: Every Slab/TLSF allocation has size >= size_of::<usize>(), alignment >=
-    // align_of::<usize>(), and lies strictly inside `[metadata_reserved_bytes..usable_len)`.
-    unsafe { &*root.byte_add(off).cast::<AtomicUsize>().as_ptr() }
+impl RemoteLink {
+  /// Where the link of a block lies.
+  ///
+  /// # Safety
+  /// `raw_off` must name a Slab or TLSF block in the region at `root`.
+  #[inline(always)]
+  unsafe fn of(root: NonNull<u8>, raw_off: usize) -> NonNull<Self> {
+    // SAFETY: Such a block has size >= size_of::<usize>(), alignment >= align_of::<usize>(), and lies
+    // strictly inside `[metadata_reserved_bytes..usable_len)`.
+    unsafe { root.byte_add(raw_off & !REMOTE_REALLOC_FLAG) }.cast()
+  }
+
+  #[inline(always)]
+  fn new(below: usize) -> Self {
+    #[cfg(all(loom, test))]
+    let below = loom::cell::UnsafeCell::new(below);
+    Self(below)
+  }
+
+  #[inline(always)]
+  fn below(self) -> usize {
+    #[cfg(not(all(loom, test)))]
+    {
+      self.0
+    }
+    #[cfg(all(loom, test))]
+    {
+      // SAFETY: The model has checked the access, and nothing writes to a link that was read out.
+      self.0.with(|below| unsafe { *below })
+    }
   }
 }
 
-#[inline]
-fn mpsc_push_user<S, M>(slot: &ShardSlot<S, M>, root: NonNull<u8>, raw_off: usize) {
-  let off = raw_off & !REMOTE_REALLOC_FLAG;
-  // SAFETY: Producer exclusively owns `[off .. off + size_of::<usize>())` prior to `swap`.
-  // `ptr::write` compiles to a single relaxed store in production and initializes a fresh tracked
-  // atomic object under Loom.
-  unsafe {
-    ptr::write(
-      root.byte_add(off).cast::<AtomicUsize>().as_ptr(),
-      AtomicUsize::new(REMOTE_NONE),
-    );
-  }
-  let prev = slot.remote_tail.0.swap(raw_off, Ordering::AcqRel);
-  mpsc_node_next(slot, root, prev).store(raw_off, Ordering::Release);
-}
-
-#[inline]
-fn mpsc_push_stub<S, M>(slot: &ShardSlot<S, M>, root: NonNull<u8>) {
-  slot.stub_next.0.store(REMOTE_NONE, Ordering::Relaxed);
-  let prev = slot.remote_tail.0.swap(REMOTE_STUB, Ordering::AcqRel);
-  mpsc_node_next(slot, root, prev).store(REMOTE_STUB, Ordering::Release);
-}
-
-/// Fast consumer pop that never touches `slot.remote_tail` and never re-pushes `REMOTE_STUB`.
+/// Gives a block back to its shard, from any thread and without a lock.
 ///
-/// Leaves at most one trailing sentinel node parked in `inner.remote_head` until another producer
-/// links a successor or a full [`mpsc_pop`] runs on cache miss or maintenance.
+/// The free is finished when the exchange succeeds. From then on nothing hides it from the owner,
+/// whatever other threads are in the middle of.
+///
+/// # Safety
+/// `raw_off` must name a Slab or TLSF block of the shard in the region at `root`, and the caller gives
+/// it up.
 #[inline]
-fn mpsc_pop_fast<S, M>(
+unsafe fn push_remote<S, M>(slot: &ShardSlot<S, M>, root: NonNull<u8>, raw_off: usize) {
+  // SAFETY: As the caller guarantees.
+  let link = unsafe { RemoteLink::of(root, raw_off) };
+  let mut head = slot.freed.0.load(Ordering::Relaxed);
+  loop {
+    // SAFETY: Until the exchange succeeds, the block belongs to this thread alone.
+    unsafe { link.write(RemoteLink::new(head)) };
+    match slot
+      .freed
+      .0
+      .compare_exchange_weak(head, raw_off, Ordering::AcqRel, Ordering::Relaxed)
+    {
+      Ok(_) => return,
+      // This value is fresh, and the failure has brought its cache line here.
+      Err(now) => head = now,
+    }
+    core::hint::spin_loop();
+  }
+}
+
+/// Takes one of the blocks that other threads have freed. The caller holds the lock of the shard.
+#[inline]
+fn pop_remote<S, M>(
   slot: &ShardSlot<S, M>,
   inner: &mut ShardInner<S, M>,
   root: NonNull<u8>,
 ) -> Option<usize> {
-  let mut head = inner.remote_head;
-  let mut next = mpsc_node_next(slot, root, head).load(Ordering::Acquire);
-  if head == REMOTE_STUB {
-    if next == REMOTE_NONE {
+  if inner.taken == REMOTE_NONE {
+    // An exchange would take the cache line from the threads that free, so look first.
+    if slot.freed.0.load(Ordering::Relaxed) == REMOTE_NONE {
       return None;
     }
-    inner.remote_head = next;
-    head = next;
-    next = mpsc_node_next(slot, root, head).load(Ordering::Acquire);
+    // Only the holder of the lock takes blocks out, so there is still one.
+    inner.taken = slot.freed.0.swap(REMOTE_NONE, Ordering::Acquire);
   }
-  if next != REMOTE_NONE {
-    inner.remote_head = next;
-    #[cfg(all(loom, test))]
-    // SAFETY: `head` is detached from the queue and no producer may access it again.
-    unsafe {
-      ptr::drop_in_place(
-        root
-          .byte_add(head & !REMOTE_REALLOC_FLAG)
-          .cast::<AtomicUsize>()
-          .as_ptr(),
-      );
-    }
-    Some(head)
-  } else {
-    None
-  }
-}
-
-#[inline]
-fn mpsc_pop<S, M>(
-  slot: &ShardSlot<S, M>,
-  inner: &mut ShardInner<S, M>,
-  root: NonNull<u8>,
-) -> PopResult {
-  let mut head = inner.remote_head;
-  let mut next = mpsc_node_next(slot, root, head).load(Ordering::Acquire);
-  if head == REMOTE_STUB {
-    if next == REMOTE_NONE {
-      return if slot.remote_tail.0.load(Ordering::Acquire) == REMOTE_STUB {
-        PopResult::Empty
-      } else {
-        PopResult::Stalled
-      };
-    }
-    inner.remote_head = next;
-    head = next;
-    next = mpsc_node_next(slot, root, head).load(Ordering::Acquire);
-  }
-  if next != REMOTE_NONE {
-    inner.remote_head = next;
-    #[cfg(all(loom, test))]
-    // SAFETY: `head` is detached from the queue and no producer may access it again.
-    unsafe {
-      ptr::drop_in_place(
-        root
-          .byte_add(head & !REMOTE_REALLOC_FLAG)
-          .cast::<AtomicUsize>()
-          .as_ptr(),
-      );
-    }
-    return PopResult::Node(head);
-  }
-  let tail = slot.remote_tail.0.load(Ordering::Acquire);
-  if head != tail {
-    return PopResult::Stalled;
-  }
-  mpsc_push_stub(slot, root);
-  next = mpsc_node_next(slot, root, head).load(Ordering::Acquire);
-  if next != REMOTE_NONE {
-    inner.remote_head = next;
-    #[cfg(all(loom, test))]
-    // SAFETY: `head` is detached from the queue and no producer may access it again.
-    unsafe {
-      ptr::drop_in_place(
-        root
-          .byte_add(head & !REMOTE_REALLOC_FLAG)
-          .cast::<AtomicUsize>()
-          .as_ptr(),
-      );
-    }
-    PopResult::Node(head)
-  } else {
-    PopResult::Stalled
-  }
+  let raw_off = inner.taken;
+  // SAFETY: The block came out of the stack. So its push has written the link, and nobody else has it.
+  inner.taken = unsafe { RemoteLink::of(root, raw_off).read() }.below();
+  Some(raw_off)
 }
 
 /// Resettable atomic diagnostic event counters for concurrent arenas.
@@ -1717,15 +1649,14 @@ impl<A: SyncArenaBackend> RefUnwindSafe for SyncCell<A> {}
 
 impl<A: SyncArenaBackend> Drop for SyncCell<A> {
   fn drop(&mut self) {
-    let (live_allocs, any_stalled) = self.drain_and_count_live();
-    let can_destroy = live_allocs == 0 && !any_stalled;
+    let live_allocs = self.drain_and_count_live();
     self
       .presence
       .header()
       .arena_alive
       .store(false, Ordering::Release);
 
-    if can_destroy {
+    if live_allocs == 0 {
       #[cfg(rarena_asan_poison)]
       if self.backend.region().is_owned() {
         // SAFETY: Exclusive last-owner teardown with zero live allocations restores accessibility
@@ -1741,10 +1672,6 @@ impl<A: SyncArenaBackend> Drop for SyncCell<A> {
       }
     } else {
       self.backend.leak_backing();
-      if any_stalled {
-        // Conservatively retain shard slots if an external producer left a queue mid-push.
-        self.shards.leak();
-      }
     }
   }
 }
@@ -1994,10 +1921,12 @@ impl<A: SyncArenaBackend> SyncCell<A> {
     }
   }
 
-  /// Opportunistically drains up to `limit` linked nodes without touching `remote_tail` or
-  /// re-pushing `REMOTE_STUB`.
+  /// Recycles up to `limit` of the blocks that other threads have freed.
+  ///
+  /// It also ends without a limit while others go on freeing: the shard is locked, so it hands out no
+  /// block meanwhile.
   #[inline(never)]
-  fn drain_remote_fast(
+  fn drain_remote(
     &self,
     slot: &ShardSlot<A::Shard, <A::Metrics as MetricsPolicy>::Storage>,
     inner: &mut ShardInner<A::Shard, <A::Metrics as MetricsPolicy>::Storage>,
@@ -2006,39 +1935,13 @@ impl<A: SyncArenaBackend> SyncCell<A> {
     if !(A::HAS_SLAB || A::HAS_TLSF) {
       return;
     }
-    let mut drained = 0usize;
-    while drained < limit {
-      let Some(raw_off) = mpsc_pop_fast(slot, inner, self.usable_base) else {
-        break;
+    inner.drain_countdown = self.remote_drain_batch.saturating_sub(1);
+    for _ in 0..limit {
+      let Some(raw_off) = pop_remote(slot, inner, self.usable_base) else {
+        return;
       };
-      drained += 1;
       self.recycle_remote_node(inner, raw_off);
     }
-  }
-
-  /// Drains up to `limit` nodes (`usize::MAX` for full drain) from `slot`'s MPSC remote-free queue.
-  fn drain_remote(
-    &self,
-    slot: &ShardSlot<A::Shard, <A::Metrics as MetricsPolicy>::Storage>,
-    inner: &mut ShardInner<A::Shard, <A::Metrics as MetricsPolicy>::Storage>,
-    limit: usize,
-  ) -> DrainOutcome {
-    if !(A::HAS_SLAB || A::HAS_TLSF) {
-      return DrainOutcome::Empty;
-    }
-    inner.drain_countdown = self.remote_drain_batch.saturating_sub(1);
-    let mut drained = 0usize;
-    while drained < limit {
-      match mpsc_pop(slot, inner, self.usable_base) {
-        PopResult::Empty => return DrainOutcome::Empty,
-        PopResult::Stalled => return DrainOutcome::Stalled,
-        PopResult::Node(raw_off) => {
-          drained += 1;
-          self.recycle_remote_node(inner, raw_off);
-        }
-      }
-    }
-    DrainOutcome::Empty
   }
 
   /// Coalesced cross-shard scavenge pass serialized by Level-0 `scavenge_lock`.
@@ -2080,7 +1983,7 @@ impl<A: SyncArenaBackend> SyncCell<A> {
           .compare_exchange(cur, reaping, Ordering::AcqRel, Ordering::Acquire)
           .is_ok()
         {
-          let drain = self.drain_remote(slot, inner, usize::MAX);
+          self.drain_remote(slot, inner, usize::MAX);
           if A::HAS_SLAB {
             let _ = inner.engine.trim_slab_empty(&self.pool.0, 0);
           }
@@ -2090,9 +1993,8 @@ impl<A: SyncArenaBackend> SyncCell<A> {
           if A::HAS_EPOCH {
             let _ = inner.engine.epoch_scavenge_all(&self.pool.0);
           }
-          let quiescent =
-            drain == DrainOutcome::Empty && inner.engine.is_completely_empty_and_quiescent();
-          let next_word = if quiescent {
+          // A block that is not recycled yet is still live in its engine.
+          let next_word = if inner.engine.is_completely_empty_and_quiescent() {
             self.presence.next_free_or_exhausted(pm_gen, wrap)
           } else {
             pack_presence_word(SHARD_STATE_ABANDONED, pm_gen, wrap)
@@ -2102,7 +2004,7 @@ impl<A: SyncArenaBackend> SyncCell<A> {
         }
       }
     }
-    let _ = self.drain_remote(slot, inner, usize::MAX);
+    self.drain_remote(slot, inner, usize::MAX);
     if A::HAS_SLAB {
       let _ = inner.engine.trim_slab_empty(&self.pool.0, 0);
     }
@@ -2222,8 +2124,7 @@ impl<A: SyncArenaBackend> SyncCell<A> {
   ) -> Result<NonNull<[u8]>, Option<u64>> {
     if (A::HAS_SLAB || A::HAS_TLSF) && self.remote_drain_batch != 0 {
       if inner.drain_countdown == 0 {
-        inner.drain_countdown = self.remote_drain_batch - 1;
-        self.drain_remote_fast(slot, inner, self.remote_drain_batch as usize);
+        self.drain_remote(slot, inner, self.remote_drain_batch as usize);
       } else {
         inner.drain_countdown -= 1;
       }
@@ -2253,7 +2154,7 @@ impl<A: SyncArenaBackend> SyncCell<A> {
         Ok(block) => return Ok(block),
         Err(ShardAllocErr::NotEligible) => {}
         Err(ShardAllocErr::PoolExhausted) => {
-          let _ = self.drain_remote(slot, inner, usize::MAX);
+          self.drain_remote(slot, inner, usize::MAX);
           match inner.engine.try_alloc_slab_cached(layout, zeroed) {
             Ok(block) => return Ok(block),
             Err(ShardAllocErr::NotEligible) => {}
@@ -2283,7 +2184,7 @@ impl<A: SyncArenaBackend> SyncCell<A> {
       if let Ok(block) = inner.engine.try_alloc_tlsf_cached(layout, zeroed) {
         return Ok(block);
       }
-      let _ = self.drain_remote(slot, inner, usize::MAX);
+      self.drain_remote(slot, inner, usize::MAX);
       if let Ok(block) = inner.engine.try_alloc_tlsf_cached(layout, zeroed) {
         return Ok(block);
       }
@@ -2463,7 +2364,7 @@ impl<A: SyncArenaBackend> SyncCell<A> {
           }
         } else {
           if self.zero_on_free {
-            // SAFETY: Caller exclusively owns `[off .. off + old.size())` prior to MPSC push.
+            // SAFETY: Caller exclusively owns `[off .. off + old.size())` prior to the push.
             unsafe {
               self
                 .usable_base
@@ -2473,7 +2374,8 @@ impl<A: SyncArenaBackend> SyncCell<A> {
             }
           }
           if let Some(slot) = self.shards.as_slice().get(owner_shard as usize) {
-            mpsc_push_user(slot, self.usable_base, off);
+            // SAFETY: The page map says that `off` names such a block, and the caller frees it.
+            unsafe { push_remote(slot, self.usable_base, off) };
           }
         }
       }
@@ -2506,7 +2408,7 @@ impl<A: SyncArenaBackend> SyncCell<A> {
           }
         } else {
           if self.zero_on_free {
-            // SAFETY: Caller exclusively owns `[off .. off + old.size())` prior to MPSC push.
+            // SAFETY: Caller exclusively owns `[off .. off + old.size())` prior to the push.
             unsafe {
               self
                 .usable_base
@@ -2516,7 +2418,8 @@ impl<A: SyncArenaBackend> SyncCell<A> {
             }
           }
           if let Some(slot) = self.shards.as_slice().get(owner_shard as usize) {
-            mpsc_push_user(slot, self.usable_base, off);
+            // SAFETY: The page map says that `off` names such a block, and the caller frees it.
+            unsafe { push_remote(slot, self.usable_base, off) };
           }
         }
       }
@@ -2892,7 +2795,7 @@ impl<A: SyncArenaBackend> SyncCell<A> {
       SyncPageOwner::SmallSlab { owner_shard, .. }
       | SyncPageOwner::TlsfSpan { owner_shard, .. } => {
         if self.zero_on_free {
-          // SAFETY: Caller exclusively owns `[off .. off + old.size())` prior to MPSC push.
+          // SAFETY: Caller exclusively owns `[off .. off + old.size())` prior to the push.
           unsafe {
             self
               .usable_base
@@ -2918,7 +2821,9 @@ impl<A: SyncArenaBackend> SyncCell<A> {
           off
         };
         if let Some(slot) = self.shards.as_slice().get(owner_shard as usize) {
-          mpsc_push_user(slot, self.usable_base, raw_off);
+          // SAFETY: The page map says that `off` names such a block. Its bytes have moved, and the
+          // caller gives it up.
+          unsafe { push_remote(slot, self.usable_base, raw_off) };
         }
       }
       SyncPageOwner::HugeSpan { .. } => {}
@@ -3042,15 +2947,11 @@ impl<A: SyncArenaBackend> SyncCell<A> {
   }
 
   /// Exclusive drain and live count used by `try_destroy` and `Drop`.
-  fn drain_and_count_live(&mut self) -> (usize, bool) {
+  fn drain_and_count_live(&mut self) -> usize {
     let mut live = 0usize;
-    let mut any_stalled = false;
     for slot in self.shards.as_slice() {
       slot.lock.with(|inner| {
-        let outcome = self.drain_remote(slot, inner, usize::MAX);
-        if outcome == DrainOutcome::Stalled {
-          any_stalled = true;
-        }
+        self.drain_remote(slot, inner, usize::MAX);
         if A::HAS_EPOCH {
           inner.engine.epoch_sweep_all(&self.pool.0);
         }
@@ -3060,10 +2961,9 @@ impl<A: SyncArenaBackend> SyncCell<A> {
           .saturating_add(inner.engine.epoch_live_allocs());
       });
     }
-    live = live
+    live
       .saturating_add(self.huge_live_allocs.0.load(Ordering::Acquire))
-      .saturating_add(self.fallback_live_allocs.0.load(Ordering::Acquire));
-    (live, any_stalled)
+      .saturating_add(self.fallback_live_allocs.0.load(Ordering::Acquire))
   }
 
   pub(crate) fn stats(&self) -> ArenaStats {
@@ -3101,14 +3001,11 @@ impl<A: SyncArenaBackend> SyncCell<A> {
 
     let mut region_live = 0usize;
     let mut overflow_live = 0usize;
-    let mut stalled_queues = 0u16;
 
     let shards = self.shards.as_slice();
     for (i, slot) in shards.iter().enumerate() {
       slot.lock.with(|inner| {
-        if self.drain_remote(slot, inner, usize::MAX) == DrainOutcome::Stalled {
-          stalled_queues = stalled_queues.saturating_add(1);
-        }
+        self.drain_remote(slot, inner, usize::MAX);
         let s_live = inner.engine.slab_live_allocs();
         let t_live = inner.engine.tlsf_live_allocs();
         let e_live = if let Some(ref mut ep) = epoch_agg {
@@ -3210,7 +3107,6 @@ impl<A: SyncArenaBackend> SyncCell<A> {
         exhausted_shards,
         overflow_live_allocs: overflow_live,
         huge_live_allocs: huge_live,
-        stalled_queues_observed: stalled_queues,
       }),
       region_live_allocs: region_live,
       fallback_live_allocs: fallback_live,
@@ -3243,7 +3139,7 @@ impl<A: SyncArenaBackend> SyncCell<A> {
               .is_ok()
             {
               reaped_abandoned = true;
-              let drain = self.drain_remote(slot, inner, usize::MAX);
+              self.drain_remote(slot, inner, usize::MAX);
               if A::HAS_SLAB {
                 returned = returned.saturating_add(inner.engine.trim_slab_empty(&self.pool.0, 0));
               }
@@ -3253,9 +3149,8 @@ impl<A: SyncArenaBackend> SyncCell<A> {
               if A::HAS_EPOCH {
                 returned = returned.saturating_add(inner.engine.epoch_scavenge_all(&self.pool.0));
               }
-              let quiescent =
-                drain == DrainOutcome::Empty && inner.engine.is_completely_empty_and_quiescent();
-              let next_word = if quiescent {
+              // A block that is not recycled yet is still live in its engine.
+              let next_word = if inner.engine.is_completely_empty_and_quiescent() {
                 self.presence.next_free_or_exhausted(pm_gen, wrap)
               } else {
                 pack_presence_word(SHARD_STATE_ABANDONED, pm_gen, wrap)
@@ -3265,7 +3160,7 @@ impl<A: SyncArenaBackend> SyncCell<A> {
           }
         }
         if !reaped_abandoned {
-          let _ = self.drain_remote(slot, inner, usize::MAX);
+          self.drain_remote(slot, inner, usize::MAX);
           if A::HAS_SLAB {
             returned = returned.saturating_add(inner.engine.trim_slab_empty(&self.pool.0, 0));
           }
@@ -5364,8 +5259,8 @@ macro_rules! sync_control_methods {
       self.cell.take_diagnostics()
     }
 
-    /// Drains remote-free queues, flushes empty caches, reaps quiescent abandoned shards, and
-    /// optionally advises the OS to reclaim unlocked free physical pages.
+    /// Recycles what other threads have freed, flushes empty caches, reaps quiescent abandoned
+    /// shards, and optionally advises the OS to reclaim unlocked free physical pages.
     pub fn purge(&self, mode: PurgeMode) -> PurgeReport {
       self.cell.purge(mode)
     }
@@ -5414,15 +5309,15 @@ macro_rules! sync_epoch_methods {
 
 macro_rules! sync_owned_try_destroy {
   () => {
-    /// Explicitly destroys this arena if zero live allocations and zero stalled remote-free
-    /// queues remain, returning `Err((self, DestroyError::Busy { live_allocs }))` otherwise.
+    /// Explicitly destroys this arena if zero live allocations remain, returning
+    /// `Err((self, DestroyError::Busy { live_allocs }))` otherwise.
     #[allow(
       clippy::result_large_err,
       reason = "try_destroy returns ownership of Self on DestroyError::Busy by public API contract"
     )]
     pub fn try_destroy(mut self) -> Result<(), (Self, DestroyError)> {
-      let (live_allocs, any_stalled) = self.cell.drain_and_count_live();
-      if live_allocs == 0 && !any_stalled {
+      let live_allocs = self.cell.drain_and_count_live();
+      if live_allocs == 0 {
         drop(self);
         Ok(())
       } else {
@@ -6307,15 +6202,15 @@ impl<A: SyncArenaBackend> SyncHandle<A> {
   sync_control_methods!();
 
   /// Destroys the underlying arena if this is the sole remaining handle and zero live allocations
-  /// or stalled remote-free queues exist.
+  /// exist.
   ///
   /// Returns `DestroyError::SharedHandles { strong_count }` (with `strong_count >= 2`) if sibling
   /// handles remain live, or `DestroyError::Busy { live_allocs }` if allocations remain live.
   pub fn try_destroy(mut self) -> Result<(), (Self, DestroyError)> {
     loop {
       if let Some(cell) = Arc::get_mut(&mut self.cell) {
-        let (live_allocs, any_stalled) = cell.drain_and_count_live();
-        if live_allocs == 0 && !any_stalled {
+        let live_allocs = cell.drain_and_count_live();
+        if live_allocs == 0 {
           drop(self);
           return Ok(());
         }
