@@ -172,7 +172,8 @@ pub trait Engine<C: Config>: Sized {
   }
 
   /// Return whether releasing the block rewound the active tail of the epoch engine. `freed` gets the
-  /// length of the whole payload, including any slack beyond `old`.
+  /// length of the whole payload, including any slack beyond `old`, before anything rare happens. So it
+  /// has to survive nothing.
   ///
   /// # Safety
   /// `addr` identifies a live, exclusively owned block of this engine that fits `old`, and `id` is
@@ -478,12 +479,10 @@ impl<P: TlsfProfile, C: Config> Engine<C> for Spans<P, C> {
     freed: impl FnOnce(usize),
   ) -> bool {
     // SAFETY: The page map names `id` for the span of this live block.
-    let len = unsafe {
-      let len = self.tlsf.usable_len(addr);
+    unsafe {
+      freed(self.tlsf.usable_len(addr));
       self.tlsf.deallocate_with_id(pool, id, addr);
-      len
-    };
-    freed(len);
+    }
     false
   }
 
@@ -606,10 +605,9 @@ impl<C: Config> Engine<C> for EpochEngine<C> {
     old: Layout,
     freed: impl FnOnce(usize),
   ) -> bool {
-    // SAFETY: `addr` and `old` identify a live block of this engine.
-    let rewound = unsafe { self.deallocate_addr(pool, addr, old) };
     freed(old.size());
-    rewound
+    // SAFETY: `addr` and `old` identify a live block of this engine.
+    unsafe { self.deallocate_addr(pool, addr, old) }
   }
 
   #[inline(always)]
