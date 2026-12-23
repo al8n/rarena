@@ -1743,7 +1743,7 @@ fn asan_sync_uaf_remote_and_redzone_negative_controls() {
           .join()
           .unwrap();
         });
-        // Drain remote queue so owner shard reclaims & poisons the freed slot.
+        // Drain the stack, so that the shard of the owner recycles and poisons the freed slot.
         let _ = arena.stats();
         // SAFETY: Intentional negative control: read remotely freed slot after owner drain poison.
         unsafe {
