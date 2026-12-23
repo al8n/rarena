@@ -24,14 +24,15 @@ use super::super::{
     assert_slab_config,
   },
   engine::{Engine, EpochOf, SlabOf, SpansOf},
+  epoch::ChunkRules,
   error::InitError,
   granule::{DESC_NONE, Span},
   local::Resize,
-  math::{abs_align_pad, bytes_to_granules_ceil, granule_size, granules_to_bytes},
+  math::{abs_align_pad, bytes_to_granules_ceil, granule_size, granules_to_bytes, run_for},
   options::{EpochOptions, TlsfOptions},
   slab::{FREE_NONE, PageListState, SlabAccess, SlabEngine, SlabMeta, scrub as slab_scrub},
   stats::{EpochStats, SlabStats, TlsfStats},
-  tlsf::{Carve, SpanBounds, SpanState, TlsfCore, TlsfSpanMeta},
+  tlsf::{Carve, SpanBounds, SpanState, SpanWindow, TlsfCore, TlsfSpanMeta},
 };
 use super::{
   lock::SyncLock,
@@ -47,7 +48,8 @@ pub struct PoolState<C> {
   pub(crate) slab_descs: Option<SyncDescriptorPool<SlabMeta>>,
   pub(crate) tlsf_descs: Option<SyncDescriptorPool<TlsfSpanMeta>>,
   pub(crate) epoch_descs: Option<SyncDescriptorPool<SyncChunkMeta>>,
-  pub(crate) total_epoch_chunks: usize,
+  /// What the epoch chunks of all shards count for `max_chunks`, in granules.
+  epoch_granules: usize,
 }
 
 impl<C: Config> PoolState<C> {
@@ -96,7 +98,7 @@ impl<C: Config> PoolState<C> {
         slab_descs,
         tlsf_descs,
         epoch_descs,
-        total_epoch_chunks: 0,
+        epoch_granules: 0,
       }),
       Err(err) => {
         #[cfg(all(loom, test))]
@@ -158,13 +160,12 @@ pub struct Place {
   pub(crate) poison: bool,
 }
 
-/// Failure classification from shard allocation distinguishing an unsupported request from pool
-/// or chunk-cap exhaustion that may succeed after a coalesced cross-shard scavenge.
+/// Why a shard has refused a block.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ShardAllocErr {
-  /// Request does not fit the engine's size/alignment limits (scavenge cannot help).
+  /// It serves no block of this size or alignment, whatever comes back to the pool.
   NotEligible,
-  /// Underlying granule pool or `EpochOptions::max_chunks` is exhausted.
+  /// The pool, or `EpochOptions::max_chunks`, has nothing left for this block.
   PoolExhausted,
 }
 
@@ -854,6 +855,8 @@ pub struct SyncTlsfShard<P: TlsfProfile, C> {
   empty_span_list: u32,
   empty_spans_cached: usize,
   owned_spans: usize,
+  /// The active spans that are shorter than `span_granules`.
+  short_spans: usize,
   _config: PhantomData<C>,
 }
 
@@ -888,6 +891,7 @@ impl<P: TlsfProfile, C: Config> SyncTlsfShard<P, C> {
       empty_span_list: DESC_NONE,
       empty_spans_cached: 0,
       owned_spans: 0,
+      short_spans: 0,
       _config: PhantomData,
     }
   }
@@ -999,56 +1003,61 @@ impl<P: TlsfProfile, C: Config> SyncTlsfShard<P, C> {
   ) -> Result<NonNull<[u8]>, ShardAllocErr> {
     let root = self.root;
     let usable_len = self.usable_len;
+    let window = SpanWindow {
+      root,
+      usable_len,
+      first: self.metadata_reserved_bytes,
+      page_shift: C::GRANULE_SHIFT,
+    };
     let span_granules = self.span_granules;
-    let plan = pool_lock.with(|pool| {
-      // If even a granule-aligned span of `span_granules` cannot fit `layout`, fail as NotEligible
-      // so caller doesn't waste a scavenge pass.
-      let mut fit_failed = false;
-      let PoolState {
-        granules,
-        tlsf_descs,
-        ..
-      } = pool;
-      let descs = tlsf_descs.as_mut().ok_or(ShardAllocErr::NotEligible)?;
-      let acquired = descs.acquire(
-        granules,
-        span_granules,
-        granule_size(C::GRANULE_SHIFT),
-        |id| SyncTagMode::TlsfSpan {
-          pagemap_gen,
-          owner_shard: shard_idx,
-          desc_id: id,
-        },
-        |span| {
-          let end = span.offset.checked_add(span.bytes).ok_or(AllocError)?;
-          let bounds =
-            SpanBounds::new::<P>(root, usable_len, span.offset, end).map_err(|_| AllocError)?;
-          match Carve::fresh::<P>(root, bounds, layout) {
-            Some(plan) => Ok((bounds, plan)),
-            None => {
-              fit_failed = true;
-              Err(AllocError)
-            }
-          }
-        },
-        |span, (bounds, _)| TlsfSpanMeta {
-          span,
-          first_hdr_off: bounds.first_header,
-          sentinel_off: bounds.end_sentinel,
-          live_allocs: 1,
-          prev: DESC_NONE,
-          next: DESC_NONE,
-          cache_state: SpanState::Active,
-        },
-      );
-      match acquired {
-        Ok((_, _, (_, plan))) => Ok(plan),
-        Err(_) if fit_failed => Err(ShardAllocErr::NotEligible),
-        Err(_) => Err(ShardAllocErr::PoolExhausted),
-      }
-    })?;
+    let (plan, count) = pool_lock
+      .with(|pool| -> Result<_, AllocError> {
+        let PoolState {
+          granules,
+          tlsf_descs,
+          ..
+        } = pool;
+        let descs = tlsf_descs.as_mut().ok_or(AllocError)?;
+        let count = window
+          .next_len::<P>(
+            span_granules,
+            layout,
+            granules.free_granule_count(),
+            |count| granules.find_span(count).is_some(),
+          )
+          .ok_or(AllocError)?;
+        let (_, _, (_, plan)) = descs.acquire(
+          granules,
+          count,
+          granule_size(C::GRANULE_SHIFT),
+          |id| SyncTagMode::TlsfSpan {
+            pagemap_gen,
+            owner_shard: shard_idx,
+            desc_id: id,
+          },
+          |span| {
+            let end = span.offset.checked_add(span.bytes).ok_or(AllocError)?;
+            let bounds =
+              SpanBounds::new::<P>(root, usable_len, span.offset, end).map_err(|_| AllocError)?;
+            let plan = Carve::fresh::<P>(root, bounds, layout).ok_or(AllocError)?;
+            Ok((bounds, plan))
+          },
+          |span, (bounds, _)| TlsfSpanMeta {
+            span,
+            first_hdr_off: bounds.first_header,
+            sentinel_off: bounds.end_sentinel,
+            live_allocs: 1,
+            prev: DESC_NONE,
+            next: DESC_NONE,
+            cache_state: SpanState::Active,
+          },
+        )?;
+        Ok((plan, count))
+      })
+      .map_err(|AllocError| ShardAllocErr::PoolExhausted)?;
     self.active_spans += 1;
     self.owned_spans += 1;
+    self.short_spans += usize::from(count < span_granules);
     self.live_allocs += 1;
     // SAFETY: Fresh span was validated and published atomically under `pool.lock`.
     Ok(unsafe {
@@ -1140,6 +1149,7 @@ impl<P: TlsfProfile, C: Config> SyncTlsfShard<P, C> {
       }
     });
     self.owned_spans -= 1;
+    self.short_spans -= usize::from(span.count < self.span_granules);
     span.bytes
   }
 
@@ -1175,7 +1185,10 @@ impl<P: TlsfProfile, C: Config> SyncTlsfShard<P, C> {
 
     self.active_spans -= 1;
     let limit = cache_limit.load(Ordering::Acquire);
-    if self.empty_spans_cached < limit {
+    // SAFETY: `id` names the span that has just become empty.
+    let short = unsafe { self.meta_ref(id) }.span.count < self.span_granules;
+    // A short span goes back at once: next to its neighbours, it can become a run of full length.
+    if !short && self.empty_spans_cached < limit {
       // SAFETY: Coalescing the final allocation detached the entire span extent.
       unsafe { self.core.publish(self.root, merged) };
       let old_head = self.empty_span_list;
@@ -1239,6 +1252,7 @@ impl<P: TlsfProfile, C: Config> SyncTlsfShard<P, C> {
       .largest_free_block_bytes
       .max(s.largest_free_block_bytes());
     out.active_spans = out.active_spans.saturating_add(s.active_spans());
+    out.short_spans = out.short_spans.saturating_add(self.short_spans);
     out.empty_cached_spans = out
       .empty_cached_spans
       .saturating_add(s.empty_cached_spans());
@@ -1449,10 +1463,9 @@ pub struct SyncEpochShard<C> {
   active: Option<u32>,
   epoch_dir: NonNull<AtomicPtr<u8>>,
   root: NonNull<u8>,
-  chunk_granules: u32,
+  rules: ChunkRules,
   chunk_cap: usize,
   initial_chunks: usize,
-  max_chunks: Option<usize>,
   release_excess_chunks: bool,
   zero_on_free: bool,
   idle_head: u32,
@@ -1464,6 +1477,8 @@ pub struct SyncEpochShard<C> {
   oversize_cursor: u32,
   owned_ordinary_chunks: usize,
   owned_oversize_chunks: usize,
+  /// The ordinary chunks that are shorter than the rules say.
+  short_chunks: usize,
   _config: PhantomData<C>,
 }
 
@@ -1477,10 +1492,9 @@ impl<C: Config> SyncEpochShard<C> {
     opts: EpochOptions,
     zero_on_free: bool,
   ) -> Result<Self, InitError> {
-    let chunk_granules = bytes_to_granules_ceil(opts.chunk_size(), C::GRANULE_SHIFT)
-      .ok_or(InitError::InvalidOptions)?;
+    let rules = ChunkRules::new(opts, C::GRANULE_SHIFT).ok_or(InitError::InvalidOptions)?;
     let chunk_cap =
-      granules_to_bytes(chunk_granules, C::GRANULE_SHIFT).ok_or(InitError::CapacityTooSmall)?;
+      granules_to_bytes(rules.chunk, C::GRANULE_SHIFT).ok_or(InitError::CapacityTooSmall)?;
     let sentinel = Self::empty_ptr();
     Ok(Self {
       active_ptr: sentinel,
@@ -1491,10 +1505,9 @@ impl<C: Config> SyncEpochShard<C> {
       active: None,
       epoch_dir,
       root: at.root,
-      chunk_granules,
+      rules,
       chunk_cap,
       initial_chunks: opts.initial_chunks(),
-      max_chunks: opts.max_chunks(),
       release_excess_chunks: opts.release_excess_chunks(),
       zero_on_free,
       idle_head: DESC_NONE,
@@ -1506,6 +1519,7 @@ impl<C: Config> SyncEpochShard<C> {
       oversize_cursor: DESC_NONE,
       owned_ordinary_chunks: 0,
       owned_oversize_chunks: 0,
+      short_chunks: 0,
       _config: PhantomData,
     })
   }
@@ -1761,15 +1775,17 @@ impl<C: Config> SyncEpochShard<C> {
       self.owned_oversize_chunks -= 1;
     } else {
       self.owned_ordinary_chunks -= 1;
+      self.short_chunks -= usize::from(count < self.rules.chunk);
     }
+    let counted = self.rules.counted(count);
     pool_lock.with(|pool| {
       let PoolState {
         granules,
         epoch_descs,
-        total_epoch_chunks,
+        epoch_granules,
         ..
       } = pool;
-      *total_epoch_chunks -= 1;
+      *epoch_granules -= counted;
       granules.release_span(start, count);
       if let Some(descs) = epoch_descs.as_mut() {
         // SAFETY: `PageMap` and all shard lists are now free of `id`, and quiescence was proven.
@@ -1780,7 +1796,13 @@ impl<C: Config> SyncEpochShard<C> {
   }
 
   fn idle_or_retire(&mut self, pool_lock: &SyncLock<PoolState<C>>, id: u32) -> usize {
-    if self.release_excess_chunks && self.idle_len >= self.initial_chunks {
+    // SAFETY: `id` is a detached quiescent Live chunk owned by this shard.
+    let (_, count) = unsafe { chunk_read_start_count(self.chunk_ptr(id)) };
+    // Every idle chunk holds any ordinary block. A short one goes back: next to its neighbours, it can
+    // become a run of full length.
+    if count < self.rules.chunk
+      || (self.release_excess_chunks && self.idle_len >= self.initial_chunks)
+    {
       self.retire_chunk(pool_lock, id)
     } else {
       self.push_idle(id);
@@ -1939,48 +1961,39 @@ impl<C: Config> SyncEpochShard<C> {
     first: Layout,
   ) -> Result<(u32, Placement), ShardAllocErr> {
     let root_addr = self.root.addr().get();
-    let chunk_granules = self.chunk_granules;
-    let max_chunks = self.max_chunks.unwrap_or(usize::MAX);
-    let (id, place) = pool_lock.with(|pool| {
-      if pool.total_epoch_chunks >= max_chunks {
-        return Err(ShardAllocErr::PoolExhausted);
-      }
-      let mut fit_failed = false;
+    let rules = self.rules;
+    let (id, place, count) = pool_lock.with(|pool| -> Result<_, ShardAllocErr> {
       let PoolState {
         granules,
         epoch_descs,
-        total_epoch_chunks,
+        epoch_granules,
         ..
       } = pool;
       let descs = epoch_descs.as_mut().ok_or(ShardAllocErr::NotEligible)?;
-      let acquired = descs.acquire(
-        granules,
-        chunk_granules,
-        granule_size(C::GRANULE_SHIFT),
-        |id| SyncTagMode::BumpEpoch {
-          pagemap_gen,
-          owner_shard: shard_idx,
-          desc_id: id,
-        },
-        |span| match placement(root_addr + span.offset, 0, span.bytes, first) {
-          Some(place) => Ok(place),
-          None => {
-            fit_failed = true;
-            Err(AllocError)
-          }
-        },
-        |span, _| SyncChunkMeta::new(span, SyncChunkState::Idle, 0),
-      );
-      match acquired {
-        Ok((id, _, place)) => {
-          *total_epoch_chunks += 1;
-          Ok((id, place))
-        }
-        Err(_) if fit_failed => Err(ShardAllocErr::NotEligible),
-        Err(_) => Err(ShardAllocErr::PoolExhausted),
-      }
+      let count = rules
+        .next_len(*epoch_granules, run_for(first, C::GRANULE_SHIFT), |count| {
+          granules.find_span(count).is_some()
+        })
+        .ok_or(ShardAllocErr::PoolExhausted)?;
+      let (id, _, place) = descs
+        .acquire(
+          granules,
+          count,
+          granule_size(C::GRANULE_SHIFT),
+          |id| SyncTagMode::BumpEpoch {
+            pagemap_gen,
+            owner_shard: shard_idx,
+            desc_id: id,
+          },
+          |span| placement(root_addr + span.offset, 0, span.bytes, first).ok_or(AllocError),
+          |span, _| SyncChunkMeta::new(span, SyncChunkState::Idle, 0),
+        )
+        .map_err(|AllocError| ShardAllocErr::PoolExhausted)?;
+      *epoch_granules += rules.counted(count);
+      Ok((id, place, count))
     })?;
     self.owned_ordinary_chunks += 1;
+    self.short_chunks += usize::from(count < rules.chunk);
     Ok((id, place))
   }
 
@@ -1994,20 +2007,22 @@ impl<C: Config> SyncEpochShard<C> {
     shard_idx: u16,
     layout: Layout,
   ) -> Result<NonNull<[u8]>, ShardAllocErr> {
-    let count =
-      bytes_to_granules_ceil(layout.size(), C::GRANULE_SHIFT).ok_or(ShardAllocErr::NotEligible)?;
-    let max_chunks = self.max_chunks.unwrap_or(usize::MAX);
+    let rules = self.rules;
+    // `max_chunks` can rule out a block for good. Then nothing that is given back helps it.
+    let count = bytes_to_granules_ceil(layout.size(), C::GRANULE_SHIFT)
+      .filter(|&count| rules.allow(count, 0))
+      .ok_or(ShardAllocErr::NotEligible)?;
     let generation = next_gen.fetch_add(1, Ordering::Relaxed);
     let (id, offset) = pool_lock.with(|pool| {
-      if pool.total_epoch_chunks >= max_chunks {
-        return Err(ShardAllocErr::PoolExhausted);
-      }
       let PoolState {
         granules,
         epoch_descs,
-        total_epoch_chunks,
+        epoch_granules,
         ..
       } = pool;
+      if !rules.allow(count, *epoch_granules) {
+        return Err(ShardAllocErr::PoolExhausted);
+      }
       let descs = epoch_descs.as_mut().ok_or(ShardAllocErr::NotEligible)?;
       let (id, span, ()) = descs
         .acquire(
@@ -2022,8 +2037,8 @@ impl<C: Config> SyncEpochShard<C> {
           |_| Ok(()),
           |span, _| SyncChunkMeta::new(span, SyncChunkState::Oversize, generation),
         )
-        .map_err(|_| ShardAllocErr::PoolExhausted)?;
-      *total_epoch_chunks += 1;
+        .map_err(|AllocError| ShardAllocErr::PoolExhausted)?;
+      *epoch_granules += rules.counted(count);
       Ok((id, span.offset))
     })?;
     self.owned_oversize_chunks += 1;
@@ -2342,7 +2357,7 @@ impl<C: Config> SyncEpochShard<C> {
   }
 
   /// Aggressively flushes every quiescent chunk (including an empty `Active` chunk and all `Idle`
-  /// chunks down to `0`) for `scavenge_all_shards()` and `Abandoned` shard reaping.
+  /// chunks down to `0`), for a pass over all shards and for a shard whose thread has gone.
   pub(crate) fn scavenge_all(&mut self, pool_lock: &SyncLock<PoolState<C>>) -> usize {
     let mut bytes = self.sweep_lists(pool_lock, usize::MAX, true);
     if self.active.is_some()
@@ -2378,6 +2393,7 @@ impl<C: Config> SyncEpochShard<C> {
       .owned_oversize_chunks
       .saturating_add(self.owned_oversize_chunks);
     out.idle_chunks = out.idle_chunks.saturating_add(self.idle_len);
+    out.short_chunks = out.short_chunks.saturating_add(self.short_chunks);
     out.epoch_region_live_allocs = out.epoch_region_live_allocs.saturating_add(live);
     live
   }
