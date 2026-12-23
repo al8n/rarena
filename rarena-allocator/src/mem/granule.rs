@@ -19,6 +19,7 @@ use super::{
     granule_range_bytes, granule_size, granules_to_bytes, is_valid_page_shift,
     meta_granules_for_descriptors, metas_per_granule,
   },
+  scrub::scrub,
 };
 
 pub(crate) const DESC_NONE: u32 = u32::MAX;
@@ -901,7 +902,7 @@ impl<C: Config> GranulePool<C> {
   pub(crate) unsafe fn deallocate_huge(&mut self, start: u32, count: u32, zero_on_free: bool) {
     if zero_on_free && let Some(span) = self.span(start, count) {
       // SAFETY: The caller relinquished all `span.bytes` bytes before returning the run.
-      unsafe { self.ptr_at(span.offset).as_ptr().write_bytes(0, span.bytes) };
+      unsafe { scrub(self.ptr_at(span.offset), span.bytes) };
     }
     self.free_granules(start, count);
   }
@@ -946,12 +947,7 @@ impl<C: Config> GranulePool<C> {
       let bytes = granules_to_bytes(new_g, C::GRANULE_SHIFT)?;
       if zero_on_free {
         // SAFETY: The discarded tail is still exclusively owned by the source.
-        unsafe {
-          source
-            .byte_add(bytes)
-            .as_ptr()
-            .write_bytes(0, span.bytes - bytes)
-        };
+        unsafe { scrub(source.byte_add(bytes), span.bytes - bytes) };
       }
       // Publish retained boundaries before releasing the tail so backward coalescing never merges it.
       self.set_page(start, PageMapEntry(0xa000_0000 | new_g));

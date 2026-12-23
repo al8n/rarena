@@ -18,6 +18,7 @@ use super::{
   error::InitError,
   local::Resize,
   math::abs_align_pad,
+  scrub::scrub,
   stats::TlsfStats,
 };
 
@@ -56,15 +57,6 @@ pub(crate) unsafe fn restore(start: NonNull<u8>, len: usize) {
   unsafe { __asan_unpoison_memory_region(start.as_ptr(), len) };
 }
 
-/// # Safety
-/// The caller owns all len accessible bytes at off, including any slack.
-#[cold]
-#[inline(never)]
-unsafe fn scrub(root: NonNull<u8>, off: usize, len: usize) {
-  // SAFETY: The exclusive range still belongs to the relinquished allocation.
-  unsafe { root.byte_add(off).as_ptr().write_bytes(0, len) };
-}
-
 impl<P: TlsfProfile> TlsfCore<P> {
   // Metadata lives in the backing, disjoint from the head tables. Copy the
   // access policy so a checked head slot can stay borrowed across a read.
@@ -101,7 +93,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
     // SAFETY: Scrubbing precedes both poisoning and reuse for metadata.
     unsafe {
       if zero_on_free {
-        scrub(root, off, len);
+        scrub(root.byte_add(off), len);
       }
       #[cfg(rarena_asan_poison)]
       if self.poison {

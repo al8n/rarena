@@ -30,7 +30,8 @@ use super::super::{
   local::Resize,
   math::{abs_align_pad, bytes_to_granules_ceil, granule_size, granules_to_bytes, run_for},
   options::{EpochOptions, TlsfOptions},
-  slab::{FREE_NONE, PageListState, SlabAccess, SlabEngine, SlabMeta, scrub as slab_scrub},
+  scrub::scrub,
+  slab::{FREE_NONE, PageListState, SlabAccess, SlabEngine, SlabMeta},
   stats::{EpochStats, SlabStats, TlsfStats},
   tlsf::{Carve, SpanBounds, SpanState, SpanWindow, TlsfCore, TlsfSpanMeta},
 };
@@ -718,7 +719,7 @@ impl<C: Config> SyncSlabShard<C> {
       let slot_ptr = unsafe { meta.page_base.byte_add(ptr_off_in_page) };
       if zero_on_free {
         // SAFETY: Scrub entire physical slot BEFORE writing freelist link or updating bitmap bits.
-        unsafe { slab_scrub(slot_ptr, slot_size) };
+        unsafe { scrub(slot_ptr, slot_size) };
       }
       #[cfg(rarena_asan_poison)]
       if access.poison {
@@ -1441,13 +1442,6 @@ fn placement(base: usize, cursor: usize, cap: usize, layout: Layout) -> Option<P
   let start = cursor.checked_add(abs_align_pad(base, cursor, layout.align())?)?;
   let end = start.checked_add(layout.size())?;
   (end <= cap).then_some(Placement { start, end })
-}
-
-#[cold]
-#[inline(never)]
-unsafe fn epoch_scrub(block: NonNull<u8>, len: usize) {
-  // SAFETY: Caller exclusively owns these relinquished payload bytes.
-  unsafe { block.as_ptr().write_bytes(0, len) };
 }
 
 const EPOCH_SWEEP_BUDGET: usize = 64;
@@ -2188,7 +2182,7 @@ impl<C: Config> SyncEpochShard<C> {
       let block = unsafe { self.active_ptr.byte_sub(old.size()) };
       if self.zero_on_free {
         // SAFETY: Caller relinquished `0..old.size()`.
-        unsafe { epoch_scrub(block, old.size()) };
+        unsafe { scrub(block, old.size()) };
       }
       self.active_local_net_allocs -= 1;
       if C::EPOCH_AUTO_RESET && self.active_live() == 0 {
@@ -2209,7 +2203,7 @@ impl<C: Config> SyncEpochShard<C> {
     }
     if self.zero_on_free {
       // SAFETY: `rel..rel+old.size()` lies inside this active chunk's payload.
-      unsafe { epoch_scrub(self.active_base.byte_add(rel), old.size()) };
+      unsafe { scrub(self.active_base.byte_add(rel), old.size()) };
     }
     self.active_local_net_allocs -= 1;
     if C::EPOCH_AUTO_RESET && self.active_live() == 0 {
@@ -2240,7 +2234,7 @@ impl<C: Config> SyncEpochShard<C> {
     if self.zero_on_free {
       let off = addr - self.root.addr().get();
       // SAFETY: Caller relinquished `0..old.size()` at `off`.
-      unsafe { epoch_scrub(self.root.byte_add(off), old.size()) };
+      unsafe { scrub(self.root.byte_add(off), old.size()) };
     }
     // SAFETY: `id` is a Live chunk owned by this shard.
     let ptr = unsafe { self.chunk_ptr(id) };
@@ -2296,7 +2290,7 @@ impl<C: Config> SyncEpochShard<C> {
     let new_end = unsafe { block.byte_add(new.size()) };
     if self.zero_on_free && new.size() < old.size() {
       // SAFETY: Discarded tail belongs exclusively to the caller until cursor rewind.
-      unsafe { epoch_scrub(new_end, old.size() - new.size()) };
+      unsafe { scrub(new_end, old.size() - new.size()) };
     }
     self.active_ptr = new_end;
     if grow_zeroed && old.size() < new.size() {

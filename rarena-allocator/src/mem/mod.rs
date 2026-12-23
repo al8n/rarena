@@ -22,6 +22,7 @@ pub(crate) mod losses;
 pub(crate) mod math;
 pub(crate) mod options;
 pub(crate) mod region;
+pub(crate) mod scrub;
 pub(crate) mod slab;
 pub(crate) mod stats;
 #[cfg(all(
