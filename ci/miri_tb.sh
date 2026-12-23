@@ -58,4 +58,4 @@ done
 
 echo "=== Miri Tree Borrows: Job C (isolated leak tests) ==="
 MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-tree-borrows -Zmiri-ignore-leaks" \
-  cargo miri test -p rarena-allocator --target "$TARGET" --test mem_leaks
+  cargo miri test -p rarena-allocator --target "$TARGET" --test mem_leaks --test mem_losses

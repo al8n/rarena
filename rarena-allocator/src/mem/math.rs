@@ -53,8 +53,14 @@ pub(crate) const fn run_for(layout: Layout, page_shift: u32) -> Option<u32> {
 ///
 /// At worst, every granule that is left is a span of its own and all of them belong to one engine.
 #[inline]
-pub(crate) const fn descriptor_granules(data: u32, engines: u32, page_shift: u32) -> u32 {
-  data.div_ceil(metas_per_granule(page_shift) as u32 + engines)
+pub(crate) const fn descriptor_granules(data: u32, engines: u32, page_shift: u32) -> Option<u32> {
+  // One granule of descriptors serves the spans in as many granules as it has slots, and it stands
+  // beside one for each other engine. The checked division has no way to panic.
+  let served = (metas_per_granule(page_shift) as u32).saturating_add(engines);
+  match data.checked_add(served.saturating_sub(1)) {
+    Some(sum) => sum.checked_div(served),
+    None => None,
+  }
 }
 
 /// Rounds `val` up to the next multiple of power-of-two `align`, returning `None` on overflow.
