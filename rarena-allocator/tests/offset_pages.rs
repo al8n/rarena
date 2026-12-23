@@ -61,6 +61,12 @@ fn fill<A: Allocator + Debug>(arena: &A) {
   assert!(unsafe { arena.get_bytes(offset, bytes.len()) } == bytes);
 }
 
+/// Whether a transparent huge page has 2 MiB here. It has on Linux with ordinary pages of 4 KiB.
+fn has_pages_of_2_mib() -> bool {
+  std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size")
+    .is_ok_and(|size| size.trim() == "2097152")
+}
+
 /// Creates an arena in a new file.
 fn create<A: Allocator>(options: Options, path: &Path) -> std::io::Result<A> {
   let options = options
@@ -135,11 +141,12 @@ fn a_capacity_without_whole_pages_is_refused() {
 }
 
 fn a_transparent_arena_begins_at_a_huge_page<A: Allocator + Debug>() {
-  for unify in [false, true] {
+  for (unify, stack) in [(false, false), (true, false), (true, true)] {
     // All of them at once, so that not each can lie there by chance.
     let arenas = [2 * MIB, 2 * MIB + 1, 3 * MIB, 5 * MIB - 1].map(|capacity| {
       let arena = Options::new()
         .with_unify(unify)
+        .with_stack(stack)
         .with_capacity(capacity)
         .with_huge_pages(HugePagePolicy::Transparent)
         .map_anon::<A>()
@@ -148,7 +155,7 @@ fn a_transparent_arena_begins_at_a_huge_page<A: Allocator + Debug>() {
       arena
     });
     for arena in &arenas {
-      if cfg!(target_os = "linux") {
+      if has_pages_of_2_mib() {
         assert_eq!(arena.raw_ptr().addr() % (2 << 20), 0);
       } else {
         assert_eq!(arena.huge_pages(), HugePagePolicy::None);
@@ -220,6 +227,8 @@ fn a_lock_holds_or_is_an_error<A: Allocator + Debug>() {
     Error::Io(ErrorKind::Unsupported)
   );
   let anonymous = options.map_anon::<A>();
+  // The arena of the file begins inside a page.
+  let options = options.with_offset(8);
   let file = create::<A>(options, &path);
   if cfg!(windows) {
     assert_eq!(anonymous.unwrap_err().kind(), ErrorKind::Unsupported);
@@ -253,7 +262,7 @@ fn an_arena_keeps_its_settings_when_it_gets_another_capacity() {
     for capacity in [3 * MIB, 4 * MIB + 1, MIB + 1, 2 * MIB] {
       arena.truncate(capacity as usize).unwrap();
       assert_eq!(arena.capacity(), capacity as usize);
-      if cfg!(target_os = "linux") && arena.is_map_anon() && capacity >= 2 * MIB {
+      if has_pages_of_2_mib() && arena.is_map_anon() && capacity >= 2 * MIB {
         assert_eq!(arena.raw_ptr().addr() % (2 << 20), 0);
       }
       // SAFETY: `TEXT` was written there, and nobody writes to it.
@@ -463,15 +472,15 @@ mod system {
   }
 
   fn transparent_pages_are_huge<A: Allocator + Debug>() {
+    assert!(has_pages_of_2_mib());
     let setting = fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled").unwrap();
     let given = !setting.contains("[never]");
     let options = Options::new()
       .with_capacity(6 * MIB)
       .with_huge_pages(HugePagePolicy::Transparent);
-    for options in [
-      options.with_prefault(PreFault::All),
-      options.with_mlock(true),
-    ] {
+    let touched = options.with_prefault(PreFault::All);
+    // From Linux 6.7 on, `MAP_STACK` alone keeps huge pages away.
+    for options in [touched, touched.with_stack(true), options.with_mlock(true)] {
       let arena = options.map_anon::<A>().unwrap();
       let huge = in_huge_pages(&arena);
       if given {
@@ -492,11 +501,13 @@ mod system {
     let options = Options::new().with_capacity(MIB).with_unify(true);
 
     let all = options.with_prefault(PreFault::All);
+    let part = options.with_prefault(PreFault::Bytes(100_000));
     for arena in [
       all.alloc::<A>().unwrap(),
       all.map_anon::<A>().unwrap(),
       create::<A>(all, &dir.path().join("arena")).unwrap(),
       options.with_mlock(true).map_anon::<A>().unwrap(),
+      part.with_mlock(true).map_anon::<A>().unwrap(),
     ] {
       let (count, present) = pages(&arena);
       assert_eq!(present, count);
@@ -506,19 +517,16 @@ mod system {
     let arena = options.map_anon::<A>().unwrap();
     assert_eq!(pages(&arena).1, 1);
 
-    let part = options.with_prefault(PreFault::Bytes(100_000));
-    for options in [part, part.with_mlock(true)] {
-      let arena = options.map_anon::<A>().unwrap();
-      let bytes = arena.data_offset() + 100_000;
-      assert_eq!(pages(&arena).1, bytes.div_ceil(arena.page_size()));
-    }
+    let arena = part.map_anon::<A>().unwrap();
+    let bytes = arena.data_offset() + 100_000;
+    assert_eq!(pages(&arena).1, bytes.div_ceil(arena.page_size()));
   }
 
   fn a_lock_ends_with_the_arena<A: Allocator + Debug>() {
     let dir = tempfile::tempdir().unwrap();
     let before = locked();
     let options = Options::new().with_capacity(MIB).with_unify(true);
-    let whole = options.with_mlock(true);
+    let whole = options.with_mlock(true).with_prefault(PreFault::Bytes(1));
 
     let arena = whole.map_anon::<A>().unwrap();
     assert_eq!(locked() - before, 1 << 20);
@@ -533,6 +541,16 @@ mod system {
     let arena = options.with_lock_meta(true).map_anon::<A>().unwrap();
     assert_eq!(locked() - before, arena.page_size());
     drop(arena);
+    assert_eq!(locked(), before);
+
+    // A part that begins inside a page and ends in the next one.
+    let arena = options.map_anon::<A>().unwrap();
+    let page = arena.page_size();
+    // SAFETY: The range lies in the arena.
+    unsafe { arena.mlock(page + 100, page) }.unwrap();
+    assert_eq!(locked() - before, 2 * page);
+    // SAFETY: As above.
+    unsafe { arena.munlock(page + 100, page) }.unwrap();
     assert_eq!(locked(), before);
   }
 

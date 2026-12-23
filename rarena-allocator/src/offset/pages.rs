@@ -1,7 +1,7 @@
 //! The pages of an arena: brought into RAM beforehand, locked there, and huge ones.
 
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-pub(super) use map::{AnonMap, LOCK_ON_WINDOWS, lock, settle_file, unsupported};
+pub(super) use map::{AnonMap, LOCK_ON_WINDOWS, lock, settle_file, unlock, unsupported};
 
 fn page_size() -> usize {
   *super::PAGE_SIZE as usize
@@ -16,36 +16,56 @@ fn one_in_each_page(ptr: *const u8, len: usize) -> impl Iterator<Item = usize> {
     .take_while(move |&offset| offset < len)
 }
 
-/// Brings the pages of `[ptr..ptr + len)` into RAM, ready to be written to.
+/// Why pages were not brought into RAM. Only Linux says it, from 5.14 on: elsewhere the process gets a
+/// signal.
+#[cfg(feature = "std")]
+type TouchError = std::io::Error;
+#[cfg(not(feature = "std"))]
+type TouchError = core::convert::Infallible;
+
+/// Asks for all pages of `[ptr..ptr + len)` in one call.
 ///
-/// Returns `false` if there is no memory for them, as far as the system tells: before Linux 5.14
-/// and on other systems, the process gets a signal instead.
+/// Returns `false` if the system does not take the advice, and nothing has happened.
+///
+/// # Safety
+/// The range must not be empty, and must be valid for the access that `advice` stands for.
+#[cfg(all(
+  feature = "std",
+  any(target_os = "linux", target_os = "android"),
+  not(miri)
+))]
+unsafe fn populate(
+  ptr: *mut u8,
+  len: usize,
+  advice: rustix::mm::Advice,
+) -> rustix::io::Result<bool> {
+  use rustix::io::Errno;
+
+  let lead = ptr.addr() % page_size();
+  // SAFETY: Each page from the first to the last has a byte of the range, so it is mapped, and all of
+  // it can be accessed like that byte. The advice changes no byte, not even one of a neighbour.
+  match unsafe { rustix::mm::madvise(ptr.wrapping_sub(lead).cast(), lead + len, advice) } {
+    Ok(()) => Ok(true),
+    // The system is older than the advice, or a sandbox does not let it through.
+    Err(Errno::INVAL | Errno::PERM | Errno::NOSYS) => Ok(false),
+    Err(err) => Err(err),
+  }
+}
+
+/// Brings the pages of `[ptr..ptr + len)` into RAM, ready to be written to.
 ///
 /// # Safety
 /// The range must be valid for writes and in use by nobody else. Any of its bytes can be 0 after
 /// this.
-pub(super) unsafe fn touch(ptr: *mut u8, len: usize) -> bool {
+pub(super) unsafe fn touch(ptr: *mut u8, len: usize) -> Result<(), TouchError> {
   #[cfg(all(
     feature = "std",
     any(target_os = "linux", target_os = "android"),
     not(miri)
   ))]
-  if len != 0 {
-    let lead = ptr.addr() % page_size();
-    // SAFETY: Each page from the first to the last has a byte of the range, so it is mapped and
-    // can be written to. The advice changes no byte, not even one of a neighbour.
-    let populated = unsafe {
-      rustix::mm::madvise(
-        ptr.wrapping_sub(lead).cast(),
-        lead + len,
-        rustix::mm::Advice::LinuxPopulateWrite,
-      )
-    };
-    match populated {
-      // An older system does not know the advice.
-      Err(rustix::io::Errno::INVAL) => {}
-      populated => return populated.is_ok(),
-    }
+  // SAFETY: The range is not empty, and the caller allows writes.
+  if len != 0 && unsafe { populate(ptr, len, rustix::mm::Advice::LinuxPopulateWrite) }? {
+    return Ok(());
   }
 
   for offset in one_in_each_page(ptr, len) {
@@ -53,12 +73,14 @@ pub(super) unsafe fn touch(ptr: *mut u8, len: usize) -> bool {
     // volatile because nobody has to read it.
     unsafe { ptr.add(offset).write_volatile(0) };
   }
-  true
+  Ok(())
 }
 
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 mod map {
   use std::io;
+  #[cfg(target_os = "linux")]
+  use std::{fs, sync::LazyLock};
 
   use memmap2::{MmapMut, MmapOptions};
 
@@ -66,23 +88,36 @@ mod map {
     super::{Options, invalid_input, memory::validate_mmap_capacity},
     one_in_each_page, touch,
   };
-  use crate::page_policy::{HugePageFallback, HugePagePolicy, PreFault, bounded_prefault_end};
+  use crate::page_policy::{HugePageFallback, HugePagePolicy, bounded_prefault_end};
 
   pub(crate) const LOCK_ON_WINDOWS: &str = "locking memory in RAM is not supported on Windows";
 
-  /// The size of a transparent huge page.
+  /// The size of a transparent huge page. It depends on the processor and on the ordinary page: 2 MiB
+  /// for pages of 4 KiB, 32 MiB on AArch64 for pages of 16 KiB.
   #[cfg(target_os = "linux")]
-  const TRANSPARENT: usize = 2 << 20;
+  static TRANSPARENT: LazyLock<usize> = LazyLock::new(|| {
+    transparent_setting("hpage_pmd_size")
+      .ok()
+      .and_then(|size| size.trim().parse().ok())
+      .filter(|size: &usize| size.is_power_of_two() && *size > super::page_size())
+      .unwrap_or(2 << 20)
+  });
+
+  #[cfg(target_os = "linux")]
+  fn transparent_setting(name: &str) -> io::Result<String> {
+    fs::read_to_string(format!("/sys/kernel/mm/transparent_hugepage/{name}"))
+  }
 
   pub(crate) fn unsupported(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, reason)
   }
 
-  /// How many bytes from the start of the arena `opts` wants in RAM.
+  /// How many bytes from the start of the arena `opts` wants in RAM: all of them for a locked arena.
   fn resident_len(opts: &Options, data_offset: usize, cap: usize) -> usize {
-    match opts.prefault() {
-      PreFault::None if opts.mlock() => cap,
-      prefault => bounded_prefault_end(data_offset, prefault, cap),
+    if opts.mlock() {
+      cap
+    } else {
+      bounded_prefault_end(data_offset, opts.prefault(), cap)
     }
   }
 
@@ -101,8 +136,33 @@ mod map {
       if len == 0 {
         return Ok(());
       }
+      // POSIX lets a system refuse an address inside a page.
+      let lead = ptr.addr() % super::page_size();
       // SAFETY: A map consists of whole pages, so those of the range belong to it.
-      unsafe { rustix::mm::mlock(ptr.cast_mut().cast(), len) }.map_err(|err| lock_refused(err, len))
+      unsafe { rustix::mm::mlock(ptr.wrapping_sub(lead).cast_mut().cast(), lead + len) }
+        .map_err(|err| lock_refused(err, len))
+    }
+  }
+
+  /// Ends the lock on the pages of `[ptr..ptr + len)`.
+  ///
+  /// # Safety
+  /// The range must lie in a live memory map.
+  pub(crate) unsafe fn unlock(ptr: *const u8, len: usize) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+      let _ = (ptr, len);
+      Err(unsupported(LOCK_ON_WINDOWS))
+    }
+    #[cfg(not(windows))]
+    {
+      if len == 0 {
+        return Ok(());
+      }
+      let lead = ptr.addr() % super::page_size();
+      // SAFETY: As in `lock`.
+      unsafe { rustix::mm::munlock(ptr.wrapping_sub(lead).cast_mut().cast(), lead + len) }
+        .map_err(io::Error::from)
     }
   }
 
@@ -158,23 +218,13 @@ mod map {
   /// Brings the pages of `bytes` into RAM without writing to them, because a page that is written to
   /// goes to the file, or is copied.
   fn read_in(bytes: &[u8]) -> io::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    if !bytes.is_empty() {
-      // The arena can begin inside a page of the file.
-      let lead = bytes.as_ptr().addr() % super::page_size();
-      // SAFETY: Each page from the first to the last has a byte of `bytes`, so it is mapped and
-      // can be read. The advice changes no byte.
-      let populated = unsafe {
-        rustix::mm::madvise(
-          bytes.as_ptr().wrapping_sub(lead).cast_mut().cast(),
-          lead + bytes.len(),
-          rustix::mm::Advice::LinuxPopulateRead,
-        )
-      };
-      match populated {
-        // An older system does not know the advice.
-        Err(rustix::io::Errno::INVAL) => {}
-        populated => return populated.map_err(io::Error::from),
+    #[cfg(all(any(target_os = "linux", target_os = "android"), not(miri)))]
+    {
+      let start = bytes.as_ptr().cast_mut();
+      let advice = rustix::mm::Advice::LinuxPopulateRead;
+      // SAFETY: `bytes` is not empty, and can be read.
+      if !bytes.is_empty() && unsafe { super::populate(start, bytes.len(), advice) }? {
+        return Ok(());
       }
     }
 
@@ -220,9 +270,7 @@ mod map {
         return Ok(this);
       }
       // SAFETY: `len <= this.cap`, the arena lies in the map, and nobody else knows it yet.
-      if !unsafe { touch(ptr, len) } {
-        return Err(io::ErrorKind::OutOfMemory.into());
-      }
+      unsafe { touch(ptr, len)? };
       if lockable && opts.lock_meta() && opts.unify() {
         let reserved = opts.reserved() as usize;
         // SAFETY: The metadata lies in the arena.
@@ -252,15 +300,15 @@ mod map {
     #[cfg(target_os = "linux")]
     fn transparent(opts: &Options, cap: u32) -> io::Result<Self> {
       let len = cap as usize;
-      if len < TRANSPARENT {
+      let huge = *TRANSPARENT;
+      if len < huge {
         return Self::regular(opts, cap);
       }
-      // No overflow: `cap` is at most `isize::MAX`.
-      let with_slack = len + (TRANSPARENT - super::page_size());
+      let with_slack = len.saturating_add(huge - super::page_size());
       let Ok(map) = map_options(opts).len(with_slack).map_anon() else {
         return Self::regular(opts, cap);
       };
-      let start = map.as_ptr().addr().wrapping_neg() % TRANSPARENT;
+      let start = map.as_ptr().addr().wrapping_neg() % huge;
       let advised = map.advise_range(memmap2::Advice::HugePage, start, len);
       Ok(Self {
         map,
@@ -353,15 +401,12 @@ mod map {
   /// tell: it is accepted although they are turned off.
   #[cfg(target_os = "linux")]
   fn transparent_pages_are_on() -> bool {
-    let setting = |of: &str| {
-      let path = format!("/sys/kernel/mm/transparent_hugepage/{of}");
-      std::fs::read_to_string(path).unwrap_or_default()
-    };
     // From Linux 6.8 on, each size has a setting of its own, which can refer to the common one.
-    let mut enabled = setting("hugepages-2048kB/enabled");
-    if enabled.is_empty() || enabled.contains("[inherit]") {
-      enabled = setting("enabled");
-    }
-    !enabled.contains("[never]")
+    let own = transparent_setting(&format!("hugepages-{}kB/enabled", *TRANSPARENT >> 10));
+    let enabled = match own {
+      Ok(own) if !own.contains("[inherit]") => Ok(own),
+      _ => transparent_setting("enabled"),
+    };
+    enabled.is_ok_and(|enabled| !enabled.contains("[never]"))
   }
 }
