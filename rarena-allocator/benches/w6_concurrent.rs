@@ -29,6 +29,7 @@ const W6A_ANCHORS: usize = 128;
 const W6A_STEPS: usize = 4_096;
 const W6A_LOCAL_CAP: usize = 64;
 const REMOTE_FREES: usize = 2_048;
+const REFUSALS: usize = 1_000;
 const RING_FREE_CAP: usize = 2048;
 const RING_REALLOC_CAP: usize = 1024;
 const W6A_OPS_PER_ITER: f64 = (W6A_THREADS * (W6A_ANCHORS + W6A_STEPS + W6A_STEPS / 4)) as f64;
@@ -1520,6 +1521,82 @@ fn run_remote_free_report() {
   }
 }
 
+/// Measures a full arena whose threads each keep a cache in it: every allocation is refused, then the
+/// thread drops its oldest block and tries again.
+///
+/// Returns how long each refusal took, how long all threads took together for `REFUSALS` each, both in
+/// microseconds, and how often they looked through all shards.
+fn time_refusals(threads: usize) -> (Vec<f64>, f64, u64) {
+  let layout = Layout::from_size_align(1024, 8).unwrap();
+  let memory = MemoryOptions::new()
+    .with_backing(BackingKind::AnonymousMmap)
+    .with_virtual_capacity(64 * 1024 * 1024);
+  let arena = SyncHybridBench::<NoMetrics>::try_new(w6_options().with_memory(memory)).unwrap();
+  let allocate = || arena.allocate(layout).ok().map(NonNull::cast::<u8>);
+  let free = |block: NonNull<u8>| {
+    // SAFETY: The thread that calls this has allocated the block, and drops it from its cache.
+    unsafe { arena.deallocate(block, layout) };
+  };
+
+  let barrier = Barrier::new(threads + 1);
+  thread::scope(|scope| {
+    let run = || {
+      // A share for each thread first, and then whatever they get.
+      let mut cache: VecDeque<_> = (0..1_024).map(|_| allocate().unwrap()).collect();
+      barrier.wait();
+      cache.extend(core::iter::from_fn(allocate));
+      barrier.wait();
+
+      barrier.wait();
+      let mut times_us = Vec::with_capacity(REFUSALS);
+      for _ in 0..REFUSALS {
+        let start = Instant::now();
+        let block = allocate();
+        times_us.push(start.elapsed().as_secs_f64() * 1e6);
+        cache.extend(block);
+        free(cache.pop_front().unwrap());
+        cache.push_back(allocate().unwrap());
+      }
+      barrier.wait();
+      cache.into_iter().for_each(free);
+      times_us
+    };
+    let workers: Vec<_> = (0..threads).map(|_| scope.spawn(run)).collect();
+    barrier.wait();
+    barrier.wait();
+    let _ = arena.take_diagnostics();
+    barrier.wait();
+    let start = Instant::now();
+    barrier.wait();
+    let total_us = start.elapsed().as_secs_f64() * 1e6;
+    let diagnostics = arena.take_diagnostics();
+    let times_us = workers.into_iter().flat_map(|w| w.join().unwrap());
+    let times_us: Vec<f64> = times_us.collect();
+    assert_eq!(diagnostics.oom_events(), times_us.len() as u64);
+    (times_us, total_us, diagnostics.scavenge_calls())
+  })
+}
+
+fn run_refusal_report() {
+  println!("## A full arena whose threads drop a block after each refusal (Informational)");
+  println!();
+  println!(
+    "| Threads | Requests per ms | Refusal, median (us) | Refusal, p99 (us) | Passes per refusal |"
+  );
+  println!("| ---: | ---: | ---: | ---: | ---: |");
+  for threads in [1, 4, 32] {
+    let (mut times, total, passes) = time_refusals(threads);
+    times.sort_by(|a, b| a.total_cmp(b));
+    println!(
+      "| {threads} | {:.0} | {:.2} | {:.2} | {:.3} |",
+      times.len() as f64 / total * 1e3,
+      times[times.len() / 2],
+      times[times.len() * 99 / 100],
+      passes as f64 / times.len() as f64
+    );
+  }
+}
+
 fn run_w6b_churn() {
   let t0 = Instant::now();
   let opts = Options::new()
@@ -1730,6 +1807,10 @@ fn main() {
   }
   if args.iter().any(|a| a == "--remote-free-report") {
     run_remote_free_report();
+    return;
+  }
+  if args.iter().any(|a| a == "--refusal-report") {
+    run_refusal_report();
     return;
   }
   if args.iter().any(|a| a == "--w6b-churn") {
