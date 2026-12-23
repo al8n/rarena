@@ -73,6 +73,9 @@ pub struct EpochStats {
   pub(crate) owned_oversize_chunks: usize,
   /// Number of chunks currently parked in the `Idle` list.
   pub(crate) idle_chunks: usize,
+  /// Number of owned ordinary chunks that are shorter than `chunk_size`. The engine takes them when
+  /// the pool has no longer run, or `max_chunks` does not leave as much.
+  pub(crate) short_chunks: usize,
   /// Non-resettable live allocation count across all physical epoch chunks.
   pub(crate) epoch_region_live_allocs: usize,
 }
@@ -90,6 +93,9 @@ pub struct TlsfStats {
   pub(crate) largest_free_block_bytes: usize,
   /// Number of currently active spans owned by the TLSF engine (`1` for standalone arenas).
   pub(crate) active_spans: usize,
+  /// Number of active spans that are shorter than `span_size`. The engine takes them when the pool has
+  /// no longer run.
+  pub(crate) short_spans: usize,
   /// Number of empty spans currently held in the composite TLSF empty-span cache.
   pub(crate) empty_cached_spans: usize,
   /// Configured maximum number of cached empty spans (`0` for standalone arenas).

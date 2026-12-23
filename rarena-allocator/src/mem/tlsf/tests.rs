@@ -420,6 +420,7 @@ mod invariants {
     let mut cached = BTreeMap::new();
     let mut live = 0;
     let mut active = 0;
+    let mut short = 0;
     let mut g = 0;
     let offset =
       |g| pool.metadata_reserved_bytes() + granules_to_bytes(g, C::GRANULE_SHIFT).unwrap();
@@ -433,8 +434,9 @@ mod invariants {
       // SAFETY: Only committed, Live IDs may be present in TLSF page tags.
       let meta = unsafe { engine.descriptors.get(id) };
       assert_eq!(meta.span.start, g);
-      assert_eq!(meta.span.count, engine.span_granules);
+      assert!(meta.span.count <= engine.span_granules);
       assert!(meta.span.count <= pool.num_data_granules() - g);
+      short += usize::from(meta.span.count < engine.span_granules);
       let end = g + meta.span.count;
       assert_eq!(meta.span.offset, offset(g));
       assert_eq!(meta.span.bytes, offset(end) - offset(g));
@@ -450,6 +452,7 @@ mod invariants {
       assert_eq!(blocks, meta.live_allocs);
       if blocks == 0 {
         assert_eq!(meta.cache_state, SpanState::EmptyCached);
+        assert_eq!(meta.span.count, engine.span_granules);
         assert_eq!(free.get(&meta.first_hdr_off), Some(&bounds.initial_size));
         cached.insert(id, (meta.prev, meta.next));
       } else {
@@ -461,6 +464,7 @@ mod invariants {
       g = end;
     }
     assert_eq!(active, engine.active_spans);
+    assert_eq!(short, engine.short_spans);
     assert_eq!(cached.len(), engine.empty_spans_cached);
     assert!(cached.len() <= engine.options.empty_span_cache_limit());
     let mut prev = DESC_NONE;

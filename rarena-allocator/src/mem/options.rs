@@ -174,7 +174,9 @@ pub struct EpochOptions {
   chunk_size: usize,
   /// Number of ordinary chunks eagerly acquired at initialization (`0` enables lazy first-alloc init).
   initial_chunks: usize,
-  /// Optional hard cap on total owned chunks (`owned_ordinary_chunks + owned_oversize_chunks`).
+  /// Optional hard cap on the owned chunks. A block that is larger than `chunk_size` gets a chunk of
+  /// its own, which counts like any other. A chunk that is shorter, because the pool had no longer
+  /// run, counts only as the part of a chunk that it is.
   max_chunks: Option<usize>,
   /// Whether idle chunks above `initial_chunks` are automatically returned to `GranulePool`.
   release_excess_chunks: bool,

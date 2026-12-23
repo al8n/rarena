@@ -116,9 +116,13 @@ pub struct EpochEngine<C> {
   idle_len: usize,
   owned_ordinary_chunks: usize,
   owned_oversize_chunks: usize,
+  /// The ordinary chunks that are shorter than `chunk_granules`.
+  short_chunks: usize,
+  /// What the chunks count for `max_chunks`, in granules, and the most that they may.
+  counted_granules: usize,
+  max_granules: usize,
   next_generation: u64,
   initial_chunks: usize,
-  max_chunks: Option<usize>,
   descriptors: DescriptorPool<ChunkMeta>,
   _config: PhantomData<C>,
 }
@@ -180,9 +184,13 @@ impl<C: Config> EpochEngine<C> {
       idle_len: 0,
       owned_ordinary_chunks: 0,
       owned_oversize_chunks: 0,
+      short_chunks: 0,
+      counted_granules: 0,
+      max_granules: opts.max_chunks().map_or(usize::MAX, |chunks| {
+        chunks.saturating_mul(chunk_granules as usize)
+      }),
       next_generation: 1,
       initial_chunks: opts.initial_chunks(),
-      max_chunks: opts.max_chunks(),
       // SAFETY: The constructor owns `directory` exclusively.
       descriptors: unsafe { DescriptorPool::new(pool, directory, 1 << 30)? },
       _config: PhantomData,
@@ -240,16 +248,31 @@ impl<C: Config> EpochEngine<C> {
     granules_to_bytes(self.descriptors.meta_granules(), C::GRANULE_SHIFT).unwrap_or(0)
   }
 
+  /// What a chunk of `count` granules counts for `max_chunks`: a longer one is one chunk, and a
+  /// shorter one is only a part.
   #[inline]
-  fn check_chunk_limit(&self) -> Result<(), AllocError> {
-    let count = self
-      .owned_ordinary_chunks
-      .checked_add(self.owned_oversize_chunks)
-      .ok_or(AllocError)?;
-    if count >= self.max_chunks.unwrap_or(usize::MAX) {
-      return Err(AllocError);
+  fn counted(&self, count: u32) -> usize {
+    count.min(self.chunk_granules) as usize
+  }
+
+  /// Whether `max_chunks` leaves room for a chunk of `count` granules.
+  #[inline]
+  fn may_own(&self, count: u32) -> bool {
+    self.counted(count) <= self.max_granules.saturating_sub(self.counted_granules)
+  }
+
+  /// The length of the next ordinary chunk, in granules.
+  ///
+  /// If there is no run of the configured length, or the limit does not leave as much, a chunk is
+  /// just long enough for its first block.
+  fn fresh_len(&self, pool: &GranulePool<C>, first: Option<Layout>) -> Option<u32> {
+    if self.may_own(self.chunk_granules) && pool.find_span(self.chunk_granules).is_some() {
+      return Some(self.chunk_granules);
     }
-    Ok(())
+    let first = first?;
+    let slack = first.align().saturating_sub(granule_size(C::GRANULE_SHIFT));
+    let short = bytes_to_granules_ceil(first.size().checked_add(slack)?, C::GRANULE_SHIFT)?;
+    (short < self.chunk_granules && self.may_own(short)).then_some(short)
   }
 
   /// Fresh slots start detached. Validate the first allocation, if present,
@@ -261,11 +284,11 @@ impl<C: Config> EpochEngine<C> {
     pool: &mut GranulePool<C>,
     first: Option<Layout>,
   ) -> Result<(u32, Placement), AllocError> {
-    self.check_chunk_limit()?;
+    let count = self.fresh_len(pool, first).ok_or(AllocError)?;
     let root = pool.root_addr();
     let acquired = self.descriptors.acquire(
       pool,
-      self.chunk_granules,
+      count,
       granule_size(C::GRANULE_SHIFT),
       TagMode::BumpEpoch,
       |span| match first {
@@ -275,6 +298,8 @@ impl<C: Config> EpochEngine<C> {
       |span, _| ChunkMeta::new(span, ChunkState::Idle, 0, 0),
     )?;
     self.owned_ordinary_chunks += 1;
+    self.short_chunks += usize::from(count < self.chunk_granules);
+    self.counted_granules += self.counted(count);
     Ok(acquired)
   }
 
@@ -285,8 +310,10 @@ impl<C: Config> EpochEngine<C> {
     pool: &mut GranulePool<C>,
     layout: Layout,
   ) -> Result<NonNull<[u8]>, AllocError> {
-    self.check_chunk_limit()?;
     let count = bytes_to_granules_ceil(layout.size(), C::GRANULE_SHIFT).ok_or(AllocError)?;
+    if !self.may_own(count) {
+      return Err(AllocError);
+    }
     let generation = self.next_generation;
     let (_, offset) = self.descriptors.acquire(
       pool,
@@ -298,6 +325,7 @@ impl<C: Config> EpochEngine<C> {
     )?;
     self.next_generation = generation.wrapping_add(1);
     self.owned_oversize_chunks += 1;
+    self.counted_granules += self.counted(count);
     self.inactive_live_allocs += 1;
     // SAFETY: The aligned span just committed contains the entire request.
     let ptr = unsafe { pool.ptr_at(offset) };
@@ -371,21 +399,27 @@ impl<C: Config> EpochEngine<C> {
   fn retire(&mut self, pool: &mut GranulePool<C>, id: u32) -> usize {
     // SAFETY: Retire only detached, Live chunks after their last allocation.
     let chunk = unsafe { self.descriptors.get_mut(id) };
-    if chunk.state == ChunkState::Oversize {
+    let (start, count, bytes) = (chunk.start, chunk.count, chunk.cap);
+    let state = core::mem::replace(&mut chunk.state, ChunkState::Retired);
+    if state == ChunkState::Oversize {
       self.owned_oversize_chunks -= 1;
     } else {
       self.owned_ordinary_chunks -= 1;
+      self.short_chunks -= usize::from(count < self.chunk_granules);
     }
-    let bytes = chunk.cap;
-    chunk.state = ChunkState::Retired;
-    pool.release_span(chunk.start, chunk.count);
+    self.counted_granules -= self.counted(count);
+    pool.release_span(start, count);
     // SAFETY: The map and every engine list are now free of this ID.
     unsafe { self.descriptors.retire_id(id) };
     bytes
   }
 
   fn idle_or_retire(&mut self, pool: &mut GranulePool<C>, id: u32) {
-    if self.release_excess_chunks && self.idle_len >= self.initial_chunks {
+    // SAFETY: The chunk is Live, empty and detached.
+    let short = unsafe { self.descriptors.get(id) }.count < self.chunk_granules;
+    // Every idle chunk holds any ordinary block. A short one goes back: next to its neighbours, it can
+    // become a run of full length.
+    if short || (self.release_excess_chunks && self.idle_len >= self.initial_chunks) {
       self.retire(pool, id);
     } else {
       self.push_idle(id);
@@ -703,6 +737,7 @@ impl<C: Config> EpochEngine<C> {
       owned_ordinary_chunks: self.owned_ordinary_chunks,
       owned_oversize_chunks: self.owned_oversize_chunks,
       idle_chunks: self.idle_len,
+      short_chunks: self.short_chunks,
       epoch_region_live_allocs: self.epoch_region_live_allocs(),
       ..EpochStats::default()
     };
@@ -789,6 +824,43 @@ impl<C: Config> EpochEngine<C> {
 
   pub(crate) fn chunk_heads(&self) -> (Option<u32>, u32, u32) {
     (self.active, self.idle_head, self.sealed_empty_head)
+  }
+
+  /// Compares the counts of the engine with the chunks that the page map names.
+  pub(crate) fn verify_invariants(&self, pool: &GranulePool<C>) {
+    let (mut ordinary, mut oversize, mut short, mut counted) = (0, 0, 0, 0);
+    let mut g = 0;
+    while g < pool.num_data_granules() {
+      let off = pool.metadata_reserved_bytes() + ((g as usize) << C::GRANULE_SHIFT);
+      let Some(id) = pool.epoch_id(off) else {
+        g += 1;
+        continue;
+      };
+      // SAFETY: Only Live IDs are in the page map.
+      let chunk = unsafe { self.descriptors.get(id) };
+      assert_eq!((chunk.start, chunk.offset), (g, off));
+      assert_eq!(chunk.cap, (chunk.count as usize) << C::GRANULE_SHIFT);
+      if chunk.state == ChunkState::Oversize {
+        oversize += 1;
+      } else {
+        ordinary += 1;
+        short += usize::from(chunk.count < self.chunk_granules);
+        assert!(chunk.count <= self.chunk_granules);
+        assert!(chunk.state != ChunkState::Idle || chunk.count == self.chunk_granules);
+      }
+      counted += chunk.count.min(self.chunk_granules) as usize;
+      g += chunk.count;
+    }
+    assert_eq!(
+      (ordinary, oversize, short, counted),
+      (
+        self.owned_ordinary_chunks,
+        self.owned_oversize_chunks,
+        self.short_chunks,
+        self.counted_granules
+      )
+    );
+    assert!(counted <= self.max_granules);
   }
 }
 
