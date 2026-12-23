@@ -606,7 +606,6 @@ impl<C: Config> ClassTable<C> {
 
   /// Selects the smallest class index in `0..C::SIZE_CLASSES.len()` satisfying both `size` and
   /// `align`.
-  #[cfg(test)]
   #[inline(always)]
   pub(crate) fn class_for(size: usize, align: usize) -> Option<usize> {
     let lut = &Self::LUT_SMALL;

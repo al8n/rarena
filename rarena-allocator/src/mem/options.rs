@@ -173,6 +173,9 @@ pub struct EpochOptions {
   /// Target size in bytes of each ordinary epoch chunk (rounded up to a multiple of granule size).
   chunk_size: usize,
   /// Number of ordinary chunks eagerly acquired at initialization (`0` enables lazy first-alloc init).
+  ///
+  /// `purge` leaves the engine as many, but they are no reserve: if an arena can serve a request only
+  /// with the memory of a chunk that has no live block, it does.
   initial_chunks: usize,
   /// Optional hard cap on the owned chunks. A block that is larger than `chunk_size` gets a chunk of
   /// its own, which counts like any other. A chunk that is shorter, because the pool had no longer
@@ -214,9 +217,13 @@ impl Default for EpochOptions {
 pub struct TlsfOptions {
   /// Target size in bytes of each fresh composite TLSF span (rounded up to a multiple of granule
   /// size). Ignored by standalone `LocalTlsfArena`.
+  ///
+  /// If the arena has no free run of that length, a span is only as long as its first block needs.
   span_size: usize,
   /// Size threshold in bytes at or above which composite arenas route directly to `HugeSpan`
   /// (rounded up to a multiple of granule size; defaults to `1 MiB`).
+  ///
+  /// A smaller block gets granules of its own only if no span can hold it.
   huge_direct_threshold: usize,
   /// Minimum remainder size in bytes required to split a carved or grown/shrunk block. The
   /// effective threshold is `max(M, split_threshold)`.

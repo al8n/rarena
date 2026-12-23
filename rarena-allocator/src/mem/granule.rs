@@ -251,10 +251,17 @@ pub(crate) enum GranuleBin {
   Large(usize, usize),
 }
 
+/// Whether all runs of the bin for `len` granules have this length. Then a search finds a run
+/// whenever there is one, without a look at more than the first.
+#[inline]
+pub(crate) const fn has_exact_bin(len: u32) -> bool {
+  len <= 15
+}
+
 /// Precondition on every call is a run length in 1..=MAX_GRANULES.
 #[inline]
 pub(crate) fn map_granule_insert(len: u32) -> GranuleBin {
-  if len <= 15 {
+  if has_exact_bin(len) {
     return GranuleBin::Small((len - 1) as usize);
   }
   let fl_raw = u32::BITS - 1 - len.leading_zeros();
@@ -381,6 +388,8 @@ pub struct GranulePool<C> {
   pages: NonNull<PageMapEntry>,
   bins: RunIndex,
   free_count: u32,
+  /// How many runs of a bin a search looks at, if not every run of the bin is long enough.
+  scan_limit: usize,
   #[cfg(rarena_asan_poison)]
   poison: bool,
   _config: PhantomData<C>,
@@ -416,6 +425,7 @@ impl<C: Config> GranulePool<C> {
       pages,
       bins: RunIndex::EMPTY,
       free_count: 0,
+      scan_limit: PARTIAL_BIN_SCAN_LIMIT,
       #[cfg(rarena_asan_poison)]
       poison,
       _config: PhantomData,
@@ -630,11 +640,19 @@ impl<C: Config> GranulePool<C> {
     self.free_count -= len;
   }
 
+  /// Runs `f` while a search looks at every run that could be long enough.
+  pub(crate) fn with_whole_bins<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+    self.scan_limit = usize::MAX;
+    let result = f(self);
+    self.scan_limit = PARTIAL_BIN_SCAN_LIMIT;
+    result
+  }
+
   pub(crate) fn find_span(&self, req: u32) -> Option<(u32, u32)> {
     if !(1..=MAX_GRANULES).contains(&req) {
       return None;
     }
-    if req <= 15 {
+    if has_exact_bin(req) {
       let mask = self.bins.small_bitmap & (!0u16 << (req - 1));
       if mask != 0 {
         let i = mask.trailing_zeros();
@@ -651,9 +669,9 @@ impl<C: Config> GranulePool<C> {
     }
 
     // Even a rounding overflow or an empty higher-level mask leaves the
-    // request's own partially fitting bin available for a bounded scan.
+    // request's own partially fitting bin available for a scan.
     let mut cur = self.bins.head(map_granule_insert(req));
-    for _ in 0..PARTIAL_BIN_SCAN_LIMIT {
+    for _ in 0..self.scan_limit {
       if cur == LINK_NONE {
         break;
       }
@@ -674,7 +692,8 @@ impl<C: Config> GranulePool<C> {
     align: usize,
     mode: TagMode,
   ) -> Option<Span> {
-    if !(1..=MAX_GRANULES).contains(&req) || !align.is_power_of_two() {
+    // A full arena comes here for every block that it refuses.
+    if req > self.free_count || req == 0 || !align.is_power_of_two() {
       return None;
     }
     let tag = mode.entry(req)?;

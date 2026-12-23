@@ -15,7 +15,7 @@ use crate::mem::{
   config::{Config, Params, TlsfProfile},
   engine::{Engine, EpochOf, HasEpoch, HasSlab, HasTlsf, Hybrid, SlabOf, SpansOf},
   error::{InitError, ResetError},
-  granule::{GranulePool, MetadataLayout, PageMapEntry, PageOwner},
+  granule::{GranulePool, MetadataLayout, PageMapEntry, PageOwner, has_exact_bin},
   math::{granule_size, granules_to_bytes},
   options::{MetricsPolicy, Options, PurgeMode},
   region::Region,
@@ -130,14 +130,88 @@ impl<'a, C: Config> LocalInner<'a, C> {
     }
   }
 
+  /// The way of a block whose slab page is not at hand: to find its class takes a search, or the page is
+  /// an empty one that the engine has kept.
+  #[inline(never)]
+  fn allocate_cached(&mut self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
+    match self.slab.allocate_cached(layout, zeroed) {
+      Some(block) => Ok(block),
+      None => self.allocate_slow::<false>(layout, zeroed),
+    }
+  }
+
+  /// What a view does when its first engine has nothing at hand.
+  ///
+  /// The hot path ends with this call, so nothing has to survive one there.
   #[cold]
   #[inline(never)]
-  fn allocate_spans_cold(
+  fn allocate_slow<const EPOCH_VIEW: bool>(
     &mut self,
     layout: Layout,
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, AllocError> {
-    self.spans.allocate(&mut self.pool, layout, zeroed)
+    let block = if EPOCH_VIEW {
+      self.epoch.allocate(&mut self.pool, layout, zeroed)
+    } else {
+      match self.slab.allocate(&mut self.pool, layout, zeroed) {
+        Ok(block) => Ok(block),
+        // A size without a class never goes to the epoch engine: it has a view of its own.
+        Err(AllocError) => self.spans.allocate(&mut self.pool, layout, zeroed),
+      }
+    };
+    match block {
+      Ok(block) => Ok(block),
+      Err(AllocError) => self.after_miss::<EPOCH_VIEW>(layout, zeroed),
+    }
+  }
+
+  /// What is left when the engines of a view have refused a block: granules for the block alone, and
+  /// then everything once more with every cache empty.
+  #[cold]
+  #[inline(never)]
+  fn after_miss<const EPOCH_VIEW: bool>(
+    &mut self,
+    layout: Layout,
+    zeroed: bool,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    if !EPOCH_VIEW && let Ok(block) = self.spans.allocate_alone(&mut self.pool, layout, zeroed) {
+      return Ok(block);
+    }
+    let run = if EPOCH_VIEW {
+      self.epoch.run_for(layout)
+    } else if Self::SPANS {
+      self.spans.run_for(layout)
+    } else {
+      self.slab.run_for(layout)
+    };
+    // The caches stay if the block does not fit into an empty arena either.
+    let run = run
+      .filter(|&run| run <= self.pool.num_span_granules())
+      .ok_or(AllocError)?;
+    if self.slab.has_empty() || self.spans.has_empty() || self.epoch.has_empty() {
+      self.slab.flush(&mut self.pool);
+      self.spans.flush(&mut self.pool);
+      self.epoch.flush(&mut self.pool);
+      self.counts.diagnostics.record_scavenge();
+    } else if has_exact_bin(run) {
+      return Err(AllocError);
+    }
+    let Self {
+      pool,
+      slab,
+      spans,
+      epoch,
+      ..
+    } = self;
+    pool.with_whole_bins(|pool| {
+      if EPOCH_VIEW {
+        return epoch.allocate(pool, layout, zeroed);
+      }
+      slab
+        .allocate(pool, layout, zeroed)
+        .or_else(|_| spans.allocate(pool, layout, zeroed))
+        .or_else(|_| spans.allocate_alone(pool, layout, zeroed))
+    })
   }
 
   /// `deallocate_region` for a block that is not a slab slot.
@@ -372,19 +446,19 @@ impl<C: Config> Backend for LocalInner<'_, C> {
   #[inline(always)]
   fn allocate_region(&mut self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
     if Self::SLAB {
-      if let Ok(block) = self.slab.allocate(&mut self.pool, layout, zeroed) {
-        return Ok(block);
-      }
-      if Self::SPANS {
-        return self.allocate_spans_cold(layout, zeroed);
-      }
-      // A size without a class never goes to the epoch engine: it has a view of its own.
-      return Err(AllocError);
+      return match self.slab.allocate_at_hand(layout, zeroed) {
+        Some(block) => Ok(block),
+        None if SlabOf::<C>::may_fit(layout) => self.allocate_cached(layout, zeroed),
+        None => self.allocate_slow::<false>(layout, zeroed),
+      };
     }
     if Self::SPANS {
-      return self.spans.allocate(&mut self.pool, layout, zeroed);
+      return match self.spans.allocate(&mut self.pool, layout, zeroed) {
+        Ok(block) => Ok(block),
+        Err(AllocError) => self.after_miss::<false>(layout, zeroed),
+      };
     }
-    self.epoch.allocate(&mut self.pool, layout, zeroed)
+    self.allocate_epoch_region(layout, zeroed)
   }
 
   #[inline(always)]
@@ -393,7 +467,10 @@ impl<C: Config> Backend for LocalInner<'_, C> {
     layout: Layout,
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, AllocError> {
-    self.epoch.allocate(&mut self.pool, layout, zeroed)
+    match self.epoch.allocate_at_hand(layout, zeroed) {
+      Some(block) => Ok(block),
+      None => self.allocate_slow::<true>(layout, zeroed),
+    }
   }
 
   #[inline(always)]

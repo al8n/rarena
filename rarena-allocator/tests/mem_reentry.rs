@@ -227,32 +227,32 @@ fn r64_global_to_global_realloc_failure_increments_failed_and_oom() {
   let arena =
     LocalEpochArena::<12, true, true, FallbackGlobal, DetailedMetrics>::try_new(opts).unwrap();
 
-  // Allocate directly on Global via fallback.
-  let l8k = Layout::from_size_align(8192, 8).unwrap();
+  // Allocate directly on Global via fallback. The two granules that an empty arena has are too few.
+  let l12k = Layout::from_size_align(12_288, 8).unwrap();
   let l16k = Layout::from_size_align(16384, 8).unwrap();
   let l4k = Layout::from_size_align(4096, 8).unwrap();
-  let blk = arena.allocate(l8k).expect("fallback alloc");
-  // SAFETY: blk is live with 8192 bytes.
-  unsafe { blk.cast::<u8>().as_ptr().write_bytes(0x5C, 8192) };
+  let blk = arena.allocate(l12k).expect("fallback alloc");
+  // SAFETY: blk is live with 12288 bytes.
+  unsafe { blk.cast::<u8>().as_ptr().write_bytes(0x5C, 12_288) };
   let _ = arena.take_diagnostics().unwrap();
 
   // Inject Global failure on grow, grow_zeroed, and shrink!
   FAIL_NEXT_GLOBAL.with(|f| f.set(true));
-  // SAFETY: blk is live on Global with l8k.
-  assert!(unsafe { arena.grow(blk.cast(), l8k, l16k) }.is_err());
+  // SAFETY: blk is live on Global with l12k.
+  assert!(unsafe { arena.grow(blk.cast(), l12k, l16k) }.is_err());
 
   FAIL_NEXT_GLOBAL.with(|f| f.set(true));
-  // SAFETY: blk is live on Global with l8k.
-  assert!(unsafe { arena.grow_zeroed(blk.cast(), l8k, l16k) }.is_err());
+  // SAFETY: blk is live on Global with l12k.
+  assert!(unsafe { arena.grow_zeroed(blk.cast(), l12k, l16k) }.is_err());
 
   FAIL_NEXT_GLOBAL.with(|f| f.set(true));
-  // SAFETY: blk is live on Global with l8k.
-  assert!(unsafe { arena.shrink(blk.cast(), l8k, l4k) }.is_err());
+  // SAFETY: blk is live on Global with l12k.
+  assert!(unsafe { arena.shrink(blk.cast(), l12k, l4k) }.is_err());
 
   // Entire previous Global block remains intact.
   // SAFETY: failed reallocs preserve the entire previous block.
   unsafe {
-    let slice = core::slice::from_raw_parts(blk.cast::<u8>().as_ptr(), 8192);
+    let slice = core::slice::from_raw_parts(blk.cast::<u8>().as_ptr(), 12_288);
     assert!(slice.iter().all(|&b| b == 0x5C));
   }
 
@@ -265,8 +265,8 @@ fn r64_global_to_global_realloc_failure_increments_failed_and_oom() {
   assert_eq!(diag.oom_events(), 3);
   assert_eq!(diag.fallback_events(), 0);
 
-  // SAFETY: blk is live on Global with l8k.
-  unsafe { arena.deallocate(blk.cast(), l8k) };
+  // SAFETY: blk is live on Global with l12k.
+  unsafe { arena.deallocate(blk.cast(), l12k) };
   assert_eq!(arena.stats().unwrap().total_live_allocs(), 0);
 }
 
