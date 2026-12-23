@@ -298,6 +298,9 @@ jobs:
             exit 1
           fi
           echo "Negative control shim_lie failed to link as required."
+      # Without its barrier, the scrub is left out in such a build alone.
+      - name: zero_on_free with link-time optimization
+        run: cargo test --release -p rarena-allocator --features std,mem --test mem_zero_on_free
 
   loom:
     name: loom (${{ matrix.os }})

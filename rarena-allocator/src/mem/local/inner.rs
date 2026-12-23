@@ -637,10 +637,15 @@ impl<C: Config> Backend for LocalInner<'_, C> {
 
   unsafe fn reset(&mut self) {
     let layout = self.pool.layout();
+    // Whoever forgets a block leaves its bytes behind.
+    let forgotten = self.total_live_allocs() != self.counts.fallback_live_allocs;
+    let every_byte = forgotten && self.opts.memory().zero_on_free();
     // SAFETY: The caller has the whole region for itself. The pool and the engines, which are the last
     // to refer to it, are replaced below.
     let mut pool = unsafe {
-      self.region.clear(layout.metadata_reserved_bytes);
+      self
+        .region
+        .clear(layout.metadata_reserved_bytes, every_byte);
       GranulePool::new(
         self.region.usable_base,
         layout,
@@ -838,7 +843,8 @@ impl<P: TlsfProfile, C: Config> Backend for LocalTlsf<'_, P, C> {
     // SAFETY: The caller has the whole region for itself. The old core, which is the last to refer to
     // it, is replaced here, and `bounds` describes this same window.
     unsafe {
-      self.region.clear(0);
+      let every_byte = self.zero_on_free && self.region_live_allocs != 0;
+      self.region.clear(0, every_byte);
       self.core = TlsfCore::standalone(
         self.region.usable_base,
         self.bounds,
