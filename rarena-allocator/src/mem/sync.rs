@@ -27,8 +27,9 @@ use super::{
     SpansOf, Tlsf, TlsfEpoch,
   },
   error::{DestroyError, InitError, ResetError},
+  granule::has_exact_bin,
   local::Resize,
-  math::{bytes_to_granules_ceil, checked_align_up, granule_size, granules_to_bytes},
+  math::{bytes_to_granules_ceil, checked_align_up, granule_size, granules_to_bytes, run_for},
   options::{MetricsPolicy, NoMetrics, Options, PurgeMode, ReturnError},
   region::Region,
   sealed,
@@ -41,7 +42,7 @@ use engine::Shard;
 use lock::{CachePad128, SyncLock};
 use pool::{
   AtomicBool, AtomicPageMapEntry, AtomicPtr, AtomicU64, AtomicUsize, Ordering, SyncDescriptorPool,
-  SyncMetadataLayout, SyncPageOwner, lookup_dir_slot,
+  SyncMetadataLayout, SyncPageOwner, fence, lookup_dir_slot,
 };
 use shards::{Place, PoolState, ShardAllocErr, SyncChunkMeta, chunk_remote_frees};
 
@@ -154,6 +155,8 @@ fn alloc_arena_id() -> Result<u64, InitError> {
 struct ShardPresenceHeader {
   arena_alive: AtomicBool,
   ref_count: AtomicUsize,
+  /// How many times a thread has given its shard up.
+  given_up: AtomicUsize,
   max_shards: u16,
   layout_size: usize,
   #[cfg(test)]
@@ -196,6 +199,7 @@ impl PresenceRef {
         ShardPresenceHeader {
           arena_alive: AtomicBool::new(true),
           ref_count: AtomicUsize::new(1),
+          given_up: AtomicUsize::new(0),
           max_shards,
           layout_size: total_size,
           #[cfg(test)]
@@ -394,6 +398,8 @@ mod tls_binding {
       let cur = pack_presence_word(SHARD_STATE_ACTIVE, pagemap_gen, wrap);
       let next = pack_presence_word(SHARD_STATE_ABANDONED, pagemap_gen, wrap);
       let _ = state_word.compare_exchange(cur, next, Ordering::Release, Ordering::Relaxed);
+      // Whoever sees this count finds the shard abandoned.
+      pref.header().given_up.fetch_add(1, Ordering::Release);
     }
     drop(pref);
   }
@@ -1374,6 +1380,54 @@ pub trait SyncTlsfBackend: SyncArenaBackend {}
 /// Sealed concurrent arena implementation supporting epoch control operations.
 pub trait SyncEpochBackend: SyncArenaBackend {}
 
+/// After a pass that did not help, so many misses go to `Global` without one.
+const MISSES_AFTER_A_VAIN_PASS: u32 = 63;
+
+/// The passes over all shards that follow a miss, one at a time.
+struct Passes {
+  /// The pass that began last.
+  started: AtomicU64,
+  /// The pass that ended last. Its lock keeps two passes apart.
+  finished: SyncLock<u64>,
+  /// The misses that need no pass, and above bit 32 what [`ShardPresenceHeader::given_up`] was before
+  /// the pass that did not help.
+  vain: AtomicU64,
+}
+
+impl Passes {
+  fn new() -> Self {
+    Self {
+      started: AtomicU64::new(0),
+      finished: SyncLock::new(0),
+      vain: AtomicU64::new(0),
+    }
+  }
+
+  /// Whether a pass has just been in vain, and no thread has given a shard up since. Each call uses up
+  /// one of the misses that this holds for.
+  #[inline]
+  fn would_be_vain(&self, given_up: u32) -> bool {
+    let mut vain = self.vain.load(Ordering::Relaxed);
+    while (vain >> 32) as u32 == given_up && vain as u32 != 0 {
+      match self
+        .vain
+        .compare_exchange_weak(vain, vain - 1, Ordering::Relaxed, Ordering::Relaxed)
+      {
+        Ok(_) => return true,
+        Err(now) => vain = now,
+      }
+    }
+    false
+  }
+
+  /// `given_up` is from before the pass.
+  #[inline]
+  fn was_vain(&self, given_up: u32) {
+    let vain = (u64::from(given_up) << 32) | u64::from(MISSES_AFTER_A_VAIN_PASS);
+    self.vain.store(vain, Ordering::Relaxed);
+  }
+}
+
 /// The blocks that `Global` has lent out for an arena. The two counts change together.
 struct FallbackLive {
   allocs: AtomicUsize,
@@ -1385,7 +1439,7 @@ type SlotOf<C> = ShardSlot<Shard<C>, StorageOf<C>>;
 type InnerOf<C> = ShardInner<Shard<C>, StorageOf<C>>;
 
 /// Shared concurrent arena core holding the backing region, atomic `PageMap`, per-shard slots,
-/// coalesced scavenge lock, shared granule pool, and optional metrics.
+/// passes over them, shared granule pool, and optional metrics.
 ///
 /// It is strictly invariant in `'a`.
 pub struct SyncCell<'a, C: Config> {
@@ -1395,6 +1449,8 @@ pub struct SyncCell<'a, C: Config> {
   usable_base: NonNull<u8>,
   metadata_reserved_bytes: usize,
   num_data_granules: u32,
+  /// The most that one block can have.
+  num_span_granules: u32,
   max_shards: u16,
   remote_drain_batch: u16,
   scavenge_on_oom: bool,
@@ -1404,8 +1460,7 @@ pub struct SyncCell<'a, C: Config> {
   epoch_dir: Option<NonNull<AtomicPtr<u8>>>,
   presence: PresenceRef,
   shards: OwnedShards<Shard<C>, StorageOf<C>>,
-  scavenge_lock: CachePad128<SyncLock<u64>>,
-  scavenge_completed: CachePad128<AtomicU64>,
+  passes: CachePad128<Passes>,
   pool: CachePad128<SyncLock<PoolState<C>>>,
   slab_empty_page_cache_limit: AtomicUsize,
   tlsf_empty_span_cache_limit: AtomicUsize,
@@ -1419,7 +1474,7 @@ pub struct SyncCell<'a, C: Config> {
 }
 
 // SAFETY: Every field of `SyncCell` synchronizes access internally via atomics or locks in strict
-// global lock order (`scavenge_lock < shard[0..=max_shards].lock < pool.lock`). The region belongs
+// global lock order (`passes.finished < shard[0..=max_shards].lock < pool.lock`). The region belongs
 // to the cell, and nothing changes it before the last owner drops the cell.
 unsafe impl<C: Config> Send for SyncCell<'_, C> {}
 // SAFETY: Every shared operation on `&SyncCell` is thread-safe and lock-order sound.
@@ -1554,6 +1609,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
       usable_base: region.usable_base,
       metadata_reserved_bytes: layout.metadata_reserved_bytes,
       num_data_granules: layout.num_data_granules(),
+      num_span_granules: layout.num_span_granules(),
       max_shards,
       remote_drain_batch: opts.sync().remote_drain_batch(),
       scavenge_on_oom: opts.sync().scavenge_on_oom(),
@@ -1567,8 +1623,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
       epoch_dir: pool.epoch_descs.as_ref().map(SyncDescriptorPool::directory),
       presence,
       shards,
-      scavenge_lock: CachePad128::new(SyncLock::new(0)),
-      scavenge_completed: CachePad128::new(AtomicU64::new(0)),
+      passes: CachePad128::new(Passes::new()),
       pool: CachePad128::new(SyncLock::new(pool)),
       slab_empty_page_cache_limit: AtomicUsize::new(opts.slab().empty_page_cache_limit()),
       tlsf_empty_span_cache_limit: AtomicUsize::new(opts.tlsf().empty_span_cache_limit()),
@@ -1679,23 +1734,37 @@ impl<'a, C: Config> SyncCell<'a, C> {
     }
   }
 
-  /// Coalesced cross-shard scavenge pass serialized by Level-0 `scavenge_lock`.
+  /// Gives everything back that no block needs, in every shard. The caller holds no lock.
   ///
-  /// Must be called with ZERO shard locks and ZERO `pool.lock` held.
+  /// The pass of another thread does as well, if its number is greater than the one that this call
+  /// reads in `started`. Such a pass has found every free that happened before this call:
+  ///
+  /// - A free under the lock of its shard. If the pass had left the shard by then, its store to
+  ///   `started` happened before the free, and this call would have read its number.
+  /// - A free from another thread, which exchanges the head of the shard's stack or adds to the counter
+  ///   of a chunk. If a load of the pass had missed that, fence (2) would come before fence (1) in the
+  ///   order of all `SeqCst` fences, and again this call would have read its number. This holds for a
+  ///   relaxed load as well.
   #[cold]
   #[inline(never)]
-  fn scavenge_all_shards(&self, seen_epoch: u64) {
-    self.scavenge_lock.0.with(|epoch| {
-      if *epoch != seen_epoch {
+  fn pass_after_miss(&self) {
+    let passes = &self.passes.0;
+    // (1)
+    fence(Ordering::SeqCst);
+    let seen = passes.started.load(Ordering::Relaxed);
+    passes.finished.with(|finished| {
+      if *finished > seen {
         return;
       }
+      let pass = finished.wrapping_add(1);
+      passes.started.store(pass, Ordering::Relaxed);
+      // (2)
+      fence(Ordering::SeqCst);
       self.diagnostics.record_scavenge();
       for (i, slot) in self.shards.as_slice().iter().enumerate() {
         slot.lock.with(|inner| self.scavenge_shard(i, slot, inner));
       }
-      let next = epoch.wrapping_add(1);
-      *epoch = next;
-      self.scavenge_completed.0.store(next, Ordering::Release);
+      *finished = pass;
     });
   }
 
@@ -1756,89 +1825,135 @@ impl<'a, C: Config> SyncCell<'a, C> {
     zeroed: bool,
     bound_shard: Option<(u16, u32)>,
   ) -> Result<NonNull<[u8]>, AllocError> {
-    let mut scavenged = false;
-
-    if !EPOCH_VIEW && Self::SPANS && layout.size() >= self.huge_direct_threshold {
-      let res = self
-        .pool
-        .0
-        .with(|pool| pool.granules.alloc_huge(layout, zeroed));
-      if let Ok(block) = res {
-        self.huge_live_allocs.0.fetch_add(1, Ordering::Relaxed);
-        if RECORD_ALLOC && Self::METRICS_ENABLED {
-          self
-            .global_metrics
-            .record_global_region_alloc(layout.size(), block.len());
-        }
-        return Ok(block);
-      }
-      if self.scavenge_on_oom {
-        let seen = self.scavenge_completed.0.load(Ordering::Acquire);
-        self.scavenge_all_shards(seen);
-        scavenged = true;
-        let retry = self
-          .pool
-          .0
-          .with(|pool| pool.granules.alloc_huge(layout, zeroed));
-        if let Ok(block) = retry {
-          self.huge_live_allocs.0.fetch_add(1, Ordering::Relaxed);
-          if RECORD_ALLOC && Self::METRICS_ENABLED {
-            self
-              .global_metrics
-              .record_global_region_alloc(layout.size(), block.len());
-          }
-          return Ok(block);
-        }
-      }
+    if !EPOCH_VIEW
+      && layout.size() >= self.huge_direct_threshold
+      && let Ok(block) = self.allocate_alone::<RECORD_ALLOC>(layout, zeroed)
+    {
+      return Ok(block);
     }
-
-    let (shard_idx, pagemap_gen) = match bound_shard {
-      Some(s) => s,
+    let shard = match bound_shard {
+      Some(shard) => shard,
       None => self.bind_shard(),
     };
-    let shards = self.shards.as_slice();
-    let Some(slot) = shards.get(shard_idx as usize) else {
-      return Err(AllocError);
-    };
-
-    loop {
-      let may_scavenge = self.scavenge_on_oom && !scavenged;
-      let attempt = slot.lock.with(
-        #[inline(always)]
-        |inner| -> Result<NonNull<[u8]>, Option<u64>> {
-          let shard = (shard_idx, pagemap_gen);
-          let block = self.allocate_in_shard::<EPOCH_VIEW>(
-            slot,
-            inner,
-            shard,
-            layout,
-            zeroed,
-            may_scavenge,
-          )?;
-          if RECORD_ALLOC && Self::METRICS_ENABLED {
-            inner
-              .metrics
-              .record_region_alloc(layout.size(), block.len());
-            self.global_metrics.add_live(block.len());
-          }
-          Ok(block)
-        },
-      );
-      match attempt {
-        Ok(block) => return Ok(block),
-        Err(None) => return Err(AllocError),
-        Err(Some(seen)) => {
-          self.scavenge_all_shards(seen);
-          scavenged = true;
-        }
-      }
+    match self.allocate_from_shard::<EPOCH_VIEW, RECORD_ALLOC>(shard, layout, zeroed) {
+      Ok(block) => Ok(block),
+      Err(miss) => self.after_miss::<EPOCH_VIEW, RECORD_ALLOC>(shard, layout, zeroed, miss),
     }
   }
 
-  /// Makes one attempt in the locked shard.
-  ///
-  /// `Err(Some(epoch))` stands for an exhausted pool, and only if `may_scavenge`. The caller passes
-  /// the epoch to [`Self::scavenge_all_shards`] once the lock is released, and tries again.
+  /// What is left when the shard has refused a block: granules for the block alone, and then
+  /// everything once more after a pass over all shards.
+  #[cold]
+  #[inline(never)]
+  fn after_miss<const EPOCH_VIEW: bool, const RECORD_ALLOC: bool>(
+    &self,
+    shard: (u16, u32),
+    layout: Layout,
+    zeroed: bool,
+    miss: ShardAllocErr,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    let alone = || {
+      if EPOCH_VIEW {
+        return Err(AllocError);
+      }
+      self.allocate_alone::<RECORD_ALLOC>(layout, zeroed)
+    };
+    if let Ok(block) = alone() {
+      return Ok(block);
+    }
+    // A pass is no use to a block that does not fit into an empty arena either.
+    let run = run_for(layout, C::GRANULE_SHIFT)
+      .filter(|&run| miss == ShardAllocErr::PoolExhausted && run <= self.num_span_granules)
+      .ok_or(AllocError)?;
+    if !self.scavenge_on_oom {
+      return Err(AllocError);
+    }
+    let given_up = self.presence.header().given_up.load(Ordering::Acquire) as u32;
+    if Self::FALLBACK_GLOBAL && self.passes.0.would_be_vain(given_up) {
+      return Err(AllocError);
+    }
+    self.pass_after_miss();
+    let block = self.with_whole_bins(run, || {
+      if layout.size() >= self.huge_direct_threshold
+        && let Ok(block) = alone()
+      {
+        return Ok(block);
+      }
+      match self.allocate_from_shard::<EPOCH_VIEW, RECORD_ALLOC>(shard, layout, zeroed) {
+        Ok(block) => Ok(block),
+        Err(_) => alone(),
+      }
+    });
+    if Self::FALLBACK_GLOBAL && block.is_err() {
+      self.passes.0.was_vain(given_up);
+    }
+    block
+  }
+
+  /// Runs `f`, and a search for `run` granules finds them meanwhile wherever they are.
+  #[inline]
+  fn with_whole_bins<R>(&self, run: u32, f: impl FnOnce() -> R) -> R {
+    let whole_bins = !has_exact_bin(run);
+    if whole_bins {
+      self.pool.0.with(|pool| pool.granules.whole_bins += 1);
+    }
+    let result = f();
+    if whole_bins {
+      self.pool.0.with(|pool| pool.granules.whole_bins -= 1);
+    }
+    result
+  }
+
+  /// Serves a block with granules of its own, whatever its size, if the arena has a TLSF engine.
+  #[inline]
+  fn allocate_alone<const RECORD_ALLOC: bool>(
+    &self,
+    layout: Layout,
+    zeroed: bool,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    if !Self::SPANS {
+      return Err(AllocError);
+    }
+    let block = self.pool.0.with(|pool| pool.granules.alloc_huge(layout))?;
+    if zeroed {
+      // SAFETY: The block belongs to this thread alone, and it lies in the region.
+      unsafe { block.cast::<u8>().as_ptr().write_bytes(0, block.len()) };
+    }
+    self.huge_live_allocs.0.fetch_add(1, Ordering::Relaxed);
+    if RECORD_ALLOC && Self::METRICS_ENABLED {
+      self
+        .global_metrics
+        .record_global_region_alloc(layout.size(), block.len());
+    }
+    Ok(block)
+  }
+
+  /// Makes one attempt in a shard.
+  #[inline(always)]
+  fn allocate_from_shard<const EPOCH_VIEW: bool, const RECORD_ALLOC: bool>(
+    &self,
+    shard: (u16, u32),
+    layout: Layout,
+    zeroed: bool,
+  ) -> Result<NonNull<[u8]>, ShardAllocErr> {
+    let Some(slot) = self.shards.as_slice().get(shard.0 as usize) else {
+      return Err(ShardAllocErr::NotEligible);
+    };
+    slot.lock.with(
+      #[inline(always)]
+      |inner| -> Result<NonNull<[u8]>, ShardAllocErr> {
+        let block = self.allocate_in_shard::<EPOCH_VIEW>(slot, inner, shard, layout, zeroed)?;
+        if RECORD_ALLOC && Self::METRICS_ENABLED {
+          inner
+            .metrics
+            .record_region_alloc(layout.size(), block.len());
+          self.global_metrics.add_live(block.len());
+        }
+        Ok(block)
+      },
+    )
+  }
+
   #[inline(always)]
   fn allocate_in_shard<const EPOCH_VIEW: bool>(
     &self,
@@ -1847,8 +1962,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
     (shard_idx, pagemap_gen): (u16, u32),
     layout: Layout,
     zeroed: bool,
-    may_scavenge: bool,
-  ) -> Result<NonNull<[u8]>, Option<u64>> {
+  ) -> Result<NonNull<[u8]>, ShardAllocErr> {
     if (Self::SLAB || Self::SPANS) && self.remote_drain_batch != 0 {
       if inner.drain_countdown == 0 {
         self.drain_remote(slot, inner, self.remote_drain_batch as usize);
@@ -1857,76 +1971,47 @@ impl<'a, C: Config> SyncCell<'a, C> {
       }
     }
 
-    let exhausted = || may_scavenge.then(|| self.scavenge_completed.0.load(Ordering::Acquire));
-
-    if EPOCH_VIEW || (!Self::SLAB && !Self::SPANS && Self::EPOCH) {
-      return inner
-        .engine
-        .epoch
-        .allocate_epoch(
-          &self.pool.0,
-          &self.next_epoch_generation,
-          pagemap_gen,
-          shard_idx,
-          layout,
-          zeroed,
-        )
-        .map_err(|err| match err {
-          ShardAllocErr::NotEligible => None,
-          ShardAllocErr::PoolExhausted => exhausted(),
-        });
+    if EPOCH_VIEW || !(Self::SLAB || Self::SPANS) {
+      return inner.engine.epoch.allocate_epoch(
+        &self.pool.0,
+        &self.next_epoch_generation,
+        pagemap_gen,
+        shard_idx,
+        layout,
+        zeroed,
+      );
     }
 
+    let mut miss = ShardAllocErr::NotEligible;
     if Self::SLAB {
       match inner.engine.slab.allocate_cached(layout, zeroed) {
         Ok(block) => return Ok(block),
-        Err(ShardAllocErr::NotEligible) => {}
-        Err(ShardAllocErr::PoolExhausted) => {
-          self.drain_remote(slot, inner, usize::MAX);
-          match inner.engine.slab.allocate_cached(layout, zeroed) {
-            Ok(block) => return Ok(block),
-            Err(ShardAllocErr::NotEligible) => {}
-            Err(ShardAllocErr::PoolExhausted) => {
-              match inner.engine.slab.allocate_fresh(
-                &self.pool.0,
-                pagemap_gen,
-                shard_idx,
-                layout,
-                zeroed,
-              ) {
-                Ok(block) => return Ok(block),
-                Err(ShardAllocErr::NotEligible) => {}
-                Err(ShardAllocErr::PoolExhausted) => {
-                  if let Some(seen) = exhausted() {
-                    return Err(Some(seen));
-                  }
-                }
-              }
-            }
-          }
+        Err(err) => miss = err,
+      }
+      if miss == ShardAllocErr::PoolExhausted {
+        self.drain_remote(slot, inner, usize::MAX);
+        if let Ok(block) = inner.engine.slab.allocate_cached(layout, zeroed) {
+          return Ok(block);
+        }
+        let slab = &mut inner.engine.slab;
+        match slab.allocate_fresh(&self.pool.0, pagemap_gen, shard_idx, layout, zeroed) {
+          Ok(block) => return Ok(block),
+          Err(err) => miss = err,
         }
       }
     }
-
-    if Self::SPANS {
-      if let Ok(block) = inner.engine.spans.allocate_cached(layout, zeroed) {
-        return Ok(block);
-      }
-      self.drain_remote(slot, inner, usize::MAX);
-      if let Ok(block) = inner.engine.spans.allocate_cached(layout, zeroed) {
-        return Ok(block);
-      }
-      return inner
-        .engine
-        .spans
-        .allocate_fresh(&self.pool.0, pagemap_gen, shard_idx, layout, zeroed)
-        .map_err(|err| match err {
-          ShardAllocErr::NotEligible => None,
-          ShardAllocErr::PoolExhausted => exhausted(),
-        });
+    if !Self::SPANS {
+      return Err(miss);
     }
-
-    Err(None)
+    if let Ok(block) = inner.engine.spans.allocate_cached(layout, zeroed) {
+      return Ok(block);
+    }
+    self.drain_remote(slot, inner, usize::MAX);
+    if let Ok(block) = inner.engine.spans.allocate_cached(layout, zeroed) {
+      return Ok(block);
+    }
+    let spans = &mut inner.engine.spans;
+    spans.allocate_fresh(&self.pool.0, pagemap_gen, shard_idx, layout, zeroed)
   }
 
   /// Internal raw allocation helper trying region view first, then `Global` if `FALLBACK_GLOBAL`
