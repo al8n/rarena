@@ -26,6 +26,10 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   MSRV: "1.100.0"
+  # How rarena compares with another allocator, or with 0.7, depends on the processor that a job gets. So
+  # such a row fails only a run that was started by hand, and warns in a pull request. What fails a pull
+  # request is a comparison with its own base.
+  ENFORCE: ${{ github.event_name != 'pull_request' && '--enforce' || '' }}
 
 permissions:
   contents: read
@@ -145,23 +149,23 @@ jobs:
             echo "| :--- | :---: | :---: | :---: | :---: |"
           } | tee "$RUNNER_TEMP/w1-w2/summary.md"
           rc=0
-          python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Freelist]" --variant freelist --contender mimalloc3 --threshold 1.05 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_fl_mimalloc3.json" --enforce | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Freelist]" --variant freelist --contender jemalloc --threshold 1.00 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_fl_jemalloc.json" --enforce | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Freelist]" --variant freelist --contender mimalloc3 --threshold 1.05 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_fl_mimalloc3.json" $ENFORCE | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Freelist]" --variant freelist --contender jemalloc --threshold 1.00 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_fl_jemalloc.json" $ENFORCE | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Freelist]" --variant freelist --contender rlsf --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_fl_rlsf.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Freelist]" --variant freelist --contender system --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_fl_system.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Bitmap]" --variant bitmap --contender mimalloc3 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_bm_mimalloc3.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Bitmap]" --variant bitmap --contender jemalloc --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_bm_jemalloc.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Hybrid]" --variant hybrid --contender mimalloc3 --threshold 1.05 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_hyb_mimalloc3.json" --enforce | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Hybrid]" --variant hybrid --contender jemalloc --threshold 1.00 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_hyb_jemalloc.json" --enforce | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Hybrid]" --variant hybrid --contender mimalloc3 --threshold 1.05 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_hyb_mimalloc3.json" $ENFORCE | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Hybrid]" --variant hybrid --contender jemalloc --threshold 1.00 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_hyb_jemalloc.json" $ENFORCE | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Hybrid]" --variant hybrid --contender rlsf --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_hyb_rlsf.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Hybrid]" --variant hybrid --contender system --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_hyb_system.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Freelist]" --variant freelist --contender mimalloc3 --threshold 1.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_fl_mimalloc3.json" --enforce | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Freelist]" --variant freelist --contender mimalloc3 --threshold 1.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_fl_mimalloc3.json" $ENFORCE | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Freelist]" --variant freelist --contender jemalloc --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_fl_jemalloc.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Freelist]" --variant freelist --contender rlsf --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_fl_rlsf.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Freelist]" --variant freelist --contender system --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_fl_system.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Bitmap]" --variant bitmap --contender mimalloc3 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_bm_mimalloc3.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Bitmap]" --variant bitmap --contender jemalloc --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_bm_jemalloc.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Hybrid]" --variant hybrid --contender mimalloc3 --threshold 1.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_hyb_mimalloc3.json" --enforce | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Hybrid]" --variant hybrid --contender mimalloc3 --threshold 1.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_hyb_mimalloc3.json" $ENFORCE | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Hybrid]" --variant hybrid --contender jemalloc --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_hyb_jemalloc.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Hybrid]" --variant hybrid --contender rlsf --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_hyb_rlsf.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Hybrid]" --variant hybrid --contender system --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_hyb_system.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
@@ -230,13 +234,13 @@ jobs:
             echo "| :--- | :---: | :---: | :---: | :---: |"
           } | tee "$RUNNER_TEMP/w3/summary.md"
           rc=0
-          python3 ci/abba_w3.py --bench-bin "$W3_BIN" --label "W3[Epoch]" --variant epoch --contender system --threshold 0.33 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w3/epoch_system.json" --enforce | tee -a "$RUNNER_TEMP/w3/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W3_BIN" --label "W3[Epoch]" --variant epoch --contender mimalloc3 --threshold 0.67 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w3/epoch_mimalloc3.json" --enforce | tee -a "$RUNNER_TEMP/w3/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W3_BIN" --label "W3[Epoch]" --variant epoch --contender bumpalo --threshold 1.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w3/epoch_bumpalo.json" --enforce | tee -a "$RUNNER_TEMP/w3/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W3_BIN" --label "W3[Epoch]" --variant epoch --contender system --threshold 0.33 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w3/epoch_system.json" $ENFORCE | tee -a "$RUNNER_TEMP/w3/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W3_BIN" --label "W3[Epoch]" --variant epoch --contender mimalloc3 --threshold 0.67 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w3/epoch_mimalloc3.json" $ENFORCE | tee -a "$RUNNER_TEMP/w3/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W3_BIN" --label "W3[Epoch]" --variant epoch --contender bumpalo --threshold 1.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w3/epoch_bumpalo.json" $ENFORCE | tee -a "$RUNNER_TEMP/w3/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W3_BIN" --label "W3[Epoch]" --variant epoch --contender jemalloc --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w3/epoch_jemalloc.json" | tee -a "$RUNNER_TEMP/w3/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W3_BIN" --label "W3[Hybrid::epoch]" --variant hybrid --contender system --threshold 0.33 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w3/hybrid_system.json" --enforce | tee -a "$RUNNER_TEMP/w3/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W3_BIN" --label "W3[Hybrid::epoch]" --variant hybrid --contender mimalloc3 --threshold 0.67 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w3/hybrid_mimalloc3.json" --enforce | tee -a "$RUNNER_TEMP/w3/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W3_BIN" --label "W3[Hybrid::epoch]" --variant hybrid --contender bumpalo --threshold 1.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w3/hybrid_bumpalo.json" --enforce | tee -a "$RUNNER_TEMP/w3/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W3_BIN" --label "W3[Hybrid::epoch]" --variant hybrid --contender system --threshold 0.33 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w3/hybrid_system.json" $ENFORCE | tee -a "$RUNNER_TEMP/w3/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W3_BIN" --label "W3[Hybrid::epoch]" --variant hybrid --contender mimalloc3 --threshold 0.67 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w3/hybrid_mimalloc3.json" $ENFORCE | tee -a "$RUNNER_TEMP/w3/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W3_BIN" --label "W3[Hybrid::epoch]" --variant hybrid --contender bumpalo --threshold 1.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w3/hybrid_bumpalo.json" $ENFORCE | tee -a "$RUNNER_TEMP/w3/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W3_BIN" --label "W3[Hybrid::epoch]" --variant hybrid --contender jemalloc --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w3/hybrid_jemalloc.json" | tee -a "$RUNNER_TEMP/w3/summary.md" || rc=1
           python3 ci/abba_w3.py --tally "$RUNNER_TEMP/w3" | tee -a "$RUNNER_TEMP/w3/summary.md"
           cat "$RUNNER_TEMP/w3/summary.md" >> "$GITHUB_STEP_SUMMARY"
@@ -306,17 +310,17 @@ jobs:
             echo "| :--- | :---: | :---: | :---: | :---: |"
           } | tee "$RUNNER_TEMP/w4-w5/summary.md"
           rc=0
-          python3 ci/abba_w3.py --bench-bin "$W4_BIN" --workload W4_mixed_snapshot_burst --label "W4[TLSF]" --variant tlsf --contender rlsf --threshold 1.05 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w4_tlsf_rlsf.json" --enforce | tee -a "$RUNNER_TEMP/w4-w5/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W4_BIN" --workload W4_mixed_snapshot_burst --label "W4[TLSF]" --variant tlsf --contender rlsf --threshold 1.05 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w4_tlsf_rlsf.json" $ENFORCE | tee -a "$RUNNER_TEMP/w4-w5/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W4_BIN" --workload W4_mixed_snapshot_burst --label "W4[TLSF]" --variant tlsf --contender mimalloc3 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w4_tlsf_mimalloc3.json" | tee -a "$RUNNER_TEMP/w4-w5/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W4_BIN" --workload W4_mixed_snapshot_burst --label "W4[TLSF]" --variant tlsf --contender jemalloc --blocks "$BLOCKS" --samples 5 --json-out "$RUNNER_TEMP/w4-w5/w4_tlsf_jemalloc.json" | tee -a "$RUNNER_TEMP/w4-w5/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W4_BIN" --workload W4_mixed_snapshot_burst --label "W4[Hybrid]" --variant hybrid --contender rlsf --threshold 1.05 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w4_hyb_rlsf.json" --enforce | tee -a "$RUNNER_TEMP/w4-w5/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W4_BIN" --workload W4_mixed_snapshot_burst --label "W4[Hybrid]" --variant hybrid --contender rlsf --threshold 1.05 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w4_hyb_rlsf.json" $ENFORCE | tee -a "$RUNNER_TEMP/w4-w5/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W4_BIN" --workload W4_mixed_snapshot_burst --label "W4[Hybrid]" --variant hybrid --contender mimalloc3 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w4_hyb_mimalloc3.json" | tee -a "$RUNNER_TEMP/w4-w5/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W4_BIN" --workload W4_mixed_snapshot_burst --label "W4[Hybrid]" --variant hybrid --contender jemalloc --blocks "$BLOCKS" --samples 5 --json-out "$RUNNER_TEMP/w4-w5/w4_hyb_jemalloc.json" | tee -a "$RUNNER_TEMP/w4-w5/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W4_BIN" --workload W4_mixed_snapshot_burst --label "W4[Hybrid]" --variant hybrid --contender system --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w4_hyb_system.json" | tee -a "$RUNNER_TEMP/w4-w5/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W5_BIN" --workload W5_overaligned --label "W5[TLSF]" --variant tlsf --contender rlsf --threshold 1.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w5_tlsf_rlsf.json" --enforce | tee -a "$RUNNER_TEMP/w4-w5/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W5_BIN" --workload W5_overaligned --label "W5[TLSF]" --variant tlsf --contender rlsf --threshold 1.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w5_tlsf_rlsf.json" $ENFORCE | tee -a "$RUNNER_TEMP/w4-w5/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W5_BIN" --workload W5_overaligned --label "W5[TLSF]" --variant tlsf --contender mimalloc3 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w5_tlsf_mimalloc3.json" | tee -a "$RUNNER_TEMP/w4-w5/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W5_BIN" --workload W5_overaligned --label "W5[TLSF]" --variant tlsf --contender system --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w5_tlsf_system.json" | tee -a "$RUNNER_TEMP/w4-w5/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W5_BIN" --workload W5_overaligned --label "W5[Hybrid]" --variant hybrid --contender rlsf --threshold 1.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w5_hyb_rlsf.json" --enforce | tee -a "$RUNNER_TEMP/w4-w5/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W5_BIN" --workload W5_overaligned --label "W5[Hybrid]" --variant hybrid --contender rlsf --threshold 1.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w5_hyb_rlsf.json" $ENFORCE | tee -a "$RUNNER_TEMP/w4-w5/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W5_BIN" --workload W5_overaligned --label "W5[Hybrid]" --variant hybrid --contender mimalloc3 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w5_hyb_mimalloc3.json" | tee -a "$RUNNER_TEMP/w4-w5/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W5_BIN" --workload W5_overaligned --label "W5[Hybrid]" --variant hybrid --contender system --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w5_hyb_system.json" | tee -a "$RUNNER_TEMP/w4-w5/summary.md" || rc=1
           python3 ci/abba_w3.py --tally "$RUNNER_TEMP/w4-w5" | tee -a "$RUNNER_TEMP/w4-w5/summary.md"
@@ -354,6 +358,8 @@ jobs:
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C llvm-args=-align-all-functions=6 -C target-cpu=native
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - name: Install Rust MSRV
         run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
       - name: Cache cargo registry
@@ -365,13 +371,22 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-w6-reg-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-w6-reg-
-      - name: Build W6 benchmark binary
+      - name: Build the W6 benchmark, and that of the merge base
         shell: bash
         run: |
           set -euo pipefail
-          w6_bin="$(cargo bench -p rarena-allocator --bench w6_concurrent --target "${{ matrix.target }}" --no-run --message-format=json \
-            | python3 -c 'import json,sys; exes=[m["executable"] for line in sys.stdin if (m:=json.loads(line)).get("reason")=="compiler-artifact" and m.get("executable") and m.get("target",{}).get("name")=="w6_concurrent"]; assert exes, "w6_concurrent binary not found"; print(exes[-1])')"
+          build() {
+            (cd "$1" && cargo bench -p rarena-allocator --bench w6_concurrent --target "${{ matrix.target }}" --no-run --message-format=json) \
+              | python3 -c 'import json,sys; exes=[m["executable"] for line in sys.stdin if (m:=json.loads(line)).get("reason")=="compiler-artifact" and m.get("executable") and m.get("target",{}).get("name")=="w6_concurrent"]; assert exes, "w6_concurrent binary not found"; print(exes[-1])'
+          }
+          w6_bin="$(build .)"
           echo "W6_BIN=$w6_bin" >> "$GITHUB_ENV"
+          base="${{ github.event.pull_request.base.sha }}"
+          if [ -n "$base" ]; then
+            git worktree add --detach "$RUNNER_TEMP/merge-base" "$base"
+            w6_base_bin="$(build "$RUNNER_TEMP/merge-base")"
+            echo "W6_BASE_BIN=$w6_base_bin" >> "$GITHUB_ENV"
+          fi
       - name: Run W6a ABBA contender gates, scaling telemetry, and W6b churn gate
         shell: bash
         env:
@@ -389,11 +404,15 @@ jobs:
             echo "| :--- | :---: | :---: | :---: | :---: |"
           } | tee "$RUNNER_TEMP/w6/summary.md"
           rc=0
-          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --label "W6a[SyncHybrid]" --variant sync_hybrid --contender system --threshold 0.75 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_hyb_system.json" --enforce | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --label "W6a[SyncHybrid]" --variant sync_hybrid --contender mimalloc3 --threshold "${{ matrix.mimalloc3 }}" --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_hyb_mimalloc3.json" --enforce | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
+          # Callgrind cannot count what threads do to each other, so W6a has a gate in time.
+          if [ -n "${W6_BASE_BIN:-}" ]; then
+            python3 ci/abba_w3.py --bench-bin "$W6_BIN" --base-bin "$W6_BASE_BIN" --workload W6a_concurrent_mix --label "W6a[SyncHybrid]" --variant sync_hybrid --threshold 1.10 --blocks "$BLOCKS" --samples 25 --json-out "$RUNNER_TEMP/w6/w6_hyb_base.json" --enforce | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
+          fi
+          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --label "W6a[SyncHybrid]" --variant sync_hybrid --contender system --threshold 0.75 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_hyb_system.json" $ENFORCE | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --label "W6a[SyncHybrid]" --variant sync_hybrid --contender mimalloc3 --threshold "${{ matrix.mimalloc3 }}" --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_hyb_mimalloc3.json" $ENFORCE | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --label "W6a[SyncHybrid]" --variant sync_hybrid --contender jemalloc --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_hyb_jemalloc.json" | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --label "W6a[SyncSlabTlsf]" --variant sync_slab_tlsf --contender system --threshold 0.75 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_st_system.json" --enforce | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --label "W6a[SyncSlabTlsf]" --variant sync_slab_tlsf --contender mimalloc3 --threshold "${{ matrix.mimalloc3 }}" --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_st_mimalloc3.json" --enforce | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --label "W6a[SyncSlabTlsf]" --variant sync_slab_tlsf --contender system --threshold 0.75 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_st_system.json" $ENFORCE | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --label "W6a[SyncSlabTlsf]" --variant sync_slab_tlsf --contender mimalloc3 --threshold "${{ matrix.mimalloc3 }}" --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_st_mimalloc3.json" $ENFORCE | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --label "W6a[SyncSlabTlsf]" --variant sync_slab_tlsf --contender jemalloc --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_st_jemalloc.json" | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
           echo "" >> "$RUNNER_TEMP/w6/summary.md"
           "$W6_BIN" --scaling-report | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
@@ -505,15 +524,15 @@ jobs:
             echo "| :--- | :---: | :---: | :---: | :---: |"
           } | tee "$RUNNER_TEMP/offset-abba/summary.md"
           rc=0
-          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O1_single_bump_uninit --label O1 --contender o1_vs_v07 --threshold 0.45 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o1_vs_v07.json" --enforce | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O1_single_bump_uninit --label O1 --contender o1_vs_v07 --threshold 0.45 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o1_vs_v07.json" $ENFORCE | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O1_single_bump_uninit --label O1-unsync --contender o1_unsync_vs_v07 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o1_unsync_vs_v07.json" | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O2_skl_contiguous_vs_3way --label O2-insert --contender o2_insert_vs_v07 --threshold 0.40 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o2_insert_vs_v07.json" --enforce | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O2_skl_contiguous_vs_3way --label O2-combined --contender o2_vs_v07 --threshold 0.68 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o2_vs_v07.json" --enforce | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O2_skl_contiguous_vs_3way --label O2-insert --contender o2_insert_vs_v07 --threshold 0.40 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o2_insert_vs_v07.json" $ENFORCE | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O2_skl_contiguous_vs_3way --label O2-combined --contender o2_vs_v07 --threshold 0.68 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o2_vs_v07.json" $ENFORCE | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O2_skl_contiguous_vs_3way --label O2-direct --contender o2_direct_vs_v07 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o2_direct_vs_v07.json" | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O3_mt_sub_bump_throughput --label O3-vs-v07 --contender o3_vs_v07 --threshold 0.25 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o3_vs_v07.json" --enforce | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O3_mt_sub_bump_throughput --label O3-vs-direct --contender o3_vs_direct --threshold 0.65 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o3_vs_direct.json" --enforce | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O4_freelist_churn_o1 --label O4-opt --contender o4_opt --threshold 0.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o4_opt.json" --enforce | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O4_freelist_churn_o1 --label O4-pess --contender o4_pess --threshold 0.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o4_pess.json" --enforce | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O3_mt_sub_bump_throughput --label O3-vs-v07 --contender o3_vs_v07 --threshold 0.25 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o3_vs_v07.json" $ENFORCE | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O3_mt_sub_bump_throughput --label O3-vs-direct --contender o3_vs_direct --threshold 0.65 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o3_vs_direct.json" $ENFORCE | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O4_freelist_churn_o1 --label O4-opt --contender o4_opt --threshold 0.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o4_opt.json" $ENFORCE | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O4_freelist_churn_o1 --label O4-pess --contender o4_pess --threshold 0.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o4_pess.json" $ENFORCE | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
           python3 ci/abba_w3.py --tally "$RUNNER_TEMP/offset-abba" | tee -a "$RUNNER_TEMP/offset-abba/summary.md"
           cat "$RUNNER_TEMP/offset-abba/summary.md" >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
