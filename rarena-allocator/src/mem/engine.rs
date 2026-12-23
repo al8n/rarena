@@ -720,4 +720,9 @@ impl<C: Config> Engine<C> for EpochEngine<C> {
   fn try_reset_all(&mut self, pool: &mut GranulePool<C>) -> Result<(), ResetError> {
     EpochEngine::try_reset_all(self, pool)
   }
+
+  #[cfg(test)]
+  fn verify_invariants(&self, pool: &GranulePool<C>) {
+    EpochEngine::verify_invariants(self, pool);
+  }
 }

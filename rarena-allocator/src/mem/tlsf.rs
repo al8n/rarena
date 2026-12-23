@@ -1492,7 +1492,7 @@ use super::granule::GranuleSpanPool;
 use super::{
   config::Config,
   granule::{DESC_NONE, DescriptorPool, GranulePool, Span, TagMode},
-  math::{granule_size, granules_to_bytes},
+  math::{bytes_to_granules_ceil, granule_size, granules_to_bytes},
   options::TlsfOptions,
 };
 #[cfg(any(feature = "std", test))]
@@ -1535,6 +1535,8 @@ pub struct SpanTlsf<P: TlsfProfile, C> {
   span_granules: u32,
   live_allocs: usize,
   active_spans: usize,
+  /// The active spans that are shorter than `span_granules`.
+  short_spans: usize,
   empty_span_list: u32,
   empty_spans_cached: usize,
   options: TlsfOptions,
@@ -1582,6 +1584,7 @@ impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
       span_granules,
       live_allocs: 0,
       active_spans: 0,
+      short_spans: 0,
       empty_span_list: DESC_NONE,
       empty_spans_cached: 0,
       options,
@@ -1653,6 +1656,36 @@ impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
     Ok(block)
   }
 
+  /// Whether a span of `count` granules holds a block of `layout`, wherever the span begins.
+  fn always_holds(&self, pool: &GranulePool<C>, count: u32, layout: Layout) -> bool {
+    // Every granule is as good as the first one for an alignment up to that of a granule.
+    let start = pool.metadata_reserved_bytes();
+    layout.align() <= granule_size(C::GRANULE_SHIFT)
+      && granules_to_bytes(count, C::GRANULE_SHIFT)
+        .and_then(|bytes| start.checked_add(bytes))
+        .and_then(|end| SpanBounds::new::<P>(self.root, self.usable_len, start, end).ok())
+        .and_then(|bounds| Carve::fresh::<P>(self.root, bounds, layout))
+        .is_some()
+  }
+
+  /// The length of the next span for `layout`, in granules.
+  ///
+  /// If the pool has no run of the configured length, a span is as short as a huge span for this
+  /// block alone would be, and small blocks can use what is left of it. `None` if the block does not
+  /// fit into such a span, or not even into one of full length: then it is better off alone.
+  fn fresh_len(&self, pool: &GranulePool<C>, layout: Layout) -> Option<u32> {
+    // Where a span begins decides about a stricter alignment. The transaction finds out.
+    let overaligned = layout.align() > granule_size(C::GRANULE_SHIFT);
+    if !overaligned && !self.always_holds(pool, self.span_granules, layout) {
+      return None;
+    }
+    if pool.find_span(self.span_granules).is_some() {
+      return Some(self.span_granules);
+    }
+    let alone = bytes_to_granules_ceil(layout.size(), C::GRANULE_SHIFT)?;
+    (alone < self.span_granules && self.always_holds(pool, alone, layout)).then_some(alone)
+  }
+
   #[cold]
   fn acquire_fresh(
     &mut self,
@@ -1661,9 +1694,10 @@ impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, AllocError> {
     let root = self.root;
+    let count = self.fresh_len(pool, layout).ok_or(AllocError)?;
     let (_, (_, plan)) = self.descriptors.acquire(
       pool,
-      self.span_granules,
+      count,
       granule_size(C::GRANULE_SHIFT),
       TagMode::TlsfSpan,
       |span| {
@@ -1684,6 +1718,7 @@ impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
       },
     )?;
     self.active_spans += 1;
+    self.short_spans += usize::from(count < self.span_granules);
     self.live_allocs += 1;
     // SAFETY: This span was acquired exclusively and its complete carve
     // plan validated before the transaction's single descriptor write.
@@ -1759,7 +1794,10 @@ impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
       assert_eq!(merged.end, meta.sentinel_off);
     }
     self.active_spans -= 1;
-    if self.empty_spans_cached < self.options.empty_span_cache_limit() {
+    // A short span goes back at once: next to its neighbours, it can become a run of full length.
+    if meta.span.count == self.span_granules
+      && self.empty_spans_cached < self.options.empty_span_cache_limit()
+    {
       // SAFETY: Coalescing the final allocation detached the entire span.
       unsafe { self.core.publish(self.root, merged) };
       meta.cache_state = SpanState::EmptyCached;
@@ -1815,6 +1853,7 @@ impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
     let meta = unsafe { self.descriptors.get_mut(id) };
     meta.cache_state = SpanState::Retired;
     let span = meta.span;
+    self.short_spans -= usize::from(span.count < self.span_granules);
     #[cfg(rarena_asan_poison)]
     if self.core.poison {
       // SAFETY: Every byte of this empty span goes back to the underlying pool.
@@ -1866,13 +1905,17 @@ impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
 
   pub(crate) fn stats(&self) -> TlsfStats {
     // SAFETY: Every linked node remains backed by a retained span.
-    unsafe {
+    let stats = unsafe {
       self.core.stats(
         self.root,
         self.active_spans,
         self.empty_spans_cached,
         self.options.empty_span_cache_limit(),
       )
+    };
+    TlsfStats {
+      short_spans: self.short_spans,
+      ..stats
     }
   }
 
