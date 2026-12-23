@@ -1485,10 +1485,20 @@ impl<P: TlsfProfile> TlsfCore<P> {
 
 // Composite spans share one free index. A cached span is still a single
 // indexed free block. Its descriptor also links it into the eviction list.
+use core::marker::PhantomData;
+
+#[cfg(test)]
+use super::granule::GranuleSpanPool;
 use super::{
-  granule::{DESC_NONE, DescriptorPool, GranuleSpanPool, Span, TagMode},
+  config::Config,
+  granule::{DESC_NONE, DescriptorPool, GranulePool, Span, TagMode},
   math::{granule_size, granules_to_bytes, meta_granules_for_descriptors},
   options::TlsfOptions,
+};
+#[cfg(any(feature = "std", test))]
+use super::{
+  config::{DefaultSlabClasses, IntrusiveFreelist, Params},
+  engine::Hybrid,
 };
 
 #[repr(u8)]
@@ -1516,7 +1526,8 @@ const _: () = {
   assert!(align_of::<TlsfSpanMeta>() == 64);
 };
 
-pub(crate) struct CompositeTlsf<P: TlsfProfile, const PAGE_SHIFT: u32> {
+/// TLSF over spans of a granule pool.
+pub struct SpanTlsf<P: TlsfProfile, C> {
   core: TlsfCore<P>,
   descriptors: DescriptorPool<TlsfSpanMeta>,
   root: NonNull<u8>,
@@ -1528,12 +1539,18 @@ pub(crate) struct CompositeTlsf<P: TlsfProfile, const PAGE_SHIFT: u32> {
   empty_spans_cached: usize,
   options: TlsfOptions,
   zero_on_free: bool,
+  _config: PhantomData<C>,
 }
 
-impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
+/// The engine with its parameters spelled out, for the unit tests.
+#[cfg(test)]
+pub(crate) type CompositeTlsf<P, const PAGE_SHIFT: u32> =
+  SpanTlsf<P, Params<Hybrid, DefaultSlabClasses, IntrusiveFreelist, PAGE_SHIFT>>;
+
+impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
   /// Minimum data granules required to hold one composite TLSF span plus one descriptor granule.
   pub(crate) fn min_data_granules(span_granules: u32) -> Result<usize, InitError> {
-    meta_granules_for_descriptors(1, PAGE_SHIFT)
+    meta_granules_for_descriptors(1, C::GRANULE_SHIFT)
       .and_then(|meta| meta.checked_add(span_granules as usize))
       .ok_or(InitError::CapacityTooSmall)
   }
@@ -1544,19 +1561,19 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
   /// All subsequent calls must pair this engine with that same pool.
   /// Manual poisoning requires an owned backing.
   pub(crate) unsafe fn new(
-    pool: &GranuleSpanPool<PAGE_SHIFT>,
+    pool: &GranulePool<C>,
     directory: usize,
     options: TlsfOptions,
     zero_on_free: bool,
     #[cfg(rarena_asan_poison)] poison: bool,
   ) -> Result<Self, InitError> {
-    let span_granules = options.validate_composite_span::<PAGE_SHIFT, P>()?;
+    let span_granules = options.span_granules::<P>(C::GRANULE_SHIFT)?;
     // One additional granule holds the first descriptor. The composite
     // owner also budgets for the other engines sharing the pool.
     if span_granules >= pool.num_data_granules() {
       return Err(InitError::CapacityTooSmall);
     }
-    let usable_len = granules_to_bytes(pool.num_data_granules(), PAGE_SHIFT)
+    let usable_len = granules_to_bytes(pool.num_data_granules(), C::GRANULE_SHIFT)
       .and_then(|bytes| bytes.checked_add(pool.metadata_reserved_bytes()))
       .ok_or(InitError::ExceedsMaxGranules)?;
     Ok(Self {
@@ -1577,6 +1594,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
       empty_spans_cached: 0,
       options,
       zero_on_free,
+      _config: PhantomData,
     })
   }
 
@@ -1587,14 +1605,14 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
 
   #[inline]
   pub(crate) fn internal_meta_active_bytes(&self) -> usize {
-    granules_to_bytes(self.descriptors.active_meta_granules(), PAGE_SHIFT).unwrap_or(0)
+    granules_to_bytes(self.descriptors.active_meta_granules(), C::GRANULE_SHIFT).unwrap_or(0)
   }
 
   /// The outer allocator handles empty layouts and admission.
   #[inline]
   pub(crate) fn allocate(
     &mut self,
-    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    pool: &mut GranulePool<C>,
     layout: Layout,
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, AllocError> {
@@ -1613,7 +1631,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
     // SAFETY: A linked free block belongs to a Live descriptor. The full
     // fit was checked while that block was still linked.
     let cached_links = {
-      let meta = unsafe { self.descriptors.get_mut_const::<PAGE_SHIFT>(id) };
+      let meta = unsafe { self.descriptors.get_mut_const::<C>(id) };
       meta.live_allocs += 1;
       if meta.cache_state == SpanState::EmptyCached {
         let links = (meta.prev, meta.next);
@@ -1630,11 +1648,11 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
         self.empty_span_list = next;
       } else {
         // SAFETY: Each present link names another Live cache member.
-        unsafe { self.descriptors.get_mut_const::<PAGE_SHIFT>(prev) }.next = next;
+        unsafe { self.descriptors.get_mut_const::<C>(prev) }.next = next;
       }
       if next != DESC_NONE {
         // SAFETY: The successor is still linked and Live.
-        unsafe { self.descriptors.get_mut_const::<PAGE_SHIFT>(next) }.prev = prev;
+        unsafe { self.descriptors.get_mut_const::<C>(next) }.prev = prev;
       }
       self.empty_spans_cached -= 1;
       self.active_spans += 1;
@@ -1646,7 +1664,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
   #[cold]
   fn acquire_fresh(
     &mut self,
-    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    pool: &mut GranulePool<C>,
     layout: Layout,
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, AllocError> {
@@ -1654,7 +1672,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
     let (_, (_, plan)) = self.descriptors.acquire(
       pool,
       self.span_granules,
-      granule_size(PAGE_SHIFT),
+      granule_size(C::GRANULE_SHIFT),
       TagMode::TlsfSpan,
       |span| {
         let end = span.offset.checked_add(span.bytes).ok_or(AllocError)?;
@@ -1723,7 +1741,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
   #[inline]
   pub(crate) unsafe fn deallocate_with_id(
     &mut self,
-    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    pool: &mut GranulePool<C>,
     id: u32,
     addr: usize,
   ) -> usize {
@@ -1735,7 +1753,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
     let previous = merged.prev_phys;
     self.live_allocs -= 1;
     // SAFETY: The page map names the Active owner of the relinquished block.
-    let meta = unsafe { self.descriptors.get_mut_const::<PAGE_SHIFT>(id) };
+    let meta = unsafe { self.descriptors.get_mut_const::<C>(id) };
     meta.live_allocs -= 1;
     if meta.live_allocs != 0 {
       // SAFETY: Other allocations still keep this span in the index.
@@ -1756,12 +1774,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
       meta.next = self.empty_span_list;
       if self.empty_span_list != DESC_NONE {
         // SAFETY: The previous head is a distinct Live cached descriptor.
-        unsafe {
-          self
-            .descriptors
-            .get_mut_const::<PAGE_SHIFT>(self.empty_span_list)
-        }
-        .prev = id;
+        unsafe { self.descriptors.get_mut_const::<C>(self.empty_span_list) }.prev = id;
       }
       self.empty_span_list = id;
       self.empty_spans_cached += 1;
@@ -1775,11 +1788,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
   /// # Safety
   /// The caller relinquishes the complete, live TLSF allocation at addr.
   #[cfg(test)]
-  pub(crate) unsafe fn deallocate(
-    &mut self,
-    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
-    addr: usize,
-  ) -> usize {
+  pub(crate) unsafe fn deallocate(&mut self, pool: &mut GranulePool<C>, addr: usize) -> usize {
     let Some(id) = pool.tlsf_span_id(addr.wrapping_sub(pool.root_addr())) else {
       return 0;
     };
@@ -1809,7 +1818,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
   }
 
   // Neither the free index nor the cache may refer to the span at this point.
-  fn retire(&mut self, pool: &mut GranuleSpanPool<PAGE_SHIFT>, id: u32) -> usize {
+  fn retire(&mut self, pool: &mut GranulePool<C>, id: u32) -> usize {
     // SAFETY: This is the final typed access to the detached, Live descriptor.
     let meta = unsafe { self.descriptors.get_mut(id) };
     meta.cache_state = SpanState::Retired;
@@ -1825,7 +1834,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
     span.bytes
   }
 
-  fn drain_to(&mut self, pool: &mut GranuleSpanPool<PAGE_SHIFT>, limit: usize) -> usize {
+  fn drain_to(&mut self, pool: &mut GranulePool<C>, limit: usize) -> usize {
     let mut bytes = 0;
     while self.empty_spans_cached > limit {
       let id = self.empty_span_list;
@@ -1852,14 +1861,14 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> CompositeTlsf<P, PAGE_SHIFT> {
 
   pub(crate) fn set_empty_span_cache_limit(
     &mut self,
-    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    pool: &mut GranulePool<C>,
     limit: usize,
   ) -> usize {
     self.options.set_empty_span_cache_limit(limit);
     self.drain_to(pool, limit)
   }
 
-  pub(crate) fn purge_to_pool(&mut self, pool: &mut GranuleSpanPool<PAGE_SHIFT>) -> usize {
+  pub(crate) fn purge_to_pool(&mut self, pool: &mut GranulePool<C>) -> usize {
     self.drain_to(pool, 0)
   }
 
@@ -1917,6 +1926,7 @@ pub fn measure_tlsf_vs_pagemap_ops(granules: u32) -> (usize, usize) {
 
   fn sample(granules: u32) -> Option<(usize, usize)> {
     const SHIFT: u32 = 12;
+    type Pool = GranulePool<Params<Hybrid, DefaultSlabClasses, IntrusiveFreelist, SHIFT>>;
     let bytes = granules_to_bytes(granules, SHIFT)?;
     if bytes.checked_sub(DefaultTlsfProfile::MIN_ALIGN)?
       > tlsf_max_block_size::<DefaultTlsfProfile>()
@@ -1932,7 +1942,7 @@ pub fn measure_tlsf_vs_pagemap_ops(granules: u32) -> (usize, usize) {
       .with_backing(BackingKind::AlignedHeap)
       .with_virtual_capacity(granules_to_bytes(total, SHIFT)?);
     let mut region = Region::try_new(opts, granule_size(SHIFT)).ok()?;
-    let prefix = MetadataLayout::new::<SHIFT>(region.usable_len, 1).ok()?;
+    let prefix = MetadataLayout::for_granules(SHIFT, region.usable_len, 1).ok()?;
     region
       .initialize(prefix.metadata_reserved_bytes, opts)
       .ok()?;
@@ -1940,7 +1950,7 @@ pub fn measure_tlsf_vs_pagemap_ops(granules: u32) -> (usize, usize) {
     // SAFETY: The scratch region is private to this call, aligned, checked
     // against this layout and initialized before installing the pool.
     let mut pool = unsafe {
-      GranuleSpanPool::<SHIFT>::new(
+      Pool::new(
         root,
         prefix,
         #[cfg(rarena_asan_poison)]
@@ -1951,7 +1961,7 @@ pub fn measure_tlsf_vs_pagemap_ops(granules: u32) -> (usize, usize) {
     let end = span.offset.checked_add(span.bytes)?;
     let bounds =
       SpanBounds::new::<DefaultTlsfProfile>(root, region.usable_len, span.offset, end).ok()?;
-    let observed = |pool: &GranuleSpanPool<SHIFT>, tag| {
+    let observed = |pool: &Pool, tag| {
       (span.offset..end)
         .step_by(granule_size(SHIFT))
         .filter(|&off| pool.tlsf_span_id(off) == tag)

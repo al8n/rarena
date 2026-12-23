@@ -1224,6 +1224,84 @@ fn minimum_backing_sizes_all_seven_arenas() {
 }
 
 #[test]
+fn an_arena_follows_its_configuration() {
+  use core::alloc::Allocator;
+
+  use super::{
+    config::{Config, SlotTracker},
+    engine::{Hybrid, SlabTlsf},
+    local::LocalArena,
+    options::{DetailedMetrics, NoMetrics, TlsfOptions},
+  };
+
+  // Names only what has no default.
+  struct Plain;
+  impl Config for Plain {
+    type Engines = Hybrid;
+    type Metrics = NoMetrics;
+  }
+
+  struct Records;
+  impl Config for Records {
+    type Engines = SlabTlsf;
+    type Metrics = DetailedMetrics;
+    const GRANULE_SHIFT: u32 = 12;
+    const SIZE_CLASSES: &'static [usize] = &[48, 112, 256, 1024];
+    const SLOT_TRACKER: SlotTracker = SlotTracker::Bitmap;
+  }
+
+  assert_eq!((Plain::GRANULE_SHIFT, Plain::SMALL_MAX_SHIFT), (16, 13));
+  assert_eq!(Records::SMALL_MAX_SHIFT, 10);
+
+  let small = Layout::from_size_align(40, 8).unwrap();
+  let large = Layout::from_size_align(2000, 8).unwrap();
+  let opts = |granule: usize| {
+    Options::new()
+      .with_epoch(EpochOptions::new().with_chunk_size(granule))
+      .with_tlsf(
+        TlsfOptions::new()
+          .with_span_size(granule)
+          .with_huge_direct_threshold(2 * granule),
+      )
+  };
+
+  let mut backing = make_backing::<16>(8, 0xA5);
+  let arena = LocalArena::<Plain>::try_from_slice(backing.as_mut_slice(), opts(1 << 16)).unwrap();
+  let block = arena.allocate(small).unwrap();
+  let view = arena.epoch().allocate(small).unwrap();
+  assert_eq!((block.len(), view.len()), (40, 40));
+  let stats = arena.stats().unwrap();
+  assert_eq!(stats.region_live_allocs(), 2);
+  assert_eq!(stats.epoch().unwrap().epoch_region_live_allocs(), 1);
+  assert!(stats.metrics().is_none());
+  // SAFETY: Both blocks are live and fit their layout. Either view frees any block.
+  unsafe {
+    arena.deallocate(view.cast(), small);
+    arena.epoch().deallocate(block.cast(), small);
+  }
+  assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
+
+  let mut backing = make_backing::<12>(8, 0xA5);
+  let mut arena =
+    LocalArena::<Records>::try_from_slice(backing.as_mut_slice(), opts(4096)).unwrap();
+  let slot = arena.allocate(small).unwrap();
+  let block = arena.allocate(large).unwrap();
+  assert_eq!(slot.len(), 48);
+  assert!(block.len() >= large.size());
+  arena.verify_invariants();
+  let stats = arena.stats().unwrap();
+  assert_eq!(stats.slab().unwrap().live_slots(), 1);
+  assert_eq!(stats.metrics().unwrap().alloc_count(), 2);
+  assert!(stats.tlsf().is_some() && stats.epoch().is_none());
+  // SAFETY: Both blocks are live and fit their layouts.
+  unsafe {
+    arena.deallocate(slot.cast(), small);
+    arena.deallocate(block.cast(), large);
+  }
+  arena.verify_invariants();
+}
+
+#[test]
 fn hybrid_cross_engine_shadow_fuzzer() {
   use core::alloc::Allocator;
 

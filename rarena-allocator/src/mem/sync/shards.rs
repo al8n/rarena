@@ -20,15 +20,16 @@ use super::super::region::run_physical_purge_with_advisor;
 use super::super::stats::PurgeReport;
 use super::super::{
   config::{
-    FreeTracker, LUT_NONE, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN, SizeClassTable, SlabTable,
-    TlsfProfile, assert_slab_config,
+    ClassTable, FreeTracker, LUT_NONE, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN, Params,
+    SizeClassTable, TlsfProfile, assert_slab_config,
   },
+  engine::Slab,
   error::InitError,
   granule::{DESC_NONE, Span},
   local::Resize,
   math::{abs_align_pad, bytes_to_granules_ceil, granule_size, granules_to_bytes},
   options::{EpochOptions, TlsfOptions},
-  slab::{FREE_NONE, PageListState, SlabAccess, SlabCore, SlabMeta, scrub as slab_scrub},
+  slab::{FREE_NONE, PageListState, SlabAccess, SlabEngine, SlabMeta, scrub as slab_scrub},
   stats::{EpochStats, SlabStats, TlsfStats},
   tlsf::{Carve, SpanBounds, SpanState, TlsfCore, TlsfSpanMeta},
 };
@@ -311,6 +312,13 @@ pub enum ShardAllocErr {
   PoolExhausted,
 }
 
+// The parameters of a slab shard as a configuration, for the parts that it shares with the local
+// engine.
+type SlabConfig<C, T, const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32> =
+  Params<Slab, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>;
+type SlabTable<C, T, const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32> =
+  ClassTable<SlabConfig<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>>;
+
 /// Per-shard small-object slab engine sharing the global atomic `slab_dir` and `pool.lock`.
 pub(crate) struct SyncSlabShard<
   C: SizeClassTable,
@@ -351,7 +359,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     #[cfg(rarena_asan_poison)] poison: bool,
   ) -> Self {
     const {
-      assert_slab_config::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>();
+      assert_slab_config::<SlabConfig<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>>();
     }
     Self {
       direct_meta: [None; 257],
@@ -548,8 +556,9 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
       // SAFETY: `meta_raw` is a Live `Partial` descriptor exclusively owned by this shard.
       let meta = unsafe { meta_raw.cast::<SlabMeta>().as_mut() };
       // SAFETY: `meta` has at least one free slot (`used < slot_cap`).
-      let slot_off = unsafe { access.tracker_alloc_slot::<T, PAGE_SHIFT>(meta) }
-        .ok_or(ShardAllocErr::PoolExhausted)?;
+      let slot_off =
+        unsafe { access.tracker_alloc_slot::<SlabConfig<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>>(meta) }
+          .ok_or(ShardAllocErr::PoolExhausted)?;
       let next_used = meta.used.wrapping_add(1);
       meta.used = next_used;
       let became_full = next_used == meta.slot_cap;
@@ -672,7 +681,9 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
           |span, _| {
             // SAFETY: `span.offset` lies inside `root`'s usable window.
             let page_base = unsafe { root.byte_add(span.offset) };
-            SlabMeta::new::<T>(span, page_base, cls as u8, geom)
+            SlabMeta::new::<SlabConfig<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>>(
+              span, page_base, cls as u8, geom,
+            )
           },
         )
         .map(|(pid, _, ())| pid)
@@ -691,7 +702,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     if T::IS_BITMAP {
       // SAFETY: Fresh page granule is currently unpoisoned and exclusively owned by this shard.
       unsafe {
-        SlabCore::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>::init_fresh_bitmap_words(
+        SlabEngine::<SlabConfig<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>>::init_fresh_bitmap_words(
           meta_ptr.cast::<SlabMeta>().as_ref(),
         )
       };
@@ -891,7 +902,10 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
         unsafe { super::super::slab::poison_slot(slot_ptr, slot_size) };
       }
       // SAFETY: `ptr_off_in_page` identifies a live slot in `meta`'s page.
-      unsafe { access.tracker_free_slot::<T, PAGE_SHIFT>(meta, ptr_off_in_page) };
+      unsafe {
+        access
+          .tracker_free_slot::<SlabConfig<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>>(meta, ptr_off_in_page)
+      };
       let used = meta.used.wrapping_sub(1);
       meta.used = used;
       (slot_size, used, meta.slot_cap, meta.class_idx as usize)

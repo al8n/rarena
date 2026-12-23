@@ -427,7 +427,7 @@ impl<A: LocalSlabBackend + 'static> TlsKey<A> {
 
 impl<A: LocalTlsfCompositeBackend + 'static> TlsKey<A> {
   /// Update the composite TLSF cached empty-span limit and immediately retire any excess cached
-  /// spans back to `GranuleSpanPool`.
+  /// spans back to `GranulePool`.
   #[inline]
   pub fn set_tlsf_empty_span_cache_limit(&self, limit: usize) -> Result<(), TlsControlError> {
     self.with_access(None, |access| {

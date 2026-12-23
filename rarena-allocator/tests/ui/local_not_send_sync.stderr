@@ -1,32 +1,52 @@
+error[E0277]: `*mut ()` cannot be sent between threads safely
+ --> tests/ui/local_not_send_sync.rs:9:17
+  |
+9 |   assert_send::<LocalEpochArena<'static>>();
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^^ `*mut ()` cannot be sent between threads safely
+  |
+  = help: within `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`, the trait `Send` is not implemented for `*mut ()`
+note: required because it appears within the type `PhantomData<*mut ()>`
+ --> $RUST/core/src/marker.rs
+note: required because it appears within the type `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`
+ --> src/mem/local.rs
+  |
+  | pub struct LocalArena<'a, C: Config> {
+  |            ^^^^^^^^^^
+note: required by a bound in `assert_send`
+ --> tests/ui/local_not_send_sync.rs:5:19
+  |
+5 | fn assert_send<T: Send>() {}
+  |                   ^^^^ required by this bound in `assert_send`
+
 error[E0277]: `NonNull<u8>` cannot be sent between threads safely
  --> tests/ui/local_not_send_sync.rs:9:17
   |
 9 |   assert_send::<LocalEpochArena<'static>>();
   |                 ^^^^^^^^^^^^^^^^^^^^^^^^ `NonNull<u8>` cannot be sent between threads safely
   |
-  = help: within `LocalEpochArena<'static>`, the trait `Send` is not implemented for `NonNull<u8>`
-note: required because it appears within the type `rarena_allocator::mem::epoch::EpochCore<16, true, true>`
+  = help: within `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`, the trait `Send` is not implemented for `NonNull<u8>`
+note: required because it appears within the type `rarena_allocator::mem::epoch::EpochEngine<rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`
  --> src/mem/epoch.rs
   |
-  | pub(crate) struct EpochCore<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool> {
-  |                   ^^^^^^^^^
-note: required because it appears within the type `LocalEpochInner<'static>`
- --> src/mem/local.rs
+  | pub struct EpochEngine<C> {
+  |            ^^^^^^^^^^^
+note: required because it appears within the type `rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`
+ --> src/mem/local/inner.rs
   |
-  | pub struct LocalEpochInner<
-  |            ^^^^^^^^^^^^^^^
-note: required because it appears within the type `UnsafeCell<LocalEpochInner<'static>>`
+  | pub struct LocalInner<'a, C: Config> {
+  |            ^^^^^^^^^^
+note: required because it appears within the type `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
  --> $RUST/core/src/cell.rs
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
  --> src/mem/local.rs
   |
   | pub(crate) struct LocalCell<A: LocalArenaBackend> {
   |                   ^^^^^^^^^
-note: required because it appears within the type `LocalEpochArena<'static>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`
  --> src/mem/local.rs
   |
-  | pub struct LocalEpochArena<
-  |            ^^^^^^^^^^^^^^^
+  | pub struct LocalArena<'a, C: Config> {
+  |            ^^^^^^^^^^
 note: required by a bound in `assert_send`
  --> tests/ui/local_not_send_sync.rs:5:19
   |
@@ -39,29 +59,29 @@ error[E0277]: `NonNull<rarena_allocator::mem::granule::SpanLink>` cannot be sent
 9 |   assert_send::<LocalEpochArena<'static>>();
   |                 ^^^^^^^^^^^^^^^^^^^^^^^^ `NonNull<rarena_allocator::mem::granule::SpanLink>` cannot be sent between threads safely
   |
-  = help: within `LocalEpochArena<'static>`, the trait `Send` is not implemented for `NonNull<rarena_allocator::mem::granule::SpanLink>`
-note: required because it appears within the type `rarena_allocator::mem::granule::GranuleSpanPool<16>`
+  = help: within `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`, the trait `Send` is not implemented for `NonNull<rarena_allocator::mem::granule::SpanLink>`
+note: required because it appears within the type `rarena_allocator::mem::granule::GranulePool<rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`
  --> src/mem/granule.rs
   |
-  | pub(crate) struct GranuleSpanPool<const PAGE_SHIFT: u32> {
-  |                   ^^^^^^^^^^^^^^^
-note: required because it appears within the type `LocalEpochInner<'static>`
- --> src/mem/local.rs
+  | pub struct GranulePool<C> {
+  |            ^^^^^^^^^^^
+note: required because it appears within the type `rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`
+ --> src/mem/local/inner.rs
   |
-  | pub struct LocalEpochInner<
-  |            ^^^^^^^^^^^^^^^
-note: required because it appears within the type `UnsafeCell<LocalEpochInner<'static>>`
+  | pub struct LocalInner<'a, C: Config> {
+  |            ^^^^^^^^^^
+note: required because it appears within the type `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
  --> $RUST/core/src/cell.rs
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
  --> src/mem/local.rs
   |
   | pub(crate) struct LocalCell<A: LocalArenaBackend> {
   |                   ^^^^^^^^^
-note: required because it appears within the type `LocalEpochArena<'static>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`
  --> src/mem/local.rs
   |
-  | pub struct LocalEpochArena<
-  |            ^^^^^^^^^^^^^^^
+  | pub struct LocalArena<'a, C: Config> {
+  |            ^^^^^^^^^^
 note: required by a bound in `assert_send`
  --> tests/ui/local_not_send_sync.rs:5:19
   |
@@ -74,29 +94,29 @@ error[E0277]: `NonNull<rarena_allocator::mem::granule::PageMapEntry>` cannot be 
 9 |   assert_send::<LocalEpochArena<'static>>();
   |                 ^^^^^^^^^^^^^^^^^^^^^^^^ `NonNull<rarena_allocator::mem::granule::PageMapEntry>` cannot be sent between threads safely
   |
-  = help: within `LocalEpochArena<'static>`, the trait `Send` is not implemented for `NonNull<rarena_allocator::mem::granule::PageMapEntry>`
-note: required because it appears within the type `rarena_allocator::mem::granule::GranuleSpanPool<16>`
+  = help: within `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`, the trait `Send` is not implemented for `NonNull<rarena_allocator::mem::granule::PageMapEntry>`
+note: required because it appears within the type `rarena_allocator::mem::granule::GranulePool<rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`
  --> src/mem/granule.rs
   |
-  | pub(crate) struct GranuleSpanPool<const PAGE_SHIFT: u32> {
-  |                   ^^^^^^^^^^^^^^^
-note: required because it appears within the type `LocalEpochInner<'static>`
- --> src/mem/local.rs
+  | pub struct GranulePool<C> {
+  |            ^^^^^^^^^^^
+note: required because it appears within the type `rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`
+ --> src/mem/local/inner.rs
   |
-  | pub struct LocalEpochInner<
-  |            ^^^^^^^^^^^^^^^
-note: required because it appears within the type `UnsafeCell<LocalEpochInner<'static>>`
+  | pub struct LocalInner<'a, C: Config> {
+  |            ^^^^^^^^^^
+note: required because it appears within the type `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
  --> $RUST/core/src/cell.rs
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
  --> src/mem/local.rs
   |
   | pub(crate) struct LocalCell<A: LocalArenaBackend> {
   |                   ^^^^^^^^^
-note: required because it appears within the type `LocalEpochArena<'static>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`
  --> src/mem/local.rs
   |
-  | pub struct LocalEpochArena<
-  |            ^^^^^^^^^^^^^^^
+  | pub struct LocalArena<'a, C: Config> {
+  |            ^^^^^^^^^^
 note: required by a bound in `assert_send`
  --> tests/ui/local_not_send_sync.rs:5:19
   |
@@ -109,34 +129,34 @@ error[E0277]: `NonNull<*mut u8>` cannot be sent between threads safely
 9 |   assert_send::<LocalEpochArena<'static>>();
   |                 ^^^^^^^^^^^^^^^^^^^^^^^^ `NonNull<*mut u8>` cannot be sent between threads safely
   |
-  = help: within `LocalEpochArena<'static>`, the trait `Send` is not implemented for `NonNull<*mut u8>`
+  = help: within `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`, the trait `Send` is not implemented for `NonNull<*mut u8>`
 note: required because it appears within the type `rarena_allocator::mem::granule::DescriptorPool<rarena_allocator::mem::epoch::ChunkMeta>`
  --> src/mem/granule.rs
   |
   | pub(crate) struct DescriptorPool<T> {
   |                   ^^^^^^^^^^^^^^
-note: required because it appears within the type `rarena_allocator::mem::epoch::EpochCore<16, true, true>`
+note: required because it appears within the type `rarena_allocator::mem::epoch::EpochEngine<rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`
  --> src/mem/epoch.rs
   |
-  | pub(crate) struct EpochCore<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool> {
-  |                   ^^^^^^^^^
-note: required because it appears within the type `LocalEpochInner<'static>`
- --> src/mem/local.rs
+  | pub struct EpochEngine<C> {
+  |            ^^^^^^^^^^^
+note: required because it appears within the type `rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`
+ --> src/mem/local/inner.rs
   |
-  | pub struct LocalEpochInner<
-  |            ^^^^^^^^^^^^^^^
-note: required because it appears within the type `UnsafeCell<LocalEpochInner<'static>>`
+  | pub struct LocalInner<'a, C: Config> {
+  |            ^^^^^^^^^^
+note: required because it appears within the type `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
  --> $RUST/core/src/cell.rs
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
  --> src/mem/local.rs
   |
   | pub(crate) struct LocalCell<A: LocalArenaBackend> {
   |                   ^^^^^^^^^
-note: required because it appears within the type `LocalEpochArena<'static>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`
  --> src/mem/local.rs
   |
-  | pub struct LocalEpochArena<
-  |            ^^^^^^^^^^^^^^^
+  | pub struct LocalArena<'a, C: Config> {
+  |            ^^^^^^^^^^
 note: required by a bound in `assert_send`
  --> tests/ui/local_not_send_sync.rs:5:19
   |
@@ -149,41 +169,41 @@ error[E0277]: `Cell<rarena_allocator::mem::local::LocalBorrowState>` cannot be s
 10 |   assert_sync::<LocalEpochArena<'static>>();
    |                 ^^^^^^^^^^^^^^^^^^^^^^^^ `Cell<rarena_allocator::mem::local::LocalBorrowState>` cannot be shared between threads safely
    |
-   = help: within `LocalEpochArena<'static>`, the trait `Sync` is not implemented for `Cell<rarena_allocator::mem::local::LocalBorrowState>`
+   = help: within `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`, the trait `Sync` is not implemented for `Cell<rarena_allocator::mem::local::LocalBorrowState>`
    = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    | pub(crate) struct LocalCell<A: LocalArenaBackend> {
    |                   ^^^^^^^^^
-note: required because it appears within the type `LocalEpochArena<'static>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`
   --> src/mem/local.rs
    |
-   | pub struct LocalEpochArena<
-   |            ^^^^^^^^^^^^^^^
+   | pub struct LocalArena<'a, C: Config> {
+   |            ^^^^^^^^^^
 note: required by a bound in `assert_sync`
   --> tests/ui/local_not_send_sync.rs:6:19
    |
  6 | fn assert_sync<T: Sync>() {}
    |                   ^^^^ required by this bound in `assert_sync`
 
-error[E0277]: `UnsafeCell<LocalEpochInner<'static>>` cannot be shared between threads safely
+error[E0277]: `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>` cannot be shared between threads safely
   --> tests/ui/local_not_send_sync.rs:10:17
    |
 10 |   assert_sync::<LocalEpochArena<'static>>();
-   |                 ^^^^^^^^^^^^^^^^^^^^^^^^ `UnsafeCell<LocalEpochInner<'static>>` cannot be shared between threads safely
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^ `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>` cannot be shared between threads safely
    |
-   = help: within `LocalEpochArena<'static>`, the trait `Sync` is not implemented for `UnsafeCell<LocalEpochInner<'static>>`
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`
+   = help: within `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`, the trait `Sync` is not implemented for `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    | pub(crate) struct LocalCell<A: LocalArenaBackend> {
    |                   ^^^^^^^^^
-note: required because it appears within the type `LocalEpochArena<'static>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`
   --> src/mem/local.rs
    |
-   | pub struct LocalEpochArena<
-   |            ^^^^^^^^^^^^^^^
+   | pub struct LocalArena<'a, C: Config> {
+   |            ^^^^^^^^^^
 note: required by a bound in `assert_sync`
   --> tests/ui/local_not_send_sync.rs:6:19
    |
@@ -196,18 +216,18 @@ error[E0277]: `Cell<usize>` cannot be shared between threads safely
 10 |   assert_sync::<LocalEpochArena<'static>>();
    |                 ^^^^^^^^^^^^^^^^^^^^^^^^ `Cell<usize>` cannot be shared between threads safely
    |
-   = help: within `LocalEpochArena<'static>`, the trait `Sync` is not implemented for `Cell<usize>`
+   = help: within `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`, the trait `Sync` is not implemented for `Cell<usize>`
    = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicUsize` instead
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    | pub(crate) struct LocalCell<A: LocalArenaBackend> {
    |                   ^^^^^^^^^
-note: required because it appears within the type `LocalEpochArena<'static>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`
   --> src/mem/local.rs
    |
-   | pub struct LocalEpochArena<
-   |            ^^^^^^^^^^^^^^^
+   | pub struct LocalArena<'a, C: Config> {
+   |            ^^^^^^^^^^
 note: required by a bound in `assert_sync`
   --> tests/ui/local_not_send_sync.rs:6:19
    |
@@ -220,18 +240,38 @@ error[E0277]: `Cell<u64>` cannot be shared between threads safely
 10 |   assert_sync::<LocalEpochArena<'static>>();
    |                 ^^^^^^^^^^^^^^^^^^^^^^^^ `Cell<u64>` cannot be shared between threads safely
    |
-   = help: within `LocalEpochArena<'static>`, the trait `Sync` is not implemented for `Cell<u64>`
+   = help: within `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`, the trait `Sync` is not implemented for `Cell<u64>`
    = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicU64` instead
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    | pub(crate) struct LocalCell<A: LocalArenaBackend> {
    |                   ^^^^^^^^^
-note: required because it appears within the type `LocalEpochArena<'static>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`
   --> src/mem/local.rs
    |
-   | pub struct LocalEpochArena<
-   |            ^^^^^^^^^^^^^^^
+   | pub struct LocalArena<'a, C: Config> {
+   |            ^^^^^^^^^^
+note: required by a bound in `assert_sync`
+  --> tests/ui/local_not_send_sync.rs:6:19
+   |
+ 6 | fn assert_sync<T: Sync>() {}
+   |                   ^^^^ required by this bound in `assert_sync`
+
+error[E0277]: `*mut ()` cannot be shared between threads safely
+  --> tests/ui/local_not_send_sync.rs:10:17
+   |
+10 |   assert_sync::<LocalEpochArena<'static>>();
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^ `*mut ()` cannot be shared between threads safely
+   |
+   = help: within `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`, the trait `Sync` is not implemented for `*mut ()`
+note: required because it appears within the type `PhantomData<*mut ()>`
+  --> $RUST/core/src/marker.rs
+note: required because it appears within the type `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`
+  --> src/mem/local.rs
+   |
+   | pub struct LocalArena<'a, C: Config> {
+   |            ^^^^^^^^^^
 note: required by a bound in `assert_sync`
   --> tests/ui/local_not_send_sync.rs:6:19
    |
@@ -244,15 +284,15 @@ error[E0277]: `Cell<rarena_allocator::mem::local::LocalBorrowState>` cannot be s
 11 |   assert_send::<LocalEpochArenaRef<'static, 'static>>();
    |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Cell<rarena_allocator::mem::local::LocalBorrowState>` cannot be shared between threads safely
    |
-   = help: within `rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`, the trait `Sync` is not implemented for `Cell<rarena_allocator::mem::local::LocalBorrowState>`
+   = help: within `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`, the trait `Sync` is not implemented for `Cell<rarena_allocator::mem::local::LocalBorrowState>`
    = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    | pub(crate) struct LocalCell<A: LocalArenaBackend> {
    |                   ^^^^^^^^^
-   = note: required for `&'static rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>` to implement `Send`
-note: required because it appears within the type `LocalEpochRef<'static, LocalEpochInner<'static>>`
+   = note: required for `&'static rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>` to implement `Send`
+note: required because it appears within the type `LocalEpochRef<'static, rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    | pub struct LocalEpochRef<'b, A: LocalEpochBackend> {
@@ -263,20 +303,20 @@ note: required by a bound in `assert_send`
  5 | fn assert_send<T: Send>() {}
    |                   ^^^^ required by this bound in `assert_send`
 
-error[E0277]: `UnsafeCell<LocalEpochInner<'static>>` cannot be shared between threads safely
+error[E0277]: `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>` cannot be shared between threads safely
   --> tests/ui/local_not_send_sync.rs:11:17
    |
 11 |   assert_send::<LocalEpochArenaRef<'static, 'static>>();
-   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `UnsafeCell<LocalEpochInner<'static>>` cannot be shared between threads safely
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>` cannot be shared between threads safely
    |
-   = help: within `rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`, the trait `Sync` is not implemented for `UnsafeCell<LocalEpochInner<'static>>`
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`
+   = help: within `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`, the trait `Sync` is not implemented for `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    | pub(crate) struct LocalCell<A: LocalArenaBackend> {
    |                   ^^^^^^^^^
-   = note: required for `&'static rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>` to implement `Send`
-note: required because it appears within the type `LocalEpochRef<'static, LocalEpochInner<'static>>`
+   = note: required for `&'static rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>` to implement `Send`
+note: required because it appears within the type `LocalEpochRef<'static, rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    | pub struct LocalEpochRef<'b, A: LocalEpochBackend> {
@@ -293,15 +333,15 @@ error[E0277]: `Cell<usize>` cannot be shared between threads safely
 11 |   assert_send::<LocalEpochArenaRef<'static, 'static>>();
    |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Cell<usize>` cannot be shared between threads safely
    |
-   = help: within `rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`, the trait `Sync` is not implemented for `Cell<usize>`
+   = help: within `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`, the trait `Sync` is not implemented for `Cell<usize>`
    = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicUsize` instead
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    | pub(crate) struct LocalCell<A: LocalArenaBackend> {
    |                   ^^^^^^^^^
-   = note: required for `&'static rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>` to implement `Send`
-note: required because it appears within the type `LocalEpochRef<'static, LocalEpochInner<'static>>`
+   = note: required for `&'static rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>` to implement `Send`
+note: required because it appears within the type `LocalEpochRef<'static, rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    | pub struct LocalEpochRef<'b, A: LocalEpochBackend> {
@@ -318,15 +358,15 @@ error[E0277]: `Cell<u64>` cannot be shared between threads safely
 11 |   assert_send::<LocalEpochArenaRef<'static, 'static>>();
    |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Cell<u64>` cannot be shared between threads safely
    |
-   = help: within `rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`, the trait `Sync` is not implemented for `Cell<u64>`
+   = help: within `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`, the trait `Sync` is not implemented for `Cell<u64>`
    = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicU64` instead
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    | pub(crate) struct LocalCell<A: LocalArenaBackend> {
    |                   ^^^^^^^^^
-   = note: required for `&'static rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>` to implement `Send`
-note: required because it appears within the type `LocalEpochRef<'static, LocalEpochInner<'static>>`
+   = note: required for `&'static rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>` to implement `Send`
+note: required because it appears within the type `LocalEpochRef<'static, rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    | pub struct LocalEpochRef<'b, A: LocalEpochBackend> {
@@ -343,15 +383,15 @@ error[E0277]: `Cell<rarena_allocator::mem::local::LocalBorrowState>` cannot be s
 12 |   assert_sync::<LocalEpochArenaRef<'static, 'static>>();
    |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Cell<rarena_allocator::mem::local::LocalBorrowState>` cannot be shared between threads safely
    |
-   = help: within `LocalEpochRef<'static, LocalEpochInner<'static>>`, the trait `Sync` is not implemented for `Cell<rarena_allocator::mem::local::LocalBorrowState>`
+   = help: within `LocalEpochRef<'static, rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`, the trait `Sync` is not implemented for `Cell<rarena_allocator::mem::local::LocalBorrowState>`
    = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    | pub(crate) struct LocalCell<A: LocalArenaBackend> {
    |                   ^^^^^^^^^
-   = note: required because it appears within the type `&'static rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`
-note: required because it appears within the type `LocalEpochRef<'static, LocalEpochInner<'static>>`
+   = note: required because it appears within the type `&'static rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
+note: required because it appears within the type `LocalEpochRef<'static, rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    | pub struct LocalEpochRef<'b, A: LocalEpochBackend> {
@@ -362,20 +402,20 @@ note: required by a bound in `assert_sync`
  6 | fn assert_sync<T: Sync>() {}
    |                   ^^^^ required by this bound in `assert_sync`
 
-error[E0277]: `UnsafeCell<LocalEpochInner<'static>>` cannot be shared between threads safely
+error[E0277]: `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>` cannot be shared between threads safely
   --> tests/ui/local_not_send_sync.rs:12:17
    |
 12 |   assert_sync::<LocalEpochArenaRef<'static, 'static>>();
-   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `UnsafeCell<LocalEpochInner<'static>>` cannot be shared between threads safely
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>` cannot be shared between threads safely
    |
-   = help: within `LocalEpochRef<'static, LocalEpochInner<'static>>`, the trait `Sync` is not implemented for `UnsafeCell<LocalEpochInner<'static>>`
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`
+   = help: within `LocalEpochRef<'static, rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`, the trait `Sync` is not implemented for `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    | pub(crate) struct LocalCell<A: LocalArenaBackend> {
    |                   ^^^^^^^^^
-   = note: required because it appears within the type `&'static rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`
-note: required because it appears within the type `LocalEpochRef<'static, LocalEpochInner<'static>>`
+   = note: required because it appears within the type `&'static rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
+note: required because it appears within the type `LocalEpochRef<'static, rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    | pub struct LocalEpochRef<'b, A: LocalEpochBackend> {
@@ -392,15 +432,15 @@ error[E0277]: `Cell<usize>` cannot be shared between threads safely
 12 |   assert_sync::<LocalEpochArenaRef<'static, 'static>>();
    |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Cell<usize>` cannot be shared between threads safely
    |
-   = help: within `LocalEpochRef<'static, LocalEpochInner<'static>>`, the trait `Sync` is not implemented for `Cell<usize>`
+   = help: within `LocalEpochRef<'static, rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`, the trait `Sync` is not implemented for `Cell<usize>`
    = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicUsize` instead
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    | pub(crate) struct LocalCell<A: LocalArenaBackend> {
    |                   ^^^^^^^^^
-   = note: required because it appears within the type `&'static rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`
-note: required because it appears within the type `LocalEpochRef<'static, LocalEpochInner<'static>>`
+   = note: required because it appears within the type `&'static rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
+note: required because it appears within the type `LocalEpochRef<'static, rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    | pub struct LocalEpochRef<'b, A: LocalEpochBackend> {
@@ -417,15 +457,15 @@ error[E0277]: `Cell<u64>` cannot be shared between threads safely
 12 |   assert_sync::<LocalEpochArenaRef<'static, 'static>>();
    |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Cell<u64>` cannot be shared between threads safely
    |
-   = help: within `LocalEpochRef<'static, LocalEpochInner<'static>>`, the trait `Sync` is not implemented for `Cell<u64>`
+   = help: within `LocalEpochRef<'static, rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`, the trait `Sync` is not implemented for `Cell<u64>`
    = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicU64` instead
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`
+note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    | pub(crate) struct LocalCell<A: LocalArenaBackend> {
    |                   ^^^^^^^^^
-   = note: required because it appears within the type `&'static rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>`
-note: required because it appears within the type `LocalEpochRef<'static, LocalEpochInner<'static>>`
+   = note: required because it appears within the type `&'static rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
+note: required because it appears within the type `LocalEpochRef<'static, rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    | pub struct LocalEpochRef<'b, A: LocalEpochBackend> {
@@ -436,14 +476,14 @@ note: required by a bound in `assert_sync`
  6 | fn assert_sync<T: Sync>() {}
    |                   ^^^^ required by this bound in `assert_sync`
 
-error[E0277]: `Rc<rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>>` cannot be sent between threads safely
+error[E0277]: `Rc<rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>>` cannot be sent between threads safely
   --> tests/ui/local_not_send_sync.rs:13:17
    |
 13 |   assert_send::<LocalEpochArenaHandle<'static>>();
-   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Rc<rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>>` cannot be sent between threads safely
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Rc<rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>>` cannot be sent between threads safely
    |
-   = help: within `LocalHandle<LocalEpochInner<'static>>`, the trait `Send` is not implemented for `Rc<rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>>`
-note: required because it appears within the type `LocalHandle<LocalEpochInner<'static>>`
+   = help: within `LocalHandle<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`, the trait `Send` is not implemented for `Rc<rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>>`
+note: required because it appears within the type `LocalHandle<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    |   pub struct LocalHandle<A: LocalArenaBackend> {
@@ -454,14 +494,14 @@ note: required by a bound in `assert_send`
  5 | fn assert_send<T: Send>() {}
    |                   ^^^^ required by this bound in `assert_send`
 
-error[E0277]: `Rc<rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>>` cannot be shared between threads safely
+error[E0277]: `Rc<rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>>` cannot be shared between threads safely
   --> tests/ui/local_not_send_sync.rs:14:17
    |
 14 |   assert_sync::<LocalEpochArenaHandle<'static>>();
-   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Rc<rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>>` cannot be shared between threads safely
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Rc<rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>>` cannot be shared between threads safely
    |
-   = help: within `LocalHandle<LocalEpochInner<'static>>`, the trait `Sync` is not implemented for `Rc<rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>>`
-note: required because it appears within the type `LocalHandle<LocalEpochInner<'static>>`
+   = help: within `LocalHandle<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`, the trait `Sync` is not implemented for `Rc<rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>>`
+note: required because it appears within the type `LocalHandle<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    |   pub struct LocalHandle<A: LocalArenaBackend> {
@@ -472,14 +512,14 @@ note: required by a bound in `assert_sync`
  6 | fn assert_sync<T: Sync>() {}
    |                   ^^^^ required by this bound in `assert_sync`
 
-error[E0277]: `Rc<rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>>` cannot be sent between threads safely
+error[E0277]: `Rc<rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>>` cannot be sent between threads safely
   --> tests/ui/local_not_send_sync.rs:15:17
    |
 15 |   assert_send::<LocalEpochArenaEpochHandle<'static>>();
-   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Rc<rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>>` cannot be sent between threads safely
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Rc<rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>>` cannot be sent between threads safely
    |
-   = help: within `LocalEpochHandle<LocalEpochInner<'static>>`, the trait `Send` is not implemented for `Rc<rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>>`
-note: required because it appears within the type `LocalEpochHandle<LocalEpochInner<'static>>`
+   = help: within `LocalEpochHandle<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`, the trait `Send` is not implemented for `Rc<rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>>`
+note: required because it appears within the type `LocalEpochHandle<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    |   pub struct LocalEpochHandle<A: LocalEpochBackend> {
@@ -490,14 +530,14 @@ note: required by a bound in `assert_send`
  5 | fn assert_send<T: Send>() {}
    |                   ^^^^ required by this bound in `assert_send`
 
-error[E0277]: `Rc<rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>>` cannot be shared between threads safely
+error[E0277]: `Rc<rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>>` cannot be shared between threads safely
   --> tests/ui/local_not_send_sync.rs:16:17
    |
 16 |   assert_sync::<LocalEpochArenaEpochHandle<'static>>();
-   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Rc<rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>>` cannot be shared between threads safely
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Rc<rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>>` cannot be shared between threads safely
    |
-   = help: within `LocalEpochHandle<LocalEpochInner<'static>>`, the trait `Sync` is not implemented for `Rc<rarena_allocator::mem::local::LocalCell<LocalEpochInner<'static>>>`
-note: required because it appears within the type `LocalEpochHandle<LocalEpochInner<'static>>`
+   = help: within `LocalEpochHandle<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`, the trait `Sync` is not implemented for `Rc<rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>>`
+note: required because it appears within the type `LocalEpochHandle<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
    |   pub struct LocalEpochHandle<A: LocalEpochBackend> {

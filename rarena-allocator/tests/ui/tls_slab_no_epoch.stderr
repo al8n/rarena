@@ -1,37 +1,24 @@
-error[E0277]: the trait bound `LocalSlabInner<'static>: LocalEpochBackend` is not satisfied
+error[E0277]: the trait bound `rarena_allocator::mem::engine::Slab: rarena_allocator::mem::engine::HasEpoch` is not satisfied
  --> tests/ui/tls_slab_no_epoch.rs:6:11
   |
 6 |   let _ = SlabOnly::advance_epoch();
-  |           ^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `LocalEpochBackend` is not implemented for `LocalSlabInner<'static>`
+  |           ^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `rarena_allocator::mem::engine::HasEpoch` is not implemented for `rarena_allocator::mem::engine::Slab`
   |
-help: the following other types implement trait `LocalEpochBackend`
- --> src/mem/local.rs
+help: the following other types implement trait `rarena_allocator::mem::engine::HasEpoch`
+ --> src/mem/engine.rs
   |
-  | / impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy> LocalEpochBackend
-  | |   for LocalEpochInner<'_, P, T, R, O, M>
-  | |________________________________________^ `LocalEpochInner<'_, P, T, R, O, M>`
+  | impl HasEpoch for Epoch {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^ `rarena_allocator::mem::engine::Epoch`
 ...
-  | / impl<TP: TlsfProfile, const P: u32, const TL: bool, const AR: bool, O: OomPolicy, M: MetricsPolicy>
-  | |   LocalEpochBackend for LocalTlsfEpochInner<'_, TP, P, TL, AR, O, M>
-  | |____________________________________________________________________^ `LocalTlsfEpochInner<'_, TP, P, TL, AR, O, M>`
+  | impl<P: TlsfProfile> HasEpoch for TlsfEpoch<P> {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `rarena_allocator::mem::engine::TlsfEpoch<P>`
 ...
-  | / impl<
-  | |   C: SizeClassTable,
-  | |   T: FreeTracker,
-  | |   const P: u32,
-... |
-  | |   M: MetricsPolicy,
-  | | > LocalEpochBackend for LocalSlabEpochInner<'_, C, T, P, S, TL, AR, O, M>
-  | |_________________________________________________________________________^ `LocalSlabEpochInner<'_, C, T, P, S, TL, AR, O, M>`
+  | impl HasEpoch for SlabEpoch {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `rarena_allocator::mem::engine::SlabEpoch`
 ...
-  | / impl<
-  | |   C: SizeClassTable,
-  | |   T: FreeTracker,
-  | |   TP: TlsfProfile,
-... |
-  | |   M: MetricsPolicy,
-  | | > LocalEpochBackend for LocalHybridInner<'_, C, T, TP, P, S, TL, AR, O, M>
-  | |__________________________________________________________________________^ `LocalHybridInner<'_, C, T, TP, P, S, TL, AR, O, M>`
+  | impl<P: TlsfProfile> HasEpoch for Hybrid<P> {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `rarena_allocator::mem::engine::Hybrid<P>`
+  = note: required for `rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Slab>>` to implement `LocalEpochBackend`
 note: required by a bound in `SlabOnly::advance_epoch`
  --> tests/ui/tls_slab_no_epoch.rs:3:1
   |

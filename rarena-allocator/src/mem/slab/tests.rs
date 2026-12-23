@@ -56,7 +56,7 @@ fn make_slab<
   zero_on_free: bool,
 ) -> (
   Region<'_>,
-  GranuleSpanPool<PAGE_SHIFT>,
+  GranuleSpanPool<PAGE_SHIFT, C, T, SMALL_MAX_SHIFT>,
   SlabCore<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>,
 ) {
   let mut region = Region::try_from_slice(buf, granule_size(PAGE_SHIFT)).expect("region");
@@ -70,7 +70,7 @@ fn make_slab<
     .expect("init");
   // SAFETY: region's prefix is zeroed and aligned to granule_size(PAGE_SHIFT).
   let pool = unsafe {
-    GranuleSpanPool::<PAGE_SHIFT>::new(
+    GranuleSpanPool::<PAGE_SHIFT, C, T, SMALL_MAX_SHIFT>::new(
       region.usable_base,
       layout,
       #[cfg(rarena_asan_poison)]
