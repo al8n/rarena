@@ -1,4 +1,4 @@
-//! Atomic 64-bit `PageMap`, shared `SyncGranuleSpanPool`, and atomic descriptor pools.
+//! Atomic 64-bit `PageMap`, shared `SyncGranulePool`, and atomic descriptor pools.
 //!
 //! All metadata tables live in the reserved prefix of `Region`. Once initialized, every
 //! operational `PageMap` entry is accessed exclusively through `&AtomicU64` and every active
@@ -19,6 +19,7 @@ pub use loom::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Orde
 #[cfg(rarena_asan_poison)]
 use super::super::granule::{invalidate, restore};
 use super::super::{
+  config::Config,
   error::InitError,
   granule::{
     DESC_NONE, GranuleBin, LINK_NONE, PARTIAL_BIN_SCAN_LIMIT, RunIndex, SLOT_BYTES, Span, SpanLink,
@@ -361,7 +362,7 @@ pub(crate) unsafe fn lookup_dir_slot<T>(
 ///
 /// Every operational `PageMap` entry is accessed strictly through `&AtomicU64` so concurrent
 /// lock-free foreign readers can load live ownership tags with `Ordering::Acquire`.
-pub(crate) struct SyncGranuleSpanPool<const PAGE_SHIFT: u32> {
+pub(crate) struct SyncGranulePool<C> {
   root: NonNull<u8>,
   layout: SyncMetadataLayout,
   links: NonNull<SpanLink>,
@@ -370,16 +371,17 @@ pub(crate) struct SyncGranuleSpanPool<const PAGE_SHIFT: u32> {
   free_count: u32,
   #[cfg(rarena_asan_poison)]
   poison: bool,
+  _config: PhantomData<C>,
 }
 
-// SAFETY: Access to `SyncGranuleSpanPool` is serialized by `SyncLock<PoolState>`, and `root`
+// SAFETY: Access to `SyncGranulePool` is serialized by `SyncLock<PoolState>`, and `root`
 // remains valid for the lifetime of the enclosing `SyncCell`.
-unsafe impl<const PAGE_SHIFT: u32> Send for SyncGranuleSpanPool<PAGE_SHIFT> {}
+unsafe impl<C> Send for SyncGranulePool<C> {}
 
-impl<const PAGE_SHIFT: u32> SyncGranuleSpanPool<PAGE_SHIFT> {
+impl<C: Config> SyncGranulePool<C> {
   /// # Safety
-  /// `root` must point to a granule-aligned, non-wrapping region matching `layout` and
-  /// `PAGE_SHIFT` whose metadata prefix `[0..metadata_reserved_bytes)` was just zeroed.
+  /// `root` must point to a granule-aligned, non-wrapping region matching `layout` and the granules
+  /// of `C` whose metadata prefix `[0..metadata_reserved_bytes)` was just zeroed.
   pub(crate) unsafe fn new(
     root: NonNull<u8>,
     layout: SyncMetadataLayout,
@@ -417,6 +419,7 @@ impl<const PAGE_SHIFT: u32> SyncGranuleSpanPool<PAGE_SHIFT> {
       free_count: 0,
       #[cfg(rarena_asan_poison)]
       poison,
+      _config: PhantomData,
     };
     pool.insert_run(0, layout.num_data_granules);
     #[cfg(rarena_asan_poison)]
@@ -501,11 +504,11 @@ impl<const PAGE_SHIFT: u32> SyncGranuleSpanPool<PAGE_SHIFT> {
     granule_range_bytes(
       start,
       count,
-      PAGE_SHIFT,
+      C::GRANULE_SHIFT,
       self
         .root_addr()
         .checked_add(self.metadata_reserved_bytes())?,
-      granules_to_bytes(self.num_data_granules(), PAGE_SHIFT)?,
+      granules_to_bytes(self.num_data_granules(), C::GRANULE_SHIFT)?,
     )
   }
 
@@ -667,19 +670,19 @@ impl<const PAGE_SHIFT: u32> SyncGranuleSpanPool<PAGE_SHIFT> {
     if !(1..=MAX_GRANULES).contains(&req) || !align.is_power_of_two() {
       return None;
     }
-    let align_g = u32::try_from((align >> PAGE_SHIFT).max(1)).ok()?;
+    let align_g = u32::try_from((align >> C::GRANULE_SHIFT).max(1)).ok()?;
     let total = req.checked_add(align_g - 1)?;
     if total > MAX_GRANULES {
       return None;
     }
-    granules_to_bytes(req, PAGE_SHIFT)?;
+    granules_to_bytes(req, C::GRANULE_SHIFT)?;
     let (start, found) = self.find_span(total)?;
     let (rel_start, _) = self.data_range(start, found)?;
     let base = self
       .root_addr()
       .checked_add(self.metadata_reserved_bytes())?;
     let pad = abs_align_pad(base, rel_start, align)?;
-    let prefix = u32::try_from(pad >> PAGE_SHIFT).ok()?;
+    let prefix = u32::try_from(pad >> C::GRANULE_SHIFT).ok()?;
     let aligned = start.checked_add(prefix)?;
     let end = aligned.checked_add(req)?;
     let found_end = start.checked_add(found)?;
@@ -783,7 +786,7 @@ impl<const PAGE_SHIFT: u32> SyncGranuleSpanPool<PAGE_SHIFT> {
     layout: Layout,
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, AllocError> {
-    let req_g = bytes_to_granules_ceil(layout.size(), PAGE_SHIFT).ok_or(AllocError)?;
+    let req_g = bytes_to_granules_ceil(layout.size(), C::GRANULE_SHIFT).ok_or(AllocError)?;
     let span = self
       .alloc_untagged_aligned(req_g, layout.align())
       .ok_or(AllocError)?;
@@ -854,7 +857,7 @@ impl<const PAGE_SHIFT: u32> SyncGranuleSpanPool<PAGE_SHIFT> {
     if source.addr().get() & (new.align() - 1) != 0 {
       return None;
     }
-    let new_g = bytes_to_granules_ceil(new.size(), PAGE_SHIFT)?;
+    let new_g = bytes_to_granules_ceil(new.size(), C::GRANULE_SHIFT)?;
     if new_g == old_g {
       if grow_zeroed {
         // SAFETY: Caller owns `[old.size() .. span.bytes)` exclusively.
@@ -984,8 +987,8 @@ impl<T> SyncDescriptorPool<T> {
   /// # Safety
   /// The caller exclusively assigns `directory` in `pool` to this descriptor pool and keeps the
   /// underlying region alive for the lifetime of this pool.
-  pub(crate) unsafe fn new<const PAGE_SHIFT: u32>(
-    pool: &SyncGranuleSpanPool<PAGE_SHIFT>,
+  pub(crate) unsafe fn new<C: Config>(
+    pool: &SyncGranulePool<C>,
     directory: usize,
   ) -> Result<Self, InitError> {
     #[cfg(not(all(loom, test)))]
@@ -995,7 +998,7 @@ impl<T> SyncDescriptorPool<T> {
     let dir_ptr = pool
       .directory_ptr(directory)
       .ok_or(InitError::InvalidOptions)?;
-    let slots = metas_per_granule(PAGE_SHIFT);
+    let slots = metas_per_granule(C::GRANULE_SHIFT);
     let dir_len = pool.layout().dir_len;
     let capacity = dir_len
       .checked_mul(slots)
@@ -1036,9 +1039,9 @@ impl<T> SyncDescriptorPool<T> {
     }
   }
 
-  pub(crate) fn reserve_id<const PAGE_SHIFT: u32>(
+  pub(crate) fn reserve_id<C: Config>(
     &mut self,
-    pool: &mut SyncGranuleSpanPool<PAGE_SHIFT>,
+    pool: &mut SyncGranulePool<C>,
   ) -> Result<SyncReservation<T>, AllocError> {
     if self.free_head != DESC_NONE {
       let id = self.free_head;
@@ -1060,7 +1063,7 @@ impl<T> SyncDescriptorPool<T> {
         return Err(AllocError);
       }
       let meta = pool
-        .alloc_untagged_aligned(1, granule_size(PAGE_SHIFT))
+        .alloc_untagged_aligned(1, granule_size(C::GRANULE_SHIFT))
         .ok_or(AllocError)?;
       pool.store_page_release(meta.start, AtomicPageMapEntry::INTERNAL_META);
       // SAFETY: `dir < self.dir_len` and `meta.offset` lies in the live region window.
@@ -1091,9 +1094,9 @@ impl<T> SyncDescriptorPool<T> {
 
   /// # Safety
   /// `reservation` is the sole outstanding reservation and any acquired data span has been freed.
-  pub(crate) unsafe fn rollback_id<const PAGE_SHIFT: u32>(
+  pub(crate) unsafe fn rollback_id<C: Config>(
     &mut self,
-    pool: &mut SyncGranuleSpanPool<PAGE_SHIFT>,
+    pool: &mut SyncGranulePool<C>,
     reservation: SyncReservation<T>,
   ) {
     if let Some((dir, g)) = reservation.fresh_meta {
@@ -1116,9 +1119,9 @@ impl<T> SyncDescriptorPool<T> {
   /// 2. Acquire untagged data span and run pre-commit validation.
   /// 3. Roll back cleanly on any failure (zero `Live` writes).
   /// 4. Perform the single complete `ptr::write` into `Live`, then publish `PageMap` with `Release`.
-  pub(crate) fn acquire<const PAGE_SHIFT: u32, V>(
+  pub(crate) fn acquire<C: Config, V>(
     &mut self,
-    pool: &mut SyncGranuleSpanPool<PAGE_SHIFT>,
+    pool: &mut SyncGranulePool<C>,
     count: u32,
     align: usize,
     tag: impl FnOnce(u32) -> SyncTagMode,
