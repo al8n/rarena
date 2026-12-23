@@ -6,8 +6,8 @@ error: lifetime may not live long enough
 4 |   a
   |   ^ returning this value requires that `'short` must outlive `'static`
   |
-  = note: requirement occurs because of the type `SyncHybridArena<'_>`, which makes the generic argument `'_` invariant
-  = note: the struct `SyncHybridArena<'a, PAGE_SHIFT, SMALL_MAX_SHIFT, C, T, P, TAIL_LIFO, AUTO_RESET, O, M>` is invariant over the parameter `'a`
+  = note: requirement occurs because of the type `rarena_allocator::mem::sync::SyncArena<'_, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Hybrid>>`, which makes the generic argument `'_` invariant
+  = note: the struct `rarena_allocator::mem::sync::SyncArena<'a, C>` is invariant over the parameter `'a`
   = help: see <https://doc.rust-lang.org/nomicon/subtyping.html> for more information about variance
 
 error: lifetime may not live long enough
@@ -18,6 +18,6 @@ error: lifetime may not live long enough
 8 |   h
   |   ^ returning this value requires that `'short` must outlive `'static`
   |
-  = note: requirement occurs because of the type `SyncHandle<SyncHybridInner<'_>>`, which makes the generic argument `SyncHybridInner<'_>` invariant
-  = note: the struct `SyncHandle<A>` is invariant over the parameter `A`
+  = note: requirement occurs because of the type `rarena_allocator::mem::sync::SyncCell<'_, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Hybrid>>`, which makes the generic argument `'_` invariant
+  = note: the struct `rarena_allocator::mem::sync::SyncCell<'a, C>` is invariant over the parameter `'a`
   = help: see <https://doc.rust-lang.org/nomicon/subtyping.html> for more information about variance

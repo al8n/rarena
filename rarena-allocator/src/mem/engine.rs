@@ -10,6 +10,12 @@ use core::{
   ptr::NonNull,
 };
 
+#[cfg(all(
+  any(feature = "std", feature = "alloc"),
+  target_has_atomic = "64",
+  target_has_atomic = "ptr"
+))]
+use super::sync::{ShardEngine, SyncEpochShard, SyncSlabShard, SyncTlsfShard};
 use super::{
   config::{Config, DefaultTlsfProfile, TlsfProfile},
   epoch::EpochEngine,
@@ -23,6 +29,11 @@ use super::{
   stats::ArenaStats,
   tlsf::SpanTlsf,
 };
+
+/// The engines of a configuration.
+pub(super) type SlabOf<C> = <<C as Config>::Engines as Engines>::Slab<C>;
+pub(super) type SpansOf<C> = <<C as Config>::Engines as Engines>::Spans<C>;
+pub(super) type EpochOf<C> = <<C as Config>::Engines as Engines>::Epoch<C>;
 
 /// One of the seven combinations of engines.
 pub trait Engines: sealed::Sealed + Sized + 'static {
@@ -143,6 +154,14 @@ impl<P: TlsfProfile> HasEpoch for Hybrid<P> {}
 /// The composite handles empty layouts and admission. It resolves the owner of an address in the
 /// page map, and passes the pool that the engine was made with to every call.
 pub trait Engine<C: Config>: Sized {
+  /// The engine that does the same work in the shards of a shared arena.
+  #[cfg(all(
+    any(feature = "std", feature = "alloc"),
+    target_has_atomic = "64",
+    target_has_atomic = "ptr"
+  ))]
+  type Shard: ShardEngine<C>;
+
   /// Whether the arena has this engine.
   const PRESENT: bool = false;
 
@@ -297,6 +316,13 @@ pub trait Engine<C: Config>: Sized {
 pub struct Absent;
 
 impl<C: Config> Engine<C> for Absent {
+  #[cfg(all(
+    any(feature = "std", feature = "alloc"),
+    target_has_atomic = "64",
+    target_has_atomic = "ptr"
+  ))]
+  type Shard = Self;
+
   #[inline(always)]
   unsafe fn new(
     _pool: &mut GranulePool<C>,
@@ -308,6 +334,13 @@ impl<C: Config> Engine<C> for Absent {
 }
 
 impl<C: Config> Engine<C> for SlabEngine<C> {
+  #[cfg(all(
+    any(feature = "std", feature = "alloc"),
+    target_has_atomic = "64",
+    target_has_atomic = "ptr"
+  ))]
+  type Shard = SyncSlabShard<C>;
+
   const PRESENT: bool = true;
 
   fn min_granules(_opts: &Options) -> Result<usize, InitError> {
@@ -419,6 +452,13 @@ pub struct Spans<P: TlsfProfile, C> {
 }
 
 impl<P: TlsfProfile, C: Config> Engine<C> for Spans<P, C> {
+  #[cfg(all(
+    any(feature = "std", feature = "alloc"),
+    target_has_atomic = "64",
+    target_has_atomic = "ptr"
+  ))]
+  type Shard = SyncTlsfShard<P, C>;
+
   const PRESENT: bool = true;
 
   fn min_granules(opts: &Options) -> Result<usize, InitError> {
@@ -567,6 +607,13 @@ impl<P: TlsfProfile, C: Config> Engine<C> for Spans<P, C> {
 }
 
 impl<C: Config> Engine<C> for EpochEngine<C> {
+  #[cfg(all(
+    any(feature = "std", feature = "alloc"),
+    target_has_atomic = "64",
+    target_has_atomic = "ptr"
+  ))]
+  type Shard = SyncEpochShard<C>;
+
   const PRESENT: bool = true;
 
   fn min_granules(opts: &Options) -> Result<usize, InitError> {
