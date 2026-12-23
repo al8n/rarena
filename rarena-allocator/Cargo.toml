@@ -46,7 +46,7 @@ offset = [
   "dep:varing",
   "dep:vitrina",
 ]
-memmap = ["dep:memmap2", "dep:fs4"]
+memmap = ["dep:memmap2", "dep:fs4", "rustix?/process"]
 allocator_api2 = ["dep:allocator-api2"]
 serde = ["dep:serde"]
 tracing = ["dep:tracing"]

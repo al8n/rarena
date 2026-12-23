@@ -728,6 +728,26 @@ pub trait Allocator: sealed::Sealed {
     self.is_map() && !self.is_ondisk()
   }
 
+  /// Returns the pages that the arena got of those that
+  /// [`Options::with_huge_pages`] asks for.
+  ///
+  /// - An explicit policy: the arena consists of such pages.
+  /// - [`HugePagePolicy::Transparent`]: the system gives the arena pages of 2 MiB wherever it has
+  ///   one. How many there are changes with time, and Linux shows it as `AnonHugePages` in
+  ///   `/proc/self/smaps`.
+  /// - [`HugePagePolicy::None`]: regular pages, or those of the file system or the heap. That is also
+  ///   the answer if the system has refused huge pages, or if the arena is smaller than one.
+  ///
+  /// For transparent pages this reads the setting of the system, so do not call it often.
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
+  fn huge_pages(&self) -> HugePagePolicy {
+    self.as_ref().huge_pages()
+  }
+
   /// Returns `true` if backed by a file memory mapping.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
@@ -842,10 +862,14 @@ pub trait Allocator: sealed::Sealed {
 
   /// Locks the pages of `[offset..offset + len)` in RAM, so that the system does not swap them out.
   ///
+  /// The lock ends when the arena is given another capacity. [`Options::with_mlock`] locks the
+  /// arena for good.
+  ///
   /// # Errors
   /// - `ErrorKind::Unsupported` on Windows, and for an arena on the heap.
   /// - `ErrorKind::InvalidInput` for a range that is out of bounds.
-  /// - The error of the system, for example if the process may not lock that much memory.
+  /// - `ErrorKind::QuotaExceeded` if the system does not let the process lock that much memory. The
+  ///   text of the error names the limit.
   ///
   /// # Safety
   /// Caller owns the mapped memory region.

@@ -251,13 +251,16 @@ jobs:
             cargo test --doc -p "$pkg" --all-features
           done
       # Last, because the other tests expect a system without huge pages.
-      - name: Give maps of huge pages back
+      - name: Ask the system for huge and for locked pages
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
           sudo sysctl vm.nr_hugepages=16
-          cargo test -p rarena-allocator --all-features --test offset_huge_pages -- --ignored --test-threads=1
+          for transparent in madvise never; do
+            sudo tee /sys/kernel/mm/transparent_hugepage/enabled <<< "$transparent"
+            cargo test -p rarena-allocator --all-features --test offset_pages -- --ignored --test-threads=1
+          done
 
   no-panic:
     name: no-panic-shims (unwind)

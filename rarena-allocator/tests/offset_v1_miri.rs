@@ -5,7 +5,8 @@ use std::num::NonZeroU32;
 #[cfg(any(target_has_atomic = "64", feature = "serde"))]
 use rarena_allocator::offset::FormatVersion;
 use rarena_allocator::offset::{
-  Allocator, ArenaPosition, ContiguousLayout, Error, Freelist, LayoutError, Options, unsync,
+  Allocator, ArenaPosition, ContiguousLayout, Error, Freelist, LayoutError, Options, PreFault,
+  unsync,
 };
 #[cfg(target_has_atomic = "64")]
 use rarena_allocator::offset::{SubBump, SubBumpOwned, sync};
@@ -500,6 +501,41 @@ fn object_guards_propagate_unwind_safety_for_sync_arena() {
   assert_unwind_safe::<sync::Arena>();
   assert_unwind_safe::<Owned<u64, sync::Arena>>();
   assert_unwind_safe::<RefMut<'static, u64, sync::Arena>>();
+}
+
+#[test]
+fn pages_of_the_heap_that_are_brought_in_stay_usable() {
+  fn check<A: Allocator>(arena: &A, zeroed: bool) {
+    let len = arena.remaining();
+    let mut span = arena.alloc_uninit(len as u32).unwrap();
+    if zeroed {
+      // SAFETY: The block came with zeros, and nothing but the arena has written to it.
+      let bytes = unsafe { arena.get_bytes(span.offset() as usize, len) };
+      assert!(bytes.iter().all(|&byte| byte == 0));
+    }
+    span.fill_zero(len).unwrap();
+  }
+
+  for prefault in [
+    PreFault::None,
+    PreFault::Bytes(1),
+    PreFault::Bytes(9000),
+    PreFault::Bytes(usize::MAX),
+    PreFault::All,
+  ] {
+    for zeroed in [false, true] {
+      let options = Options::new()
+        .with_capacity(10_000)
+        .with_zeroed(zeroed)
+        .with_prefault(prefault);
+      let mut arena = options.alloc::<unsync::Arena>().unwrap();
+      check(&arena, zeroed);
+      arena.try_truncate(20_000).unwrap();
+      check(&arena, zeroed);
+      #[cfg(target_has_atomic = "64")]
+      check(&options.alloc::<sync::Arena>().unwrap(), zeroed);
+    }
+  }
 }
 
 #[test]

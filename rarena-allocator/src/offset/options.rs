@@ -1,4 +1,6 @@
-use super::{Allocator, Error, memory::header_meta_for_version};
+use super::{Allocator, Error, PreFault, memory::header_meta_for_version};
+#[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+use super::{HugePageFallback, HugePagePolicy};
 
 /// Unknown freelist error.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
@@ -127,7 +129,10 @@ pub struct Options {
   format_version: FormatVersion,
   legacy_v0_policy: LegacyV0Policy,
   recovery_mode: RecoveryMode,
+  prefault: PreFault,
 
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  mlock: bool,
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   lock_meta: bool,
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -147,9 +152,9 @@ pub struct Options {
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   stack: bool,
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  huge: Option<u8>,
+  huge_pages: HugePagePolicy,
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  populate: bool,
+  huge_page_fallback: HugePageFallback,
 }
 
 impl Default for Options {
@@ -177,7 +182,10 @@ impl Options {
       format_version: FormatVersion::V1,
       legacy_v0_policy: LegacyV0Policy::ReadOnlyOnly,
       recovery_mode: RecoveryMode::Strict,
+      prefault: PreFault::None,
 
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+      mlock: false,
       #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       lock_meta: false,
       #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -197,9 +205,9 @@ impl Options {
       #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
       stack: false,
       #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-      huge: None,
+      huge_pages: HugePagePolicy::None,
       #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-      populate: false,
+      huge_page_fallback: HugePageFallback::Regular,
     }
   }
 
@@ -411,6 +419,25 @@ impl Options {
     self.zeroed
   }
 
+  /// Sets which pages are brought into RAM when the arena is created, and when it grows.
+  ///
+  /// [`PreFault::Bytes`] counts from [`data_offset`](Allocator::data_offset). Defaults to
+  /// [`PreFault::None`]: the first use of each page waits until the system has provided it.
+  ///
+  /// The pages of a file are read, and not written to. The first write to each of them still takes
+  /// a short fault.
+  #[inline]
+  pub const fn with_prefault(mut self, prefault: PreFault) -> Self {
+    self.prefault = prefault;
+    self
+  }
+
+  /// Returns which pages are brought into RAM when the arena is created.
+  #[inline]
+  pub const fn prefault(&self) -> PreFault {
+    self.prefault
+  }
+
   /// Returns the number of caller-reserved prefix bytes.
   #[inline]
   pub const fn reserved(&self) -> u32 {
@@ -482,6 +509,10 @@ impl Options {
   /// It fails with [`Error::OutOfMemory`] if there is no memory for the capacity, and with
   /// [`Error::InsufficientSpace`] if the capacity does not hold the data of the arena itself, so a
   /// capacity is required.
+  ///
+  /// The heap can neither lock the arena in RAM (`with_mlock`) nor give it explicit huge pages: that
+  /// takes `map_anon`. So it also fails, with `Error::Io(ErrorKind::Unsupported)`, for a lock and
+  /// for huge pages without a fallback.
   ///
   /// ## Example
   ///

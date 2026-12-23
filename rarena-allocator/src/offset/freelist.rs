@@ -1217,8 +1217,8 @@ pub fn measure_v1_freelist_steps(count: usize, freelist: Freelist) -> (usize, us
   let cap = u32::try_from(total_need.checked_add(64).expect("capacity overflow"))
     .expect("capacity exceeds u32::MAX");
   let data_offset = 64u32;
-  let mut buf =
-    super::common::AlignedVec::try_new(cap as usize, 8, false).expect("memory for the measurement");
+  let mut buf = super::common::AlignedVec::try_new(cap as usize, 8, false, 0)
+    .expect("memory for the measurement");
   let base = buf.as_mut_ptr();
   let header = LocalHeader {
     min_seg: Cell::new(16),

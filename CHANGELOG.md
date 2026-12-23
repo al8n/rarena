@@ -13,14 +13,23 @@
 - `mlock` and `munlock` fail with `ErrorKind::Unsupported` on Windows and for an arena on the heap,
   where they returned `Ok` and did nothing. On Windows, `with_lock_meta(true)` makes a constructor
   fail that maps a file.
-- An anonymous arena over huge pages (`with_huge`) has a capacity of whole pages. `with_huge` takes
-  the exponents from 12 to 31. `None` stands for ordinary pages, and `Some(0)`, which stood for the
-  default size of the system, is refused.
+- `Options::with_huge(Some(21))` is now `with_huge_pages(HugePagePolicy::Explicit2MiB)`, and any
+  other exponent from 12 to 31 `HugePagePolicy::ExplicitShift`. The capacity becomes a multiple of
+  the page. Without such pages the arena gets regular ones, unless
+  `with_huge_page_fallback(HugePageFallback::Error)` is set.
+- `Options::with_populate(true)` is now `with_prefault(PreFault::All)`.
+- `mlock` fails with `ErrorKind::QuotaExceeded` if the system refuses the lock.
 - `Error::OutOfMemory` and `Error::Io`. `unsync::Arena::try_truncate` returned
   `Error::InsufficientSpace` for every error of the system.
 
 `offset`, FEATURES
 
+- `Options::with_huge_pages(HugePagePolicy::Transparent)`: on Linux, an anonymous arena begins at a
+  multiple of 2 MiB and gets huge pages wherever the system has one, without any setup.
+  `Allocator::huge_pages` tells what an arena got.
+- `Options::with_prefault` brings the pages of an arena into RAM beforehand, and
+  `Options::with_mlock` locks them there. A lock that the system refuses is an error with the limit in
+  its text.
 - `Allocator::close` writes the arena to its file and reports the error that dropping it cannot.
 - `RecoveryMode::DiscardFreelist` ignores the free list that a file stores, valid or not. Use it for
   a file that is not trusted: a valid list can name bytes that are still in use.

@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::{Allocator, Options};
-use crate::offset::{invalid_input, memory::header_meta_for_version};
+use crate::offset::{HugePageFallback, HugePagePolicy, memory::header_meta_for_version};
 
 /// Whether `file` has nothing but zeros in `[start..start + len)`, as far as it goes.
 fn is_zero(mut file: &File, start: u64, len: u64) -> io::Result<bool> {
@@ -141,36 +141,74 @@ impl Options {
     self
   }
 
-  /// Maps an anonymous arena over huge pages of `2^page_bits` bytes on Linux (`MAP_HUGETLB`).
+  /// Sets the pages that an anonymous memory map consists of. Defaults to [`HugePagePolicy::None`].
   ///
-  /// - `page_bits` must be from 12 to 31. The system has only the sizes that the processor knows:
-  ///   2 MiB (21) and mostly 1 GiB (30) on x86-64; 64 KiB (16), 2 MiB (21), 32 MiB (25) and 1 GiB
-  ///   (30) on AArch64 with pages of 4 KiB. `/sys/kernel/mm/hugepages/` lists them.
-  /// - The pages must have been set aside for the whole system, for example with
-  ///   `sysctl vm.nr_hugepages=16`. Without enough of them, creating the arena fails.
+  /// **[`HugePagePolicy::Transparent`] is the choice for most arenas.** On Linux, the arena begins
+  /// at a multiple of 2 MiB, and the system takes huge pages wherever it has one. It never fails.
+  /// Only whole pages inside the arena can be huge, so the best capacity is a multiple of 2 MiB,
+  /// and an arena that is smaller has none.
+  ///
+  /// The explicit policies (`MAP_HUGETLB` on Linux) take pages that were set aside for the whole
+  /// system, for example with `sysctl vm.nr_hugepages=16` for pages of 2 MiB:
+  ///
   /// - The capacity is rounded up to whole pages, and the arena can use all of it.
+  /// - [`with_huge_page_fallback`](Self::with_huge_page_fallback) says what happens if there are too
+  ///   few of them, or if the system has no pages of this size.
+  /// - The exponent of the size must be from 12 to 31. Creating the arena fails with
+  ///   `ErrorKind::InvalidInput` for any other.
   ///
-  /// It changes nothing for an arena on the heap or over a file, nor on other systems.
+  /// An arena over a file has the pages of its file system. Transparent huge pages do nothing there
+  /// on ordinary file systems. The heap has its own pages, too.
+  ///
+  /// [`Allocator::huge_pages`] tells what the arena got.
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
     doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
   )]
-  pub const fn with_huge(mut self, page_bits: Option<u8>) -> Self {
-    self.huge = page_bits;
+  pub const fn with_huge_pages(mut self, huge_pages: HugePagePolicy) -> Self {
+    self.huge_pages = huge_pages;
     self
   }
 
-  /// Configures `MAP_POPULATE` on Linux memory maps.
+  /// Sets what happens if the arena cannot have the explicit huge pages that
+  /// [`with_huge_pages`](Self::with_huge_pages) asks for.
+  ///
+  /// Defaults to [`HugePageFallback::Regular`]: it gets regular ones.
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
     doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
   )]
-  pub const fn with_populate(mut self, populate: bool) -> Self {
-    self.populate = populate;
+  pub const fn with_huge_page_fallback(mut self, fallback: HugePageFallback) -> Self {
+    self.huge_page_fallback = fallback;
+    self
+  }
+
+  /// Sets whether the memory map is locked in RAM (`mlock`), so that the system never swaps it out.
+  ///
+  /// Defaults to `false`. Locking brings the pages in, so [`with_prefault`](Self::with_prefault) is
+  /// not needed for that. With [`PreFault::Bytes`](crate::offset::PreFault::Bytes), only the bytes
+  /// that it names are locked. Locking a copy-on-write map copies its pages.
+  ///
+  /// A process may only lock so much memory in all: `RLIMIT_MEMLOCK` on Linux, which `ulimit -l`
+  /// shows. If the system refuses the lock, creating the arena fails with
+  /// `ErrorKind::QuotaExceeded`, and the text of the error names the limit. An arena that grows
+  /// locks its new memory before it gives the old one back, so the limit has to cover both.
+  ///
+  /// Explicit huge pages stay in RAM without a lock, and no limit counts them.
+  ///
+  /// On Windows and on the heap, creating the arena fails with `ErrorKind::Unsupported`.
+  #[inline]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
+  pub const fn with_mlock(mut self, mlock: bool) -> Self {
+    self.mlock = mlock;
     self
   }
 }
@@ -275,26 +313,37 @@ impl Options {
     self.stack
   }
 
-  /// Returns the huge-page size bits for anonymous mappings.
+  /// Returns the pages that an anonymous memory map consists of.
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
     doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
   )]
-  pub const fn huge(&self) -> Option<u8> {
-    self.huge
+  pub const fn huge_pages(&self) -> HugePagePolicy {
+    self.huge_pages
   }
 
-  /// Returns `true` if `MAP_POPULATE` is enabled.
+  /// Returns what happens if the arena cannot have explicit huge pages.
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
     doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
   )]
-  pub const fn populate(&self) -> bool {
-    self.populate
+  pub const fn huge_page_fallback(&self) -> HugePageFallback {
+    self.huge_page_fallback
+  }
+
+  /// Returns whether the memory map is locked in RAM.
+  #[inline]
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
+  pub const fn mlock(&self) -> bool {
+    self.mlock
   }
 }
 
@@ -527,49 +576,16 @@ impl Options {
     self.base_open_options().open(path).map(|f| (false, f))
   }
 
-  /// These options with the capacity that an anonymous map gets, or an error if there is no such
-  /// map.
-  ///
-  /// With huge pages, the capacity is a multiple of the page. `mmap` rounds the length up by itself,
-  /// but `munmap` refuses a length that ends inside a page. A map cannot report that when it is
-  /// dropped, and its pages would stay taken until the process ends.
-  pub(crate) fn for_anon(mut self) -> io::Result<Self> {
-    let Some(page_bits) = self.huge else {
-      return Ok(self);
-    };
-    if !(12..=31).contains(&page_bits) {
-      return Err(invalid_input(format!(
-        "huge pages of 2^{page_bits} bytes: the exponent must be from 12 to 31"
-      )));
-    }
-    // Everywhere else the map has ordinary pages.
-    if cfg!(any(target_os = "linux", target_os = "android")) {
-      let capacity = self.capacity().checked_next_multiple_of(1 << page_bits);
-      self.capacity = Some(capacity.ok_or_else(|| {
-        invalid_input(format!(
-          "arena capacity exceeds u32::MAX in whole huge pages of 2^{page_bits} bytes"
-        ))
-      })?);
-    }
-    Ok(self)
+  /// Whether the arena must consist of explicit huge pages.
+  pub(crate) fn insists_on_huge_pages(&self) -> bool {
+    self.huge_page_fallback == HugePageFallback::Error && self.huge_pages.explicit_shift().is_some()
   }
 
+  /// The map of a file.
   #[allow(clippy::wrong_self_convention)]
   #[inline]
   pub(crate) fn to_mmap_options(&self) -> MmapOptions {
     let mut mmap_opts = MmapOptions::new();
-
-    if self.stack {
-      mmap_opts.stack();
-    }
-
-    if let Some(page_bits) = self.huge {
-      mmap_opts.huge(Some(page_bits));
-    }
-
-    if self.populate {
-      mmap_opts.populate();
-    }
 
     if self.offset > 0 {
       mmap_opts.offset(self.offset);
