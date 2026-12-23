@@ -1259,7 +1259,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     }
 
     // 2. Atomic open / create / truncate.
-    let (created, file) = opts.open::<H0, H1, _>(path.as_path())?;
+    let (new_file, created, file) = opts.open::<H0, H1>(&path)?;
     let is_new = created || opts.is_blank::<H0, H1>(&file)?;
     let file_size = file.metadata()?.len();
     let original_available = file_size.saturating_sub(opts.offset);
@@ -1477,6 +1477,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       mmap.flush_range(reserved, data_offset - reserved)?;
       file.sync_all()?;
     }
+    new_file.keep();
 
     let effective_page_align_cap = match version {
       FormatVersion::V0 => *PAGE_SIZE,
@@ -1554,7 +1555,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       .with_append(false)
       .with_truncate(false);
 
-    let (_, file) = opts.open::<H0, H1, _>(&path)?;
+    let (_, _, file) = opts.open::<H0, H1>(&path)?;
     let magic_version = opts.magic_version();
     let size = file.metadata()?.len();
     let offset = opts.offset();

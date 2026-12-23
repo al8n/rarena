@@ -24,6 +24,26 @@ fn is_zero(mut file: &File, start: u64, len: u64) -> io::Result<bool> {
   }
 }
 
+/// A file that has been created for an arena. It goes again unless the arena is finished.
+///
+/// Drop it after the file and its map, because Windows does not remove a file that is in use.
+pub(crate) struct NewFile<'a>(Option<&'a Path>);
+
+impl NewFile<'_> {
+  pub(crate) fn keep(self) {
+    core::mem::forget(self);
+  }
+}
+
+impl Drop for NewFile<'_> {
+  fn drop(&mut self) {
+    if let Some(path) = self.0 {
+      // The error that is on its way says more than this one.
+      let _ = std::fs::remove_file(path);
+    }
+  }
+}
+
 impl Options {
   /// Sets whether to lock the metadata of the arena, `[reserved..data_offset)`, in RAM (`mlock`).
   ///
@@ -491,89 +511,42 @@ impl Options {
     )
   }
 
-  /// Opens or creates the target file, returning `(is_new, file)`.
+  /// Opens or creates the target file, returning `(new_file, is_new, file)`.
   ///
   /// Callers must have already validated `offset + capacity` overflow and required `capacity`
   /// when `create_new || truncate`.
-  pub(crate) fn open<H0, H1, P: AsRef<Path>>(&self, path: P) -> io::Result<(bool, File)> {
-    let path = path.as_ref();
+  pub(crate) fn open<'a, H0, H1>(&self, path: &'a Path) -> io::Result<(NewFile<'a>, bool, File)> {
+    let set_len = |file: &File| match self.capacity {
+      Some(cap) => file.set_len(self.offset + u64::from(cap)),
+      None => Ok(()),
+    };
 
-    if self.create_new {
-      let mut open_opts = self.base_open_options();
-      open_opts.create_new(true);
-      let file = open_opts.open(path)?;
-      if let Some(cap) = self.capacity {
-        let target_len = self.offset + cap as u64;
-        if let Err(err) = file.set_len(target_len) {
-          drop(file);
-          let _ = std::fs::remove_file(path);
-          return Err(err);
+    // Without `create_new` and `truncate`, only attempt atomic creation when the configured capacity
+    // can hold a valid prefix for `self.format_version`: an existing smaller file can be opened.
+    if self.create_new || (self.create && (self.truncate || self.fits_new_arena::<H0, H1>())) {
+      match self.base_open_options().create_new(true).open(path) {
+        Ok(file) => {
+          let new_file = NewFile(Some(path));
+          if let Err(err) = set_len(&file) {
+            drop(file);
+            return Err(err);
+          }
+          return Ok((new_file, true, file));
         }
+        // It existed already, or another writer won creation. Open it below.
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists && !self.create_new => {}
+        Err(err) => return Err(err),
       }
-      return Ok((true, file));
     }
 
+    let file = self
+      .base_open_options()
+      .truncate(self.truncate)
+      .open(path)?;
     if self.truncate {
-      if self.create {
-        let mut create_opts = self.base_open_options();
-        create_opts.create_new(true);
-        match create_opts.open(path) {
-          Ok(file) => {
-            if let Some(cap) = self.capacity {
-              let target_len = self.offset + cap as u64;
-              if let Err(err) = file.set_len(target_len) {
-                drop(file);
-                let _ = std::fs::remove_file(path);
-                return Err(err);
-              }
-            }
-            return Ok((true, file));
-          }
-          Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            // File already existed; truncate it below without leaving a new orphan on error.
-          }
-          Err(err) => return Err(err),
-        }
-      }
-
-      let mut open_opts = self.base_open_options();
-      open_opts.truncate(true);
-      let file = open_opts.open(path)?;
-      if let Some(cap) = self.capacity {
-        let target_len = self.offset + cap as u64;
-        file.set_len(target_len)?;
-      }
-      return Ok((true, file));
+      set_len(&file)?;
     }
-
-    if self.create {
-      // Only attempt atomic creation when the configured capacity can hold a valid prefix for
-      // `self.format_version`, avoiding orphan 0-byte files when opening existing smaller files.
-      if self.fits_new_arena::<H0, H1>() {
-        let mut create_opts = self.base_open_options();
-        create_opts.create_new(true);
-        match create_opts.open(path) {
-          Ok(file) => {
-            let target_len = self.offset + self.capacity.unwrap() as u64;
-            if let Err(err) = file.set_len(target_len) {
-              drop(file);
-              let _ = std::fs::remove_file(path);
-              return Err(err);
-            }
-            return Ok((true, file));
-          }
-          Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            // Another writer won creation or the file already existed; reopen without creating.
-          }
-          Err(err) => return Err(err),
-        }
-      }
-
-      let open_opts = self.base_open_options();
-      return open_opts.open(path).map(|f| (false, f));
-    }
-
-    self.base_open_options().open(path).map(|f| (false, f))
+    Ok((NewFile(None), self.truncate, file))
   }
 
   /// Whether the arena must consist of explicit huge pages.

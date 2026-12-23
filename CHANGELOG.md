@@ -39,6 +39,7 @@
 
 - An anonymous arena over huge pages gives its pages back when it is dropped or grows. They stayed
   taken until the process ended if the capacity was not a multiple of the page.
+- A constructor that fails removes the file that it has created.
 - Without memory for an arena on the heap, `Options::alloc`, `truncate` and `try_truncate` return an
   error. They ended the process.
 - An arena that keeps replacing its objects no longer decays into free spans that are too small for
