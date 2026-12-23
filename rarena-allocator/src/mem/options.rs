@@ -354,6 +354,9 @@ pub struct SyncOptions {
   /// Maximum number of remote-free nodes opportunistically drained on a local fast-path
   /// `allocate` before proceeding (`0` disables opportunistic fast-path draining; slow paths,
   /// `stats`, `purge`, scavenge, and `Drop` always drain completely).
+  ///
+  /// The same count decides when a thread that has found no free shard looks for one again. With `0`,
+  /// it does so at each allocation.
   remote_drain_batch: u16,
   /// Whether an allocation that finds no room, or that `EpochOptions::max_chunks` rules out, makes a
   /// pass over all shards and tries once more. The pass gives everything back that no block needs:

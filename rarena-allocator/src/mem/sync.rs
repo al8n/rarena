@@ -359,6 +359,7 @@ mod tls_binding {
     pagemap_gen: Cell<u32>,
     wrap_epoch: Cell<u64>,
     last_use: Cell<u32>,
+    /// `None` if the slot is empty, or if the thread has found no shard in this arena.
     presence: Cell<Option<NonNull<ShardPresenceHeader>>>,
   }
 
@@ -387,6 +388,14 @@ mod tls_binding {
         slots: [const { TlsShardSlot::empty() }; TLS_CACHE_SLOTS],
       }
     }
+
+    /// A slot that can be overwritten without giving a shard up: an empty one, or one that only
+    /// remembers the overflow shard.
+    #[inline]
+    fn vacant(&self) -> Option<&TlsShardSlot> {
+      let empty = self.slots.iter().find(|slot| slot.arena_id.get() == 0);
+      empty.or_else(|| self.slots.iter().find(|slot| slot.presence.get().is_none()))
+    }
   }
 
   #[inline]
@@ -404,7 +413,7 @@ mod tls_binding {
     drop(pref);
   }
 
-  #[cfg(not(all(loom, test)))]
+  /// The binding for the arena that the thread used last.
   #[derive(Clone, Copy)]
   struct FastTlsHint {
     arena_id: u64,
@@ -412,7 +421,6 @@ mod tls_binding {
     pagemap_gen: u32,
   }
 
-  #[cfg(not(all(loom, test)))]
   impl FastTlsHint {
     const EMPTY: Self = Self {
       arena_id: 0,
@@ -423,7 +431,6 @@ mod tls_binding {
 
   impl Drop for TlsShardCache {
     fn drop(&mut self) {
-      #[cfg(not(all(loom, test)))]
       let _ = SYNC_FAST_HINT.try_with(|hint| hint.set(FastTlsHint::EMPTY));
       let _ = SYNC_TEARDOWN_TERMINATED.try_with(|flag| flag.set(true));
       for slot in &self.slots {
@@ -451,6 +458,7 @@ mod tls_binding {
   #[cfg(all(loom, test))]
   loom::thread_local! {
     static SYNC_TEARDOWN_TERMINATED: Cell<bool> = Cell::new(false);
+    static SYNC_FAST_HINT: Cell<FastTlsHint> = Cell::new(FastTlsHint::EMPTY);
     static SYNC_TLS_CACHE: TlsShardCache = TlsShardCache::new();
   }
 
@@ -460,6 +468,7 @@ mod tls_binding {
   /// exit, so models testing thread-exit abandonment invoke this right before returning.
   #[cfg(all(loom, test))]
   pub(super) fn flush_current_thread_for_loom() {
+    let _ = SYNC_FAST_HINT.try_with(|hint| hint.set(FastTlsHint::EMPTY));
     let _ = SYNC_TEARDOWN_TERMINATED.try_with(|flag| flag.set(true));
     let _ = SYNC_TLS_CACHE.try_with(|cache| {
       for slot in &cache.slots {
@@ -533,7 +542,6 @@ mod tls_binding {
     pagemap_gen: u32,
     _max_shards: u16,
   ) -> bool {
-    #[cfg(not(all(loom, test)))]
     if let Ok(hint) = SYNC_FAST_HINT.try_with(Cell::get)
       && hint.arena_id == arena_id
     {
@@ -554,14 +562,17 @@ mod tls_binding {
 
   /// Binds the calling thread to a dynamic shard on `allocate`/`resize`, preferring `Abandoned`
   /// adoption over `Free` acquisition, or falls back to `OVERFLOW_SHARD` (`max_shards`).
+  ///
+  /// If `remember`, a thread that finds no shard does not look for one again until it calls
+  /// [`forget_overflow`].
   #[inline]
   pub(super) fn bind_or_overflow(
     arena_id: u64,
     presence: &PresenceRef,
     max_shards: u16,
+    remember: bool,
     overflow_counter: &AtomicU64,
   ) -> (u16, u32) {
-    #[cfg(not(all(loom, test)))]
     if let Ok(hint) = SYNC_FAST_HINT.try_with(Cell::get)
       && hint.arena_id == arena_id
     {
@@ -580,7 +591,6 @@ mod tls_binding {
           }
           let shard_idx = slot.shard_idx.get();
           let pagemap_gen = slot.pagemap_gen.get();
-          #[cfg(not(all(loom, test)))]
           let _ = SYNC_FAST_HINT.try_with(|h| {
             h.set(FastTlsHint {
               arena_id,
@@ -599,7 +609,46 @@ mod tls_binding {
       Some(None) => {}
     }
 
-    bind_slow(arena_id, presence, max_shards, overflow_counter)
+    bind_slow(arena_id, presence, max_shards, remember, overflow_counter)
+  }
+
+  /// Keeps the overflow shard as the binding of the calling thread.
+  ///
+  /// No shard of another arena is given up for that. If all slots name one, only the hint remembers,
+  /// until the thread uses another arena.
+  fn remember_overflow(arena_id: u64, max_shards: u16) {
+    let _ = SYNC_FAST_HINT.try_with(|h| {
+      h.set(FastTlsHint {
+        arena_id,
+        shard_idx: max_shards,
+        pagemap_gen: 1,
+      });
+    });
+    with_cache(|cache| {
+      if let Some(slot) = cache.vacant() {
+        slot.shard_idx.set(max_shards);
+        slot.pagemap_gen.set(1);
+        slot.arena_id.set(arena_id);
+      }
+    });
+  }
+
+  /// Lets the calling thread look for a shard before its next block, if it has none in this arena.
+  #[cold]
+  #[inline(never)]
+  pub(super) fn forget_overflow(arena_id: u64) {
+    with_cache(|cache| {
+      for slot in &cache.slots {
+        if slot.arena_id.get() == arena_id && slot.presence.get().is_none() {
+          slot.arena_id.set(0);
+        }
+      }
+    });
+    let _ = SYNC_FAST_HINT.try_with(|h| {
+      if h.get().arena_id == arena_id {
+        h.set(FastTlsHint::EMPTY);
+      }
+    });
   }
 
   #[cold]
@@ -608,6 +657,7 @@ mod tls_binding {
     arena_id: u64,
     presence: &PresenceRef,
     max_shards: u16,
+    remember: bool,
     overflow_counter: &AtomicU64,
   ) -> (u16, u32) {
     let Some(retained) = try_retain_presence(presence) else {
@@ -661,6 +711,9 @@ mod tls_binding {
     let Some((shard_idx, pagemap_gen, wrap_epoch)) = claimed else {
       drop(retained);
       overflow_counter.fetch_add(1, Ordering::Relaxed);
+      if remember {
+        remember_overflow(arena_id, max_shards);
+      }
       return (max_shards, 1);
     };
 
@@ -673,20 +726,11 @@ mod tls_binding {
       let tick = cache.clock.get().wrapping_add(1);
       cache.clock.set(tick);
 
-      let mut target_idx = 0usize;
-      let mut oldest_age = 0u32;
-      for (idx, slot) in cache.slots.iter().enumerate() {
-        if slot.arena_id.get() == 0 {
-          target_idx = idx;
-          break;
-        }
-        let age = tick.wrapping_sub(slot.last_use.get());
-        if idx == 0 || age > oldest_age {
-          oldest_age = age;
-          target_idx = idx;
-        }
-      }
-      let Some(slot) = cache.slots.get(target_idx) else {
+      let age = |slot: &&TlsShardSlot| tick.wrapping_sub(slot.last_use.get());
+      let Some(slot) = cache
+        .vacant()
+        .or_else(|| cache.slots.iter().max_by_key(age))
+      else {
         return Some((new_ptr, shard_idx, pagemap_gen, wrap_epoch));
       };
       let old_ptr = slot.presence.replace(Some(new_ptr));
@@ -695,7 +739,6 @@ mod tls_binding {
       let old_wrap = slot.wrap_epoch.replace(wrap_epoch);
       slot.arena_id.set(arena_id);
       slot.last_use.set(tick);
-      #[cfg(not(all(loom, test)))]
       let _ = SYNC_FAST_HINT.try_with(|h| {
         h.set(FastTlsHint {
           arena_id,
@@ -709,7 +752,6 @@ mod tls_binding {
     match evicted {
       None => {
         // Thread entered teardown before installing into TLS; abandon the newly claimed shard.
-        #[cfg(not(all(loom, test)))]
         let _ = SYNC_FAST_HINT.try_with(|h| h.set(FastTlsHint::EMPTY));
         abandon_slot(new_ptr, shard_idx, pagemap_gen, wrap_epoch);
         (max_shards, 1)
@@ -783,10 +825,15 @@ mod tls_binding {
     _arena_id: u64,
     _presence: &PresenceRef,
     max_shards: u16,
+    _remember: bool,
     _overflow_counter: &AtomicU64,
   ) -> (u16, u32) {
     (max_shards, 1)
   }
+
+  /// Every thread uses the overflow shard here.
+  #[inline(always)]
+  pub(super) fn forget_overflow(_arena_id: u64) {}
 
   #[cfg(all(loom, test))]
   pub(super) fn flush_current_thread_for_loom() {}
@@ -1656,12 +1703,19 @@ impl<'a, C: Config> SyncCell<'a, C> {
     Some((g as u32, AtomicPageMapEntry(raw)))
   }
 
+  /// Whether a shard looks at its stack after so many of its own allocations.
+  #[inline(always)]
+  fn drains_by_count(&self) -> bool {
+    (Self::SLAB || Self::SPANS) && self.remote_drain_batch != 0
+  }
+
   #[inline(always)]
   fn bind_shard(&self) -> (u16, u32) {
     tls_binding::bind_or_overflow(
       self.arena_id,
       &self.presence,
       self.max_shards,
+      self.drains_by_count(),
       &self.diagnostics.shard_overflow_events,
     )
   }
@@ -1963,9 +2017,12 @@ impl<'a, C: Config> SyncCell<'a, C> {
     layout: Layout,
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, ShardAllocErr> {
-    if (Self::SLAB || Self::SPANS) && self.remote_drain_batch != 0 {
+    if self.drains_by_count() {
       if inner.drain_countdown == 0 {
         self.drain_remote(slot, inner, self.remote_drain_batch as usize);
+        if shard_idx == self.max_shards {
+          tls_binding::forget_overflow(self.arena_id);
+        }
       } else {
         inner.drain_countdown -= 1;
       }
