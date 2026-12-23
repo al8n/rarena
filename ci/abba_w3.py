@@ -180,8 +180,9 @@ def annotation(label: str, contender: str, report: Mapping[str, object]) -> str 
     # A colon would end the title, and labels can have some.
     for char, code in ("%", "%25"), (":", "%3A"), (",", "%2C"):
         title = title.replace(char, code)
-    mean, interval = format_run(report["runs"][-1])
-    return f"::warning title={title}::{mean} {interval}, the threshold is {report['threshold']:.2f}"
+    run = report["runs"][-1]
+    found = " ".join(format_run(run)) if run["reason"] is None else run["reason"]
+    return f"::warning title={title}::{found}, the threshold is {report['threshold']:.2f}"
 
 
 def tally(reports: Sequence[Mapping[str, object]]) -> str:
@@ -232,16 +233,18 @@ def run_selftest() -> int:
     assert resolve_rerun_verdicts("INCONCLUSIVE", ["INCONCLUSIVE", "PASS"]) == "INCONCLUSIVE"
 
     # 6. A gate that has decided nothing is shown, and counted
-    def report(verdict: str, threshold: float | None, mean: float | None = 1.2) -> Dict[str, object]:
-        run = {"geom_mean": mean, "ci_lo": 1.1, "ci_hi": 1.4}
+    def report(verdict: str, threshold: float | None, run: Mapping[str, object] = res_fail) -> Dict[str, object]:
         return {"final_verdict": verdict, "threshold": threshold, "runs": [run]}
 
     undecided = report("INCONCLUSIVE", 1.35)
     assert annotation("W3[Hybrid::epoch]", "bumpalo", undecided) == (
         "::warning title=W3[Hybrid%3A%3Aepoch] vs bumpalo is inconclusive::"
-        "1.2000 [1.1000, 1.4000], the threshold is 1.35"
+        "1.2500 [1.2500, 1.2500], the threshold is 1.35"
     )
-    assert annotation("W1", "rlsf", report("INCONCLUSIVE", 1.35, None)).endswith("::n/a n/a, the threshold is 1.35")
+    assert annotation("W1", "rlsf", report("INCONCLUSIVE", 1.35, res_noisy)) == (
+        "::warning title=W1 vs rlsf is inconclusive::"
+        "noisy runner (exceeded rejected-block cap), the threshold is 1.35"
+    )
     decided = [report("PASS", 1.35), report("FAIL", 1.35)]
     noisy_row_without_gate = report("INCONCLUSIVE", None)
     for quiet in (*decided, noisy_row_without_gate, report("INFORMATIONAL", None)):
