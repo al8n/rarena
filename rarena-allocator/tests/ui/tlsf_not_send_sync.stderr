@@ -28,8 +28,8 @@ error[E0277]: `NonNull<u8>` cannot be sent between threads safely
 note: required because it appears within the type `rarena_allocator::mem::region::Region<'static>`
  --> src/mem/region.rs
   |
-  | pub struct Region<'a> {
-  |            ^^^^^^
+  | pub(crate) struct Region<'a> {
+  |                   ^^^^^^
 note: required because it appears within the type `rarena_allocator::mem::local::inner::LocalTlsf<'static, TlsfSl5Align16Fl32, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Tlsf>>`
  --> src/mem/local/inner.rs
   |

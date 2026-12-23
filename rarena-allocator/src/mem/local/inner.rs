@@ -13,7 +13,7 @@ use super::{
 };
 use crate::mem::{
   config::{Config, Params, TlsfProfile},
-  engine::{Engine, Engines, HasEpoch, HasSlab, HasTlsf, Hybrid},
+  engine::{Engine, EpochOf, HasEpoch, HasSlab, HasTlsf, Hybrid, SlabOf, SpansOf},
   error::{InitError, ResetError},
   granule::{GranulePool, MetadataLayout, PageMapEntry, PageOwner},
   math::{granule_size, granules_to_bytes},
@@ -24,9 +24,6 @@ use crate::mem::{
   tlsf::{SpanBounds, TlsfCore},
 };
 
-type SlabOf<C> = <<C as Config>::Engines as Engines>::Slab<C>;
-type SpansOf<C> = <<C as Config>::Engines as Engines>::Spans<C>;
-type EpochOf<C> = <<C as Config>::Engines as Engines>::Epoch<C>;
 type CountsOf<C> = Accounting<<<C as Config>::Metrics as MetricsPolicy>::Storage>;
 type AllEngines<C> = (SlabOf<C>, SpansOf<C>, EpochOf<C>);
 

@@ -252,17 +252,17 @@ def strip_metrics_from_sync_rs(source: str) -> str:
         ("  metrics: M,\n", "  _metrics: PhantomData<M>,\n", 1),
         ("        metrics: M::default(),\n", "        _metrics: PhantomData,\n", 1),
         (
-            "  global_metrics: <<A::Metrics as MetricsPolicy>::Storage as MetricsTracker>::GlobalSync,\n",
-            "  _global_metrics: PhantomData<A::Metrics>,\n",
+            "  global_metrics: <StorageOf<C> as MetricsTracker>::GlobalSync,\n",
+            "  _global_metrics: PhantomData<C::Metrics>,\n",
             1,
         ),
         (
-            "      global_metrics: <<<A::Metrics as MetricsPolicy>::Storage as MetricsTracker>::GlobalSync>::new(\n      ),\n",
+            "      global_metrics: <StorageOf<C> as MetricsTracker>::GlobalSync::new(),\n",
             "      _global_metrics: PhantomData,\n",
             1,
         ),
         (
-            "  const METRICS_ENABLED: bool = <A::Metrics as MetricsPolicy>::ENABLED;\n",
+            "  const METRICS_ENABLED: bool = <C::Metrics as MetricsPolicy>::ENABLED;\n",
             "",
             1,
         ),
@@ -405,7 +405,7 @@ def strip_metrics_from_sync_rs(source: str) -> str:
     if n_guards != 24:
         raise ValueError(f"Expected 24 metrics guards in sync.rs, removed {n_guards}")
 
-    cell_start = out.index("impl<A: SyncArenaBackend> SyncCell<A> {")
+    cell_start = out.index("impl<'a, C: Config> SyncCell<'a, C> {")
     cell_tail = out[cell_start:]
     if re.search(r"\bMETRICS_ENABLED\b|\bglobal_metrics\b|inner\.metrics\b", cell_tail):
         raise ValueError("Residual metrics instrumentation remained in SyncCell after stripping sync.rs")
@@ -414,9 +414,9 @@ def strip_metrics_from_sync_rs(source: str) -> str:
         "diagnostics",
         "fallback_live_allocs",
         "huge_live_allocs",
-        "dealloc_slab",
-        "dealloc_tlsf",
-        "alloc_epoch",
+        "slab.deallocate",
+        "spans.deallocate",
+        "epoch",
         "Global.",
     ):
         if out.count(required) != source.count(required):
@@ -876,7 +876,7 @@ def run_selftest() -> int:
     sync_src = sync_rs.read_text(encoding="utf-8")
     sync_stripped = strip_metrics_from_sync_rs(sync_src)
     assert "_metrics: PhantomData<M>," in sync_stripped
-    assert "_global_metrics: PhantomData<A::Metrics>," in sync_stripped
+    assert "_global_metrics: PhantomData<C::Metrics>," in sync_stripped
     assert "METRICS_ENABLED" not in sync_stripped
     bad_sync = sync_src.replace(
         "self.global_metrics.record_global_failed_alloc();",

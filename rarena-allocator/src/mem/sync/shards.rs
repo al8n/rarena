@@ -20,10 +20,10 @@ use super::super::region::run_physical_purge_with_advisor;
 use super::super::stats::PurgeReport;
 use super::super::{
   config::{
-    ClassTable, FreeTracker, LUT_NONE, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN, Params,
-    SizeClassTable, TlsfProfile, assert_slab_config,
+    ClassTable, Config, LUT_NONE, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN, TlsfProfile,
+    assert_slab_config,
   },
-  engine::Slab,
+  engine::{Engine, EpochOf, SlabOf, SpansOf},
   error::InitError,
   granule::{DESC_NONE, Span},
   local::Resize,
@@ -37,214 +37,80 @@ use super::{
   lock::SyncLock,
   pool::{
     AtomicPageMapEntry, AtomicPtr, AtomicU64, AtomicUsize, Ordering, SyncDescriptorPool,
-    SyncGranuleSpanPool, SyncMetadataLayout, SyncPageOwner, SyncTagMode, lookup_dir_slot,
+    SyncGranulePool, SyncMetadataLayout, SyncPageOwner, SyncTagMode, lookup_dir_slot,
   },
 };
 
-/// Result tuple returned by [`SyncPoolOps::build_pool`].
-pub type BuiltSyncPool<P> = (
-  P,
-  NonNull<AtomicU64>,
-  Option<NonNull<AtomicPtr<u8>>>,
-  Option<NonNull<AtomicPtr<u8>>>,
-  Option<NonNull<AtomicPtr<u8>>>,
-);
-
-/// Sealed shared pool interface abstracting over `PAGE_SHIFT` without requiring
-/// `generic_const_exprs`.
-pub trait SyncPoolOps: Sized + Send {
-  /// # Safety
-  /// `root` must point to a granule-aligned, non-wrapping region matching `layout` whose metadata
-  /// prefix `[0..metadata_reserved_bytes)` was just zeroed.
-  unsafe fn build_pool(
-    root: NonNull<u8>,
-    layout: SyncMetadataLayout,
-    slab_dir_idx: Option<usize>,
-    tlsf_dir_idx: Option<usize>,
-    epoch_dir_idx: Option<usize>,
-    #[cfg(rarena_asan_poison)] poison: bool,
-  ) -> Result<BuiltSyncPool<Self>, InitError>;
-
-  fn alloc_huge(&mut self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError>;
-  fn deallocate_huge_after_scrub(&mut self, start: u32, count: u32);
-  fn shrink_huge_after_scrub(
-    &mut self,
-    start: u32,
-    old_g: u32,
-    new_g: u32,
-  ) -> Option<NonNull<[u8]>>;
-
-  /// # Safety
-  /// `start` identifies an exclusively owned live `HugeSpan` fitting `old`.
-  unsafe fn grow_or_same_huge_in_place(
-    &mut self,
-    start: u32,
-    old: Layout,
-    new: Layout,
-    grow_zeroed: bool,
-  ) -> Option<(NonNull<[u8]>, usize)>;
-
-  fn internal_meta_active_bytes(&self) -> usize;
-  fn num_data_granules(&self) -> u32;
-  fn free_granule_count(&self) -> u32;
-  fn largest_free_span_granules(&self) -> u32;
-
-  #[cfg(feature = "std")]
-  fn run_physical_purge(
-    &self,
-    data: usize,
-    data_len: usize,
-    root: usize,
-    locked_len: usize,
-    release_granularity: Option<usize>,
-    advise: impl FnMut(usize, usize) -> Result<(), ()>,
-  ) -> PurgeReport;
-
-  /// # Safety
-  /// Must be called at most once during exclusive last-owner teardown when no live allocations
-  /// or concurrent readers remain.
-  #[cfg(all(loom, test))]
-  unsafe fn drop_loom_atomics(&mut self);
-}
-
 /// Level-2 shared pool state protected by `SyncCell::pool`.
-pub struct PoolState<const PAGE_SHIFT: u32> {
-  pub(crate) granules: SyncGranuleSpanPool<PAGE_SHIFT>,
+pub struct PoolState<C> {
+  pub(crate) granules: SyncGranulePool<C>,
   pub(crate) slab_descs: Option<SyncDescriptorPool<SlabMeta>>,
   pub(crate) tlsf_descs: Option<SyncDescriptorPool<TlsfSpanMeta>>,
   pub(crate) epoch_descs: Option<SyncDescriptorPool<SyncChunkMeta>>,
   pub(crate) total_epoch_chunks: usize,
 }
 
-impl<const PAGE_SHIFT: u32> SyncPoolOps for PoolState<PAGE_SHIFT> {
-  unsafe fn build_pool(
+impl<C: Config> PoolState<C> {
+  /// # Safety
+  /// `root` must point to a granule-aligned, non-wrapping region matching `layout` whose metadata
+  /// prefix `[0..metadata_reserved_bytes)` was just zeroed. `layout` must have a directory for each
+  /// engine of `C`.
+  pub(crate) unsafe fn new(
     root: NonNull<u8>,
     layout: SyncMetadataLayout,
-    slab_dir_idx: Option<usize>,
-    tlsf_dir_idx: Option<usize>,
-    epoch_dir_idx: Option<usize>,
     #[cfg(rarena_asan_poison)] poison: bool,
-  ) -> Result<BuiltSyncPool<Self>, InitError> {
+  ) -> Result<Self, InitError> {
     // SAFETY: Caller guarantees validated capacity and zeroed metadata prefix.
     let granules = unsafe {
-      SyncGranuleSpanPool::<PAGE_SHIFT>::new(
+      SyncGranulePool::new(
         root,
         layout,
         #[cfg(rarena_asan_poison)]
         poison,
       )
     };
-    let pagemap = granules.pagemap_ptr();
-    let slab_descs = match slab_dir_idx {
-      Some(idx) => {
-        // SAFETY: `idx` belongs exclusively to the slab descriptor pool in this fresh region.
-        match unsafe { SyncDescriptorPool::<SlabMeta>::new(&granules, idx) } {
-          Ok(d) => Some(d),
-          Err(err) => {
-            #[cfg(all(loom, test))]
-            {
-              let mut g = granules;
-              // SAFETY: Rollback prior to publication.
-              unsafe { g.drop_loom_atomics() };
-            }
-            return Err(err);
-          }
-        }
+    let slab = <SlabOf<C> as Engine<C>>::PRESENT;
+    let spans = <SpansOf<C> as Engine<C>>::PRESENT;
+    let epoch = <EpochOf<C> as Engine<C>>::PRESENT;
+    let spans_dir = slab as usize;
+    let epoch_dir = spans_dir + spans as usize;
+    let descriptors = || -> Result<_, InitError> {
+      // SAFETY: Each descriptor pool gets a directory of its own in this fresh region.
+      unsafe {
+        Ok((
+          slab
+            .then(|| SyncDescriptorPool::new(&granules, 0))
+            .transpose()?,
+          spans
+            .then(|| SyncDescriptorPool::new(&granules, spans_dir))
+            .transpose()?,
+          epoch
+            .then(|| SyncDescriptorPool::new(&granules, epoch_dir))
+            .transpose()?,
+        ))
       }
-      None => None,
     };
-    let tlsf_descs = match tlsf_dir_idx {
-      Some(idx) => {
-        // SAFETY: `idx` belongs exclusively to the TLSF descriptor pool in this fresh region.
-        match unsafe { SyncDescriptorPool::<TlsfSpanMeta>::new(&granules, idx) } {
-          Ok(d) => Some(d),
-          Err(err) => {
-            #[cfg(all(loom, test))]
-            {
-              let mut g = granules;
-              // SAFETY: Rollback prior to publication.
-              unsafe { g.drop_loom_atomics() };
-            }
-            return Err(err);
-          }
-        }
-      }
-      None => None,
-    };
-    let epoch_descs = match epoch_dir_idx {
-      Some(idx) => {
-        // SAFETY: `idx` belongs exclusively to the epoch descriptor pool in this fresh region.
-        match unsafe { SyncDescriptorPool::<SyncChunkMeta>::new(&granules, idx) } {
-          Ok(d) => Some(d),
-          Err(err) => {
-            #[cfg(all(loom, test))]
-            {
-              let mut g = granules;
-              // SAFETY: Rollback prior to publication.
-              unsafe { g.drop_loom_atomics() };
-            }
-            return Err(err);
-          }
-        }
-      }
-      None => None,
-    };
-    let slab_dir = slab_descs.as_ref().map(SyncDescriptorPool::directory);
-    let tlsf_dir = tlsf_descs.as_ref().map(SyncDescriptorPool::directory);
-    let epoch_dir = epoch_descs.as_ref().map(SyncDescriptorPool::directory);
-    Ok((
-      Self {
+    match descriptors() {
+      Ok((slab_descs, tlsf_descs, epoch_descs)) => Ok(Self {
         granules,
         slab_descs,
         tlsf_descs,
         epoch_descs,
         total_epoch_chunks: 0,
-      },
-      pagemap,
-      slab_dir,
-      tlsf_dir,
-      epoch_dir,
-    ))
-  }
-
-  #[inline]
-  fn alloc_huge(&mut self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
-    self.granules.alloc_huge(layout, zeroed)
-  }
-
-  #[inline]
-  fn deallocate_huge_after_scrub(&mut self, start: u32, count: u32) {
-    self.granules.deallocate_huge_after_scrub(start, count);
-  }
-
-  #[inline]
-  fn shrink_huge_after_scrub(
-    &mut self,
-    start: u32,
-    old_g: u32,
-    new_g: u32,
-  ) -> Option<NonNull<[u8]>> {
-    self.granules.shrink_huge_after_scrub(start, old_g, new_g)
-  }
-
-  #[inline]
-  unsafe fn grow_or_same_huge_in_place(
-    &mut self,
-    start: u32,
-    old: Layout,
-    new: Layout,
-    grow_zeroed: bool,
-  ) -> Option<(NonNull<[u8]>, usize)> {
-    // SAFETY: Caller guarantees `start` identifies an exclusively owned live `HugeSpan`.
-    unsafe {
-      self
-        .granules
-        .grow_or_same_huge_in_place(start, old, new, grow_zeroed)
+      }),
+      Err(err) => {
+        #[cfg(all(loom, test))]
+        {
+          let mut granules = granules;
+          // SAFETY: Rollback prior to publication.
+          unsafe { granules.drop_loom_atomics() };
+        }
+        Err(err)
+      }
     }
   }
 
-  #[inline]
-  fn internal_meta_active_bytes(&self) -> usize {
+  pub(crate) fn internal_meta_active_bytes(&self) -> usize {
     let mut granules = 0u32;
     if let Some(d) = &self.slab_descs {
       granules = granules.saturating_add(d.active_meta_granules());
@@ -255,26 +121,11 @@ impl<const PAGE_SHIFT: u32> SyncPoolOps for PoolState<PAGE_SHIFT> {
     if let Some(d) = &self.epoch_descs {
       granules = granules.saturating_add(d.active_meta_granules());
     }
-    granules_to_bytes(granules, PAGE_SHIFT).unwrap_or(0)
-  }
-
-  #[inline]
-  fn num_data_granules(&self) -> u32 {
-    self.granules.num_data_granules()
-  }
-
-  #[inline]
-  fn free_granule_count(&self) -> u32 {
-    self.granules.free_granule_count()
-  }
-
-  #[inline]
-  fn largest_free_span_granules(&self) -> u32 {
-    self.granules.largest_free_span_granules()
+    granules_to_bytes(granules, C::GRANULE_SHIFT).unwrap_or(0)
   }
 
   #[cfg(feature = "std")]
-  fn run_physical_purge(
+  pub(crate) fn run_physical_purge(
     &self,
     data: usize,
     data_len: usize,
@@ -290,16 +141,22 @@ impl<const PAGE_SHIFT: u32> SyncPoolOps for PoolState<PAGE_SHIFT> {
       root,
       locked_len,
       release_granularity,
-      PAGE_SHIFT,
+      C::GRANULE_SHIFT,
       advise,
     )
   }
+}
 
-  #[cfg(all(loom, test))]
-  unsafe fn drop_loom_atomics(&mut self) {
-    // SAFETY: Caller guarantees exclusive last-owner teardown with zero live allocations.
-    unsafe { self.granules.drop_loom_atomics() };
-  }
+/// Where the engines of a shard work.
+#[derive(Clone, Copy)]
+pub struct Place {
+  pub(crate) root: NonNull<u8>,
+  pub(crate) usable_len: usize,
+  pub(crate) metadata_reserved_bytes: usize,
+  pub(crate) num_data_granules: u32,
+  pub(crate) pagemap: NonNull<AtomicU64>,
+  #[cfg(rarena_asan_poison)]
+  pub(crate) poison: bool,
 }
 
 /// Failure classification from shard allocation distinguishing an unsupported request from pool
@@ -312,20 +169,8 @@ pub enum ShardAllocErr {
   PoolExhausted,
 }
 
-// The parameters of a slab shard as a configuration, for the parts that it shares with the local
-// engine.
-type SlabConfig<C, T, const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32> =
-  Params<Slab, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>;
-type SlabTable<C, T, const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32> =
-  ClassTable<SlabConfig<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>>;
-
 /// Per-shard small-object slab engine sharing the global atomic `slab_dir` and `pool.lock`.
-pub(crate) struct SyncSlabShard<
-  C: SizeClassTable,
-  T: FreeTracker,
-  const PAGE_SHIFT: u32,
-  const SMALL_MAX_SHIFT: u32,
-> {
+pub struct SyncSlabShard<C> {
   direct_meta: [Option<NonNull<u8>>; 257],
   partial_meta: [Option<NonNull<u8>>; MAX_SLAB_CLASSES],
   first_meta_granule: Option<NonNull<u8>>,
@@ -340,26 +185,16 @@ pub(crate) struct SyncSlabShard<
   zero_on_free: bool,
   #[cfg(rarena_asan_poison)]
   poison: bool,
-  _marker: PhantomData<(C, T)>,
+  _config: PhantomData<C>,
 }
 
 // SAFETY: Accessed exclusively while holding the enclosing `ShardSlot::lock`.
-unsafe impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32>
-  Send for SyncSlabShard<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>
-{
-}
+unsafe impl<C> Send for SyncSlabShard<C> {}
 
-impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32>
-  SyncSlabShard<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>
-{
-  pub(crate) fn new(
-    slab_dir: NonNull<AtomicPtr<u8>>,
-    root: NonNull<u8>,
-    zero_on_free: bool,
-    #[cfg(rarena_asan_poison)] poison: bool,
-  ) -> Self {
+impl<C: Config> SyncSlabShard<C> {
+  pub(crate) fn new(at: Place, slab_dir: NonNull<AtomicPtr<u8>>, zero_on_free: bool) -> Self {
     const {
-      assert_slab_config::<SlabConfig<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>>();
+      assert_slab_config::<C>();
     }
     Self {
       direct_meta: [None; 257],
@@ -370,13 +205,13 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
       empty_head: [DESC_NONE; MAX_SLAB_CLASSES],
       empty_count: [0; MAX_SLAB_CLASSES],
       slab_dir,
-      root,
+      root: at.root,
       live_allocs: 0,
       owned_pages: 0,
       zero_on_free,
       #[cfg(rarena_asan_poison)]
-      poison,
-      _marker: PhantomData,
+      poison: at.poison,
+      _config: PhantomData,
     }
   }
 
@@ -402,14 +237,14 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
   /// `pid` must be a Live slab descriptor owned by this shard.
   #[inline(always)]
   unsafe fn meta_ptr(&self, pid: u32) -> NonNull<u8> {
-    if (pid as usize) < (1usize << (PAGE_SHIFT - 6))
+    if (pid as usize) < (1usize << (C::GRANULE_SHIFT - 6))
       && let Some(base) = self.first_meta_granule
     {
       // SAFETY: Directory slot 0 is write-once immutable after publication and `pid` fits in it.
       unsafe { base.byte_add((pid as usize) * core::mem::size_of::<SlabMeta>()) }
     } else {
       // SAFETY: `pid` was published to `slab_dir` with `Release` before entering this shard's lists.
-      unsafe { lookup_dir_slot::<u8>(PAGE_SHIFT, self.slab_dir, pid) }
+      unsafe { lookup_dir_slot::<u8>(C::GRANULE_SHIFT, self.slab_dir, pid) }
     }
   }
 
@@ -418,7 +253,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     if let Some(slot) = self.partial_meta.get_mut(cls) {
       *slot = ptr;
     }
-    if let Some(geom) = SlabTable::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>::CLASS_GEOM.get(cls) {
+    if let Some(geom) = ClassTable::<C>::CLASS_GEOM.get(cls) {
       let start = geom.lut_start as usize;
       let end = geom.lut_end as usize;
       if start < end
@@ -455,14 +290,15 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     *head_slot = id;
     // SAFETY: `id` is exclusively owned by this shard under `shard.lock`.
     unsafe {
-      let meta = lookup_dir_slot::<SlabMeta>(PAGE_SHIFT, slab_dir, id).as_mut();
+      let meta = lookup_dir_slot::<SlabMeta>(C::GRANULE_SHIFT, slab_dir, id).as_mut();
       meta.prev = DESC_NONE;
       meta.next = old_head;
       meta.list_state = state;
     }
     if old_head != DESC_NONE {
       // SAFETY: `old_head` is a distinct Live descriptor owned by this shard.
-      unsafe { lookup_dir_slot::<SlabMeta>(PAGE_SHIFT, slab_dir, old_head).as_mut() }.prev = id;
+      unsafe { lookup_dir_slot::<SlabMeta>(C::GRANULE_SHIFT, slab_dir, old_head).as_mut() }.prev =
+        id;
     }
   }
 
@@ -474,7 +310,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
   ) {
     // SAFETY: `id` is exclusively owned by this shard and linked in `heads[cls]`.
     let (prev, next) = unsafe {
-      let meta = lookup_dir_slot::<SlabMeta>(PAGE_SHIFT, slab_dir, id).as_mut();
+      let meta = lookup_dir_slot::<SlabMeta>(C::GRANULE_SHIFT, slab_dir, id).as_mut();
       let p = meta.prev;
       let n = meta.next;
       meta.prev = DESC_NONE;
@@ -483,13 +319,13 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     };
     if prev != DESC_NONE {
       // SAFETY: `prev` is a distinct Live descriptor in the same shard list.
-      unsafe { lookup_dir_slot::<SlabMeta>(PAGE_SHIFT, slab_dir, prev).as_mut() }.next = next;
+      unsafe { lookup_dir_slot::<SlabMeta>(C::GRANULE_SHIFT, slab_dir, prev).as_mut() }.next = next;
     } else if let Some(head_slot) = heads.get_mut(cls) {
       *head_slot = next;
     }
     if next != DESC_NONE {
       // SAFETY: `next` is a distinct Live descriptor in the same shard list.
-      unsafe { lookup_dir_slot::<SlabMeta>(PAGE_SHIFT, slab_dir, next).as_mut() }.prev = prev;
+      unsafe { lookup_dir_slot::<SlabMeta>(C::GRANULE_SHIFT, slab_dir, next).as_mut() }.prev = prev;
     }
   }
 
@@ -557,8 +393,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
       let meta = unsafe { meta_raw.cast::<SlabMeta>().as_mut() };
       // SAFETY: `meta` has at least one free slot (`used < slot_cap`).
       let slot_off =
-        unsafe { access.tracker_alloc_slot::<SlabConfig<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>>(meta) }
-          .ok_or(ShardAllocErr::PoolExhausted)?;
+        unsafe { access.tracker_alloc_slot::<C>(meta) }.ok_or(ShardAllocErr::PoolExhausted)?;
       let next_used = meta.used.wrapping_add(1);
       meta.used = next_used;
       let became_full = next_used == meta.slot_cap;
@@ -594,12 +429,10 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     let align = layout.align();
     if size <= 256 * MIN_GUARANTEED_ALIGN && align <= MIN_GUARANTEED_ALIGN {
       let idx = (size + (MIN_GUARANTEED_ALIGN - 1)) >> MIN_GUARANTEED_ALIGN.trailing_zeros();
-      let cls = SlabTable::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>::LUT_SMALL
-        .get(idx)
-        .copied()?;
+      let cls = ClassTable::<C>::LUT_SMALL.get(idx).copied()?;
       return (cls != LUT_NONE).then_some(cls as usize);
     }
-    SlabTable::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>::class_for_general(size, align)
+    ClassTable::<C>::class_for_general(size, align)
   }
 
   /// Attempts to allocate strictly from this shard's cached `Partial` or `EmptyCached` pages
@@ -617,7 +450,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
       if let Some(ptr) = self.direct_meta.get(idx).copied().flatten() {
         return self.alloc_from_partial_meta(ptr, zeroed);
       }
-      let cls = SlabTable::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>::LUT_SMALL
+      let cls = ClassTable::<C>::LUT_SMALL
         .get(idx)
         .copied()
         .filter(|&c| c != LUT_NONE)
@@ -630,8 +463,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
       return Err(ShardAllocErr::PoolExhausted);
     }
 
-    let cls = SlabTable::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>::class_for_general(size, align)
-      .ok_or(ShardAllocErr::NotEligible)?;
+    let cls = ClassTable::<C>::class_for_general(size, align).ok_or(ShardAllocErr::NotEligible)?;
     if let Some(ptr) = self.partial_meta.get(cls).copied().flatten() {
       return self.alloc_from_partial_meta(ptr, zeroed);
     }
@@ -648,14 +480,14 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
   #[inline(never)]
   pub(crate) fn allocate_fresh(
     &mut self,
-    pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>,
+    pool_lock: &SyncLock<PoolState<C>>,
     pagemap_gen: u32,
     shard_idx: u16,
     layout: Layout,
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, ShardAllocErr> {
     let cls = Self::class_for(layout).ok_or(ShardAllocErr::NotEligible)?;
-    let geom = SlabTable::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>::CLASS_GEOM
+    let geom = ClassTable::<C>::CLASS_GEOM
       .get(cls)
       .copied()
       .ok_or(ShardAllocErr::NotEligible)?;
@@ -671,7 +503,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
         .acquire(
           granules,
           1,
-          granule_size(PAGE_SHIFT),
+          granule_size(C::GRANULE_SHIFT),
           |id| SyncTagMode::SmallSlab {
             pagemap_gen,
             owner_shard: shard_idx,
@@ -681,9 +513,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
           |span, _| {
             // SAFETY: `span.offset` lies inside `root`'s usable window.
             let page_base = unsafe { root.byte_add(span.offset) };
-            SlabMeta::new::<SlabConfig<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>>(
-              span, page_base, cls as u8, geom,
-            )
+            SlabMeta::new::<C>(span, page_base, cls as u8, geom)
           },
         )
         .map(|(pid, _, ())| pid)
@@ -691,7 +521,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     })?;
     self.owned_pages += 1;
 
-    if self.first_meta_granule.is_none() && (pid as usize) < (1usize << (PAGE_SHIFT - 6)) {
+    if self.first_meta_granule.is_none() && (pid as usize) < (1usize << (C::GRANULE_SHIFT - 6)) {
       // SAFETY: `pid` lies in directory slot 0, which was just published with `Release`.
       let base = unsafe { (&*self.slab_dir.as_ptr()).load(Ordering::Acquire) };
       self.first_meta_granule = NonNull::new(base);
@@ -699,13 +529,9 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
 
     // SAFETY: `pid` was just committed and belongs exclusively to this shard.
     let meta_ptr = unsafe { self.meta_ptr(pid) };
-    if T::IS_BITMAP {
+    if ClassTable::<C>::BITMAP {
       // SAFETY: Fresh page granule is currently unpoisoned and exclusively owned by this shard.
-      unsafe {
-        SlabEngine::<SlabConfig<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>>::init_fresh_bitmap_words(
-          meta_ptr.cast::<SlabMeta>().as_ref(),
-        )
-      };
+      unsafe { SlabEngine::<C>::init_fresh_bitmap_words(meta_ptr.cast::<SlabMeta>().as_ref()) };
     }
     #[cfg(rarena_asan_poison)]
     if self.poison {
@@ -713,7 +539,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
       let page_base = unsafe { meta_ptr.cast::<SlabMeta>().as_ref() }.page_base;
       // SAFETY: Poison unused slot regions before linking into `Partial`.
       unsafe {
-        super::super::slab::poison_fresh_page(page_base, geom, granule_size(PAGE_SHIFT));
+        super::super::slab::poison_fresh_page(page_base, geom, granule_size(C::GRANULE_SHIFT));
       }
     }
     Self::push_front(
@@ -739,7 +565,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
 
   #[cold]
   #[inline(never)]
-  fn retire_page(&mut self, pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>, pid: u32) {
+  fn retire_page(&mut self, pool_lock: &SyncLock<PoolState<C>>, pid: u32) {
     let (granule_start, page_base) = {
       // SAFETY: `pid` is a detached Live empty descriptor owned by this shard.
       let meta = unsafe { self.meta_ptr(pid).cast::<SlabMeta>().as_mut() };
@@ -751,7 +577,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     #[cfg(rarena_asan_poison)]
     if self.poison {
       // SAFETY: The entire retired granule belongs exclusively to this shard prior to pool release.
-      unsafe { super::super::slab::restore(page_base, granule_size(PAGE_SHIFT)) };
+      unsafe { super::super::slab::restore(page_base, granule_size(C::GRANULE_SHIFT)) };
     }
     #[cfg(not(rarena_asan_poison))]
     let _ = page_base;
@@ -773,7 +599,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
   #[inline(never)]
   fn transition_on_dealloc(
     &mut self,
-    pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>,
+    pool_lock: &SyncLock<PoolState<C>>,
     cache_limit: &AtomicUsize,
     cls: usize,
     pid: u32,
@@ -813,7 +639,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
         // SAFETY: `meta_ptr` uniquely refers to detached empty descriptor `pid`.
         unsafe {
           let meta = meta_ptr.cast::<SlabMeta>().as_mut();
-          if !T::IS_BITMAP {
+          if !ClassTable::<C>::BITMAP {
             meta.free_head_off = FREE_NONE;
             meta.bump_cursor = 0;
           }
@@ -878,12 +704,12 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
   #[inline(always)]
   pub(crate) unsafe fn deallocate_with_id(
     &mut self,
-    pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>,
+    pool_lock: &SyncLock<PoolState<C>>,
     cache_limit: &AtomicUsize,
     pid: u32,
     addr: usize,
   ) -> usize {
-    let ptr_off_in_page = addr & (granule_size(PAGE_SHIFT) - 1);
+    let ptr_off_in_page = addr & (granule_size(C::GRANULE_SHIFT) - 1);
     let access = self.access();
     let zero_on_free = self.zero_on_free;
     let (slot_size, used, cap, cls) = {
@@ -902,10 +728,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
         unsafe { super::super::slab::poison_slot(slot_ptr, slot_size) };
       }
       // SAFETY: `ptr_off_in_page` identifies a live slot in `meta`'s page.
-      unsafe {
-        access
-          .tracker_free_slot::<SlabConfig<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>>(meta, ptr_off_in_page)
-      };
+      unsafe { access.tracker_free_slot::<C>(meta, ptr_off_in_page) };
       let used = meta.used.wrapping_sub(1);
       meta.used = used;
       (slot_size, used, meta.slot_cap, meta.class_idx as usize)
@@ -934,7 +757,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
     let meta = unsafe { self.meta_ptr(pid).cast::<SlabMeta>().as_ref() };
     let slot_size = meta.slot_size as usize;
     if new.size() <= slot_size && (addr & (new.align() - 1)) == 0 {
-      let ptr_off_in_page = addr & (granule_size(PAGE_SHIFT) - 1);
+      let ptr_off_in_page = addr & (granule_size(C::GRANULE_SHIFT) - 1);
       // SAFETY: `ptr_off_in_page` is the verified in-page offset of this live slot.
       let ptr = unsafe { meta.page_base.byte_add(ptr_off_in_page) };
       if grow_zeroed {
@@ -954,11 +777,11 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
   /// Trims each class's `EmptyCached` list down to `target_limit`, returning flushed bytes.
   pub(crate) fn trim_empty_cache(
     &mut self,
-    pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>,
+    pool_lock: &SyncLock<PoolState<C>>,
     target_limit: usize,
   ) -> usize {
     let mut returned_pages = 0usize;
-    let class_count = C::SLOTS.len();
+    let class_count = C::SIZE_CLASSES.len();
     for cls in 0..class_count {
       while (self.empty_count.get(cls).copied().unwrap_or(0) as usize) > target_limit {
         let Some(pid) = self.empty_head.get(cls).copied() else {
@@ -975,12 +798,12 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
         returned_pages += 1;
       }
     }
-    returned_pages.saturating_mul(granule_size(PAGE_SHIFT))
+    returned_pages.saturating_mul(granule_size(C::GRANULE_SHIFT))
   }
 
   /// Accumulates this shard's slab occupancy into an aggregated `SlabStats`.
   pub(crate) fn accumulate_stats(&self, out: &mut SlabStats) {
-    let class_count = C::SLOTS.len();
+    let class_count = C::SIZE_CLASSES.len();
     for cls in 0..class_count {
       let mut cur = self.partial_head.get(cls).copied().unwrap_or(DESC_NONE);
       while cur != DESC_NONE {
@@ -1017,7 +840,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
 }
 
 /// Per-shard TLSF engine dynamically acquiring and retiring spans from the shared granule pool.
-pub(crate) struct SyncTlsfShard<P: TlsfProfile, const PAGE_SHIFT: u32> {
+pub struct SyncTlsfShard<P: TlsfProfile, C> {
   core: TlsfCore<P>,
   tlsf_dir: NonNull<AtomicPtr<u8>>,
   pagemap: NonNull<AtomicU64>,
@@ -1034,36 +857,31 @@ pub(crate) struct SyncTlsfShard<P: TlsfProfile, const PAGE_SHIFT: u32> {
   empty_span_list: u32,
   empty_spans_cached: usize,
   owned_spans: usize,
+  _config: PhantomData<C>,
 }
 
 // SAFETY: Accessed exclusively while holding the enclosing `ShardSlot::lock`.
-unsafe impl<P: TlsfProfile, const PAGE_SHIFT: u32> Send for SyncTlsfShard<P, PAGE_SHIFT> {}
+unsafe impl<P: TlsfProfile, C> Send for SyncTlsfShard<P, C> {}
 
-impl<P: TlsfProfile, const PAGE_SHIFT: u32> SyncTlsfShard<P, PAGE_SHIFT> {
-  #[allow(clippy::too_many_arguments)]
+impl<P: TlsfProfile, C: Config> SyncTlsfShard<P, C> {
   pub(crate) fn new(
+    at: Place,
     tlsf_dir: NonNull<AtomicPtr<u8>>,
-    pagemap: NonNull<AtomicU64>,
-    root: NonNull<u8>,
-    metadata_reserved_bytes: usize,
-    num_data_granules: u32,
-    usable_len: usize,
     span_granules: u32,
     opts: TlsfOptions,
     zero_on_free: bool,
-    #[cfg(rarena_asan_poison)] poison: bool,
   ) -> Self {
     Self {
       core: TlsfCore::new(
         #[cfg(rarena_asan_poison)]
-        poison,
+        at.poison,
       ),
       tlsf_dir,
-      pagemap,
-      root,
-      metadata_reserved_bytes,
-      num_data_granules,
-      usable_len,
+      pagemap: at.pagemap,
+      root: at.root,
+      metadata_reserved_bytes: at.metadata_reserved_bytes,
+      num_data_granules: at.num_data_granules,
+      usable_len: at.usable_len,
       span_granules,
       split_threshold: opts.split_threshold(),
       in_place_grow: opts.in_place_grow(),
@@ -1073,6 +891,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> SyncTlsfShard<P, PAGE_SHIFT> {
       empty_span_list: DESC_NONE,
       empty_spans_cached: 0,
       owned_spans: 0,
+      _config: PhantomData,
     }
   }
 
@@ -1088,7 +907,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> SyncTlsfShard<P, PAGE_SHIFT> {
 
   #[inline]
   fn tlsf_span_id_from_off(&self, off: usize) -> Option<u32> {
-    let g = off.checked_sub(self.metadata_reserved_bytes)? >> PAGE_SHIFT;
+    let g = off.checked_sub(self.metadata_reserved_bytes)? >> C::GRANULE_SHIFT;
     if g >= self.num_data_granules as usize {
       return None;
     }
@@ -1105,7 +924,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> SyncTlsfShard<P, PAGE_SHIFT> {
   #[inline(always)]
   unsafe fn meta_mut(&mut self, id: u32) -> &mut TlsfSpanMeta {
     // SAFETY: `id` is exclusively owned by this shard under `shard.lock`.
-    unsafe { lookup_dir_slot::<TlsfSpanMeta>(PAGE_SHIFT, self.tlsf_dir, id).as_mut() }
+    unsafe { lookup_dir_slot::<TlsfSpanMeta>(C::GRANULE_SHIFT, self.tlsf_dir, id).as_mut() }
   }
 
   /// # Safety
@@ -1113,7 +932,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> SyncTlsfShard<P, PAGE_SHIFT> {
   #[inline(always)]
   unsafe fn meta_ref(&self, id: u32) -> &TlsfSpanMeta {
     // SAFETY: `id` is exclusively owned by this shard under `shard.lock`.
-    unsafe { lookup_dir_slot::<TlsfSpanMeta>(PAGE_SHIFT, self.tlsf_dir, id).as_ref() }
+    unsafe { lookup_dir_slot::<TlsfSpanMeta>(C::GRANULE_SHIFT, self.tlsf_dir, id).as_ref() }
   }
 
   /// Attempts to allocate strictly from this shard's already-owned TLSF spans without holding
@@ -1175,7 +994,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> SyncTlsfShard<P, PAGE_SHIFT> {
   #[inline(never)]
   pub(crate) fn allocate_fresh(
     &mut self,
-    pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>,
+    pool_lock: &SyncLock<PoolState<C>>,
     pagemap_gen: u32,
     shard_idx: u16,
     layout: Layout,
@@ -1197,7 +1016,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> SyncTlsfShard<P, PAGE_SHIFT> {
       let acquired = descs.acquire(
         granules,
         span_granules,
-        granule_size(PAGE_SHIFT),
+        granule_size(C::GRANULE_SHIFT),
         |id| SyncTagMode::TlsfSpan {
           pagemap_gen,
           owner_shard: shard_idx,
@@ -1297,7 +1116,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> SyncTlsfShard<P, PAGE_SHIFT> {
     self.empty_spans_cached -= 1;
   }
 
-  fn retire_span(&mut self, pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>, id: u32) -> usize {
+  fn retire_span(&mut self, pool_lock: &SyncLock<PoolState<C>>, id: u32) -> usize {
     let span = {
       // SAFETY: Final typed access to detached empty Live descriptor `id`.
       let meta = unsafe { self.meta_mut(id) };
@@ -1334,7 +1153,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> SyncTlsfShard<P, PAGE_SHIFT> {
   #[inline]
   pub(crate) unsafe fn deallocate_with_id(
     &mut self,
-    pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>,
+    pool_lock: &SyncLock<PoolState<C>>,
     cache_limit: &AtomicUsize,
     id: u32,
     addr: usize,
@@ -1385,7 +1204,7 @@ impl<P: TlsfProfile, const PAGE_SHIFT: u32> SyncTlsfShard<P, PAGE_SHIFT> {
   /// Retires cached empty spans above `limit` back to `pool_lock`, returning flushed bytes.
   pub(crate) fn trim_empty_cache(
     &mut self,
-    pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>,
+    pool_lock: &SyncLock<PoolState<C>>,
     limit: usize,
   ) -> usize {
     let mut bytes = 0usize;
@@ -1624,11 +1443,7 @@ const EPOCH_SWEEP_BUDGET: usize = 64;
 
 /// Per-shard bump-epoch engine using counter-only remote frees so arbitrary 1-byte align-1
 /// allocations require zero intrusive payload pointers.
-pub(crate) struct SyncEpochShard<
-  const PAGE_SHIFT: u32,
-  const TAIL_LIFO: bool,
-  const AUTO_RESET: bool,
-> {
+pub struct SyncEpochShard<C> {
   active_ptr: NonNull<u8>,
   active_end: usize,
   active_base: NonNull<u8>,
@@ -1652,27 +1467,23 @@ pub(crate) struct SyncEpochShard<
   oversize_cursor: u32,
   owned_ordinary_chunks: usize,
   owned_oversize_chunks: usize,
+  _config: PhantomData<C>,
 }
 
 // SAFETY: Accessed exclusively while holding the enclosing `ShardSlot::lock`.
-unsafe impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool> Send
-  for SyncEpochShard<PAGE_SHIFT, TAIL_LIFO, AUTO_RESET>
-{
-}
+unsafe impl<C> Send for SyncEpochShard<C> {}
 
-impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
-  SyncEpochShard<PAGE_SHIFT, TAIL_LIFO, AUTO_RESET>
-{
+impl<C: Config> SyncEpochShard<C> {
   pub(crate) fn new(
+    at: Place,
     epoch_dir: NonNull<AtomicPtr<u8>>,
-    root: NonNull<u8>,
     opts: EpochOptions,
     zero_on_free: bool,
   ) -> Result<Self, InitError> {
-    let chunk_granules =
-      bytes_to_granules_ceil(opts.chunk_size(), PAGE_SHIFT).ok_or(InitError::InvalidOptions)?;
+    let chunk_granules = bytes_to_granules_ceil(opts.chunk_size(), C::GRANULE_SHIFT)
+      .ok_or(InitError::InvalidOptions)?;
     let chunk_cap =
-      granules_to_bytes(chunk_granules, PAGE_SHIFT).ok_or(InitError::CapacityTooSmall)?;
+      granules_to_bytes(chunk_granules, C::GRANULE_SHIFT).ok_or(InitError::CapacityTooSmall)?;
     let sentinel = Self::empty_ptr();
     Ok(Self {
       active_ptr: sentinel,
@@ -1682,7 +1493,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
       active_remote_frees: None,
       active: None,
       epoch_dir,
-      root,
+      root: at.root,
       chunk_granules,
       chunk_cap,
       initial_chunks: opts.initial_chunks(),
@@ -1698,12 +1509,13 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
       oversize_cursor: DESC_NONE,
       owned_ordinary_chunks: 0,
       owned_oversize_chunks: 0,
+      _config: PhantomData,
     })
   }
 
   #[inline]
   fn empty_ptr() -> NonNull<u8> {
-    let addr = NonZeroUsize::new(granule_size(PAGE_SHIFT)).unwrap_or(NonZeroUsize::MIN);
+    let addr = NonZeroUsize::new(granule_size(C::GRANULE_SHIFT)).unwrap_or(NonZeroUsize::MIN);
     NonNull::without_provenance(addr)
   }
 
@@ -1732,7 +1544,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   #[inline(always)]
   unsafe fn chunk_ptr(&self, id: u32) -> *mut SyncChunkMeta {
     // SAFETY: `id` was published to `epoch_dir` with `Release`.
-    unsafe { lookup_dir_slot::<SyncChunkMeta>(PAGE_SHIFT, self.epoch_dir, id).as_ptr() }
+    unsafe { lookup_dir_slot::<SyncChunkMeta>(C::GRANULE_SHIFT, self.epoch_dir, id).as_ptr() }
   }
 
   /// Returns exact live count of the active chunk using `Acquire` on `remote_frees`.
@@ -1937,7 +1749,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     Some(id)
   }
 
-  fn retire_chunk(&mut self, pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>, id: u32) -> usize {
+  fn retire_chunk(&mut self, pool_lock: &SyncLock<PoolState<C>>, id: u32) -> usize {
     // SAFETY: `id` is a detached quiescent Live chunk owned by this shard.
     let ptr = unsafe { self.chunk_ptr(id) };
     // SAFETY: Owner-only and immutable fields under `shard.lock`.
@@ -1970,7 +1782,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     cap
   }
 
-  fn idle_or_retire(&mut self, pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>, id: u32) -> usize {
+  fn idle_or_retire(&mut self, pool_lock: &SyncLock<PoolState<C>>, id: u32) -> usize {
     if self.release_excess_chunks && self.idle_len >= self.initial_chunks {
       self.retire_chunk(pool_lock, id)
     } else {
@@ -1979,8 +1791,8 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     }
   }
 
-  fn emptied_sealed(&mut self, pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>, id: u32) -> usize {
-    if AUTO_RESET {
+  fn emptied_sealed(&mut self, pool_lock: &SyncLock<PoolState<C>>, id: u32) -> usize {
+    if C::EPOCH_AUTO_RESET {
       self.idle_or_retire(pool_lock, id)
     } else {
       self.push_sealed_empty(id);
@@ -2046,7 +1858,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   /// `sealed_head`, returning retired data bytes.
   pub(crate) fn sweep_lists(
     &mut self,
-    pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>,
+    pool_lock: &SyncLock<PoolState<C>>,
     budget: usize,
     force_retire_empty_sealed: bool,
   ) -> usize {
@@ -2124,7 +1936,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   #[inline(never)]
   fn acquire_ordinary(
     &mut self,
-    pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>,
+    pool_lock: &SyncLock<PoolState<C>>,
     pagemap_gen: u32,
     shard_idx: u16,
     first: Layout,
@@ -2147,7 +1959,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
       let acquired = descs.acquire(
         granules,
         chunk_granules,
-        granule_size(PAGE_SHIFT),
+        granule_size(C::GRANULE_SHIFT),
         |id| SyncTagMode::BumpEpoch {
           pagemap_gen,
           owner_shard: shard_idx,
@@ -2179,14 +1991,14 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   #[inline(never)]
   fn allocate_oversize(
     &mut self,
-    pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>,
+    pool_lock: &SyncLock<PoolState<C>>,
     next_gen: &AtomicU64,
     pagemap_gen: u32,
     shard_idx: u16,
     layout: Layout,
   ) -> Result<NonNull<[u8]>, ShardAllocErr> {
     let count =
-      bytes_to_granules_ceil(layout.size(), PAGE_SHIFT).ok_or(ShardAllocErr::NotEligible)?;
+      bytes_to_granules_ceil(layout.size(), C::GRANULE_SHIFT).ok_or(ShardAllocErr::NotEligible)?;
     let max_chunks = self.max_chunks.unwrap_or(usize::MAX);
     let generation = next_gen.fetch_add(1, Ordering::Relaxed);
     let (id, offset) = pool_lock.with(|pool| {
@@ -2228,14 +2040,14 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   #[inline]
   pub(crate) fn allocate(
     &mut self,
-    pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>,
+    pool_lock: &SyncLock<PoolState<C>>,
     next_gen: &AtomicU64,
     pagemap_gen: u32,
     shard_idx: u16,
     layout: Layout,
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, ShardAllocErr> {
-    let block = if layout.align() <= granule_size(PAGE_SHIFT) {
+    let block = if layout.align() <= granule_size(C::GRANULE_SHIFT) {
       let p = self.active_ptr.addr().get();
       let mask = layout.align() - 1;
       let aligned = p.wrapping_add(mask) & !mask;
@@ -2264,13 +2076,15 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   #[inline(never)]
   fn allocate_slow(
     &mut self,
-    pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>,
+    pool_lock: &SyncLock<PoolState<C>>,
     next_gen: &AtomicU64,
     pagemap_gen: u32,
     shard_idx: u16,
     layout: Layout,
   ) -> Result<NonNull<[u8]>, ShardAllocErr> {
-    let slack = layout.align().saturating_sub(granule_size(PAGE_SHIFT));
+    let slack = layout
+      .align()
+      .saturating_sub(granule_size(C::GRANULE_SHIFT));
     if layout
       .size()
       .checked_add(slack)
@@ -2291,9 +2105,9 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
       return Ok(self.commit_bump(place, layout.size()));
     }
 
-    // If `AUTO_RESET` is enabled and all allocations in `active` were freed remotely, reset
+    // If the engine resets itself and all allocations in `active` were freed remotely, reset
     // `active` in place without sealing or touching `pool.lock`.
-    if AUTO_RESET && self.active.is_some() && self.active_live() == 0 {
+    if C::EPOCH_AUTO_RESET && self.active.is_some() && self.active_live() == 0 {
       self.active_local_net_allocs = 0;
       if let Some(rf) = self.active_remote_frees {
         // SAFETY: Quiescence was just proven by `active_live() == 0` via `Acquire`.
@@ -2329,7 +2143,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     Ok(self.commit_bump(place, layout.size()))
   }
 
-  fn seal_or_release_active(&mut self, pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>) {
+  fn seal_or_release_active(&mut self, pool_lock: &SyncLock<PoolState<C>>) {
     if let Some((old_id, live)) = self.detach_active() {
       if live > 0 {
         self.link_sealed(old_id);
@@ -2341,7 +2155,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
 
   #[inline]
   fn is_active_tail(&self, addr: usize, old: Layout) -> bool {
-    TAIL_LIFO
+    C::EPOCH_TAIL_REUSE
       && self.active_ptr.addr().get() > self.active_base.addr().get()
       && addr >= self.active_base.addr().get()
       && addr.wrapping_add(old.size()) == self.active_ptr.addr().get()
@@ -2365,7 +2179,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
         unsafe { epoch_scrub(block, old.size()) };
       }
       self.active_local_net_allocs -= 1;
-      if AUTO_RESET && self.active_live() == 0 {
+      if C::EPOCH_AUTO_RESET && self.active_live() == 0 {
         self.active_local_net_allocs = 0;
         if let Some(rf) = self.active_remote_frees {
           // SAFETY: Quiescence proven via `active_live()`'s `Acquire` load.
@@ -2386,7 +2200,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
       unsafe { epoch_scrub(self.active_base.byte_add(rel), old.size()) };
     }
     self.active_local_net_allocs -= 1;
-    if AUTO_RESET && self.active_live() == 0 {
+    if C::EPOCH_AUTO_RESET && self.active_live() == 0 {
       self.active_local_net_allocs = 0;
       if let Some(rf) = self.active_remote_frees {
         // SAFETY: Quiescence proven via `active_live()`'s `Acquire` load.
@@ -2406,7 +2220,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   #[inline(never)]
   pub(crate) unsafe fn deallocate_inactive_by_id(
     &mut self,
-    pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>,
+    pool_lock: &SyncLock<PoolState<C>>,
     id: u32,
     addr: usize,
     old: Layout,
@@ -2445,7 +2259,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     }
   }
 
-  /// Attempts in-place tail resize in the active chunk (`TAIL_LIFO == true`).
+  /// Attempts in-place tail resize in the active chunk, if the engine reuses its tail.
   ///
   /// # Safety
   /// `addr` and `old` identify an exclusively owned live epoch allocation owned by this shard.
@@ -2481,13 +2295,13 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   }
 
   /// Seals the active chunk (if any) and sweeps quiescent lists.
-  pub(crate) fn advance_epoch(&mut self, pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>) {
+  pub(crate) fn advance_epoch(&mut self, pool_lock: &SyncLock<PoolState<C>>) {
     let _ = self.sweep_lists(pool_lock, usize::MAX, false);
     self.seal_or_release_active(pool_lock);
   }
 
   /// Recycles empty active/sealed chunks while leaving live chunks untouched.
-  pub(crate) fn reset_idle(&mut self, pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>) {
+  pub(crate) fn reset_idle(&mut self, pool_lock: &SyncLock<PoolState<C>>) {
     let _ = self.sweep_lists(pool_lock, usize::MAX, false);
     if self.active.is_some()
       && self.active_live() == 0
@@ -2501,11 +2315,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   }
 
   /// Resets all chunks after `try_reset_all` has verified zero live epoch allocations globally.
-  pub(crate) fn commit_reset_all(
-    &mut self,
-    pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>,
-    abandoned: bool,
-  ) {
+  pub(crate) fn commit_reset_all(&mut self, pool_lock: &SyncLock<PoolState<C>>, abandoned: bool) {
     if abandoned {
       let _ = self.scavenge_all(pool_lock);
     } else {
@@ -2515,10 +2325,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
 
   /// Flushes `SealedEmpty` and excess `Idle` chunks on an `Active`/`Overflow` shard for
   /// `purge(PurgeMode::ToPool)` while preserving the `Active` chunk.
-  pub(crate) fn purge_active_shard(
-    &mut self,
-    pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>,
-  ) -> usize {
+  pub(crate) fn purge_active_shard(&mut self, pool_lock: &SyncLock<PoolState<C>>) -> usize {
     let mut bytes = self.sweep_lists(pool_lock, usize::MAX, false);
     while let Some(id) = self.pop_sealed_empty() {
       bytes = bytes.saturating_add(self.retire_chunk(pool_lock, id));
@@ -2539,7 +2346,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
 
   /// Aggressively flushes every quiescent chunk (including an empty `Active` chunk and all `Idle`
   /// chunks down to `0`) for `scavenge_all_shards()` and `Abandoned` shard reaping.
-  pub(crate) fn scavenge_all(&mut self, pool_lock: &SyncLock<PoolState<PAGE_SHIFT>>) -> usize {
+  pub(crate) fn scavenge_all(&mut self, pool_lock: &SyncLock<PoolState<C>>) -> usize {
     let mut bytes = self.sweep_lists(pool_lock, usize::MAX, true);
     if self.active.is_some()
       && self.active_live() == 0

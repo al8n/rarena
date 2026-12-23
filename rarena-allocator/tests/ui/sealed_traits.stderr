@@ -16,8 +16,8 @@ help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `
             IntrusiveFreelist
             NoMetrics
             ReturnError
-            SyncEpochInner<'_, PS, TL, AR, O, M>
-            SyncHybridInner<'_, PS, S, C, T, P, TL, AR, O, M>
+            TlsfSl4Align16Fl28
+            TlsfSl5Align16Fl32
           and $N others
 note: required by a bound in `OomPolicy`
  --> src/mem/options.rs
@@ -62,8 +62,8 @@ help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `
              IntrusiveFreelist
              NoMetrics
              ReturnError
-             SyncEpochInner<'_, PS, TL, AR, O, M>
-             SyncHybridInner<'_, PS, S, C, T, P, TL, AR, O, M>
+             TlsfSl4Align16Fl28
+             TlsfSl5Align16Fl32
            and $N others
 note: required by a bound in `MetricsPolicy`
   --> src/mem/options.rs
@@ -129,8 +129,8 @@ help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `
              IntrusiveFreelist
              NoMetrics
              ReturnError
-             SyncEpochInner<'_, PS, TL, AR, O, M>
-             SyncHybridInner<'_, PS, S, C, T, P, TL, AR, O, M>
+             TlsfSl4Align16Fl28
+             TlsfSl5Align16Fl32
            and $N others
 note: required by a bound in `LocalArenaBackend`
   --> src/mem/local.rs
@@ -281,8 +281,8 @@ help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `
              IntrusiveFreelist
              NoMetrics
              ReturnError
-             SyncEpochInner<'_, PS, TL, AR, O, M>
-             SyncHybridInner<'_, PS, S, C, T, P, TL, AR, O, M>
+             TlsfSl4Align16Fl28
+             TlsfSl5Align16Fl32
            and $N others
 note: required by a bound in `FreeTracker`
   --> src/mem/config.rs
@@ -319,8 +319,8 @@ help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `
              IntrusiveFreelist
              NoMetrics
              ReturnError
-             SyncEpochInner<'_, PS, TL, AR, O, M>
-             SyncHybridInner<'_, PS, S, C, T, P, TL, AR, O, M>
+             TlsfSl4Align16Fl28
+             TlsfSl5Align16Fl32
            and $N others
 note: required by a bound in `TlsfProfile`
   --> src/mem/config.rs
@@ -357,8 +357,8 @@ help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `
              IntrusiveFreelist
              NoMetrics
              ReturnError
-             SyncEpochInner<'_, PS, TL, AR, O, M>
-             SyncHybridInner<'_, PS, S, C, T, P, TL, AR, O, M>
+             TlsfSl4Align16Fl28
+             TlsfSl5Align16Fl32
            and $N others
 note: required by a bound in `TlsfProfile`
   --> src/mem/config.rs
@@ -395,8 +395,8 @@ help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `
              IntrusiveFreelist
              NoMetrics
              ReturnError
-             SyncEpochInner<'_, PS, TL, AR, O, M>
-             SyncHybridInner<'_, PS, S, C, T, P, TL, AR, O, M>
+             TlsfSl4Align16Fl28
+             TlsfSl5Align16Fl32
            and $N others
 note: required by a bound in `TlsfProfile`
   --> src/mem/config.rs
