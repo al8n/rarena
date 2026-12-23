@@ -1,5 +1,7 @@
 //! MSRV 1.100.0 checked arithmetic and alignment helpers for the `mem` allocator surface.
 
+use core::alloc::Layout;
+
 /// Maximum number of granules representable in the 28-bit `PageMapEntry` payload (`2^28 - 1`).
 pub(crate) const MAX_GRANULES: u32 = (1u32 << 28) - 1;
 
@@ -25,6 +27,26 @@ pub(crate) const fn granule_size(page_shift: u32) -> usize {
 #[inline]
 pub(crate) const fn metas_per_granule(page_shift: u32) -> usize {
   granule_size(page_shift) >> 6
+}
+
+/// The length of a run that holds a block of `layout`, wherever the run begins.
+#[inline]
+pub(crate) const fn run_for(layout: Layout, page_shift: u32) -> Option<u32> {
+  let Some(granules) = bytes_to_granules_ceil(layout.size(), page_shift) else {
+    return None;
+  };
+  // The first granule that is aligned well enough can be the last one of so many.
+  let candidates = layout.align() >> page_shift;
+  if candidates <= 1 {
+    return Some(granules);
+  }
+  if candidates > MAX_GRANULES as usize {
+    return None;
+  }
+  match granules.checked_add(candidates as u32 - 1) {
+    Some(run) if run <= MAX_GRANULES => Some(run),
+    _ => None,
+  }
 }
 
 /// The granules that each of `engines` engines needs for its descriptors, out of `data` granules.

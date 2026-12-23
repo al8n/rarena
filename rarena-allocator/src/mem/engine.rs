@@ -17,12 +17,12 @@ use core::{
 ))]
 use super::sync::{ShardEngine, SyncEpochShard, SyncSlabShard, SyncTlsfShard};
 use super::{
-  config::{Config, DefaultTlsfProfile, TlsfProfile},
+  config::{ClassTable, Config, DefaultTlsfProfile, TlsfProfile},
   epoch::EpochEngine,
   error::{InitError, ResetError},
   granule::GranulePool,
   local::{LocalInner, LocalTlsf, Resize, SliceBackend},
-  math::{checked_align_up, granule_size},
+  math::{checked_align_up, granule_size, run_for},
   options::Options,
   sealed,
   slab::SlabEngine,
@@ -180,6 +180,27 @@ pub trait Engine<C: Config>: Sized {
     opts: &Options,
   ) -> Result<Self, InitError>;
 
+  /// Allocate from what the engine is working on, without a look at anything else. This is the hot
+  /// path of an arena. `None` says nothing about what `allocate` would find.
+  #[inline(always)]
+  fn allocate_at_hand(&mut self, _layout: Layout, _zeroed: bool) -> Option<NonNull<[u8]>> {
+    None
+  }
+
+  /// Whether the engine can have kept something for this block that `allocate_at_hand` does not see.
+  #[inline(always)]
+  fn may_fit(_layout: Layout) -> bool {
+    false
+  }
+
+  /// Allocate from what the engine has kept.
+  #[inline(always)]
+  fn allocate_cached(&mut self, _layout: Layout, _zeroed: bool) -> Option<NonNull<[u8]>> {
+    None
+  }
+
+  /// Allocate from the pool. The arena comes here when the engine has nothing for this block, except
+  /// that TLSF and the epoch engine look for themselves.
   #[inline(always)]
   fn allocate(
     &mut self,
@@ -188,6 +209,23 @@ pub trait Engine<C: Config>: Sized {
     _zeroed: bool,
   ) -> Result<NonNull<[u8]>, AllocError> {
     Err(AllocError)
+  }
+
+  /// Allocate granules for this block alone, whatever its size.
+  #[inline(always)]
+  fn allocate_alone(
+    &mut self,
+    _pool: &mut GranulePool<C>,
+    _layout: Layout,
+    _zeroed: bool,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    Err(AllocError)
+  }
+
+  /// The length of a run that would serve this block. `None` if nothing can make the engine hold it.
+  #[inline(always)]
+  fn run_for(&self, _layout: Layout) -> Option<u32> {
+    None
   }
 
   /// Return whether releasing the block rewound the active tail of the epoch engine. `freed` gets the
@@ -293,6 +331,18 @@ pub trait Engine<C: Config>: Sized {
     0
   }
 
+  /// Whether `flush` would give anything back.
+  #[inline(always)]
+  fn has_empty(&self) -> bool {
+    false
+  }
+
+  /// `purge`, and the chunks as well that the epoch engine wants to keep.
+  #[inline(always)]
+  fn flush(&mut self, pool: &mut GranulePool<C>) {
+    self.purge(pool);
+  }
+
   /// Change how many empty pages of a class, or empty spans, stay with the engine.
   #[inline(always)]
   fn set_cache_limit(&mut self, _pool: &mut GranulePool<C>, _limit: usize) {}
@@ -366,13 +416,28 @@ impl<C: Config> Engine<C> for SlabEngine<C> {
   }
 
   #[inline(always)]
+  fn allocate_at_hand(&mut self, layout: Layout, zeroed: bool) -> Option<NonNull<[u8]>> {
+    SlabEngine::allocate_at_hand(self, layout, zeroed)
+  }
+
+  #[inline(always)]
+  fn may_fit(layout: Layout) -> bool {
+    SlabEngine::<C>::may_fit(layout)
+  }
+
+  #[inline(always)]
+  fn allocate_cached(&mut self, layout: Layout, zeroed: bool) -> Option<NonNull<[u8]>> {
+    SlabEngine::allocate_cached(self, layout, zeroed)
+  }
+
+  #[inline(always)]
   fn allocate(
     &mut self,
     pool: &mut GranulePool<C>,
     layout: Layout,
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, AllocError> {
-    SlabEngine::allocate(self, pool, layout, zeroed)
+    SlabEngine::allocate_fresh(self, pool, layout, zeroed)
   }
 
   #[inline(always)]
@@ -431,6 +496,15 @@ impl<C: Config> Engine<C> for SlabEngine<C> {
 
   fn purge(&mut self, pool: &mut GranulePool<C>) -> usize {
     self.purge_to_pool(pool)
+  }
+
+  #[inline]
+  fn has_empty(&self) -> bool {
+    self.has_empty_pages()
+  }
+
+  fn run_for(&self, layout: Layout) -> Option<u32> {
+    ClassTable::<C>::class_for_general(layout.size(), layout.align()).map(|_| 1)
   }
 
   fn set_cache_limit(&mut self, pool: &mut GranulePool<C>, limit: usize) {
@@ -501,12 +575,32 @@ impl<P: TlsfProfile, C: Config> Engine<C> for Spans<P, C> {
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, AllocError> {
     if layout.size() >= self.huge_direct_threshold
-      && let Ok(block) = pool.alloc_huge(layout, zeroed)
+      && let Ok(block) = self.allocate_alone(pool, layout, zeroed)
     {
-      self.huge_live_allocs += 1;
       return Ok(block);
     }
     self.tlsf.allocate(pool, layout, zeroed)
+  }
+
+  #[inline(always)]
+  fn allocate_alone(
+    &mut self,
+    pool: &mut GranulePool<C>,
+    layout: Layout,
+    zeroed: bool,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    let block = pool.alloc_huge(layout, zeroed)?;
+    self.huge_live_allocs += 1;
+    Ok(block)
+  }
+
+  #[inline]
+  fn has_empty(&self) -> bool {
+    self.tlsf.has_empty_spans()
+  }
+
+  fn run_for(&self, layout: Layout) -> Option<u32> {
+    run_for(layout, C::GRANULE_SHIFT)
   }
 
   #[inline(always)]
@@ -630,6 +724,16 @@ impl<C: Config> Engine<C> for EpochEngine<C> {
   }
 
   #[inline(always)]
+  fn allocate_at_hand(&mut self, layout: Layout, zeroed: bool) -> Option<NonNull<[u8]>> {
+    let block = EpochEngine::allocate_at_hand(self, layout)?;
+    if zeroed {
+      // SAFETY: The block is new, and all of its bytes belong to it.
+      unsafe { block.cast::<u8>().as_ptr().write_bytes(0, block.len()) };
+    }
+    Some(block)
+  }
+
+  #[inline(always)]
   fn allocate(
     &mut self,
     pool: &mut GranulePool<C>,
@@ -707,6 +811,19 @@ impl<C: Config> Engine<C> for EpochEngine<C> {
 
   fn purge(&mut self, pool: &mut GranulePool<C>) -> usize {
     self.purge_to_pool(pool)
+  }
+
+  #[inline]
+  fn has_empty(&self) -> bool {
+    self.has_empty_chunks()
+  }
+
+  fn flush(&mut self, pool: &mut GranulePool<C>) {
+    EpochEngine::flush(self, pool);
+  }
+
+  fn run_for(&self, layout: Layout) -> Option<u32> {
+    EpochEngine::run_for(self, layout)
   }
 
   fn advance_epoch(&mut self, pool: &mut GranulePool<C>) {
