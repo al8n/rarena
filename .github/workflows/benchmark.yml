@@ -165,6 +165,7 @@ jobs:
           python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Hybrid]" --variant hybrid --contender jemalloc --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_hyb_jemalloc.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Hybrid]" --variant hybrid --contender rlsf --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_hyb_rlsf.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Hybrid]" --variant hybrid --contender system --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_hyb_system.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+          python3 ci/abba_w3.py --tally "$RUNNER_TEMP/w1-w2" | tee -a "$RUNNER_TEMP/w1-w2/summary.md"
           cat "$RUNNER_TEMP/w1-w2/summary.md" >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
       - name: Upload W1 and W2 ABBA artifacts
@@ -237,6 +238,7 @@ jobs:
           python3 ci/abba_w3.py --bench-bin "$W3_BIN" --label "W3[Hybrid::epoch]" --variant hybrid --contender mimalloc3 --threshold 0.67 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w3/hybrid_mimalloc3.json" --enforce | tee -a "$RUNNER_TEMP/w3/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W3_BIN" --label "W3[Hybrid::epoch]" --variant hybrid --contender bumpalo --threshold 1.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w3/hybrid_bumpalo.json" --enforce | tee -a "$RUNNER_TEMP/w3/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W3_BIN" --label "W3[Hybrid::epoch]" --variant hybrid --contender jemalloc --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w3/hybrid_jemalloc.json" | tee -a "$RUNNER_TEMP/w3/summary.md" || rc=1
+          python3 ci/abba_w3.py --tally "$RUNNER_TEMP/w3" | tee -a "$RUNNER_TEMP/w3/summary.md"
           cat "$RUNNER_TEMP/w3/summary.md" >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
       - name: Upload W3 ABBA artifacts
@@ -317,6 +319,7 @@ jobs:
           python3 ci/abba_w3.py --bench-bin "$W5_BIN" --workload W5_overaligned --label "W5[Hybrid]" --variant hybrid --contender rlsf --threshold 1.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w5_hyb_rlsf.json" --enforce | tee -a "$RUNNER_TEMP/w4-w5/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W5_BIN" --workload W5_overaligned --label "W5[Hybrid]" --variant hybrid --contender mimalloc3 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w5_hyb_mimalloc3.json" | tee -a "$RUNNER_TEMP/w4-w5/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W5_BIN" --workload W5_overaligned --label "W5[Hybrid]" --variant hybrid --contender system --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w4-w5/w5_hyb_system.json" | tee -a "$RUNNER_TEMP/w4-w5/summary.md" || rc=1
+          python3 ci/abba_w3.py --tally "$RUNNER_TEMP/w4-w5" | tee -a "$RUNNER_TEMP/w4-w5/summary.md"
           cat "$RUNNER_TEMP/w4-w5/summary.md" >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
       - name: Upload W4 and W5 ABBA artifacts
@@ -391,6 +394,7 @@ jobs:
           "$W6_BIN" --scaling-report | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
           echo "" >> "$RUNNER_TEMP/w6/summary.md"
           "$W6_BIN" --w6b-churn | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
+          python3 ci/abba_w3.py --tally "$RUNNER_TEMP/w6" | tee -a "$RUNNER_TEMP/w6/summary.md"
           cat "$RUNNER_TEMP/w6/summary.md" >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
       - name: Upload W6 ABBA & telemetry artifacts
@@ -503,6 +507,7 @@ jobs:
           python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O3_mt_sub_bump_throughput --label O3-vs-direct --contender o3_vs_direct --threshold 0.65 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o3_vs_direct.json" --enforce | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O4_freelist_churn_o1 --label O4-opt --contender o4_opt --threshold 0.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o4_opt.json" --enforce | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O4_freelist_churn_o1 --label O4-pess --contender o4_pess --threshold 0.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o4_pess.json" --enforce | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --tally "$RUNNER_TEMP/offset-abba" | tee -a "$RUNNER_TEMP/offset-abba/summary.md"
           cat "$RUNNER_TEMP/offset-abba/summary.md" >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
       - name: Upload Offset ABBA artifacts
