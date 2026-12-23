@@ -958,6 +958,77 @@ fn multithread_tsan_stress_all_seven_arenas() {
   assert!(handle.try_destroy().is_ok());
 }
 
+/// Several threads free into the shard of one, while it allocates.
+#[test]
+fn many_threads_free_into_the_shard_of_one() {
+  let (threads, rounds, blocks) = if cfg!(miri) { (3, 3, 4) } else { (8, 64, 64) };
+  let opts = Options::new()
+    .with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AlignedHeap)
+        .with_virtual_capacity(if cfg!(miri) { 64 * 4096 } else { 1024 * 4096 }),
+    )
+    .with_epoch(EpochOptions::new().with_chunk_size(4096))
+    .with_tlsf(
+      TlsfOptions::new()
+        .with_span_size(8192)
+        .with_huge_direct_threshold(16 * 1024),
+    );
+  let arena = SyncHybridArena::<12, 11, Small4KClasses>::try_new(opts).unwrap();
+
+  // Every byte of a block has the same value. If a block were handed out twice, its bytes would mix.
+  let fill = |round: usize| -> Vec<SendBlock> {
+    (0..threads * blocks)
+      .map(|n| {
+        let size = if n % 2 == 0 { 64 } else { 3000 };
+        let layout = Layout::from_size_align(size, 16).unwrap();
+        let ptr = arena.allocate(layout).unwrap().cast::<u8>();
+        // SAFETY: The block is new and has `size` bytes.
+        unsafe { ptr.as_ptr().write_bytes((n + 7 * round) as u8, size) };
+        SendBlock { ptr, layout }
+      })
+      .collect()
+  };
+  let free = |block: SendBlock| {
+    // SAFETY: The block is live, and `fill` has written all of its bytes.
+    unsafe {
+      let bytes = core::slice::from_raw_parts(block.ptr.as_ptr(), block.layout.size());
+      assert!(bytes.iter().all(|byte| *byte == bytes[0]));
+      arena.deallocate(block.ptr, block.layout);
+    }
+  };
+
+  let inboxes: Vec<Mutex<Vec<SendBlock>>> = (0..threads).map(|_| Mutex::default()).collect();
+  let barrier = Barrier::new(threads + 1);
+  thread::scope(|s| {
+    for inbox in &inboxes {
+      let (barrier, free) = (&barrier, &free);
+      s.spawn(move || {
+        for _ in 0..rounds {
+          barrier.wait();
+          let blocks = core::mem::take(&mut *inbox.lock().unwrap());
+          blocks.into_iter().for_each(free);
+          barrier.wait();
+        }
+      });
+    }
+    let mut next = fill(0);
+    for round in 1..=rounds {
+      for (n, block) in next.into_iter().enumerate() {
+        inboxes[n % threads].lock().unwrap().push(block);
+      }
+      barrier.wait();
+      next = fill(round);
+      barrier.wait();
+    }
+    next.into_iter().for_each(free);
+  });
+
+  let _ = arena.purge(PurgeMode::ToPool);
+  assert_eq!(arena.stats().region_live_allocs(), 0);
+  assert!(arena.try_destroy().is_ok());
+}
+
 #[cfg(all(target_os = "linux", not(miri)))]
 fn read_linux_rss_anon_kb() -> Option<usize> {
   let status = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -1666,7 +1737,7 @@ fn asan_sync_uaf_remote_and_redzone_negative_controls() {
         thread::scope(|s| {
           let a = &arena;
           s.spawn(move || {
-            // SAFETY: Foreign free pushes to MPSC remote queue.
+            // SAFETY: The block is live, and this thread gives it up. It goes onto the stack of its shard.
             unsafe { a.deallocate(send_blk.ptr(), l32) };
           })
           .join()

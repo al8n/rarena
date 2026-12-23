@@ -65,7 +65,6 @@ pub fn emit_stats(stats: &ArenaStats) {
     sync_exhausted_shards = sync.exhausted_shards(),
     sync_overflow_live_allocs = sync.overflow_live_allocs(),
     sync_huge_live_allocs = sync.huge_live_allocs(),
-    sync_stalled_queues_observed = sync.stalled_queues_observed(),
     detailed_metrics = has_metrics,
     live_returned_bytes = m.live_returned_bytes(),
     peak_live_returned_bytes = m.peak_live_returned_bytes(),

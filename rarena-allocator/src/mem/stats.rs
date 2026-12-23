@@ -171,8 +171,6 @@ pub struct SyncStats {
   pub(crate) overflow_live_allocs: usize,
   /// Live direct `HugeSpan` allocations owned directly by the shared granule pool.
   pub(crate) huge_live_allocs: usize,
-  /// Number of shards whose remote-free queue observed a transient stalled producer during snapshot.
-  pub(crate) stalled_queues_observed: u16,
 }
 
 /// Resettable diagnostic event counters drained and zeroed by `take_diagnostics()`.
