@@ -1,234 +1,241 @@
-//! Observability snapshots, purge reports, and zero-overhead compile-time metrics tracking.
+//! What an arena says about itself, and how it counts.
 
-/// Result report returned by `purge(mode)`.
+/// What one call of `purge` has done.
 ///
-/// For `PurgeMode::ReleasePhysical`, the following conservation identities hold unconditionally:
-/// - `advised_attempted_bytes == advised_succeeded_bytes + failed_bytes`
-/// - `scanned_free_bytes == advised_attempted_bytes + skipped_bytes`
+/// The system is asked only with [`PurgeMode::ReleasePhysical`](super::PurgeMode::ReleasePhysical). Then
+/// `scanned_free_bytes` is the sum of `advised_attempted_bytes` and `skipped_bytes`, and
+/// `advised_attempted_bytes` is that of `advised_succeeded_bytes` and `failed_bytes`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(get(by = copy, const, attrs(inline)), view = none)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct PurgeReport {
-  /// Bytes flushed from engine caches into `GranulePool` in Step 1.
+  /// What the engines have given back to the arena.
   pub(crate) returned_to_pool_bytes: usize,
-  /// Total free-run bytes inspected in Step 2 (`0` for `PurgeMode::ToPool`).
+  /// The bytes of all free granules, once the engines had given theirs back.
   pub(crate) scanned_free_bytes: usize,
-  /// Bytes submitted to OS release advice (`madvise` / `VirtualAlloc(MEM_RESET)`).
+  /// What the system was asked to take back.
   pub(crate) advised_attempted_bytes: usize,
-  /// Bytes where OS release advice succeeded.
+  /// What the system has taken back.
   pub(crate) advised_succeeded_bytes: usize,
-  /// Locked, unaligned-edge, empty-range, or unsupported-backing free bytes skipped in Step 2.
+  /// What the system was not asked to take back: locked memory, memory that the arena has not mapped
+  /// itself, ends that are no whole pages, and everything on a system that cannot do it.
   pub(crate) skipped_bytes: usize,
-  /// Bytes where OS release advice returned an error.
+  /// What the system has refused to take back.
   pub(crate) failed_bytes: usize,
 }
 
-/// Level-0 virtual-memory region and `GranulePool` capacity and occupancy statistics.
+/// The memory of an arena, and how much of it no engine has.
+///
+/// An arena that is one TLSF span has no granules. [`TlsfStats`] tells what is free there.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(get(by = copy, const, attrs(inline)), view = none)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct PoolStats {
-  /// Caller-requested virtual capacity (or external slice byte length).
+  /// The capacity that the options asked for, or the length of the caller's memory.
   pub(crate) requested_capacity: usize,
-  /// Total raw virtual address space currently held by the backing region.
+  /// What the arena has from the system, from the global allocator or from the caller.
   pub(crate) raw_reserved_bytes: usize,
-  /// Bytes committed by the backing region (`>= usable_window_bytes` when alignment slack remains).
+  /// How much of `raw_reserved_bytes` the arena may write to.
   pub(crate) committed_bytes: usize,
-  /// Aligned usable window length (`metadata_reserved_bytes + user_data_bytes`).
+  /// The memory that the arena works with. The rest of `raw_reserved_bytes` is lost to alignment.
   pub(crate) usable_window_bytes: usize,
-  /// Bytes reserved at the start of the usable window for metadata tables.
+  /// The page map and the lists of the free granules, at the start of the usable memory.
   pub(crate) metadata_reserved_bytes: usize,
-  /// Bytes available to the data granule pool (`usable_window_bytes - metadata_reserved_bytes`).
+  /// The usable memory behind the page map and the lists of the free granules.
   pub(crate) user_data_bytes: usize,
-  /// Bytes currently occupied by active `InternalMeta` descriptor granules (`<= user_data_bytes`).
+  /// The part of `user_data_bytes` that holds the descriptors of pages, spans and chunks.
   pub(crate) internal_meta_active_bytes: usize,
-  /// Total number of operational data granules (`0..total_data_granules`).
+  /// The number of granules in `user_data_bytes`.
   pub(crate) total_data_granules: u32,
-  /// Total number of free granules currently indexed in `GranulePool`.
+  /// How many granules no engine has.
   pub(crate) free_granules: u32,
-  /// Exact length (in granules) of the largest maximal free run currently in `GranulePool`.
+  /// How many granules the longest free run has.
   pub(crate) largest_free_span_granules: u32,
-  /// Bytes locked in RAM (`mlock` / `VirtualLock`).
+  /// How much of the arena's memory is locked in RAM.
   pub(crate) locked_bytes: usize,
 }
 
-/// Epoch engine state and chunk accounting snapshot.
+/// The chunks of the epoch engine. For a shared arena, these are the sums over its shards.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(get(by = copy, const, attrs(inline)), view = none)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct EpochStats {
-  /// Whether an active ordinary chunk is currently installed.
+  /// Whether there is an active chunk, which is the one that the next block can come from.
   pub(crate) active_chunk: bool,
-  /// Current bump cursor in bytes inside the active chunk (`0` if no active chunk).
+  /// How many bytes of the active chunk have been given out.
   pub(crate) active_cursor_bytes: usize,
-  /// Capacity in bytes of the active chunk (`0` if no active chunk).
+  /// The length of the active chunk in bytes.
   pub(crate) active_capacity_bytes: usize,
-  /// Diagnostic generation counter of the active chunk (`0` if no active chunk).
+  /// The number of the active chunk. For a shared arena, the highest one.
   pub(crate) active_generation: u64,
-  /// Next diagnostic generation counter to assign.
+  /// The number that the next chunk gets.
   pub(crate) next_generation: u64,
-  /// Number of currently owned ordinary chunks across `Active`, `Sealed`, `SealedEmpty`, and `Idle`.
+  /// How many chunks the engine has, without those of `owned_oversize_chunks`.
   pub(crate) owned_ordinary_chunks: usize,
-  /// Number of currently owned dedicated `Oversize` chunks.
+  /// How many blocks have a chunk of their own, because they are longer than `chunk_size`.
   pub(crate) owned_oversize_chunks: usize,
-  /// Number of chunks currently parked in the `Idle` list.
+  /// How many chunks without a block the engine keeps for later.
   pub(crate) idle_chunks: usize,
-  /// Number of owned ordinary chunks that are shorter than `chunk_size`. The engine takes them when
-  /// the pool has no longer run, or `max_chunks` does not leave as much.
+  /// How many chunks are shorter than `chunk_size`. The engine takes such a one if the arena has no
+  /// longer run, or if `max_chunks` does not leave as much.
   pub(crate) short_chunks: usize,
-  /// Non-resettable live allocation count across all physical epoch chunks.
+  /// How many blocks of the engine are live.
   pub(crate) epoch_region_live_allocs: usize,
 }
 
-/// TLSF engine occupancy and span-cache statistics snapshot.
+/// The spans of the TLSF engine, and the free blocks in them. For a shared arena, these are the sums over
+/// its shards.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(get(by = copy, const, attrs(inline)), view = none)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct TlsfStats {
-  /// Number of free physical blocks currently indexed in TLSF segregated buckets.
+  /// How many free blocks there are.
   pub(crate) free_blocks: usize,
-  /// Sum of physical block sizes (including block headers) across all free TLSF blocks.
+  /// The bytes of all free blocks, with their headers.
   pub(crate) free_bytes: usize,
-  /// Largest free physical block size (in bytes) currently indexed in TLSF buckets.
+  /// The bytes of the longest free block, with its header.
   pub(crate) largest_free_block_bytes: usize,
-  /// Number of currently active spans owned by the TLSF engine (`1` for standalone arenas).
+  /// How many spans have a live block. An arena that is one span always counts it.
   pub(crate) active_spans: usize,
-  /// Number of active spans that are shorter than `span_size`. The engine takes them when the pool has
-  /// no longer run.
+  /// How many of the `active_spans` are shorter than `span_size`. The engine takes such a one if the
+  /// arena has no longer run.
   pub(crate) short_spans: usize,
-  /// Number of empty spans currently held in the composite TLSF empty-span cache.
+  /// How many spans without a block the engine keeps for later.
   pub(crate) empty_cached_spans: usize,
-  /// Configured maximum number of cached empty spans (`0` for standalone arenas).
+  /// How many spans without a block the engine may keep. In a shared arena, each shard may keep as many.
   pub(crate) empty_span_cache_limit: usize,
 }
 
-/// Slab engine page-list occupancy and slot accounting snapshot.
+/// The pages of the slab engine. For a shared arena, these are the sums over its shards.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(get(by = copy, const, attrs(inline)), view = none)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct SlabStats {
   /// The number of [`SIZE_CLASSES`](super::Config::SIZE_CLASSES).
   pub(crate) class_count: usize,
-  /// Number of slab pages currently on `Partial` lists (`0 < used < slot_cap`).
+  /// How many pages have a live block and a free slot.
   pub(crate) partial_pages: usize,
-  /// Number of slab pages currently on `Full` lists (`used == slot_cap`).
+  /// How many pages have no free slot.
   pub(crate) full_pages: usize,
-  /// Number of empty slab pages currently cached in `EmptyCached` lists (`used == 0`).
+  /// How many pages without a block the engine keeps for later.
   pub(crate) empty_cached_pages: usize,
-  /// Configured maximum number of cached empty slab pages per size class.
+  /// How many pages without a block the engine may keep for each size class. In a shared arena, each
+  /// shard may keep as many.
   pub(crate) empty_page_cache_limit: usize,
-  /// Number of currently live allocated slots across all `Partial` and `Full` pages.
+  /// How many blocks of the engine are live.
   pub(crate) live_slots: usize,
-  /// Total slot bytes currently occupied by live allocations (`sum(used * slot_size)`).
+  /// The bytes of the slots that these blocks have.
   pub(crate) live_slot_bytes: usize,
-  /// Total free slots currently available inside `Partial` pages (`sum(slot_cap - used)`).
+  /// How many slots are free in pages that have a live block.
   pub(crate) free_slots_in_partial_pages: usize,
 }
 
-/// What an arena with [`DetailedMetrics`](super::DetailedMetrics) has counted.
-///
-/// These counters are never reset by `take_diagnostics()`.
+/// What an arena with [`DetailedMetrics`](super::DetailedMetrics) has counted since it was made.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(get(by = copy, const, attrs(inline)), view = none)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct MetricsSnapshot {
-  /// Sum of currently live returned region allocation lengths in bytes.
+  /// The bytes of the live blocks in the arena. A block counts with the length that `allocate` returned.
   pub(crate) live_returned_bytes: usize,
-  /// Monotonic peak of `live_returned_bytes`.
+  /// The most that `live_returned_bytes` has ever been.
   pub(crate) peak_live_returned_bytes: usize,
-  /// Cumulative successful `allocate` / `allocate_zeroed` (and `0 -> nonzero` `grow*`) operations.
+  /// How many blocks were allocated.
   pub(crate) alloc_count: u64,
-  /// Cumulative completed `deallocate` (and normal `nonzero -> 0` `shrink`) operations.
+  /// How many blocks were freed.
   pub(crate) dealloc_count: u64,
-  /// Cumulative successful nonzero-to-nonzero `grow`, `grow_zeroed`, and `shrink` operations.
+  /// How often a block was resized, in place or not.
   pub(crate) realloc_count: u64,
-  /// Cumulative allocations/relocations served by the global allocator.
+  /// How many blocks came from the global allocator, with those that moved there when they were resized.
   pub(crate) fallback_alloc_count: u64,
-  /// Cumulative deallocations of blocks from the global allocator.
+  /// How many blocks went back to the global allocator.
   pub(crate) fallback_dealloc_count: u64,
-  /// Cumulative backend-admitted operations that returned `Err(AllocError)`.
+  /// How many requests were refused.
   pub(crate) failed_alloc_count: u64,
-  /// Cumulative requested bytes across successful allocations and reallocations.
+  /// The bytes of all requests that were not refused.
   pub(crate) bytes_requested_total: u64,
-  /// Cumulative in-place tail LIFO hits in the `Active` chunk of the epoch engine (`TAIL_LIFO == true`).
+  /// How often a block at the cursor of the epoch engine was freed or resized, so that the cursor moved
+  /// back or on.
   pub(crate) tail_lifo_hits: u64,
-  /// Cumulative in-place region `grow` / `grow_zeroed` hits (`old.size() > 0 && new.size() > old.size()`).
+  /// How often a block in the arena has grown without a move.
   pub(crate) in_place_grow_hits: u64,
 }
 
-/// Concurrent sharding and remote-free state snapshot returned inside [`ArenaStats`].
+/// The shards of a shared arena, and the blocks outside of them.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(get(by = copy, const, attrs(inline)), view = none)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct SyncStats {
-  /// Configured number of dynamic shard slots (`1..=4095`, excluding the overflow shard).
+  /// How many threads can have a shard at once.
   pub(crate) max_shards: u16,
-  /// Dynamic shards currently in `Active` state (bound to a live thread).
+  /// How many shards have a thread.
   pub(crate) active_shards: u16,
-  /// Dynamic shards currently in `Abandoned` state (eligible for adoption or reaping).
+  /// How many shards have lost their thread and still hold memory. Another thread can take one over.
   pub(crate) abandoned_shards: u16,
-  /// Dynamic shards currently in `Free` state (empty and quiescent).
+  /// How many shards hold nothing and wait for a thread.
   pub(crate) free_shards: u16,
-  /// Dynamic shards observed in `Reaping` state during this snapshot.
+  /// How many shards were just being emptied.
   pub(crate) reaping_shards: u16,
-  /// Dynamic shards permanently in `Exhausted` state after generation saturation.
+  /// How many shards can have no other thread any more, because they cannot count further. That takes more
+  /// than 2^60 threads.
   pub(crate) exhausted_shards: u16,
-  /// Live allocations currently owned by the permanent shared overflow shard.
+  /// How many blocks are live in the shard that all other threads share.
   pub(crate) overflow_live_allocs: usize,
-  /// Live direct `HugeSpan` allocations owned directly by the shared granule pool.
+  /// How many live blocks have granules of their own. They belong to no shard.
   pub(crate) huge_live_allocs: usize,
 }
 
-/// Resettable diagnostic event counters drained and zeroed by `take_diagnostics()`.
+/// What has happened to an arena since somebody last called `take_diagnostics`, which returns this and
+/// begins again with zeros.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(get(by = copy, const, attrs(inline)), view = none)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct DiagnosticsSnapshot {
-  /// Backend-admitted allocator calls that failed and returned `Err(AllocError)`.
+  /// How many requests were refused.
   pub(crate) oom_events: u64,
-  /// Public allocator calls that succeeded by falling back to `Global`.
+  /// How many blocks came from the global allocator, because the arena had no room.
   pub(crate) fallback_events: u64,
-  /// Explicit huge-page reservations that fell back to regular pages under `HugePageFallback::Regular`.
+  /// 1 if the system had no explicit huge pages for the arena, so that it got ordinary ones.
   pub(crate) hugepage_fallback_events: u64,
-  /// Completed `purge(mode)` calls returning `Ok(_)`.
+  /// How often `purge` was called.
   pub(crate) purge_calls: u64,
   /// How often the arena has emptied its caches because it could not serve a request with them. For a
   /// shared arena, that is a pass over all shards. For a local one, it counts if it gave anything back.
   pub(crate) scavenge_calls: u64,
-  /// Shard-binding misses that routed to the permanent overflow shard due to shard exhaustion.
+  /// How often a thread has looked for a shard and found none.
   pub(crate) shard_overflow_events: u64,
   /// Frees of a pointer that no engine of the arena knows. They did nothing. An arena that is one
   /// TLSF span cannot tell.
   pub(crate) ignored_frees: u64,
 }
 
-/// Point-in-time arena statistics snapshot returned by `stats()`.
+/// The state of an arena, as `stats` returns it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(get(by = copy, const, attrs(inline)), view = none)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct ArenaStats {
-  /// Backing region and granule pool statistics.
+  /// The memory.
   pub(crate) pool: PoolStats,
-  /// Epoch engine statistics (when the arena includes an epoch engine).
+  /// The epoch engine, if the arena has one.
   pub(crate) epoch: Option<EpochStats>,
-  /// TLSF engine statistics (when the arena includes a TLSF engine).
+  /// The TLSF engine, if the arena has one.
   pub(crate) tlsf: Option<TlsfStats>,
-  /// Slab engine statistics (when the arena includes a slab engine).
+  /// The slab engine, if the arena has one.
   pub(crate) slab: Option<SlabStats>,
-  /// Concurrent sharding statistics (`Some(...)` on concurrent arenas, `None` on local/TLS arenas).
+  /// The shards, if the arena is a shared one.
   pub(crate) sync: Option<SyncStats>,
-  /// Mandatory non-resettable count of currently live in-region allocations.
+  /// How many blocks in the arena are live.
   pub(crate) region_live_allocs: usize,
   /// How many blocks of the global allocator are live.
   pub(crate) fallback_live_allocs: usize,
-  /// The bytes of these allocations: by so much does the arena exceed its capacity now.
+  /// The bytes of the blocks of the global allocator that are live. By so much does the arena exceed its
+  /// capacity now.
   pub(crate) fallback_live_bytes: usize,
-  /// Optional detailed metrics (`None` under `NoMetrics`, `Some(...)` under `DetailedMetrics`).
+  /// What the arena has counted, if it has [`DetailedMetrics`](super::DetailedMetrics).
   pub(crate) metrics: Option<MetricsSnapshot>,
 }
 
 impl ArenaStats {
-  /// Returns total live allocations across both the arena region and global fallback.
+  /// How many blocks are live, in the arena and in the global allocator.
   #[inline]
   pub const fn total_live_allocs(&self) -> usize {
     self
@@ -237,7 +244,8 @@ impl ArenaStats {
   }
 }
 
-/// Crate-internal sealed tracker interface guaranteeing zero bytes and zero instructions for `NoMetrics`.
+/// What the arenas tell of their operations. [`NoMetrics`](super::NoMetrics) keeps nothing, and takes
+/// neither memory nor instructions for that.
 pub trait MetricsTracker: Default + Copy {
   /// Whether the allocator needs to compute and record metric-only events.
   const ENABLED: bool;

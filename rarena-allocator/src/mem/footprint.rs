@@ -9,11 +9,12 @@ use super::{options::Options, region::RegionPlan};
 pub struct Footprint {
   /// What the arena takes from the system, or from the global allocator, for its memory.
   reserved_bytes: usize,
-  /// How much of that it works with. The rest is lost to alignment, and only on Windows.
+  /// The memory that the arena works with. The rest of `reserved_bytes` is lost to alignment, and only on
+  /// Windows.
   usable_bytes: usize,
-  /// The page map and the lists of the free granules, at the start of the arena's memory.
+  /// The page map and the lists of the free granules, at the start of the usable memory.
   metadata_bytes: usize,
-  /// The descriptors that the engines keep of their pages, spans and chunks, right behind.
+  /// The descriptors that the engines keep of their pages, spans and chunks.
   descriptor_bytes: usize,
   /// What is left for blocks. A TLSF engine keeps a header of a word for each of its blocks in there.
   data_bytes: usize,
