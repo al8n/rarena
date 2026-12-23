@@ -31,6 +31,76 @@ pub(crate) const fn bounded_prefault_end(
   }
 }
 
+/// What the system says about its transparent huge pages.
+#[cfg(all(
+  target_os = "linux",
+  feature = "std",
+  any(feature = "mem", all(feature = "offset", feature = "memmap"))
+))]
+pub(crate) mod transparent {
+  use core::sync::atomic::{AtomicUsize, Ordering};
+
+  use rustix::{
+    fs::{Mode, OFlags, open},
+    io::read,
+  };
+
+  /// The size of a page. It depends on the processor and on the ordinary page: 2 MiB for pages of
+  /// 4 KiB, 32 MiB on AArch64 for pages of 16 KiB.
+  #[inline]
+  pub(crate) fn page_size() -> usize {
+    static KNOWN: AtomicUsize = AtomicUsize::new(0);
+    let known = KNOWN.load(Ordering::Relaxed);
+    if known != 0 {
+      return known;
+    }
+    let size = match ask_page_size() {
+      size if size.is_power_of_two() && size > rustix::param::page_size() => size,
+      _ => 2 << 20,
+    };
+    KNOWN.store(size, Ordering::Relaxed);
+    size
+  }
+
+  /// What the system answers, or 0.
+  ///
+  /// The constructors of the arenas call this. They are proven not to panic, and allocate nothing
+  /// behind the back of their user, so neither does this. The ABI, which no panic can leave, is there
+  /// for the proof: rustix asserts that a file descriptor is not -1, and the compiler does not know
+  /// that no system call returns that.
+  #[inline]
+  extern "C" fn ask_page_size() -> usize {
+    read_page_size().unwrap_or(0)
+  }
+
+  #[inline]
+  fn read_page_size() -> Option<usize> {
+    let path = c"/sys/kernel/mm/transparent_hugepage/hpage_pmd_size";
+    let file = open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).ok()?;
+    // Enough for a `usize` and the end of the line.
+    let mut text = [0u8; 24];
+    let len = read(&file, &mut text).ok()?;
+    let mut size = 0usize;
+    for &byte in text.get(..len)? {
+      match byte {
+        b'0'..=b'9' => {
+          size = size
+            .checked_mul(10)?
+            .checked_add(usize::from(byte - b'0'))?
+        }
+        b'\n' => break,
+        _ => return None,
+      }
+    }
+    Some(size)
+  }
+
+  #[cfg(all(feature = "offset", feature = "memmap"))]
+  pub(crate) fn setting(name: &str) -> std::io::Result<String> {
+    std::fs::read_to_string(format!("/sys/kernel/mm/transparent_hugepage/{name}"))
+  }
+}
+
 /// OS huge-page / large-page policy of an arena in an anonymous memory map.
 ///
 /// The processor keeps the addresses of a few thousand pages at hand. With pages of 2 MiB instead
