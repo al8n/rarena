@@ -57,9 +57,27 @@
 - `SyncStats::stalled_queues_observed` and the field `sync_stalled_queues_observed` of the tracing
   event are gone. A free from another thread can be recycled as soon as it has returned, whatever
   other threads are in the middle of.
+- `EpochOptions::initial_chunks` is no reserve any more. An arena gives an empty chunk back if it can
+  serve a request only with that memory.
+
+`mem`, FEATURES
+
+- `try_destroy` for the local arenas. It returns an arena that still has a live block. Dropping such an
+  arena loses its memory.
+- `losses()`: the regions that this process has lost in that way, their bytes, and the frees through a
+  thread-local handle that had no arena.
+- `ArenaStats::fallback_live_bytes`, `TlsfStats::short_spans`, `EpochStats::short_chunks` and
+  `DiagnosticsSnapshot::ignored_frees`, which counts the frees of pointers that the arena does not know.
 
 `mem`, FIXES
 
+- A local arena with a pool refused sizes from 8 KiB to 1 MiB once it had no free run of 4 MiB, although
+  it could be almost empty. Now a TLSF span or an epoch chunk is only as long as it has to be if the
+  pool has no longer run, and a block that fits into no span gets granules of its own.
+- A local arena empties its caches before it refuses a request. An arena without a live block could
+  refuse half of its capacity.
+- Each engine takes the memory for its descriptors when the arena is made: 64 bytes for each granule. An
+  engine that was used late took it from the middle of the free memory, and split it for ever.
 - On Linux, an arena with `HugePagePolicy::Transparent` begins at a huge page if it is long enough for
   one. It could begin anywhere, and got one huge page less by that.
 - `with_mlock(true)` no longer fails for explicit huge pages beyond the limit for locked memory. They
