@@ -393,6 +393,8 @@ jobs:
           echo "" >> "$RUNNER_TEMP/w6/summary.md"
           "$W6_BIN" --scaling-report | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
           echo "" >> "$RUNNER_TEMP/w6/summary.md"
+          "$W6_BIN" --remote-free-report | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
+          echo "" >> "$RUNNER_TEMP/w6/summary.md"
           "$W6_BIN" --w6b-churn | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
           python3 ci/abba_w3.py --tally "$RUNNER_TEMP/w6" | tee -a "$RUNNER_TEMP/w6/summary.md"
           cat "$RUNNER_TEMP/w6/summary.md" >> "$GITHUB_STEP_SUMMARY"

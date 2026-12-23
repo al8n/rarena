@@ -4,7 +4,7 @@ use core::{
   hint::black_box,
   mem::{MaybeUninit, size_of},
   ptr::NonNull,
-  sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+  sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 use std::{
   alloc::Global,
@@ -28,6 +28,7 @@ const W6A_THREADS: usize = 4;
 const W6A_ANCHORS: usize = 128;
 const W6A_STEPS: usize = 4_096;
 const W6A_LOCAL_CAP: usize = 64;
+const REMOTE_FREES: usize = 2_048;
 const RING_FREE_CAP: usize = 2048;
 const RING_REALLOC_CAP: usize = 1024;
 const W6A_OPS_PER_ITER: f64 = (W6A_THREADS * (W6A_ANCHORS + W6A_STEPS + W6A_STEPS / 4)) as f64;
@@ -1441,6 +1442,80 @@ fn run_scaling_report() {
   }
 }
 
+/// Measures frees from other threads: one thread allocates, and `threads` free its blocks. So all of
+/// them give their blocks to the same shard.
+///
+/// Returns how long each round took, in microseconds. In a round, each thread frees
+/// `REMOTE_FREES` blocks, and the owner allocates those of the next round.
+fn time_remote_frees(threads: usize, rounds: usize) -> Vec<f64> {
+  let layout = Layout::from_size_align(64, 8).unwrap();
+  let arena = SyncHybridBench::<NoMetrics>::try_new(w6_options()).unwrap();
+  let tables = [(); 2].map(|()| {
+    (0..threads * REMOTE_FREES)
+      .map(|_| AtomicPtr::new(core::ptr::null_mut()))
+      .collect::<Vec<AtomicPtr<u8>>>()
+  });
+  let fill = |table: &[AtomicPtr<u8>]| {
+    for block in table {
+      block.store(
+        arena.allocate(layout).unwrap().cast().as_ptr(),
+        Ordering::Relaxed,
+      );
+    }
+  };
+  let free = |table: &[AtomicPtr<u8>]| {
+    for block in table {
+      let block = NonNull::new(block.load(Ordering::Relaxed)).unwrap();
+      // SAFETY: `fill` allocated the block, and each part of a table is freed once.
+      unsafe { arena.deallocate(block, layout) };
+    }
+  };
+
+  // The barrier orders what the threads write to the tables and read from them.
+  let barrier = Barrier::new(threads + 1);
+  let mut times_us = Vec::with_capacity(rounds);
+  fill(&tables[0]);
+  thread::scope(|scope| {
+    for part in 0..threads {
+      let (tables, barrier, free) = (&tables, &barrier, &free);
+      scope.spawn(move || {
+        for round in 0..rounds {
+          barrier.wait();
+          free(&tables[round % 2][part * REMOTE_FREES..][..REMOTE_FREES]);
+          barrier.wait();
+        }
+      });
+    }
+    for round in 0..rounds {
+      barrier.wait();
+      let start = Instant::now();
+      fill(&tables[(round + 1) % 2]);
+      barrier.wait();
+      times_us.push(start.elapsed().as_secs_f64() * 1e6);
+    }
+  });
+  free(&tables[rounds % 2]);
+  assert_eq!(arena.stats().region_live_allocs(), 0);
+  times_us
+}
+
+fn run_remote_free_report() {
+  println!("## Frees from other threads into one shard (Informational)");
+  println!();
+  println!("| Threads that free | Median (ns per free) | p99 (ns per free) |");
+  println!("| ---: | ---: | ---: |");
+  for threads in [1, 3, 31] {
+    let mut times = time_remote_frees(threads, 100);
+    times.sort_by(|a, b| a.total_cmp(b));
+    let per_free = 1e3 / (threads * REMOTE_FREES) as f64;
+    println!(
+      "| {threads} | {:.1} | {:.1} |",
+      times[times.len() / 2] * per_free,
+      times[times.len() * 99 / 100] * per_free
+    );
+  }
+}
+
 fn run_w6b_churn() {
   let t0 = Instant::now();
   let opts = Options::new()
@@ -1647,6 +1722,10 @@ fn main() {
   }
   if args.iter().any(|a| a == "--scaling-report") {
     run_scaling_report();
+    return;
+  }
+  if args.iter().any(|a| a == "--remote-free-report") {
+    run_remote_free_report();
     return;
   }
   if args.iter().any(|a| a == "--w6b-churn") {
