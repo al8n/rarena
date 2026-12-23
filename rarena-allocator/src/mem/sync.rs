@@ -970,6 +970,8 @@ impl<S, M> LockedShards<'_, S, M> {
 struct RemoteLink(usize);
 
 /// The model checks that a link is read only after it was written.
+///
+/// Here it is two words long, so a model frees no block under 16 bytes from another thread.
 #[cfg(all(loom, test))]
 struct RemoteLink(loom::cell::UnsafeCell<usize>);
 
