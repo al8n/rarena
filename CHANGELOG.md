@@ -52,6 +52,12 @@
   of a new arena is on disk when the constructor returns. With `with_create(true)` and a capacity, a
   file that has nothing but zeros where the arena goes is treated as a new one.
 
+`mem`, BREAKING CHANGES
+
+- `SyncStats::stalled_queues_observed` and the field `sync_stalled_queues_observed` of the tracing
+  event are gone. A free from another thread can be recycled as soon as it has returned, whatever
+  other threads are in the middle of.
+
 # 0.1.2 (January 6th, 2022)
 
 FEATURES
