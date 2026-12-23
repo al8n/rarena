@@ -16,7 +16,7 @@ use super::region::run_physical_purge_with_advisor;
 use super::{
   config::{Config, DefaultSlabClasses, DefaultTlsfProfile, IntrusiveFreelist, Params},
   engine::{Engines, Epoch, Hybrid, Slab, SlabEpoch, SlabTlsf, Tlsf, TlsfEpoch},
-  error::{ControlError, InitError, ResetError},
+  error::{ControlError, DestroyError, InitError, ResetError},
   granule::GranulePool,
   options::{NoMetrics, Options, PurgeMode, ReturnError},
   region::Region,
@@ -78,6 +78,10 @@ pub trait Backend: Sized {
   fn leak_backing(&mut self);
   fn total_live_allocs(&self) -> usize;
   fn counts_mut(&mut self) -> &mut Accounting<Self::Tracker>;
+  /// Return how many frees named a pointer that no engine knows, and begin again with zero.
+  fn take_ignored_frees(&mut self) -> u64 {
+    0
+  }
   fn stats(&self) -> ArenaStats;
   fn purge(&mut self, mode: PurgeMode) -> PurgeReport;
   fn allocate_region(&mut self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError>;
@@ -234,6 +238,7 @@ pub enum Resize {
 #[derive(Default)]
 pub struct Accounting<M> {
   fallback_live_allocs: usize,
+  fallback_live_bytes: usize,
   diagnostics: DiagnosticsCounters,
   metrics: M,
 }
@@ -428,7 +433,9 @@ impl<'a, E: Entry> Access<'a, E> {
 
   pub(super) fn take_diagnostics(&mut self) -> DiagnosticsSnapshot {
     let reentry = self.observers.reentry_rejected_events.replace(0);
-    self.backend().counts_mut().diagnostics.take(reentry)
+    let backend = self.backend();
+    let ignored = backend.take_ignored_frees();
+    backend.counts_mut().diagnostics.take(reentry, ignored)
   }
 
   // Pass only the accounting state so the hot caller need not materialize
@@ -478,6 +485,7 @@ impl<'a, E: Entry> Access<'a, E> {
         }
         let counts = self.backend().counts_mut();
         counts.fallback_live_allocs += 1;
+        counts.fallback_live_bytes += layout.size();
         if Self::METRICS_ENABLED {
           counts.metrics.record_fallback_alloc(layout.size());
         }
@@ -502,6 +510,7 @@ impl<'a, E: Entry> Access<'a, E> {
       self.external(|| unsafe { Global.deallocate(ptr, old) });
       let counts = self.backend().counts_mut();
       counts.fallback_live_allocs -= 1;
+      counts.fallback_live_bytes -= old.size();
       if Self::METRICS_ENABLED {
         counts.metrics.record_fallback_dealloc();
       }
@@ -553,6 +562,8 @@ impl<'a, E: Entry> Access<'a, E> {
           }
         });
         if let Ok(block) = result {
+          let counts = self.backend().counts_mut();
+          counts.fallback_live_bytes = counts.fallback_live_bytes - old.size() + new.size();
           if Self::METRICS_ENABLED {
             self
               .backend()
@@ -655,6 +666,7 @@ impl<'a, E: Entry> Access<'a, E> {
     if fallback {
       let counts = self.backend().counts_mut();
       counts.fallback_live_allocs += 1;
+      counts.fallback_live_bytes += new.size();
       counts.diagnostics.record_fallback();
     }
     if Self::METRICS_ENABLED {
@@ -949,6 +961,22 @@ impl<'a, C: Config> LocalArena<'a, C> {
   /// and huge-page requests are unsupported with borrowed storage.
   pub fn try_from_slice(buf: &'a mut [MaybeUninit<u8>], opts: Options) -> Result<Self, InitError> {
     LocalOf::<'a, C>::try_borrowed(buf, opts, OwnerToken(())).map(Self::over)
+  }
+
+  /// Destroy the arena if none of its blocks is live. Otherwise it comes back with their number.
+  ///
+  /// Dropping an arena with a live block cannot tell, and the memory of the arena is lost:
+  /// `losses()` counts it.
+  #[allow(
+    clippy::result_large_err,
+    reason = "The arena comes back by value, as with the shared arenas"
+  )]
+  pub fn try_destroy(mut self) -> Result<(), (Self, DestroyError)> {
+    let live_allocs = self.cell.inner.get_mut().total_live_allocs();
+    if live_allocs != 0 {
+      return Err((self, DestroyError::Busy { live_allocs }));
+    }
+    Ok(())
   }
 
   /// Move the arena into a cloneable local handle. All existing blocks keep their addresses.

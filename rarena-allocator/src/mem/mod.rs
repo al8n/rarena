@@ -6,6 +6,8 @@ pub(crate) mod epoch;
 pub(crate) mod error;
 pub(crate) mod granule;
 pub(crate) mod local;
+#[cfg(any(feature = "std", feature = "alloc"))]
+pub(crate) mod losses;
 pub(crate) mod math;
 pub(crate) mod options;
 pub(crate) mod region;
@@ -61,6 +63,16 @@ pub use local::{
   LocalSlabEpochArenaHandle, LocalSlabTlsfArenaHandle, LocalTlsfArenaHandle,
   LocalTlsfEpochArenaEpochHandle, LocalTlsfEpochArenaHandle,
 };
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(
+    feature = "mem",
+    any(feature = "std", feature = "alloc"),
+    target_has_atomic = "ptr"
+  )))
+)]
+pub use losses::{Losses, losses};
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub use options::FallbackGlobal;
 pub use options::{

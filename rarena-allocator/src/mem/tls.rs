@@ -51,6 +51,7 @@ use super::{
     Access, Entry, LocalArenaBackend, LocalBorrowState, LocalEpochBackend, LocalSlabBackend,
     LocalTlsfCompositeBackend, Observers,
   },
+  losses,
   options::{Options, PurgeMode},
   stats::{ArenaStats, DiagnosticsSnapshot, PurgeReport},
 };
@@ -244,7 +245,9 @@ impl<A: LocalArenaBackend + 'static> TlsSlot<A> {
 
   fn retain(&self) {
     // A raw pointer has no destructor. Forget the box and everything it owns.
-    self.arena.set(None);
+    if self.arena.take().is_some() {
+      losses::record_region(self.region_usable_len.get());
+    }
     self.state.set(TlsState::Retained);
   }
 }
@@ -302,6 +305,17 @@ unsafe extern "C" fn lookup_slot<A: LocalArenaBackend + 'static>(
     .try_with(core::ptr::from_ref)
     .unwrap_or(core::ptr::null())
     .cast()
+}
+
+/// Counts the call if it was a free that found no arena. A free that came while the arena was in use
+/// is counted by the arena.
+#[cold]
+#[inline]
+fn refused(err: TlsControlError, free: Option<NonNull<u8>>) -> TlsControlError {
+  if free.is_some() && err != TlsControlError::InFlight {
+    losses::record_late_free();
+  }
+  err
 }
 
 #[inline]
@@ -453,16 +467,19 @@ impl<A: LocalArenaBackend + 'static> Entry for TlsKey<A> {
     free: Option<NonNull<u8>>,
     f: impl FnOnce(&mut Access<'_, Self>) -> U,
   ) -> Result<U, TlsControlError> {
-    self.slot(|slot| {
-      let ptr = slot.ready(free)?;
-      // SAFETY: Ready guarantees the unique initialized box remains attached
-      // until admission ends. There is no callback between ready() and borrow().
-      // FallbackGlobal enters Borrowed before it may call Global. With ReturnError
-      // no operation calls Global or user code, as for the direct owners (`Entry`
-      // in local.rs), so no second access can begin and none has to be refused.
-      let mut access = unsafe { Access::<Self>::borrow(ptr, &slot.state, slot.observers(), ()) };
-      Ok(f(&mut access))
-    })?
+    self
+      .slot(|slot| {
+        let ptr = slot.ready(free)?;
+        // SAFETY: Ready guarantees the unique initialized box remains attached
+        // until admission ends. There is no callback between ready() and borrow().
+        // FallbackGlobal enters Borrowed before it may call Global. With ReturnError
+        // no operation calls Global or user code, as for the direct owners (`Entry`
+        // in local.rs), so no second access can begin and none has to be refused.
+        let mut access = unsafe { Access::<Self>::borrow(ptr, &slot.state, slot.observers(), ()) };
+        Ok(f(&mut access))
+      })
+      .flatten()
+      .map_err(|err| refused(err, free))
   }
 }
 
@@ -506,7 +523,9 @@ impl<A: LocalEpochBackend + 'static> Entry for TlsEpochKey<A> {
       // in local.rs), so no second access can begin and none has to be refused.
       let mut access = unsafe { Access::<Self>::borrow(ptr, &slot.state, slot.observers(), ()) };
       Ok(f(&mut access))
-    })?
+    })
+    .flatten()
+    .map_err(|err| refused(err, free))
   }
 }
 

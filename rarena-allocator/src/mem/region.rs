@@ -426,7 +426,9 @@ impl<'a> Region<'a> {
 
 impl Drop for Region<'_> {
   fn drop(&mut self) {
+    #[cfg(any(feature = "std", feature = "alloc"))]
     if self.leak_on_drop {
+      super::losses::record_region(self.usable_len);
       return;
     }
     match self.backing {

@@ -1053,6 +1053,7 @@ struct SyncDiagnostics {
   purge_calls: AtomicU64,
   scavenge_calls: AtomicU64,
   shard_overflow_events: AtomicU64,
+  ignored_frees: AtomicU64,
 }
 
 impl SyncDiagnostics {
@@ -1064,6 +1065,7 @@ impl SyncDiagnostics {
       purge_calls: AtomicU64::new(0),
       scavenge_calls: AtomicU64::new(0),
       shard_overflow_events: AtomicU64::new(0),
+      ignored_frees: AtomicU64::new(0),
     }
   }
 
@@ -1087,6 +1089,12 @@ impl SyncDiagnostics {
     self.scavenge_calls.fetch_add(1, Ordering::Relaxed);
   }
 
+  #[cold]
+  #[inline]
+  fn record_ignored_free(&self) {
+    self.ignored_frees.fetch_add(1, Ordering::Relaxed);
+  }
+
   fn take(&self) -> DiagnosticsSnapshot {
     DiagnosticsSnapshot {
       oom_events: self.oom_events.swap(0, Ordering::AcqRel),
@@ -1096,6 +1104,7 @@ impl SyncDiagnostics {
       reentry_rejected_events: 0,
       scavenge_calls: self.scavenge_calls.swap(0, Ordering::AcqRel),
       shard_overflow_events: self.shard_overflow_events.swap(0, Ordering::AcqRel),
+      ignored_frees: self.ignored_frees.swap(0, Ordering::AcqRel),
     }
   }
 }
@@ -1365,6 +1374,12 @@ pub trait SyncTlsfBackend: SyncArenaBackend {}
 /// Sealed concurrent arena implementation supporting epoch control operations.
 pub trait SyncEpochBackend: SyncArenaBackend {}
 
+/// The blocks that `Global` has lent out for an arena. The two counts change together.
+struct FallbackLive {
+  allocs: AtomicUsize,
+  bytes: AtomicUsize,
+}
+
 type StorageOf<C> = <<C as Config>::Metrics as MetricsPolicy>::Storage;
 type SlotOf<C> = ShardSlot<Shard<C>, StorageOf<C>>;
 type InnerOf<C> = ShardInner<Shard<C>, StorageOf<C>>;
@@ -1396,7 +1411,7 @@ pub struct SyncCell<'a, C: Config> {
   tlsf_empty_span_cache_limit: AtomicUsize,
   next_epoch_generation: AtomicU64,
   huge_live_allocs: CachePad128<AtomicUsize>,
-  fallback_live_allocs: CachePad128<AtomicUsize>,
+  fallback_live: CachePad128<FallbackLive>,
   global_metrics: <StorageOf<C> as MetricsTracker>::GlobalSync,
   diagnostics: SyncDiagnostics,
   region: Region<'a>,
@@ -1559,7 +1574,10 @@ impl<'a, C: Config> SyncCell<'a, C> {
       tlsf_empty_span_cache_limit: AtomicUsize::new(opts.tlsf().empty_span_cache_limit()),
       next_epoch_generation: AtomicU64::new(1),
       huge_live_allocs: CachePad128::new(AtomicUsize::new(0)),
-      fallback_live_allocs: CachePad128::new(AtomicUsize::new(0)),
+      fallback_live: CachePad128::new(FallbackLive {
+        allocs: AtomicUsize::new(0),
+        bytes: AtomicUsize::new(0),
+      }),
       global_metrics: <StorageOf<C> as MetricsTracker>::GlobalSync::new(),
       diagnostics: SyncDiagnostics::new(region.hugepage_fallback),
       region,
@@ -1974,8 +1992,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
           // SAFETY: Newly returned `Global` slice belongs exclusively to the caller.
           unsafe { block.cast::<u8>().as_ptr().write_bytes(0, block.len()) };
         }
-        self.fallback_live_allocs.0.fetch_add(1, Ordering::Relaxed);
-        self.diagnostics.record_fallback();
+        self.add_fallback(layout.size());
         if Self::METRICS_ENABLED {
           self
             .global_metrics
@@ -1989,6 +2006,15 @@ impl<'a, C: Config> SyncCell<'a, C> {
       self.global_metrics.record_global_failed_alloc();
     }
     Err(AllocError)
+  }
+
+  /// Counts a block that `Global` has served.
+  #[inline]
+  fn add_fallback(&self, bytes: usize) {
+    let live = &self.fallback_live.0;
+    live.allocs.fetch_add(1, Ordering::Relaxed);
+    live.bytes.fetch_add(bytes, Ordering::Relaxed);
+    self.diagnostics.record_fallback();
   }
 
   /// # Safety
@@ -2009,15 +2035,19 @@ impl<'a, C: Config> SyncCell<'a, C> {
       if Self::METRICS_ENABLED {
         self.global_metrics.record_global_fallback_dealloc();
       }
-      self.fallback_live_allocs.0.fetch_sub(1, Ordering::Release);
+      let live = &self.fallback_live.0;
+      live.bytes.fetch_sub(old.size(), Ordering::Relaxed);
+      live.allocs.fetch_sub(1, Ordering::Release);
       return;
     }
 
     let off = addr.wrapping_sub(self.region_root_addr);
     let Some((g, entry)) = self.load_pagemap_for_off(off) else {
+      self.diagnostics.record_ignored_free();
       return;
     };
     let Some(owner) = entry.decode(g) else {
+      self.diagnostics.record_ignored_free();
       return;
     };
 
@@ -2224,6 +2254,10 @@ impl<'a, C: Config> SyncCell<'a, C> {
         }
       };
       if let Ok(block) = res {
+        // The sum is right whatever other threads do between the two.
+        let live = &self.fallback_live.0;
+        live.bytes.fetch_add(new.size(), Ordering::Relaxed);
+        live.bytes.fetch_sub(old.size(), Ordering::Relaxed);
         if Self::METRICS_ENABLED {
           self
             .global_metrics
@@ -2372,8 +2406,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
         }
       }
       if fallback {
-        self.fallback_live_allocs.0.fetch_add(1, Ordering::Relaxed);
-        self.diagnostics.record_fallback();
+        self.add_fallback(new.size());
       }
       if let Some(slot) = self.shards.as_slice().get(owner_shard as usize) {
         slot.lock.with(
@@ -2474,8 +2507,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
       }
     }
     if fallback {
-      self.fallback_live_allocs.0.fetch_add(1, Ordering::Relaxed);
-      self.diagnostics.record_fallback();
+      self.add_fallback(new.size());
     }
     match owner {
       SyncPageOwner::BumpEpoch { desc_id, .. } => {
@@ -2649,8 +2681,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
       .0
       .with(|pool| pool.granules.deallocate_huge_after_scrub(start, old_g));
     if fallback {
-      self.fallback_live_allocs.0.fetch_add(1, Ordering::Relaxed);
-      self.diagnostics.record_fallback();
+      self.add_fallback(new.size());
     }
     if Self::METRICS_ENABLED {
       if fallback {
@@ -2682,7 +2713,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
     }
     live
       .saturating_add(self.huge_live_allocs.0.load(Ordering::Acquire))
-      .saturating_add(self.fallback_live_allocs.0.load(Ordering::Acquire))
+      .saturating_add(self.fallback_live.0.allocs.load(Ordering::Acquire))
   }
 
   pub(crate) fn stats(&self) -> ArenaStats {
@@ -2748,7 +2779,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
     }
 
     let huge_live = self.huge_live_allocs.0.load(Ordering::Acquire);
-    let fallback_live = self.fallback_live_allocs.0.load(Ordering::Acquire);
+    let fallback_live = self.fallback_live.0.allocs.load(Ordering::Acquire);
     region_live = region_live.saturating_add(huge_live);
 
     let mut active_shards = 0u16;
@@ -2803,6 +2834,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
       }),
       region_live_allocs: region_live,
       fallback_live_allocs: fallback_live,
+      fallback_live_bytes: self.fallback_live.0.bytes.load(Ordering::Relaxed),
       metrics,
       ..stats
     }

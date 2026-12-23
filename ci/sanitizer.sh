@@ -9,7 +9,7 @@ RUSTFLAGS="-Zsanitizer=address" \
   cargo test -p rarena-allocator --all-features --target "$TARGET" --lib
 RUSTFLAGS="-Zsanitizer=address" \
   cargo test -p rarena-allocator --all-features --target "$TARGET" \
-  --test mem_local --test mem_tlsf --test mem_slab --test mem_composite --test mem_room --test mem_sync --test mem_reentry --test mem_tls --test mem_tracing --test mem_leaks \
+  --test mem_local --test mem_tlsf --test mem_slab --test mem_composite --test mem_room --test mem_sync --test mem_reentry --test mem_tls --test mem_tracing --test mem_leaks --test mem_losses \
   --test offset_uninit_msan --test offset_freelist --test offset_tracing --test offset_out_of_memory --test offset_pages --test offset_persistence --test offset_v0_compat
 
 echo "=== AddressSanitizer (TLSF + Slab invalidation and redzone hooks + negative controls) ==="
@@ -17,7 +17,7 @@ RUSTFLAGS="-Zsanitizer=address --cfg rarena_asan_poison" \
   cargo test -p rarena-allocator --all-features --target "$TARGET" --lib -- mem::
 RUSTFLAGS="-Zsanitizer=address --cfg rarena_asan_poison" \
   cargo test -p rarena-allocator --all-features --target "$TARGET" \
-  --test mem_local --test mem_tlsf --test mem_slab --test mem_composite --test mem_room --test mem_sync --test mem_reentry --test mem_tls --test mem_tracing --test mem_leaks
+  --test mem_local --test mem_tlsf --test mem_slab --test mem_composite --test mem_room --test mem_sync --test mem_reentry --test mem_tls --test mem_tracing --test mem_leaks --test mem_losses
 
 echo "=== LeakSanitizer ==="
 RUSTFLAGS="-Zsanitizer=leak" \
