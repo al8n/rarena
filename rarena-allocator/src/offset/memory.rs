@@ -962,7 +962,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn truncate(&mut self, allocated: usize, size: usize) -> std::io::Result<()> {
-    let size_u32 = validate_mmap_capacity(size as u64, self.data_offset as u64)?;
+    let mut size_u32 = validate_mmap_capacity(size as u64, self.data_offset as u64)?;
     let should_lock_meta = self.lock_meta && self.unify;
     let reserved = self.reserved;
     let data_offset = self.data_offset;
@@ -1079,7 +1079,9 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       }
       MemoryBackend::Mmap { .. } => return Ok(()),
       MemoryBackend::AnonymousMmap { buf, opts } => {
-        let mut new = opts.with_capacity(size_u32).to_mmap_options().map_anon()?;
+        let opts = opts.with_capacity(size_u32).for_anon()?;
+        size_u32 = validate_mmap_capacity(u64::from(opts.capacity()), data_offset as u64)?;
+        let mut new = opts.to_mmap_options().map_anon()?;
         if should_lock_meta {
           // SAFETY: Lock metadata prefix strictly before deriving `as_mut_ptr()`.
           unsafe { mlock_slice(&new[reserved..data_offset])? };
@@ -1694,12 +1696,10 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     else {
       return Err(invalid_input("file is not in a valid layout"));
     };
-    if let Some(cap) = opts.capacity {
-      validate_mmap_capacity(cap as u64, data_offset as u64)?;
-    }
-
+    // Before anything is mapped: a map of huge pages is given back only as a whole.
+    let opts = opts.for_anon()?;
+    let cap = validate_mmap_capacity(u64::from(opts.capacity()), data_offset as u64)?;
     let mut mmap = opts.to_mmap_options().map_anon()?;
-    let map_cap_u32 = validate_mmap_capacity(mmap.len() as u64, data_offset as u64)?;
 
     let should_lock_meta = opts.lock_meta() && unify;
     if should_lock_meta {
@@ -1758,7 +1758,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       #[cfg(target_has_atomic = "64")]
       freelist_locked: crossbeam_utils::CachePadded::new(AtomicBool::new(false)),
       reserved,
-      cap: map_cap_u32,
+      cap,
       data_offset,
       header_offset,
       flag: MemoryFlags::MMAP,
