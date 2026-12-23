@@ -941,13 +941,10 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     }
     match &mut self.backend {
       MemoryBackend::Vec(aligned_vec, _) => {
-        if size > AlignedVec::max_capacity(aligned_vec.align) {
-          return Err(Error::InsufficientSpace {
+        let new =
+          AlignedVec::try_new(size, aligned_vec.align, self.zeroed).ok_or(Error::OutOfMemory {
             requested: size_u32,
-            available: self.cap,
-          });
-        }
-        let new = AlignedVec::new_with_align(size, aligned_vec.align, self.zeroed);
+          })?;
         // SAFETY: `allocated <= size` and both buffers are disjoint.
         unsafe {
           let ptr = new.ptr.as_ptr();
@@ -973,10 +970,9 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
 
     match &mut self.backend {
       MemoryBackend::Vec(aligned_vec, _) => {
-        if size > AlignedVec::max_capacity(aligned_vec.align) {
-          return Err(invalid_input("arena capacity exceeds maximum aligned size"));
-        }
-        let new = AlignedVec::new_with_align(size, aligned_vec.align, zeroed);
+        // An error of this kind needs no memory itself.
+        let new = AlignedVec::try_new(size, aligned_vec.align, zeroed)
+          .ok_or(std::io::ErrorKind::OutOfMemory)?;
         // SAFETY: `allocated <= size` and old/new heap allocations are disjoint.
         unsafe {
           let ptr = new.ptr.as_ptr();
@@ -1149,7 +1145,8 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     let (header_offset, data_offset) =
       check_capacity_for_version::<H0, H1>(reserved, unify, version, vec_cap as usize)?;
 
-    let mut vec = AlignedVec::new_with_align(vec_cap as usize, alignment, opts.zeroed());
+    let mut vec = AlignedVec::try_new(vec_cap as usize, alignment, opts.zeroed())
+      .ok_or(Error::OutOfMemory { requested: vec_cap })?;
     let ptr = vec.as_mut_ptr();
 
     // SAFETY: `data_offset <= vec.cap` and `header_offset` is aligned for the chosen header type.

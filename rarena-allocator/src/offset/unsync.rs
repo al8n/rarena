@@ -1063,7 +1063,7 @@ impl Arena {
   /// if sibling clones or owned sub-bumps exist, or if the new capacity is invalid.
   ///
   /// If `size` is smaller than [`allocated`](Allocator::allocated), the arena is clamped to
-  /// `allocated`.
+  /// `allocated`. After an error the arena is what it was before, but its file can be longer.
   pub fn try_truncate(&mut self, mut size: usize) -> Result<(), Error> {
     if self.ro {
       return Err(Error::ReadOnly);
@@ -1082,12 +1082,17 @@ impl Arena {
       // SAFETY: `self` holds `&mut Self` and verified `refs == 1`, so `Memory` is exclusively owned.
       let memory = unsafe { self.inner.as_mut() };
       #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-      let res = memory
-        .truncate(allocated, size)
-        .map_err(|_| Error::InsufficientSpace {
-          requested: u32::try_from(size).unwrap_or(u32::MAX),
-          available: memory.cap(),
-        });
+      let res = memory.truncate(allocated, size).map_err(|err| {
+        let requested = u32::try_from(size).unwrap_or(u32::MAX);
+        match err.kind() {
+          std::io::ErrorKind::OutOfMemory => Error::OutOfMemory { requested },
+          std::io::ErrorKind::InvalidInput => Error::InsufficientSpace {
+            requested,
+            available: memory.cap(),
+          },
+          kind => Error::Io(kind),
+        }
+      });
       #[cfg(not(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))]
       let res = memory.truncate(allocated, size);
       self.ptr = memory.as_mut_ptr();

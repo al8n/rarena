@@ -479,6 +479,10 @@ macro_rules! constructor {
 impl Options {
   /// Creates a new [`Allocator`] backed by an aligned heap allocation.
   ///
+  /// It fails with [`Error::OutOfMemory`] if there is no memory for the capacity, and with
+  /// [`Error::InsufficientSpace`] if the capacity does not hold the data of the arena itself, so a
+  /// capacity is required.
+  ///
   /// ## Example
   ///
   /// ```rust

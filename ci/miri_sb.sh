@@ -39,7 +39,7 @@ echo "=== Miri Stacked Borrows: Job A (offset surface) ==="
 MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check" \
   cargo miri test -p rarena-allocator --target "$TARGET" --no-default-features --features offset,std,allocator_api2 --lib -- --test-threads=1
 MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check" \
-  cargo miri test -p rarena-allocator --target "$TARGET" --no-default-features --features offset,std,allocator_api2 --test offset_v1_miri --test offset_freelist
+  cargo miri test -p rarena-allocator --target "$TARGET" --no-default-features --features offset,std,allocator_api2 --test offset_v1_miri --test offset_freelist --test offset_out_of_memory
 
 echo "=== Miri Stacked Borrows: Job B (strict provenance multi-seed ExternalSlice) ==="
 for seed in 0 1 42; do

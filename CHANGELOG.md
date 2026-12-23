@@ -13,6 +13,8 @@
 - `mlock` and `munlock` fail with `ErrorKind::Unsupported` on Windows and for an arena on the heap,
   where they returned `Ok` and did nothing. On Windows, `with_lock_meta(true)` makes a constructor
   fail that maps a file.
+- `Error::OutOfMemory` and `Error::Io`. `unsync::Arena::try_truncate` returned
+  `Error::InsufficientSpace` for every error of the system.
 
 `offset`, FEATURES
 
@@ -23,6 +25,8 @@
 
 `offset`, FIXES
 
+- Without memory for an arena on the heap, `Options::alloc`, `truncate` and `try_truncate` return an
+  error. They ended the process.
 - An arena that keeps replacing its objects no longer decays into free spans that are too small for
   any request. Free neighbours are joined before an allocation fails, and a freed span loses none of
   its bytes.

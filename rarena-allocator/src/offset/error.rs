@@ -333,6 +333,18 @@ pub enum Error {
     /// The remaining size.
     available: u32,
   },
+  /// There is no memory for an arena of this capacity.
+  OutOfMemory {
+    /// The requested capacity.
+    requested: u32,
+  },
+  /// The memory of the arena could not be mapped, extended or locked.
+  #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
+  )]
+  Io(std::io::ErrorKind),
   /// The arena is read-only.
   ReadOnly,
   /// The arena is writable, so a [`ReadOnlyView`](super::ReadOnlyView) cannot be created.
@@ -379,6 +391,11 @@ impl core::fmt::Display for Error {
         f,
         "Allocation failed: requested size is {requested}, but only {available} is available"
       ),
+      Self::OutOfMemory { requested } => {
+        write!(f, "There is no memory for an arena of {requested} bytes")
+      }
+      #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
+      Self::Io(kind) => write!(f, "Cannot map the memory of the arena: {kind}"),
       Self::ReadOnly => write!(f, "Arena is read-only"),
       Self::NotReadOnly => write!(f, "Arena is not read-only"),
       Self::SharedClones { refs } => write!(
