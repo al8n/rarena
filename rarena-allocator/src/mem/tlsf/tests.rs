@@ -409,9 +409,9 @@ mod invariants {
   /// # Safety
   /// The pool and engine are paired. Their physical headers and all
   /// descriptors identified by TLSF tags are initialized and stable.
-  pub(crate) unsafe fn verify_composite_invariants<P: TlsfProfile, const SHIFT: u32>(
-    engine: &CompositeTlsf<P, SHIFT>,
-    pool: &GranuleSpanPool<SHIFT>,
+  pub(crate) unsafe fn verify_composite_invariants<P: TlsfProfile, C: Config>(
+    engine: &SpanTlsf<P, C>,
+    pool: &GranulePool<C>,
   ) -> usize {
     pool.verify_invariants();
     assert_eq!(engine.root.addr().get(), pool.root_addr());
@@ -421,7 +421,8 @@ mod invariants {
     let mut live = 0;
     let mut active = 0;
     let mut g = 0;
-    let offset = |g| pool.metadata_reserved_bytes() + granules_to_bytes(g, SHIFT).unwrap();
+    let offset =
+      |g| pool.metadata_reserved_bytes() + granules_to_bytes(g, C::GRANULE_SHIFT).unwrap();
     let (bump, _, free_head, _) = engine.descriptors.allocation_state();
     while g < pool.num_data_granules() {
       let Some(id) = pool.tlsf_span_id(offset(g)) else {

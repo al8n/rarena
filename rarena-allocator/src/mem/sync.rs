@@ -21,9 +21,10 @@ use std::sync::Arc;
 
 use super::{
   config::{
-    DefaultSlabClasses, DefaultTlsfProfile, FreeTracker, IntrusiveFreelist, SizeClassTable,
+    DefaultSlabClasses, DefaultTlsfProfile, FreeTracker, IntrusiveFreelist, Params, SizeClassTable,
     TlsfProfile,
   },
+  engine::Hybrid,
   error::{DestroyError, InitError, ResetError},
   local::Resize,
   math::{
@@ -33,12 +34,12 @@ use super::{
   options::{MemoryOptions, MetricsPolicy, NoMetrics, OomPolicy, Options, PurgeMode, ReturnError},
   region::Region,
   sealed,
-  slab::SlabCore,
+  slab::SlabEngine,
   stats::{
     ArenaStats, DiagnosticsSnapshot, EpochStats, MetricsSnapshot, MetricsTracker, PoolStats,
     PurgeReport, SlabStats, SyncStats, TlsfStats,
   },
-  tlsf::CompositeTlsf,
+  tlsf::SpanTlsf,
 };
 use lock::{CachePad128, SyncLock};
 use pool::{
@@ -49,6 +50,13 @@ use shards::{
   PoolState, ShardAllocErr, SyncChunkMeta, SyncEpochShard, SyncPoolOps, SyncSlabShard,
   SyncTlsfShard, chunk_remote_frees,
 };
+
+// The local engines with the same parameters. They say how many granules the first page and the
+// first span need, together with their descriptors.
+type LocalSlabOf<C, T, const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32> =
+  SlabEngine<Params<Hybrid, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>>;
+type LocalTlsfOf<P, const PAGE_SHIFT: u32> =
+  SpanTlsf<P, Params<Hybrid, DefaultSlabClasses, IntrusiveFreelist, PAGE_SHIFT>>;
 
 // The blocks that other threads have freed are named by their offsets. Every live allocation lies at
 // an offset >= metadata_reserved_bytes >= 4096 that is a multiple of a word, which leaves 0 and bit 0.
@@ -5375,7 +5383,7 @@ impl<
   }
 
   fn build_from_region(region: Region<'a>, opts: Options) -> Result<Self, InitError> {
-    let min_g = SlabCore::<C, T, P, S>::min_data_granules()?;
+    let min_g = LocalSlabOf::<C, T, P, S>::min_data_granules()?;
     let zero_on_free = opts.memory().zero_on_free();
     let backend = SyncSlabInner {
       region,
@@ -5466,7 +5474,7 @@ impl<'a, const PS: u32, P: TlsfProfile, O: OomPolicy, M: MetricsPolicy>
   }
 
   fn build_from_region(region: Region<'a>, opts: Options, span_g: u32) -> Result<Self, InitError> {
-    let min_g = CompositeTlsf::<P, PS>::min_data_granules(span_g)?;
+    let min_g = LocalTlsfOf::<P, PS>::min_data_granules(span_g)?;
     let zero_on_free = opts.memory().zero_on_free();
     let tlsf_opts = opts.tlsf();
     let backend = SyncTlsfInner {
@@ -5662,8 +5670,8 @@ impl<
   }
 
   fn build_from_region(region: Region<'a>, opts: Options, span_g: u32) -> Result<Self, InitError> {
-    let slab_min = SlabCore::<C, T, PS, S>::min_data_granules()?;
-    let tlsf_min = CompositeTlsf::<P, PS>::min_data_granules(span_g)?;
+    let slab_min = LocalSlabOf::<C, T, PS, S>::min_data_granules()?;
+    let tlsf_min = LocalTlsfOf::<P, PS>::min_data_granules(span_g)?;
     let min_g = slab_min
       .checked_add(tlsf_min)
       .ok_or(InitError::CapacityTooSmall)?;
@@ -5783,7 +5791,7 @@ impl<
   }
 
   fn build_from_region(region: Region<'a>, opts: Options, span_g: u32) -> Result<Self, InitError> {
-    let tlsf_min = CompositeTlsf::<P, PS>::min_data_granules(span_g)?;
+    let tlsf_min = LocalTlsfOf::<P, PS>::min_data_granules(span_g)?;
     let epoch_min = sync_epoch_min_data_granules::<PS>(opts)?;
     let min_g = tlsf_min
       .checked_add(epoch_min)
@@ -5917,7 +5925,7 @@ impl<
   }
 
   fn build_from_region(region: Region<'a>, opts: Options) -> Result<Self, InitError> {
-    let slab_min = SlabCore::<C, T, PS, S>::min_data_granules()?;
+    let slab_min = LocalSlabOf::<C, T, PS, S>::min_data_granules()?;
     let epoch_min = sync_epoch_min_data_granules::<PS>(opts)?;
     let min_g = slab_min
       .checked_add(epoch_min)
@@ -6050,8 +6058,8 @@ impl<
   }
 
   fn build_from_region(region: Region<'a>, opts: Options, span_g: u32) -> Result<Self, InitError> {
-    let slab_min = SlabCore::<C, T, PS, S>::min_data_granules()?;
-    let tlsf_min = CompositeTlsf::<P, PS>::min_data_granules(span_g)?;
+    let slab_min = LocalSlabOf::<C, T, PS, S>::min_data_granules()?;
+    let tlsf_min = LocalTlsfOf::<P, PS>::min_data_granules(span_g)?;
     let epoch_min = sync_epoch_min_data_granules::<PS>(opts)?;
     let min_g = slab_min
       .checked_add(tlsf_min)

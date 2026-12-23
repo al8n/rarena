@@ -1,6 +1,7 @@
 //! Virtual-memory and local/TLS arena allocators implementing Rust 1.100 `core::alloc::Allocator`.
 
 pub(crate) mod config;
+pub(crate) mod engine;
 pub(crate) mod epoch;
 pub(crate) mod error;
 pub(crate) mod granule;

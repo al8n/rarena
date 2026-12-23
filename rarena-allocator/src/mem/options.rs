@@ -94,7 +94,7 @@ pub enum BackingKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PurgeMode {
-  /// Flush empty engine caches back into `GranuleSpanPool` without issuing OS memory advice.
+  /// Flush empty engine caches back into `GranulePool` without issuing OS memory advice.
   ToPool,
   /// Run `ToPool` and then advise the OS to reclaim physical pages backing unlocked free runs.
   ReleasePhysical,
@@ -154,7 +154,7 @@ impl Default for MemoryOptions {
   }
 }
 
-/// Configuration for the epoch bump engine (`EpochCore` / `LocalEpochArena`).
+/// Configuration for the epoch bump engine (`LocalEpochArena` and the epoch views).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(
   get(by = copy, const, attrs(inline)),
@@ -170,7 +170,7 @@ pub struct EpochOptions {
   initial_chunks: usize,
   /// Optional hard cap on total owned chunks (`owned_ordinary_chunks + owned_oversize_chunks`).
   max_chunks: Option<usize>,
-  /// Whether idle chunks above `initial_chunks` are automatically returned to `GranuleSpanPool`.
+  /// Whether idle chunks above `initial_chunks` are automatically returned to `GranulePool`.
   release_excess_chunks: bool,
 }
 
@@ -239,19 +239,27 @@ impl TlsfOptions {
   pub const fn validate_composite_span<const PAGE_SHIFT: u32, P: TlsfProfile>(
     &self,
   ) -> Result<u32, InitError> {
-    if !is_valid_page_shift(PAGE_SHIFT) {
+    self.span_granules::<P>(PAGE_SHIFT)
+  }
+
+  /// `validate_composite_span` for a granule size that is a constant of a configuration.
+  pub(crate) const fn span_granules<P: TlsfProfile>(
+    &self,
+    page_shift: u32,
+  ) -> Result<u32, InitError> {
+    if !is_valid_page_shift(page_shift) {
       return Err(InitError::InvalidOptions);
     }
-    if P::MIN_ALIGN > granule_size(PAGE_SHIFT) {
+    if P::MIN_ALIGN > granule_size(page_shift) {
       return Err(InitError::InvalidOptions);
     }
     if self.span_size == 0 || self.huge_direct_threshold == 0 {
       return Err(InitError::InvalidOptions);
     }
-    let Some(span_granules) = bytes_to_granules_ceil(self.span_size, PAGE_SHIFT) else {
+    let Some(span_granules) = bytes_to_granules_ceil(self.span_size, page_shift) else {
       return Err(InitError::ExceedsProfileLimit);
     };
-    let Some(physical_span_bytes) = granules_to_bytes(span_granules, PAGE_SHIFT) else {
+    let Some(physical_span_bytes) = granules_to_bytes(span_granules, page_shift) else {
       return Err(InitError::ExceedsProfileLimit);
     };
     let Some(physical_initial_size) = physical_span_bytes.checked_sub(P::MIN_ALIGN) else {
@@ -274,7 +282,7 @@ impl Default for TlsfOptions {
   }
 }
 
-/// Configuration for the small-object slab engine (`SlabCore` / `LocalSlabArena` and composite
+/// Configuration for the small-object slab engine (`LocalSlabArena` and composite
 /// slab views).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(
@@ -286,7 +294,7 @@ impl Default for TlsfOptions {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SlabOptions {
   /// Maximum number of empty slab pages cached per size class before returning excess empty pages
-  /// immediately to `GranuleSpanPool`.
+  /// immediately to `GranulePool`.
   empty_page_cache_limit: usize,
 }
 
@@ -413,7 +421,7 @@ impl Options {
     if let Err(err) = self.validate_owned_backing() {
       return Err(err);
     }
-    self.validate_epoch_common::<PAGE_SHIFT>()
+    self.validate_epoch_common(PAGE_SHIFT)
   }
 
   /// Validates option invariants for a caller-supplied external slice backing (`try_from_slice`).
@@ -424,7 +432,7 @@ impl Options {
     if let Err(err) = self.validate_external_backing() {
       return Err(err);
     }
-    self.validate_epoch_common::<PAGE_SHIFT>()
+    self.validate_epoch_common(PAGE_SHIFT)
   }
 
   /// Validates option invariants for a standalone `LocalTlsfArena` with an owned backing.
@@ -596,6 +604,28 @@ impl Options {
     self.tlsf.validate_composite_span::<PAGE_SHIFT, P>()
   }
 
+  /// The checks that do not depend on the size classes or on TLSF, for a granule size that is a
+  /// constant of a configuration.
+  pub(super) const fn validate_config(
+    &self,
+    page_shift: u32,
+    owned: bool,
+    epoch: bool,
+  ) -> Result<(), InitError> {
+    if !is_valid_page_shift(page_shift) {
+      return Err(InitError::InvalidOptions);
+    }
+    let backing = if owned {
+      self.validate_owned_backing()
+    } else {
+      self.validate_external_backing()
+    };
+    if backing.is_ok() && epoch {
+      return self.validate_epoch_common(page_shift);
+    }
+    backing
+  }
+
   const fn validate_owned_backing(&self) -> Result<(), InitError> {
     if self.memory.virtual_capacity == 0 {
       return Err(InitError::CapacityTooSmall);
@@ -642,11 +672,11 @@ impl Options {
     Ok(())
   }
 
-  const fn validate_epoch_common<const PAGE_SHIFT: u32>(&self) -> Result<(), InitError> {
+  const fn validate_epoch_common(&self, page_shift: u32) -> Result<(), InitError> {
     if self.epoch.chunk_size == 0 {
       return Err(InitError::InvalidOptions);
     }
-    if bytes_to_granules_ceil(self.epoch.chunk_size, PAGE_SHIFT).is_none() {
+    if bytes_to_granules_ceil(self.epoch.chunk_size, page_shift).is_none() {
       return Err(InitError::InvalidOptions);
     }
     let min_chunks = if self.epoch.initial_chunks > 1 {

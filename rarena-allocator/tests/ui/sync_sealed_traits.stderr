@@ -48,10 +48,10 @@ help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `
             DetailedMetrics
             FallbackGlobal
             IntrusiveFreelist
-            LocalEpochInner<'_, P, T, R, O, M>
-            LocalHybridInner<'_, C, T, TP, P, S, TL, AR, O, M>
-            LocalSlabEpochInner<'_, C, T, P, S, TL, AR, O, M>
-            LocalSlabInner<'_, C, T, P, S, O, M>
+            NoMetrics
+            ReturnError
+            SyncEpochInner<'_, PS, TL, AR, O, M>
+            SyncHybridInner<'_, PS, S, C, T, P, TL, AR, O, M>
           and $N others
 note: required by a bound in `SyncArenaBackend`
  --> src/mem/sync.rs
@@ -64,10 +64,10 @@ note: required by a bound in `SyncArenaBackend`
             rarena_allocator::mem::BitmapTracker
             rarena_allocator::mem::TlsfSl4Align16Fl28
             rarena_allocator::mem::TlsfSl5Align16Fl32
-            rarena_allocator::mem::LocalEpochInner<'_, P, T, R, O, M>
-            rarena_allocator::mem::LocalTlsfInner<'_, P, O, M>
-            rarena_allocator::mem::LocalSlabInner<'_, C, T, P, S, O, M>
-            rarena_allocator::mem::LocalSlabTlsfInner<'_, C, T, TP, P, S, O, M>
+            rarena_allocator::mem::engine::Slab
+            rarena_allocator::mem::engine::Tlsf<P>
+            rarena_allocator::mem::engine::Epoch
+            rarena_allocator::mem::engine::SlabTlsf<P>
           and $N others
 
 error[E0277]: the trait bound `BadSyncSlabBackend: rarena_allocator::mem::sync::SyncSlabOps` is not satisfied

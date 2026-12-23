@@ -6,9 +6,133 @@ use core::{
 };
 
 use super::{
+  engine::{Engines, Slab},
   math::{checked_align_up, granule_size, is_valid_page_shift},
+  options::{MetricsPolicy, NoMetrics, OomPolicy, ReturnError},
   sealed,
 };
+
+/// What an arena does with a request that its region cannot serve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OnExhausted {
+  /// It returns `AllocError` and never asks the global allocator.
+  ReturnError,
+  /// It asks the global allocator.
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  FallbackGlobal,
+}
+
+impl OnExhausted {
+  const fn of(fallback_global: bool) -> Self {
+    #[cfg(any(feature = "std", feature = "alloc"))]
+    if fallback_global {
+      return Self::FallbackGlobal;
+    }
+    #[cfg(not(any(feature = "std", feature = "alloc")))]
+    let _ = fallback_global;
+    Self::ReturnError
+  }
+
+  /// Whether the global allocator is asked.
+  pub(crate) const fn falls_back(self) -> bool {
+    match self {
+      Self::ReturnError => false,
+      #[cfg(any(feature = "std", feature = "alloc"))]
+      Self::FallbackGlobal => true,
+    }
+  }
+}
+
+/// How a slab page knows which of its slots are free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SlotTracker {
+  /// A list through the free slots themselves.
+  Freelist,
+  /// Bits in the descriptor and at the start of the page. Free slots stay untouched.
+  Bitmap,
+}
+
+impl SlotTracker {
+  const fn is_bitmap(self) -> bool {
+    matches!(self, Self::Bitmap)
+  }
+}
+
+/// Everything about an arena that is fixed at compile time.
+///
+/// The engines and the metrics are types, because the layout of an arena depends on them. The rest
+/// are constants, and all of them have a default.
+pub trait Config: Sized + 'static {
+  /// The engines of the arena.
+  type Engines: Engines;
+  /// What the arena counts.
+  type Metrics: MetricsPolicy;
+  /// What happens to a request that the region cannot serve.
+  const ON_EXHAUSTED: OnExhausted = OnExhausted::ReturnError;
+  /// The size of a granule as a power of two, from 12 to 20.
+  const GRANULE_SHIFT: u32 = 16;
+  /// The sizes of the slots, each larger than the one before: 1 to 64 multiples of
+  /// [`MIN_GUARANTEED_ALIGN`], the last one a power of two and smaller than a granule.
+  const SIZE_CLASSES: &'static [usize] = DefaultSlabClasses::SLOTS;
+  /// The largest slot as a power of two.
+  const SMALL_MAX_SHIFT: u32 = largest_class_shift(Self::SIZE_CLASSES);
+  /// How a slab page knows which of its slots are free.
+  const SLOT_TRACKER: SlotTracker = SlotTracker::Freelist;
+  /// Whether the epoch engine takes back the memory of a block that is freed at the end of the
+  /// active chunk.
+  const EPOCH_TAIL_REUSE: bool = true;
+  /// Whether the epoch engine uses a chunk again as soon as its last block is freed.
+  const EPOCH_AUTO_RESET: bool = true;
+}
+
+const fn largest_class_shift(classes: &[usize]) -> u32 {
+  match classes.last() {
+    Some(largest) => largest.trailing_zeros(),
+    None => 0,
+  }
+}
+
+/// The configuration that a list of parameters spells out.
+pub struct Params<
+  E,
+  C = DefaultSlabClasses,
+  T = IntrusiveFreelist,
+  const PAGE_SHIFT: u32 = 16,
+  const SMALL_MAX_SHIFT: u32 = 13,
+  const TAIL_LIFO: bool = true,
+  const AUTO_RESET: bool = true,
+  O = ReturnError,
+  M = NoMetrics,
+>(PhantomData<(E, C, T, O, M)>);
+
+impl<
+  E: Engines,
+  C: SizeClassTable,
+  T: FreeTracker,
+  const PAGE_SHIFT: u32,
+  const SMALL_MAX_SHIFT: u32,
+  const TAIL_LIFO: bool,
+  const AUTO_RESET: bool,
+  O: OomPolicy,
+  M: MetricsPolicy,
+> Config for Params<E, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>
+{
+  type Engines = E;
+  type Metrics = M;
+  const ON_EXHAUSTED: OnExhausted = OnExhausted::of(O::FALLBACK_GLOBAL);
+  const GRANULE_SHIFT: u32 = PAGE_SHIFT;
+  const SIZE_CLASSES: &'static [usize] = C::SLOTS;
+  const SMALL_MAX_SHIFT: u32 = SMALL_MAX_SHIFT;
+  const SLOT_TRACKER: SlotTracker = if T::IS_BITMAP {
+    SlotTracker::Bitmap
+  } else {
+    SlotTracker::Freelist
+  };
+  const EPOCH_TAIL_REUSE: bool = TAIL_LIFO;
+  const EPOCH_AUTO_RESET: bool = AUTO_RESET;
+}
 
 /// Maximum number of size classes supported by a [`SizeClassTable`].
 pub const MAX_SLAB_CLASSES: usize = 64;
@@ -240,13 +364,12 @@ pub(crate) const fn slot_magic_mul(slot_size: usize) -> u64 {
   (1u64 << 40).div_ceil(s)
 }
 
-/// Builds the 257-entry compile-time fast-path lookup table for any [`SizeClassTable`].
+/// Builds the 257-entry compile-time fast-path lookup table for the classes `slots`.
 ///
 /// `LUT_SMALL[0]` is always `u8::MAX`. For `k` in `1..=256`, `LUT_SMALL[k]` is the smallest class
-/// index `c` with `T::SLOTS[c] >= k * MIN_GUARANTEED_ALIGN`, or `u8::MAX` if none fits.
-pub(crate) const fn build_lut_small<T: SizeClassTable>() -> [u8; 257] {
+/// index `c` with `slots[c] >= k * MIN_GUARANTEED_ALIGN`, or `u8::MAX` if none fits.
+const fn lut_small(slots: &[usize]) -> [u8; 257] {
   let mut lut = [LUT_NONE; 257];
-  let slots = T::SLOTS;
   let mut k = 1usize;
   while k <= 256 {
     let req = k * MIN_GUARANTEED_ALIGN;
@@ -266,9 +389,8 @@ pub(crate) const fn build_lut_small<T: SizeClassTable>() -> [u8; 257] {
 /// Builds a 33-entry compile-time lower-bound lookup table for requests up to `8192` bytes.
 ///
 /// For `k` in `0..=32`, `LUT_MID_FLOOR[k]` is the smallest class index `c` with
-/// `T::SLOTS[c] >= k * 256`, or `T::SLOTS.len() as u8` if none fits.
-pub(crate) const fn build_lut_mid_floor<T: SizeClassTable>() -> [u8; 33] {
-  let slots = T::SLOTS;
+/// `slots[c] >= k * 256`, or `slots.len() as u8` if none fits.
+const fn lut_mid_floor(slots: &[usize]) -> [u8; 33] {
   let len = slots.len();
   let mut lut = [len as u8; 33];
   let mut k = 0usize;
@@ -301,26 +423,21 @@ pub(crate) enum SlabConfigError {
   DataOriginOverflow,
 }
 
-/// Validates a `(SizeClassTable, FreeTracker, PAGE_SHIFT, SMALL_MAX_SHIFT)` combination at compile
-/// time.
-pub(crate) const fn validate_slab_config<
-  C: SizeClassTable,
-  T: FreeTracker,
-  const PAGE_SHIFT: u32,
-  const SMALL_MAX_SHIFT: u32,
->() -> Result<(), SlabConfigError> {
-  if !is_valid_page_shift(PAGE_SHIFT) {
+/// Checks at compile time what the slab engine needs from a configuration.
+const fn check_slab_config<C: Config>() -> Result<(), SlabConfigError> {
+  let bitmap = C::SLOT_TRACKER.is_bitmap();
+  if !is_valid_page_shift(C::GRANULE_SHIFT) {
     return Err(SlabConfigError::InvalidPageShift);
   }
-  if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
+  if !is_valid_small_max_shift(C::SMALL_MAX_SHIFT, C::GRANULE_SHIFT) {
     return Err(SlabConfigError::InvalidSmallMaxShift);
   }
-  let slots = C::SLOTS;
+  let slots = C::SIZE_CLASSES;
   if slots.is_empty() || slots.len() > MAX_SLAB_CLASSES {
     return Err(SlabConfigError::InvalidClassCount);
   }
-  let page_size = granule_size(PAGE_SHIFT);
-  let max_small = 1usize << SMALL_MAX_SHIFT;
+  let page_size = granule_size(C::GRANULE_SHIFT);
+  let max_small = 1usize << C::SMALL_MAX_SHIFT;
   let mut i = 0usize;
   while i < slots.len() {
     let s = slots[i];
@@ -334,7 +451,7 @@ pub(crate) const fn validate_slab_config<
       return Err(SlabConfigError::SlotsNotStrictlyIncreasing);
     }
     let align = slot_align(s, page_size);
-    let cap = if T::IS_BITMAP {
+    let cap = if bitmap {
       max_bitmap_slots(page_size, s, align)
     } else {
       page_size / s
@@ -342,7 +459,7 @@ pub(crate) const fn validate_slab_config<
     if cap < 2 {
       return Err(SlabConfigError::SlotCapBelowTwo);
     }
-    if T::IS_BITMAP && bitmap_data_origin(cap, align).is_none() {
+    if bitmap && bitmap_data_origin(cap, align).is_none() {
       return Err(SlabConfigError::DataOriginOverflow);
     }
     i += 1;
@@ -354,13 +471,8 @@ pub(crate) const fn validate_slab_config<
 }
 
 /// Compile-time assertion enforcing all slab configuration invariants.
-pub(crate) const fn assert_slab_config<
-  C: SizeClassTable,
-  T: FreeTracker,
-  const PAGE_SHIFT: u32,
-  const SMALL_MAX_SHIFT: u32,
->() {
-  match validate_slab_config::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>() {
+pub(crate) const fn assert_slab_config<C: Config>() {
+  match check_slab_config::<C>() {
     Ok(()) => {}
     Err(SlabConfigError::InvalidPageShift) => panic!("slab PAGE_SHIFT must be in 12..=20"),
     Err(SlabConfigError::InvalidSmallMaxShift) => {
@@ -419,22 +531,18 @@ impl ClassGeom {
 }
 
 /// Builds the compile-time per-class geometry array for a validated slab configuration.
-pub(crate) const fn build_class_geom<
-  C: SizeClassTable,
-  T: FreeTracker,
-  const PAGE_SHIFT: u32,
-  const SMALL_MAX_SHIFT: u32,
->() -> [ClassGeom; MAX_SLAB_CLASSES] {
-  assert_slab_config::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>();
-  let lut = build_lut_small::<C>();
+const fn build_class_geom<C: Config>() -> [ClassGeom; MAX_SLAB_CLASSES] {
+  assert_slab_config::<C>();
+  let bitmap = C::SLOT_TRACKER.is_bitmap();
+  let slots = C::SIZE_CLASSES;
+  let lut = lut_small(slots);
   let mut table = [ClassGeom::EMPTY; MAX_SLAB_CLASSES];
-  let page_size = granule_size(PAGE_SHIFT);
-  let slots = C::SLOTS;
+  let page_size = granule_size(C::GRANULE_SHIFT);
   let mut i = 0usize;
   while i < slots.len() {
     let s = slots[i];
     let align = slot_align(s, page_size);
-    let (cap, data_origin, tier, l1_words) = if T::IS_BITMAP {
+    let (cap, data_origin, tier, l1_words) = if bitmap {
       let cap = max_bitmap_slots(page_size, s, align);
       let origin = match bitmap_data_origin(cap, align) {
         Some(v) => v,
@@ -477,25 +585,24 @@ pub(crate) const fn build_class_geom<
   table
 }
 
-/// Compile-time lookup tables and class selection for a concrete slab parameterization.
-pub(crate) struct SlabTable<C, T, const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32>(
-  PhantomData<(C, T)>,
-);
+/// The compile-time lookup tables and the class selection of a configuration.
+pub(crate) struct ClassTable<C>(PhantomData<C>);
 
-impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32>
-  SlabTable<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>
-{
+impl<C: Config> ClassTable<C> {
+  /// Whether free slots are tracked by bits instead of a list.
+  pub(crate) const BITMAP: bool = C::SLOT_TRACKER.is_bitmap();
+
   pub(crate) const LUT_SMALL: [u8; 257] = {
-    assert_slab_config::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>();
-    build_lut_small::<C>()
+    assert_slab_config::<C>();
+    lut_small(C::SIZE_CLASSES)
   };
 
-  pub(crate) const LUT_MID_FLOOR: [u8; 33] = build_lut_mid_floor::<C>();
+  pub(crate) const LUT_MID_FLOOR: [u8; 33] = lut_mid_floor(C::SIZE_CLASSES);
 
-  pub(crate) const CLASS_GEOM: [ClassGeom; MAX_SLAB_CLASSES] =
-    build_class_geom::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>();
+  pub(crate) const CLASS_GEOM: [ClassGeom; MAX_SLAB_CLASSES] = build_class_geom::<C>();
 
-  /// Selects the smallest class index in `0..C::SLOTS.len()` satisfying both `size` and `align`.
+  /// Selects the smallest class index in `0..C::SIZE_CLASSES.len()` satisfying both `size` and
+  /// `align`.
   #[cfg(test)]
   #[inline(always)]
   pub(crate) fn class_for(size: usize, align: usize) -> Option<usize> {
@@ -512,10 +619,10 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
   #[inline(always)]
   pub(crate) fn class_for_general(size: usize, align: usize) -> Option<usize> {
     let req = size.max(align);
-    if size == 0 || req > (1usize << SMALL_MAX_SHIFT) {
+    if size == 0 || req > (1usize << C::SMALL_MAX_SHIFT) {
       return None;
     }
-    let len = C::SLOTS.len();
+    let len = C::SIZE_CLASSES.len();
     let geom = &Self::CLASS_GEOM;
     if req <= 256 * MIN_GUARANTEED_ALIGN {
       let idx = (req + (MIN_GUARANTEED_ALIGN - 1)) >> MIN_GUARANTEED_ALIGN.trailing_zeros();
@@ -556,7 +663,7 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
   #[cold]
   #[inline(never)]
   fn class_for_large(req: usize, align: usize) -> Option<usize> {
-    let slots = C::SLOTS;
+    let slots = C::SIZE_CLASSES;
     let len = slots.len();
     let mut lo = 0usize;
     let mut hi = len;
@@ -583,23 +690,48 @@ impl<C: SizeClassTable, T: FreeTracker, const PAGE_SHIFT: u32, const SMALL_MAX_S
 }
 
 const _: () = {
-  assert_slab_config::<GeometricClasses, IntrusiveFreelist, 14, 13>();
-  assert_slab_config::<GeometricClasses, BitmapTracker, 14, 13>();
-  assert_slab_config::<GeometricClasses, IntrusiveFreelist, 16, 13>();
-  assert_slab_config::<GeometricClasses, BitmapTracker, 16, 13>();
-  assert_slab_config::<GeometricClasses, IntrusiveFreelist, 20, 13>();
-  assert_slab_config::<GeometricClasses, BitmapTracker, 20, 13>();
+  assert_slab_config::<Params<Slab, GeometricClasses, IntrusiveFreelist, 14>>();
+  assert_slab_config::<Params<Slab, GeometricClasses, BitmapTracker, 14>>();
+  assert_slab_config::<Params<Slab, GeometricClasses, IntrusiveFreelist, 16>>();
+  assert_slab_config::<Params<Slab, GeometricClasses, BitmapTracker, 16>>();
+  assert_slab_config::<Params<Slab, GeometricClasses, IntrusiveFreelist, 20>>();
+  assert_slab_config::<Params<Slab, GeometricClasses, BitmapTracker, 20>>();
 };
 
 #[cfg(target_pointer_width = "32")]
 const _: () = {
-  assert_slab_config::<GeometricClasses32, IntrusiveFreelist, 14, 13>();
-  assert_slab_config::<GeometricClasses32, BitmapTracker, 14, 13>();
-  assert_slab_config::<GeometricClasses32, IntrusiveFreelist, 16, 13>();
-  assert_slab_config::<GeometricClasses32, BitmapTracker, 16, 13>();
-  assert_slab_config::<GeometricClasses32, IntrusiveFreelist, 20, 13>();
-  assert_slab_config::<GeometricClasses32, BitmapTracker, 20, 13>();
+  assert_slab_config::<Params<Slab, GeometricClasses32, IntrusiveFreelist, 14>>();
+  assert_slab_config::<Params<Slab, GeometricClasses32, BitmapTracker, 14>>();
+  assert_slab_config::<Params<Slab, GeometricClasses32, IntrusiveFreelist, 16>>();
+  assert_slab_config::<Params<Slab, GeometricClasses32, BitmapTracker, 16>>();
+  assert_slab_config::<Params<Slab, GeometricClasses32, IntrusiveFreelist, 20>>();
+  assert_slab_config::<Params<Slab, GeometricClasses32, BitmapTracker, 20>>();
 };
+
+/// The same functions and tables with their parameters spelled out, for the unit tests.
+#[cfg(test)]
+mod spelled_out {
+  use super::*;
+
+  pub(crate) type SlabTable<C, T, const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32> =
+    ClassTable<Params<Slab, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>>;
+
+  pub(crate) const fn build_lut_small<C: SizeClassTable>() -> [u8; 257] {
+    lut_small(C::SLOTS)
+  }
+
+  pub(crate) const fn validate_slab_config<
+    C: SizeClassTable,
+    T: FreeTracker,
+    const PAGE_SHIFT: u32,
+    const SMALL_MAX_SHIFT: u32,
+  >() -> Result<(), SlabConfigError> {
+    check_slab_config::<Params<Slab, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>>()
+  }
+}
+
+#[cfg(test)]
+pub(crate) use spelled_out::{SlabTable, build_lut_small, validate_slab_config};
 
 /// Sentinel offset indicating an empty TLSF free list or absent neighbor link.
 pub(crate) const TLSF_NONE_OFF: usize = usize::MAX;

@@ -2,24 +2,32 @@
 //!
 //! Only Active, Idle and SealedEmpty chunks need an index. A live Sealed or
 //! Oversize chunk remains reachable through every granule of its page-map span.
-//! EpochCore holds the authoritative cursor and live count of the Active chunk.
+//! EpochEngine holds the authoritative cursor and live count of the Active chunk.
 //! Detaching it writes both back before any other state can use its descriptor.
 
 use core::{
   alloc::{AllocError, Layout},
+  marker::PhantomData,
   num::NonZeroUsize,
   ptr::NonNull,
 };
 
 use super::{
+  config::Config,
   error::{InitError, ResetError},
-  granule::{DESC_NONE, DescriptorPool, GranuleSpanPool, MetadataLayout, Span, TagMode},
+  granule::{DESC_NONE, DescriptorPool, GranulePool, Span, TagMode},
   math::{
     abs_align_pad, bytes_to_granules_ceil, granule_size, granules_to_bytes,
     meta_granules_for_descriptors,
   },
   options::EpochOptions,
   stats::EpochStats,
+};
+#[cfg(test)]
+use super::{
+  config::{DefaultSlabClasses, IntrusiveFreelist, Params},
+  engine::Hybrid,
+  granule::{GranuleSpanPool, MetadataLayout},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,7 +99,7 @@ unsafe fn scrub(block: NonNull<u8>, len: usize) {
 }
 
 #[repr(C)]
-pub(crate) struct EpochCore<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool> {
+pub struct EpochEngine<C> {
   // The root-derived cursor stays in [active_base, active_end], inclusive.
   // With no active chunk all three addresses equal the aligned sentinel.
   active_ptr: NonNull<u8>,
@@ -115,11 +123,10 @@ pub(crate) struct EpochCore<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const 
   initial_chunks: usize,
   max_chunks: Option<usize>,
   descriptors: DescriptorPool<ChunkMeta>,
+  _config: PhantomData<C>,
 }
 
-impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
-  EpochCore<PAGE_SHIFT, TAIL_LIFO, AUTO_RESET>
-{
+impl<C: Config> EpochEngine<C> {
   /// Minimum data granules needed to hold `opts.initial_chunks().max(1)` chunks plus their
   /// descriptor metadata granules.
   pub(crate) fn min_data_granules(opts: EpochOptions) -> Result<usize, InitError> {
@@ -127,32 +134,21 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     if opts.max_chunks().is_some_and(|max| max < chunks) {
       return Err(InitError::InvalidOptions);
     }
-    let pages =
-      bytes_to_granules_ceil(opts.chunk_size(), PAGE_SHIFT).ok_or(InitError::InvalidOptions)?;
+    let pages = bytes_to_granules_ceil(opts.chunk_size(), C::GRANULE_SHIFT)
+      .ok_or(InitError::InvalidOptions)?;
     let descriptors =
-      meta_granules_for_descriptors(chunks, PAGE_SHIFT).ok_or(InitError::CapacityTooSmall)?;
+      meta_granules_for_descriptors(chunks, C::GRANULE_SHIFT).ok_or(InitError::CapacityTooSmall)?;
     chunks
       .checked_mul(pages as usize)
       .and_then(|data| data.checked_add(descriptors))
       .ok_or(InitError::CapacityTooSmall)
   }
 
-  /// Validate the full bootstrap, including every descriptor page required by
-  /// eager initialization. A lazy arena must still be able to create one chunk.
-  pub(crate) fn layout(usable_len: usize, opts: EpochOptions) -> Result<MetadataLayout, InitError> {
-    let layout = MetadataLayout::new::<PAGE_SHIFT>(usable_len, 1)?;
-    let minimum = Self::min_data_granules(opts)?;
-    if minimum > layout.num_data_granules() as usize {
-      return Err(InitError::CapacityTooSmall);
-    }
-    Ok(layout)
-  }
-
   /// # Safety
   /// `pool` is fresh, `directory` belongs exclusively to this engine, and its backing remains live
   /// while the engine exists. All subsequent operations must pair this engine with this same pool.
   pub(crate) unsafe fn new_with_directory(
-    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    pool: &mut GranulePool<C>,
     directory: usize,
     opts: EpochOptions,
     zero_on_free: bool,
@@ -163,30 +159,17 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   }
 
   /// # Safety
-  /// pool is fresh, its first descriptor directory belongs exclusively to this
-  /// engine, and its backing remains live while the engine exists. All subsequent
-  /// operations must pair this engine with this same pool.
-  pub(crate) unsafe fn new(
-    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
-    opts: EpochOptions,
-    zero_on_free: bool,
-  ) -> Result<Self, InitError> {
-    // SAFETY: The caller reserves this pool's first directory for the engine.
-    unsafe { Self::new_with_directory(pool, 0, opts, zero_on_free) }
-  }
-
-  /// # Safety
   /// The directory and backing requirements of `new_with_directory` apply here as well.
   unsafe fn empty_with_directory(
-    pool: &GranuleSpanPool<PAGE_SHIFT>,
+    pool: &GranulePool<C>,
     directory: usize,
     opts: EpochOptions,
     zero_on_free: bool,
   ) -> Result<Self, InitError> {
-    let chunk_granules =
-      bytes_to_granules_ceil(opts.chunk_size(), PAGE_SHIFT).ok_or(InitError::InvalidOptions)?;
+    let chunk_granules = bytes_to_granules_ceil(opts.chunk_size(), C::GRANULE_SHIFT)
+      .ok_or(InitError::InvalidOptions)?;
     let chunk_cap =
-      granules_to_bytes(chunk_granules, PAGE_SHIFT).ok_or(InitError::CapacityTooSmall)?;
+      granules_to_bytes(chunk_granules, C::GRANULE_SHIFT).ok_or(InitError::CapacityTooSmall)?;
     let sentinel = Self::empty_ptr();
     Ok(Self {
       active_ptr: sentinel,
@@ -209,6 +192,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
       max_chunks: opts.max_chunks(),
       // SAFETY: The constructor owns `directory` exclusively.
       descriptors: unsafe { DescriptorPool::new(pool, directory, 1 << 30)? },
+      _config: PhantomData,
     })
   }
 
@@ -216,7 +200,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   fn empty_ptr() -> NonNull<u8> {
     // Validated page shifts give a nonzero granule size. This zero-capacity
     // sentinel is used only for address arithmetic and is never dereferenced.
-    let addr = NonZeroUsize::new(granule_size(PAGE_SHIFT)).unwrap_or(NonZeroUsize::MIN);
+    let addr = NonZeroUsize::new(granule_size(C::GRANULE_SHIFT)).unwrap_or(NonZeroUsize::MIN);
     NonNull::without_provenance(addr)
   }
 
@@ -230,7 +214,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     self.active_ptr.addr().get() - self.active_base.addr().get()
   }
 
-  fn initialize(mut self, pool: &mut GranuleSpanPool<PAGE_SHIFT>) -> Result<Self, InitError> {
+  fn initialize(mut self, pool: &mut GranulePool<C>) -> Result<Self, InitError> {
     for i in 0..self.initial_chunks {
       let (id, _) = self
         .acquire_ordinary(pool, None)
@@ -260,7 +244,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   #[inline]
   pub(crate) fn internal_meta_active_bytes(&self) -> usize {
     // These granules form a subset of the checked, live data window.
-    granules_to_bytes(self.descriptors.active_meta_granules(), PAGE_SHIFT).unwrap_or(0)
+    granules_to_bytes(self.descriptors.active_meta_granules(), C::GRANULE_SHIFT).unwrap_or(0)
   }
 
   #[inline]
@@ -281,7 +265,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   #[inline(never)]
   fn acquire_ordinary(
     &mut self,
-    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    pool: &mut GranulePool<C>,
     first: Option<Layout>,
   ) -> Result<(u32, Placement), AllocError> {
     self.check_chunk_limit()?;
@@ -289,7 +273,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     let acquired = self.descriptors.acquire(
       pool,
       self.chunk_granules,
-      granule_size(PAGE_SHIFT),
+      granule_size(C::GRANULE_SHIFT),
       TagMode::BumpEpoch,
       |span| match first {
         Some(layout) => placement(root + span.offset, 0, span.bytes, layout).ok_or(AllocError),
@@ -305,11 +289,11 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   #[inline(never)]
   fn allocate_oversize(
     &mut self,
-    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    pool: &mut GranulePool<C>,
     layout: Layout,
   ) -> Result<NonNull<[u8]>, AllocError> {
     self.check_chunk_limit()?;
-    let count = bytes_to_granules_ceil(layout.size(), PAGE_SHIFT).ok_or(AllocError)?;
+    let count = bytes_to_granules_ceil(layout.size(), C::GRANULE_SHIFT).ok_or(AllocError)?;
     let generation = self.next_generation;
     let (_, offset) = self.descriptors.acquire(
       pool,
@@ -327,7 +311,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
   }
 
-  fn activate(&mut self, pool: &GranuleSpanPool<PAGE_SHIFT>, id: u32) {
+  fn activate(&mut self, pool: &GranulePool<C>, id: u32) {
     let generation = self.next_generation;
     self.next_generation = generation.wrapping_add(1);
     // SAFETY: Only a detached Live ordinary chunk is passed to activate.
@@ -391,7 +375,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     id
   }
 
-  fn retire(&mut self, pool: &mut GranuleSpanPool<PAGE_SHIFT>, id: u32) -> usize {
+  fn retire(&mut self, pool: &mut GranulePool<C>, id: u32) -> usize {
     // SAFETY: Retire only detached, Live chunks after their last allocation.
     let chunk = unsafe { self.descriptors.get_mut(id) };
     if chunk.state == ChunkState::Oversize {
@@ -407,7 +391,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     bytes
   }
 
-  fn idle_or_retire(&mut self, pool: &mut GranuleSpanPool<PAGE_SHIFT>, id: u32) {
+  fn idle_or_retire(&mut self, pool: &mut GranulePool<C>, id: u32) {
     if self.release_excess_chunks && self.idle_len >= self.initial_chunks {
       self.retire(pool, id);
     } else {
@@ -415,8 +399,8 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     }
   }
 
-  fn emptied_sealed(&mut self, pool: &mut GranuleSpanPool<PAGE_SHIFT>, id: u32) {
-    if AUTO_RESET {
+  fn emptied_sealed(&mut self, pool: &mut GranulePool<C>, id: u32) {
+    if C::EPOCH_AUTO_RESET {
       self.idle_or_retire(pool, id);
     } else {
       // SAFETY: The formerly active or sealed chunk remains Live until reset or purge.
@@ -440,10 +424,10 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   #[inline]
   pub(crate) fn allocate(
     &mut self,
-    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    pool: &mut GranulePool<C>,
     layout: Layout,
   ) -> Result<NonNull<[u8]>, AllocError> {
-    if layout.align() <= granule_size(PAGE_SHIFT) {
+    if layout.align() <= granule_size(C::GRANULE_SHIFT) {
       // The end is granule-aligned, even for the empty sentinel. Layout's
       // alignment divides it, so p <= end implies p + mask cannot wrap and
       // p <= aligned <= end. A nonzero request always misses the sentinel.
@@ -468,10 +452,12 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   #[inline(never)]
   fn allocate_slow(
     &mut self,
-    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    pool: &mut GranulePool<C>,
     layout: Layout,
   ) -> Result<NonNull<[u8]>, AllocError> {
-    let slack = layout.align().saturating_sub(granule_size(PAGE_SHIFT));
+    let slack = layout
+      .align()
+      .saturating_sub(granule_size(C::GRANULE_SHIFT));
     if layout
       .size()
       .checked_add(slack)
@@ -508,7 +494,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   #[inline]
   pub(crate) fn allocate_zeroed(
     &mut self,
-    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    pool: &mut GranulePool<C>,
     layout: Layout,
   ) -> Result<NonNull<[u8]>, AllocError> {
     let block = self.allocate(pool, layout)?;
@@ -524,7 +510,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     // this cursor, its last byte is in the active span, which is disjoint
     // from every other span. At an empty cursor a sealed neighbor could
     // also end at the base, hence the live-count check.
-    TAIL_LIFO
+    C::EPOCH_TAIL_REUSE
       && self.active_live_allocs != 0
       && addr.wrapping_add(old.size()) == self.active_ptr.addr().get()
   }
@@ -546,7 +532,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
         unsafe { scrub(block, old.size()) };
       }
       self.active_live_allocs -= 1;
-      if AUTO_RESET && self.active_live_allocs == 0 {
+      if C::EPOCH_AUTO_RESET && self.active_live_allocs == 0 {
         self.active_ptr = self.active_base;
         return Some(false);
       }
@@ -563,14 +549,14 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
       unsafe { scrub(self.active_base.byte_add(rel), old.size()) };
     }
     self.active_live_allocs -= 1;
-    if AUTO_RESET && self.active_live_allocs == 0 {
+    if C::EPOCH_AUTO_RESET && self.active_live_allocs == 0 {
       self.active_ptr = self.active_base;
     }
     Some(false)
   }
 
   /// Return whether a tail rewind occurred. A last-free automatic reset is
-  /// independent of TAIL_LIFO and does not count as a rewind.
+  /// independent of EPOCH_TAIL_REUSE and does not count as a rewind.
   ///
   /// # Safety
   /// addr and old identify a nonzero, live allocation owned by this epoch.
@@ -578,7 +564,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   #[inline]
   pub(crate) unsafe fn deallocate_addr(
     &mut self,
-    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    pool: &mut GranulePool<C>,
     addr: usize,
     old: Layout,
   ) -> bool {
@@ -595,12 +581,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   /// The caller relinquished a live Sealed or Oversize allocation at addr.
   #[cold]
   #[inline(never)]
-  unsafe fn deallocate_inactive(
-    &mut self,
-    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
-    addr: usize,
-    old: Layout,
-  ) {
+  unsafe fn deallocate_inactive(&mut self, pool: &mut GranulePool<C>, addr: usize, old: Layout) {
     let off = addr - pool.root_addr();
     let Some(id) = pool.epoch_id(off) else {
       return;
@@ -658,7 +639,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   }
 
   /// Sealing is lazy. A replacement is not required until the next allocation.
-  pub(crate) fn advance_epoch(&mut self, pool: &mut GranuleSpanPool<PAGE_SHIFT>) {
+  pub(crate) fn advance_epoch(&mut self, pool: &mut GranulePool<C>) {
     if let Some(id) = self.detach_active() {
       // SAFETY: Taking the active ID detaches the corresponding Live descriptor.
       let chunk = unsafe { self.descriptors.get_mut(id) };
@@ -682,7 +663,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     Some(id)
   }
 
-  pub(crate) fn reset_idle(&mut self, pool: &mut GranuleSpanPool<PAGE_SHIFT>) {
+  pub(crate) fn reset_idle(&mut self, pool: &mut GranulePool<C>) {
     if self.active_live_allocs == 0
       && let Some(id) = self.detach_active()
     {
@@ -693,10 +674,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     }
   }
 
-  pub(crate) fn try_reset_all(
-    &mut self,
-    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
-  ) -> Result<(), ResetError> {
+  pub(crate) fn try_reset_all(&mut self, pool: &mut GranulePool<C>) -> Result<(), ResetError> {
     let live_allocs = self.epoch_region_live_allocs();
     if live_allocs != 0 {
       return Err(ResetError::Busy { live_allocs });
@@ -706,7 +684,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   }
 
   /// Return flushed data bytes, excluding permanently retained metadata pages.
-  pub(crate) fn purge_to_pool(&mut self, pool: &mut GranuleSpanPool<PAGE_SHIFT>) -> usize {
+  pub(crate) fn purge_to_pool(&mut self, pool: &mut GranulePool<C>) -> usize {
     let mut bytes = 0;
     while let Some(id) = self.pop_sealed_empty() {
       bytes += self.retire(pool, id);
@@ -723,7 +701,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
     bytes
   }
 
-  pub(crate) fn stats(&self, _pool: &GranuleSpanPool<PAGE_SHIFT>) -> EpochStats {
+  pub(crate) fn stats(&self, _pool: &GranulePool<C>) -> EpochStats {
     let mut stats = EpochStats {
       active_chunk: self.active.is_some(),
       active_cursor_bytes: self.active_cursor(),
@@ -744,18 +722,47 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   }
 }
 
+/// The engine with its parameters spelled out, for the unit tests.
+#[cfg(test)]
+pub(crate) type EpochCore<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool> =
+  EpochEngine<
+    Params<Hybrid, DefaultSlabClasses, IntrusiveFreelist, PAGE_SHIFT, 13, TAIL_LIFO, AUTO_RESET>,
+  >;
+
 #[cfg(test)]
 #[allow(
   dead_code,
   reason = "C4 hooks for generation wrap and acquisition rollback tests"
 )]
-impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
-  EpochCore<PAGE_SHIFT, TAIL_LIFO, AUTO_RESET>
-{
+impl<C: Config> EpochEngine<C> {
+  /// Validate the full bootstrap, including every descriptor page required by
+  /// eager initialization. A lazy arena must still be able to create one chunk.
+  pub(crate) fn layout(usable_len: usize, opts: EpochOptions) -> Result<MetadataLayout, InitError> {
+    let layout = MetadataLayout::for_granules(C::GRANULE_SHIFT, usable_len, 1)?;
+    let minimum = Self::min_data_granules(opts)?;
+    if minimum > layout.num_data_granules() as usize {
+      return Err(InitError::CapacityTooSmall);
+    }
+    Ok(layout)
+  }
+
+  /// # Safety
+  /// pool is fresh, its first descriptor directory belongs exclusively to this
+  /// engine, and its backing remains live while the engine exists. All subsequent
+  /// operations must pair this engine with this same pool.
+  pub(crate) unsafe fn new(
+    pool: &mut GranulePool<C>,
+    opts: EpochOptions,
+    zero_on_free: bool,
+  ) -> Result<Self, InitError> {
+    // SAFETY: The caller reserves this pool's first directory for the engine.
+    unsafe { Self::new_with_directory(pool, 0, opts, zero_on_free) }
+  }
+
   /// # Safety
   /// The caller must uphold the same fresh-pool requirements as new.
   pub(crate) unsafe fn new_with_fault(
-    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    pool: &mut GranulePool<C>,
     opts: EpochOptions,
     zero_on_free: bool,
     point: super::granule::FaultPoint,
@@ -775,7 +782,7 @@ impl<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool>
   /// off is the pool-relative offset of a live block fitting old.
   pub(crate) unsafe fn deallocate(
     &mut self,
-    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    pool: &mut GranulePool<C>,
     off: usize,
     old: Layout,
   ) -> bool {
