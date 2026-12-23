@@ -1,8 +1,10 @@
-//! Single-thread ownership, allocator admission and fallback dispatch.
+//! The arenas of a single thread: owners, views, and what goes to `Global`.
 
+#[cfg(any(feature = "std", feature = "alloc"))]
+use core::cell::Cell;
 use core::{
   alloc::{AllocError, Allocator, Layout},
-  cell::{Cell, UnsafeCell},
+  cell::UnsafeCell,
   marker::PhantomData,
   mem::MaybeUninit,
   ptr::{self, NonNull},
@@ -243,203 +245,91 @@ pub struct Accounting<M> {
   metrics: M,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum LocalBorrowState {
-  Ready,
-  Borrowed,
-  #[cfg(any(feature = "std", feature = "alloc"))]
-  PinnedExternal,
-}
-
-/// These counters remain independently accessible while the backend is borrowed.
-pub(super) struct Observers<'a> {
-  pub(super) retained_region_frees: &'a Cell<usize>,
-  pub(super) retained_fallback_frees: &'a Cell<usize>,
-  pub(super) reentry_rejected_events: &'a Cell<u64>,
-}
-
-impl Observers<'_> {
-  #[cold]
-  #[inline(never)]
-  pub(super) fn reject(&self, free: Option<NonNull<u8>>, root: usize, len: usize) {
-    self
-      .reentry_rejected_events
-      .set(self.reentry_rejected_events.get().saturating_add(1));
-    if let Some(ptr) = free {
-      let counter = if ptr.addr().get().wrapping_sub(root) < len {
-        self.retained_region_frees
-      } else {
-        self.retained_fallback_frees
-      };
-      counter.set(counter.get().saturating_add(1));
-    }
-  }
-
-  pub(super) fn can_destroy(&self, live_allocs: usize) -> bool {
-    // The saturating sum is zero iff both live gauges are zero.
-    live_allocs == 0
-      && self.retained_region_frees.get() == 0
-      && self.retained_fallback_frees.get() == 0
-  }
-}
-
+/// The backend of a local arena, and what the operations of all its views share.
+///
+/// No operation keeps a borrow of the backend while `Global` works for it. So the code that `Global`
+/// calls, a global allocator of the user above all, may use the arena like any other code. It gets one
+/// thing less: an arena never waits for `Global` twice, so a request that only `Global` could serve is
+/// refused.
 #[repr(C)]
 pub(crate) struct LocalCell<A: LocalArenaBackend> {
-  state: Cell<LocalBorrowState>,
-  inner: UnsafeCell<A>,
-  region_root_addr: usize,
-  region_usable_len: usize,
-  retained_region_frees: Cell<usize>,
-  retained_fallback_frees: Cell<usize>,
-  reentry_rejected_events: Cell<u64>,
+  pub(super) inner: UnsafeCell<A>,
+  /// The calls to `Global` that are under way for the arena.
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  pub(super) global_calls: Cell<usize>,
 }
 
 impl<A: LocalArenaBackend> LocalCell<A> {
-  fn new(inner: A) -> Self {
-    let (root, len) = inner.bounds();
+  pub(super) fn new(inner: A) -> Self {
     Self {
-      state: Cell::new(LocalBorrowState::Ready),
       inner: UnsafeCell::new(inner),
-      region_root_addr: root.addr().get(),
-      region_usable_len: len,
-      retained_region_frees: Cell::new(0),
-      retained_fallback_frees: Cell::new(0),
-      reentry_rejected_events: Cell::new(0),
-    }
-  }
-
-  #[inline]
-  fn observers(&self) -> Observers<'_> {
-    Observers {
-      retained_region_frees: &self.retained_region_frees,
-      retained_fallback_frees: &self.retained_fallback_frees,
-      reentry_rejected_events: &self.reentry_rejected_events,
+      #[cfg(any(feature = "std", feature = "alloc"))]
+      global_calls: Cell::new(0),
     }
   }
 }
 
 impl<A: LocalArenaBackend> Drop for LocalCell<A> {
   fn drop(&mut self) {
-    // Last-owner access is exclusive. A forgotten owned allocation keeps its mapping
-    // alive, while borrowed storage always returns to its original owner.
-    let live_allocs = self.inner.get_mut().total_live_allocs();
-    let observers = Observers {
-      retained_region_frees: &self.retained_region_frees,
-      retained_fallback_frees: &self.retained_fallback_frees,
-      reentry_rejected_events: &self.reentry_rejected_events,
-    };
-    if !observers.can_destroy(live_allocs) {
-      self.inner.get_mut().leak_backing();
+    // The last owner is alone. A forgotten block of an owned region keeps its mapping alive, while
+    // borrowed storage always returns to its original owner.
+    let inner = self.inner.get_mut();
+    if inner.total_live_allocs() != 0 {
+      inner.leak_backing();
     }
   }
 }
 
-/// A direct borrow or a native TLS slot already spans the entire operation.
-/// Only a shared handle needs to retain an extra owner across a Global call.
-pub(super) trait AccessOwner {
-  #[cfg(any(feature = "std", feature = "alloc"))]
-  fn retain(&mut self);
-}
-
-impl AccessOwner for () {
-  #[cfg(any(feature = "std", feature = "alloc"))]
-  #[inline]
-  fn retain(&mut self) {}
-}
-
-#[cfg(any(feature = "std", feature = "alloc"))]
-pub(super) struct SharedOwner<'a, A: LocalArenaBackend> {
-  shared: &'a Rc<LocalCell<A>>,
-  keep_alive: Option<Rc<LocalCell<A>>>,
-}
-
-#[cfg(any(feature = "std", feature = "alloc"))]
-impl<A: LocalArenaBackend> AccessOwner for SharedOwner<'_, A> {
-  #[inline]
-  fn retain(&mut self) {
-    self.keep_alive = Some(Rc::clone(self.shared));
-  }
-}
-
-/// An admitted operation. The raw backend pointer is reborrowed only between
-/// external calls. The shell and its independent counters stay shared throughout.
-pub(super) struct Access<'a, E: Entry + 'a> {
-  inner: NonNull<E::Arena>,
-  state: &'a Cell<E::State>,
-  observers: Observers<'a>,
-  _owner: E::Owner<'a>,
-}
-
-impl<E: Entry> Drop for Access<'_, E> {
-  #[inline(always)]
-  fn drop(&mut self) {
-    if E::NEED_STATE_GUARD {
-      self.state.set(LocalBorrowState::Ready.into());
-    }
-    // Any keep-alive Rc drops only after Ready has been restored.
-  }
+/// One operation of a view.
+pub(super) struct Access<'a, E: Entry> {
+  cell: &'a LocalCell<E::Arena>,
 }
 
 impl<'a, E: Entry> Access<'a, E> {
   const METRICS_ENABLED: bool = <<E::Arena as Backend>::Tracker as MetricsTracker>::ENABLED;
   const FALLBACK_GLOBAL: bool = <E::Arena as Backend>::FALLBACK_GLOBAL;
 
-  /// # Safety
-  /// The owner must be Ready and the pointer must remain valid throughout
-  /// the operation. When the state guard is elided, the entire operation
-  /// must exclude reentry by construction.
   #[inline(always)]
-  pub(super) unsafe fn borrow(
-    inner: NonNull<E::Arena>,
-    state: &'a Cell<E::State>,
-    observers: Observers<'a>,
-    owner: E::Owner<'a>,
-  ) -> Self {
-    if E::NEED_STATE_GUARD {
-      state.set(LocalBorrowState::Borrowed.into());
-    }
-    Self {
-      inner,
-      state,
-      observers,
-      _owner: owner,
-    }
+  pub(super) fn new(cell: &'a LocalCell<E::Arena>) -> Self {
+    Self { cell }
   }
 
   #[inline(always)]
   pub(super) fn backend(&mut self) -> &mut E::Arena {
-    // SAFETY: Admission excludes overlapping access through the state guard
-    // or a callback-free local operation. The borrow prevents external()
-    // and dropping this access while the backend is borrowed.
-    unsafe { self.inner.as_mut() }
+    // SAFETY: A local arena is `!Sync`, so only this thread comes here. Another operation can begin
+    // while this one is under way, but only inside `external`, and the borrow of `self` ends this
+    // reference before that: backends and trackers call neither `Global` nor code of a user, and the
+    // closures of `with_access` do not either.
+    unsafe { &mut *self.cell.inner.get() }
   }
 
+  /// Runs `call`, which asks `Global` for something or gives it something back. Other operations of the
+  /// arena can come and go meanwhile.
   #[cfg(any(feature = "std", feature = "alloc"))]
   #[inline]
   fn external<U>(&mut self, call: impl FnOnce() -> U) -> U {
-    self._owner.retain();
-    self.state.set(LocalBorrowState::PinnedExternal.into());
+    let calls = &self.cell.global_calls;
+    calls.set(calls.get().wrapping_add(1));
     let result = call();
-    self.state.set(LocalBorrowState::Borrowed.into());
+    calls.set(calls.get().wrapping_sub(1));
     result
   }
 
-  pub(super) fn stats(&mut self) -> ArenaStats {
-    let mut stats = self.backend().stats();
-    stats.retained_region_frees = self.observers.retained_region_frees.get();
-    stats.retained_fallback_frees = self.observers.retained_fallback_frees.get();
-    stats
+  /// Whether the arena can get memory from `Global` for this operation.
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  #[inline(always)]
+  fn may_ask_global(&self) -> bool {
+    Self::FALLBACK_GLOBAL && self.cell.global_calls.get() == 0
   }
 
   pub(super) fn take_diagnostics(&mut self) -> DiagnosticsSnapshot {
-    let reentry = self.observers.reentry_rejected_events.replace(0);
     let backend = self.backend();
     let ignored = backend.take_ignored_frees();
-    backend.counts_mut().diagnostics.take(reentry, ignored)
+    backend.counts_mut().diagnostics.take(ignored)
   }
 
   // Pass only the accounting state so the hot caller need not materialize
-  // the entire admission guard just to handle an allocation failure.
+  // the entire access just to handle an allocation failure.
   #[cold]
   #[inline(never)]
   fn failed(
@@ -470,7 +360,7 @@ impl<'a, E: Entry> Access<'a, E> {
       return Ok(block);
     }
     #[cfg(any(feature = "std", feature = "alloc"))]
-    if Self::FALLBACK_GLOBAL {
+    if self.may_ask_global() {
       let result = self.external(|| {
         if zeroed {
           Global.allocate_zeroed(layout)
@@ -551,7 +441,7 @@ impl<'a, E: Entry> Access<'a, E> {
     let addr = ptr.addr().get();
     if Self::FALLBACK_GLOBAL && !self.backend().in_region(addr) {
       #[cfg(any(feature = "std", feature = "alloc"))]
-      {
+      if self.may_ask_global() {
         // SAFETY: Global owns this exact incoming pointer. The caller guarantees
         // a fitting old layout and the size relation required by kind.
         let result = self.external(|| unsafe {
@@ -626,7 +516,7 @@ impl<'a, E: Entry> Access<'a, E> {
     let (block, fallback) = match dest {
       Ok(block) => (block, false),
       #[cfg(any(feature = "std", feature = "alloc"))]
-      Err(_) if Self::FALLBACK_GLOBAL => match self.external(|| Global.allocate(new)) {
+      Err(_) if self.may_ask_global() => match self.external(|| Global.allocate(new)) {
         Ok(block) => (block, true),
         Err(_) => return Self::failed(self.backend().counts_mut()),
       },
@@ -690,17 +580,11 @@ impl<'a, E: Entry> Access<'a, E> {
 
 /// Shared allocator front end. Pure zero-size cases precede even TLS lookup.
 pub(super) trait Entry: Sized {
-  // Only single-threaded local operations without callbacks can elide the
-  // state transitions. TLS always needs its slot lifecycle enforced.
-  const NEED_STATE_GUARD: bool;
   const EPOCH_VIEW: bool;
   type Arena: LocalArenaBackend;
-  type State: From<LocalBorrowState>;
   type Error;
-  type Owner<'a>: AccessOwner
-  where
-    Self: 'a;
 
+  /// Runs one operation. `free` is the block that it gives back. `f` calls no code of a user.
   fn with_access<U>(
     &self,
     free: Option<NonNull<u8>>,
@@ -811,52 +695,21 @@ pub(super) use allocator_methods;
 pub(super) trait LocalOwner {
   const EPOCH_VIEW: bool = false;
   type Target: LocalArenaBackend;
-  type Owner<'a>: AccessOwner
-  where
-    Self: 'a;
   fn cell(&self) -> &LocalCell<Self::Target>;
-  fn access_owner(&self) -> Self::Owner<'_>;
 }
 
 impl<H: LocalOwner> Entry for H {
-  const NEED_STATE_GUARD: bool = H::Target::FALLBACK_GLOBAL;
   const EPOCH_VIEW: bool = H::EPOCH_VIEW;
   type Arena = H::Target;
-  type State = LocalBorrowState;
   type Error = ControlError;
-  type Owner<'a>
-    = <H as LocalOwner>::Owner<'a>
-  where
-    Self: 'a;
 
   #[inline(always)]
   fn with_access<U>(
     &self,
-    free: Option<NonNull<u8>>,
+    _free: Option<NonNull<u8>>,
     f: impl FnOnce(&mut Access<'_, Self>) -> U,
   ) -> Result<U, ControlError> {
-    let cell = self.cell();
-    if Self::NEED_STATE_GUARD && cell.state.get() != LocalBorrowState::Ready {
-      cell
-        .observers()
-        .reject(free, cell.region_root_addr, cell.region_usable_len);
-      return Err(ControlError::InFlight);
-    }
-    // SAFETY: All views share this single-threaded cell. FallbackGlobal
-    // checks Ready and enters Borrowed before any possible Global callback.
-    // With ReturnError the private operation closures and sealed backends
-    // and trackers call no user code or Global, including during purge
-    // (synchronous OS advice only). Keep these operations callback-free
-    // or restore the guard before introducing a reentrant path.
-    let mut access = unsafe {
-      Access::<Self>::borrow(
-        NonNull::new_unchecked(cell.inner.get()),
-        &cell.state,
-        cell.observers(),
-        self.access_owner(),
-      )
-    };
-    Ok(f(&mut access))
+    Ok(f(&mut Access::new(self.cell())))
   }
 }
 
@@ -864,7 +717,7 @@ macro_rules! control_methods {
   () => {
     /// Snapshot capacity, ownership and any enabled metrics.
     pub fn stats(&self) -> Result<ArenaStats, ControlError> {
-      self.with_access(None, |access| access.stats())
+      self.with_access(None, |access| access.backend().stats())
     }
 
     /// Drain diagnostic events without resetting allocation gauges or metrics.
@@ -893,9 +746,8 @@ macro_rules! epoch_methods {
 
     /// Reset every epoch chunk, failing without mutation while any epoch block is live.
     pub fn try_reset_all(&self) -> Result<(), ResetError> {
-      self
-        .with_access(None, |access| access.backend().try_reset_all())
-        .map_err(|_| ResetError::InFlight)?
+      let Ok(result) = self.with_access(None, |access| access.backend().try_reset_all());
+      result
     }
   };
 }
@@ -929,8 +781,11 @@ type LocalOf<'a, C> = <<C as Config>::Engines as Engines>::Local<'a, C>;
 /// Single-threaded arena with the engines that its configuration names.
 ///
 /// Allocations live in separate backing storage and survive moves of the arena.
-/// Its borrowed view and owned handles share the same allocation domain. Reentrant
-/// frees are conservatively retained, so their storage remains live indefinitely.
+/// Its borrowed view and owned handles share the same allocation domain.
+///
+/// With `FallbackGlobal`, a global allocator that itself uses this arena may do so at any time. Only a
+/// request that the arena would have to pass on to the global allocator is refused while that one is
+/// already at work for the arena.
 pub struct LocalArena<'a, C: Config> {
   cell: LocalCell<LocalOf<'a, C>>,
   // Says `!Send` and `!Sync` in the type itself, whatever the engines hold.
@@ -995,7 +850,7 @@ impl<'a, C: Config> LocalArena<'a, C>
 where
   LocalOf<'a, C>: LocalEpochBackend,
 {
-  /// Borrow the epoch view sharing this arena's backing and admission guard.
+  /// Borrow the epoch view of this arena.
   pub fn epoch(&self) -> LocalEpochRef<'_, LocalOf<'a, C>> {
     LocalEpochRef { cell: &self.cell }
   }
@@ -1019,21 +874,15 @@ where
 
 impl<'a, C: Config> LocalOwner for LocalArena<'a, C> {
   type Target = LocalOf<'a, C>;
-  type Owner<'b>
-    = ()
-  where
-    Self: 'b;
-  #[inline(always)]
-  fn access_owner(&self) {}
   #[inline(always)]
   fn cell(&self) -> &LocalCell<Self::Target> {
     &self.cell
   }
 }
 
-// SAFETY: Single-threaded admission preserves exclusive backend access. Moving this owner
-// preserves the backing region and every root-derived allocation address. References also
-// implement Allocator through core's blanket implementation.
+// SAFETY: A live block belongs to its caller until it is freed, whatever else uses the arena meanwhile.
+// Moving this owner preserves the backing region and every root-derived allocation address. References
+// also implement Allocator through core's blanket implementation.
 unsafe impl<C: Config> Allocator for LocalArena<'_, C> {
   self::allocator_methods!();
 }
@@ -1280,7 +1129,7 @@ pub type LocalHybridArena<
 > =
   LocalArena<'a, HybridParams<C, T, TP, PAGE_SHIFT, SMALL_MAX_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
 
-/// A copyable epoch view borrowing its owner's admission guard and backing.
+/// A copyable epoch view that borrows its arena.
 pub struct LocalEpochRef<'b, A: LocalEpochBackend> {
   cell: &'b LocalCell<A>,
 }
@@ -1301,19 +1150,13 @@ impl<A: LocalEpochBackend> LocalEpochRef<'_, A> {
 impl<A: LocalEpochBackend> LocalOwner for LocalEpochRef<'_, A> {
   const EPOCH_VIEW: bool = true;
   type Target = A;
-  type Owner<'a>
-    = ()
-  where
-    Self: 'a;
-  #[inline(always)]
-  fn access_owner(&self) {}
   #[inline(always)]
   fn cell(&self) -> &LocalCell<A> {
     self.cell
   }
 }
 
-// SAFETY: every copy borrows the same cell and uses its owner's admission rules.
+// SAFETY: every copy borrows the same cell as the arena.
 unsafe impl<A: LocalEpochBackend> Allocator for LocalEpochRef<'_, A> {
   self::allocator_methods!();
 }
@@ -1380,7 +1223,7 @@ pub type LocalHybridRef<
 mod handles {
   use super::*;
 
-  /// A cloneable local allocator sharing a single backing and admission guard.
+  /// A cloneable local allocator that shares its arena with all clones.
   pub struct LocalHandle<A: LocalArenaBackend> {
     pub(super) cell: Rc<LocalCell<A>>,
   }
@@ -1403,20 +1246,9 @@ mod handles {
       impl<A: $bound> LocalOwner for $handle<A> {
         const EPOCH_VIEW: bool = $epoch_view;
         type Target = A;
-        type Owner<'a>
-          = SharedOwner<'a, A>
-        where
-          Self: 'a;
         #[inline(always)]
         fn cell(&self) -> &LocalCell<A> {
           &self.cell
-        }
-        #[inline(always)]
-        fn access_owner(&self) -> SharedOwner<'_, A> {
-          SharedOwner {
-            shared: &self.cell,
-            keep_alive: None,
-          }
         }
       }
 
@@ -1424,8 +1256,8 @@ mod handles {
         control_methods!();
       }
 
-      // SAFETY: every clone shares the same admission rules and cell, kept alive
-      // through external allocator callbacks and subsequent accounting.
+      // SAFETY: every clone shares the same cell, and the call borrows one of them. So the cell
+      // outlives the call, whatever happens to the other clones meanwhile.
       unsafe impl<A: $bound> Allocator for $handle<A> {
         super::allocator_methods!();
       }

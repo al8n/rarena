@@ -163,30 +163,6 @@ note: required by a bound in `assert_send`
 5 | fn assert_send<T: Send>() {}
   |                   ^^^^ required by this bound in `assert_send`
 
-error[E0277]: `Cell<rarena_allocator::mem::local::LocalBorrowState>` cannot be shared between threads safely
-  --> tests/ui/local_not_send_sync.rs:10:17
-   |
-10 |   assert_sync::<LocalEpochArena<'static>>();
-   |                 ^^^^^^^^^^^^^^^^^^^^^^^^ `Cell<rarena_allocator::mem::local::LocalBorrowState>` cannot be shared between threads safely
-   |
-   = help: within `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`, the trait `Sync` is not implemented for `Cell<rarena_allocator::mem::local::LocalBorrowState>`
-   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
-  --> src/mem/local.rs
-   |
-   | pub(crate) struct LocalCell<A: LocalArenaBackend> {
-   |                   ^^^^^^^^^
-note: required because it appears within the type `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`
-  --> src/mem/local.rs
-   |
-   | pub struct LocalArena<'a, C: Config> {
-   |            ^^^^^^^^^^
-note: required by a bound in `assert_sync`
-  --> tests/ui/local_not_send_sync.rs:6:19
-   |
- 6 | fn assert_sync<T: Sync>() {}
-   |                   ^^^^ required by this bound in `assert_sync`
-
 error[E0277]: `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>` cannot be shared between threads safely
   --> tests/ui/local_not_send_sync.rs:10:17
    |
@@ -234,30 +210,6 @@ note: required by a bound in `assert_sync`
  6 | fn assert_sync<T: Sync>() {}
    |                   ^^^^ required by this bound in `assert_sync`
 
-error[E0277]: `Cell<u64>` cannot be shared between threads safely
-  --> tests/ui/local_not_send_sync.rs:10:17
-   |
-10 |   assert_sync::<LocalEpochArena<'static>>();
-   |                 ^^^^^^^^^^^^^^^^^^^^^^^^ `Cell<u64>` cannot be shared between threads safely
-   |
-   = help: within `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`, the trait `Sync` is not implemented for `Cell<u64>`
-   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicU64` instead
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
-  --> src/mem/local.rs
-   |
-   | pub(crate) struct LocalCell<A: LocalArenaBackend> {
-   |                   ^^^^^^^^^
-note: required because it appears within the type `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>`
-  --> src/mem/local.rs
-   |
-   | pub struct LocalArena<'a, C: Config> {
-   |            ^^^^^^^^^^
-note: required by a bound in `assert_sync`
-  --> tests/ui/local_not_send_sync.rs:6:19
-   |
- 6 | fn assert_sync<T: Sync>() {}
-   |                   ^^^^ required by this bound in `assert_sync`
-
 error[E0277]: `*mut ()` cannot be shared between threads safely
   --> tests/ui/local_not_send_sync.rs:10:17
    |
@@ -277,31 +229,6 @@ note: required by a bound in `assert_sync`
    |
  6 | fn assert_sync<T: Sync>() {}
    |                   ^^^^ required by this bound in `assert_sync`
-
-error[E0277]: `Cell<rarena_allocator::mem::local::LocalBorrowState>` cannot be shared between threads safely
-  --> tests/ui/local_not_send_sync.rs:11:17
-   |
-11 |   assert_send::<LocalEpochArenaRef<'static, 'static>>();
-   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Cell<rarena_allocator::mem::local::LocalBorrowState>` cannot be shared between threads safely
-   |
-   = help: within `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`, the trait `Sync` is not implemented for `Cell<rarena_allocator::mem::local::LocalBorrowState>`
-   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
-  --> src/mem/local.rs
-   |
-   | pub(crate) struct LocalCell<A: LocalArenaBackend> {
-   |                   ^^^^^^^^^
-   = note: required for `&'static rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>` to implement `Send`
-note: required because it appears within the type `LocalEpochRef<'static, rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
-  --> src/mem/local.rs
-   |
-   | pub struct LocalEpochRef<'b, A: LocalEpochBackend> {
-   |            ^^^^^^^^^^^^^
-note: required by a bound in `assert_send`
-  --> tests/ui/local_not_send_sync.rs:5:19
-   |
- 5 | fn assert_send<T: Send>() {}
-   |                   ^^^^ required by this bound in `assert_send`
 
 error[E0277]: `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>` cannot be shared between threads safely
   --> tests/ui/local_not_send_sync.rs:11:17
@@ -352,56 +279,6 @@ note: required by a bound in `assert_send`
  5 | fn assert_send<T: Send>() {}
    |                   ^^^^ required by this bound in `assert_send`
 
-error[E0277]: `Cell<u64>` cannot be shared between threads safely
-  --> tests/ui/local_not_send_sync.rs:11:17
-   |
-11 |   assert_send::<LocalEpochArenaRef<'static, 'static>>();
-   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Cell<u64>` cannot be shared between threads safely
-   |
-   = help: within `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`, the trait `Sync` is not implemented for `Cell<u64>`
-   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicU64` instead
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
-  --> src/mem/local.rs
-   |
-   | pub(crate) struct LocalCell<A: LocalArenaBackend> {
-   |                   ^^^^^^^^^
-   = note: required for `&'static rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>` to implement `Send`
-note: required because it appears within the type `LocalEpochRef<'static, rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
-  --> src/mem/local.rs
-   |
-   | pub struct LocalEpochRef<'b, A: LocalEpochBackend> {
-   |            ^^^^^^^^^^^^^
-note: required by a bound in `assert_send`
-  --> tests/ui/local_not_send_sync.rs:5:19
-   |
- 5 | fn assert_send<T: Send>() {}
-   |                   ^^^^ required by this bound in `assert_send`
-
-error[E0277]: `Cell<rarena_allocator::mem::local::LocalBorrowState>` cannot be shared between threads safely
-  --> tests/ui/local_not_send_sync.rs:12:17
-   |
-12 |   assert_sync::<LocalEpochArenaRef<'static, 'static>>();
-   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Cell<rarena_allocator::mem::local::LocalBorrowState>` cannot be shared between threads safely
-   |
-   = help: within `LocalEpochRef<'static, rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`, the trait `Sync` is not implemented for `Cell<rarena_allocator::mem::local::LocalBorrowState>`
-   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
-  --> src/mem/local.rs
-   |
-   | pub(crate) struct LocalCell<A: LocalArenaBackend> {
-   |                   ^^^^^^^^^
-   = note: required because it appears within the type `&'static rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
-note: required because it appears within the type `LocalEpochRef<'static, rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
-  --> src/mem/local.rs
-   |
-   | pub struct LocalEpochRef<'b, A: LocalEpochBackend> {
-   |            ^^^^^^^^^^^^^
-note: required by a bound in `assert_sync`
-  --> tests/ui/local_not_send_sync.rs:6:19
-   |
- 6 | fn assert_sync<T: Sync>() {}
-   |                   ^^^^ required by this bound in `assert_sync`
-
 error[E0277]: `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>` cannot be shared between threads safely
   --> tests/ui/local_not_send_sync.rs:12:17
    |
@@ -434,31 +311,6 @@ error[E0277]: `Cell<usize>` cannot be shared between threads safely
    |
    = help: within `LocalEpochRef<'static, rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`, the trait `Sync` is not implemented for `Cell<usize>`
    = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicUsize` instead
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
-  --> src/mem/local.rs
-   |
-   | pub(crate) struct LocalCell<A: LocalArenaBackend> {
-   |                   ^^^^^^^^^
-   = note: required because it appears within the type `&'static rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
-note: required because it appears within the type `LocalEpochRef<'static, rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
-  --> src/mem/local.rs
-   |
-   | pub struct LocalEpochRef<'b, A: LocalEpochBackend> {
-   |            ^^^^^^^^^^^^^
-note: required by a bound in `assert_sync`
-  --> tests/ui/local_not_send_sync.rs:6:19
-   |
- 6 | fn assert_sync<T: Sync>() {}
-   |                   ^^^^ required by this bound in `assert_sync`
-
-error[E0277]: `Cell<u64>` cannot be shared between threads safely
-  --> tests/ui/local_not_send_sync.rs:12:17
-   |
-12 |   assert_sync::<LocalEpochArenaRef<'static, 'static>>();
-   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Cell<u64>` cannot be shared between threads safely
-   |
-   = help: within `LocalEpochRef<'static, rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`, the trait `Sync` is not implemented for `Cell<u64>`
-   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicU64` instead
 note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Epoch>>>`
   --> src/mem/local.rs
    |
