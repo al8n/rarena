@@ -79,6 +79,7 @@
   refuse half of its capacity.
 - A shared arena could refuse a block although the same thread had just freed enough, if another thread
   was looking for free memory at that moment.
+- A thread that finds every shard of a shared arena taken no longer looks for one at each allocation.
 - A shared arena with `FallbackGlobal` that is full no longer looks through all its shards at each
   allocation.
 - `allocate_zeroed` of a huge block kept all other threads out of the pool while it wrote the zeros.
