@@ -832,6 +832,9 @@ unsafe impl<S: Send, M: Send> Send for OwnedShards<S, M> {}
 unsafe impl<S: Send, M: Send> Sync for OwnedShards<S, M> {}
 
 impl<S, M: Default> OwnedShards<S, M> {
+  /// Not inlined: a shard with a TLSF engine has more than 7 KiB, and each step that passes it on can keep
+  /// a copy on the stack. This way the caller does not have them for as long as it runs.
+  #[inline(never)]
   fn try_new(
     len: usize,
     mut make_engine: impl FnMut() -> Result<S, InitError>,
