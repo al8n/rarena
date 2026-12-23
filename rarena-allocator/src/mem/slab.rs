@@ -22,7 +22,7 @@ use super::{
   },
   error::InitError,
   granule::{DESC_NONE, DescriptorPool, GranulePool, Span, TagMode},
-  math::{granule_size, granules_to_bytes, meta_granules_for_descriptors},
+  math::{granule_size, granules_to_bytes},
   options::SlabOptions,
   stats::SlabStats,
 };
@@ -498,7 +498,8 @@ impl SlabAccess {
 pub struct SlabEngine<C> {
   direct_meta: [Option<NonNull<u8>>; 257],
   partial_meta: [Option<NonNull<u8>>; MAX_SLAB_CLASSES],
-  first_meta_granule: Option<NonNull<u8>>,
+  /// The first granule of descriptors.
+  first_meta_granule: NonNull<u8>,
   partial_head: [u32; MAX_SLAB_CLASSES],
   descriptors: DescriptorPool<SlabMeta>,
   empty_page_cache_limit: usize,
@@ -512,24 +513,14 @@ pub struct SlabEngine<C> {
 }
 
 impl<C: Config> SlabEngine<C> {
-  /// Minimum data granules needed to hold one slab page plus one descriptor metadata granule.
-  pub(crate) fn min_data_granules() -> Result<usize, InitError> {
-    const {
-      assert_slab_config::<C>();
-    }
-    meta_granules_for_descriptors(1, C::GRANULE_SHIFT)
-      .and_then(|meta| meta.checked_add(1))
-      .ok_or(InitError::CapacityTooSmall)
-  }
-
-  /// Creates a lazy slab engine bound to descriptor directory `directory` of `pool`.
+  /// Creates a slab engine without a page, bound to descriptor directory `directory` of `pool`.
   ///
   /// # Safety
   /// `pool` is fresh, `directory` belongs exclusively to this engine, and `pool`'s backing
   /// outlives the returned engine. Every subsequent method call must pair this engine with the
   /// same `pool`. Manual ASan poisoning requires an owned backing.
   pub(crate) unsafe fn new_with_directory(
-    pool: &GranulePool<C>,
+    pool: &mut GranulePool<C>,
     directory: usize,
     opts: SlabOptions,
     zero_on_free: bool,
@@ -538,13 +529,15 @@ impl<C: Config> SlabEngine<C> {
     const {
       assert_slab_config::<C>();
     }
+    // SAFETY: The caller exclusively claims `directory` in `pool`.
+    let descriptors = unsafe { DescriptorPool::new(pool, directory, 1 << 30)? };
     Ok(Self {
       direct_meta: [None; 257],
       partial_meta: [None; MAX_SLAB_CLASSES],
-      first_meta_granule: None,
+      // SAFETY: The pool has at least one granule of descriptors.
+      first_meta_granule: unsafe { descriptors.slot_ptr_const::<C>(0) },
       partial_head: [DESC_NONE; MAX_SLAB_CLASSES],
-      // SAFETY: The caller exclusively claims `directory` in `pool`.
-      descriptors: unsafe { DescriptorPool::new(pool, directory, 1 << 30)? },
+      descriptors,
       empty_page_cache_limit: opts.empty_page_cache_limit(),
       zero_on_free,
       #[cfg(rarena_asan_poison)]
@@ -595,7 +588,7 @@ impl<C: Config> SlabEngine<C> {
 
   #[inline]
   pub(crate) fn internal_meta_active_bytes(&self) -> usize {
-    granules_to_bytes(self.descriptors.active_meta_granules(), C::GRANULE_SHIFT).unwrap_or(0)
+    granules_to_bytes(self.descriptors.meta_granules(), C::GRANULE_SHIFT).unwrap_or(0)
   }
 
   /// Resolves the root-derived `SlabMeta` pointer for Live descriptor `pid`.
@@ -604,11 +597,13 @@ impl<C: Config> SlabEngine<C> {
   /// `pid` is a Live descriptor owned by `self.descriptors`.
   #[inline(always)]
   unsafe fn meta_ptr_fast(&self, pid: u32) -> NonNull<u8> {
-    if (pid as usize) < (1usize << (C::GRANULE_SHIFT - 6))
-      && let Some(base) = self.first_meta_granule
-    {
-      // SAFETY: `pid` lies in directory chunk 0, whose base is `base`, with 64-byte descriptors.
-      unsafe { base.byte_add((pid as usize) * size_of::<SlabMeta>()) }
+    if (pid as usize) < (1usize << (C::GRANULE_SHIFT - 6)) {
+      // SAFETY: `pid` lies in the first granule of descriptors, which have 64 bytes each.
+      unsafe {
+        self
+          .first_meta_granule
+          .byte_add((pid as usize) * size_of::<SlabMeta>())
+      }
     } else {
       // SAFETY: `pid` is a Live descriptor owned by `self.descriptors`.
       unsafe { self.descriptors.slot_ptr_const::<C>(pid) }
@@ -844,10 +839,6 @@ impl<C: Config> SlabEngine<C> {
         SlabMeta::new::<C>(span, page_base, cls as u8, geom)
       },
     )?;
-    if self.first_meta_granule.is_none() && (pid as usize) < (1usize << (C::GRANULE_SHIFT - 6)) {
-      // SAFETY: `pid` lies in directory chunk 0, so slot 0 of chunk 0 is provisioned.
-      self.first_meta_granule = Some(unsafe { self.descriptors.slot_ptr_const::<C>(0) });
-    }
     if ClassTable::<C>::BITMAP {
       // SAFETY: `pid` was just committed and its granule is currently unpoisoned.
       let meta = unsafe { self.descriptors.get(pid) };
@@ -1255,22 +1246,21 @@ pub(crate) type SlabCore<C, T, const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32
 
 #[cfg(test)]
 impl<C: Config> SlabEngine<C> {
-  /// Validates compile-time slab configuration and bootstrap capacity for a standalone slab arena.
+  /// Validates bootstrap capacity for a standalone slab arena.
   pub(crate) fn layout(usable_len: usize) -> Result<MetadataLayout, InitError> {
-    let minimum = Self::min_data_granules()?;
     let layout = MetadataLayout::for_granules(C::GRANULE_SHIFT, usable_len, 1)?;
-    if (layout.num_data_granules() as usize) < minimum {
+    if layout.num_span_granules() == 0 {
       return Err(InitError::CapacityTooSmall);
     }
     Ok(layout)
   }
 
-  /// Creates a lazy standalone slab engine using descriptor directory `0`.
+  /// Creates a standalone slab engine using descriptor directory `0`.
   ///
   /// # Safety
   /// Same requirements as [`Self::new_with_directory`] for directory `0`.
   pub(crate) unsafe fn new(
-    pool: &GranulePool<C>,
+    pool: &mut GranulePool<C>,
     opts: SlabOptions,
     zero_on_free: bool,
     #[cfg(rarena_asan_poison)] poison: bool,
@@ -1311,10 +1301,10 @@ impl<C: Config> SlabEngine<C> {
     let class_count = C::SIZE_CLASSES.len();
     let page_size = granule_size(C::GRANULE_SHIFT);
 
-    if let Some(base) = self.first_meta_granule {
-      // SAFETY: `first_meta_granule` is only populated after directory chunk 0 is provisioned.
-      assert_eq!(base, unsafe { self.descriptors.slot_ptr_const::<C>(0) });
-    }
+    // SAFETY: The pool has at least one granule of descriptors.
+    assert_eq!(self.first_meta_granule, unsafe {
+      self.descriptors.slot_ptr_const::<C>(0)
+    });
 
     for cls in 0..MAX_SLAB_CLASSES {
       let expected_partial = if self.partial_head[cls] != DESC_NONE {

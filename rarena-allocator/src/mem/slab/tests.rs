@@ -69,7 +69,7 @@ fn make_slab<
     )
     .expect("init");
   // SAFETY: region's prefix is zeroed and aligned to granule_size(PAGE_SHIFT).
-  let pool = unsafe {
+  let mut pool = unsafe {
     GranuleSpanPool::<PAGE_SHIFT, C, T, SMALL_MAX_SHIFT>::new(
       region.usable_base,
       layout,
@@ -80,7 +80,7 @@ fn make_slab<
   // SAFETY: pool is fresh and exclusively paired with this SlabCore for its lifetime.
   let slab = unsafe {
     SlabCore::new(
-      &pool,
+      &mut pool,
       opts,
       zero_on_free,
       #[cfg(rarena_asan_poison)]
@@ -585,7 +585,7 @@ fn slab_descriptor_rollback_zero_live_constructions_and_lifo_reuse() {
     slab.descriptors.fail_at(point, 0);
     assert!(slab.allocate(&mut pool, l2048, false).is_err());
     assert_eq!(slab.descriptors.live_constructions, 0);
-    assert_eq!(slab.descriptors.active_meta_granules(), 0);
+    assert_eq!(slab.descriptors.allocation_state().0, 0);
     assert_eq!(pool.free_granule_count(), initial_free);
     slab.verify_invariants(&pool);
   }

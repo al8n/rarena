@@ -58,7 +58,7 @@ impl<'a, C: Config> LocalInner<'a, C> {
   const SPANS: bool = <SpansOf<C> as Engine<C>>::PRESENT;
   const EPOCH: bool = <EpochOf<C> as Engine<C>>::PRESENT;
 
-  /// The granules that hold the first block of every engine.
+  /// The granules that hold the first block of every engine, without the descriptors.
   fn min_granules(opts: &Options) -> Result<usize, InitError> {
     let slab = SlabOf::<C>::min_granules(opts)?;
     let spans = SpansOf::<C>::min_granules(opts)?;
@@ -80,7 +80,7 @@ impl<'a, C: Config> LocalInner<'a, C> {
     let minimum = Self::min_granules(&opts)?;
     let directories = Self::SLAB as usize + Self::SPANS as usize + Self::EPOCH as usize;
     let layout = MetadataLayout::for_granules(C::GRANULE_SHIFT, region.usable_len, directories)?;
-    if (layout.num_data_granules() as usize) < minimum {
+    if (layout.num_span_granules() as usize) < minimum {
       return Err(InitError::CapacityTooSmall);
     }
     region.initialize(layout.metadata_reserved_bytes, opts.memory())?;

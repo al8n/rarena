@@ -89,9 +89,13 @@ fn c1_two_granule_metadata_rollback() {
   assert_eq!(pool.free_granule_count(), 2);
 
   // SAFETY: fresh pool with exclusive directory 0.
-  let mut descs = unsafe { DescriptorPool::<TestDesc>::new(&pool, 0, 1 << 30) }.expect("descs");
+  let mut descs = unsafe { DescriptorPool::<TestDesc>::new(&mut pool, 0, 1 << 30) }.expect("descs");
+  assert_eq!(descs.meta_granules(), 1);
+  assert_eq!(pool.free_granule_count(), 1);
+  let before = descs.allocation_state();
+  assert_eq!(before, (0, 64, DESC_NONE, 1));
 
-  // Acquiring 2 data granules needs 1 InternalMeta granule + 2 data granules = 3 > 2.
+  // The descriptors have one of the 2 data granules.
   let err = descs.acquire(
     &mut pool,
     2,
@@ -101,13 +105,11 @@ fn c1_two_granule_metadata_rollback() {
     |_, _| unreachable!("construct must not run on rollback"),
   );
   assert!(err.is_err());
-  assert_eq!(descs.active_meta_granules(), 0);
   assert_eq!(descs.live_constructions, 0);
-  assert_eq!(descs.allocation_state(), (0, 0, DESC_NONE, 0));
-  assert_eq!(pool.free_granule_count(), 2);
+  assert_eq!(descs.allocation_state(), before);
+  assert_eq!(pool.free_granule_count(), 1);
   pool.verify_invariants();
 
-  // Subsequent 1-granule acquisition succeeds (1 InternalMeta + 1 data = 2).
   let (id, ()) = descs
     .acquire(
       &mut pool,
@@ -119,7 +121,6 @@ fn c1_two_granule_metadata_rollback() {
     )
     .expect("1-granule acquire succeeds");
   assert_eq!(id, 0);
-  assert_eq!(descs.active_meta_granules(), 1);
   assert_eq!(descs.live_constructions, 1);
   assert_eq!(pool.free_granule_count(), 0);
   pool.verify_invariants();
@@ -957,7 +958,7 @@ fn composite_tlsf_test_fl14_rejection_and_fresh_span_rollback() {
   // SAFETY: Directory 0 belongs exclusively to this fresh pool.
   let mut engine = unsafe {
     CompositeTlsf::<TestTlsfFl14, 12>::new(
-      &pool,
+      &mut pool,
       0,
       tlsf_opts,
       false,
@@ -978,7 +979,7 @@ fn composite_tlsf_test_fl14_rejection_and_fresh_span_rollback() {
   // SAFETY: Engine and pool are exclusively owned.
   assert_eq!(unsafe { verify_composite_invariants(&engine, &pool) }, 0);
 
-  // Requesting more than fits in a fresh 16 KiB span fails fit validation before commit_write.
+  // Requesting more than fits in a fresh 16 KiB span fails fit validation before anything is written.
   let too_big = Layout::from_size_align(16 * 1024, TestTlsfFl14::MIN_ALIGN).unwrap();
   assert!(engine.allocate(&mut pool, too_big, false).is_err());
   assert_eq!(engine.descriptors_mut().live_constructions, 1);

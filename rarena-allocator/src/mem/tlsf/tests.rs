@@ -528,7 +528,7 @@ mod span_tests {
     // SAFETY: Directory 1 is fresh and reserved exclusively for this engine.
     let mut engine = unsafe {
       CompositeTlsf::<P, 12>::new(
-        &pool,
+        &mut pool,
         1,
         opts,
         true,
@@ -542,7 +542,7 @@ mod span_tests {
     check_for(&engine, &pool, 0);
     assert_eq!(engine.empty_spans_cached, 0);
     assert_eq!(
-      pool.free_granule_count() + engine.descriptors.active_meta_granules(),
+      pool.free_granule_count() + engine.descriptors.meta_granules(),
       pool.num_data_granules()
     );
     #[cfg(rarena_asan_poison)]
@@ -629,7 +629,7 @@ mod span_tests {
       assert!(engine.allocate(pool, full, false).is_err());
       check(engine, pool, 3);
       assert_eq!(engine.descriptors.live_constructions, 3);
-      assert_eq!(engine.descriptors.allocation_state().2, 3);
+      assert_eq!(engine.descriptors.allocation_state().2, DESC_NONE);
       for (block, live) in [(first, 2), (second, 1), (last, 0)] {
         // SAFETY: Each full-span block is returned exactly once.
         unsafe { engine.deallocate(pool, addr(block)) };
@@ -664,29 +664,29 @@ mod span_tests {
 
   #[test]
   fn c6_partial_bin_scan_reactivates_a_non_head_cached_span() {
-    // The two empty blocks share the 256 KiB bin. Starting at 2G and 67G
-    // respectively, only the latter can fit an 8 KiB-aligned 64G block.
+    // The two empty blocks share the 256 KiB bin. Starting at 3G and 68G
+    // respectively, only the former can fit an 8 KiB-aligned 64G block.
     let opts = TlsfOptions::new().with_span_size(65 * G);
-    with_engine::<{ 132 * G }>(opts, |engine, pool| {
+    with_engine::<{ 133 * G }>(opts, |engine, pool| {
       let full = Layout::from_size_align(65 * G - A - W, 1).unwrap();
       let first = engine.allocate(pool, full, false).unwrap();
       check(engine, pool, 1);
       let second = engine.allocate(pool, full, false).unwrap();
       check(engine, pool, 2);
-      assert_eq!(addr(first) - pool.root_addr(), 2 * G + A);
-      assert_eq!(addr(second) - pool.root_addr(), 67 * G + A);
-      // SAFETY: Return these two disjoint live blocks in reverse order.
-      unsafe { engine.deallocate(pool, addr(second)) };
-      check(engine, pool, 1);
+      assert_eq!(addr(first) - pool.root_addr(), 3 * G + A);
+      assert_eq!(addr(second) - pool.root_addr(), 68 * G + A);
+      // SAFETY: Return these two disjoint live blocks. The last one is the head of the bin.
       unsafe { engine.deallocate(pool, addr(first)) };
+      check(engine, pool, 1);
+      unsafe { engine.deallocate(pool, addr(second)) };
       check(engine, pool, 0);
       let layout = Layout::from_size_align(64 * G - W, 2 * G).unwrap();
       let hit = engine.allocate(pool, layout, false).unwrap();
       check(engine, pool, 1);
-      assert_eq!(addr(hit) - pool.root_addr(), 68 * G);
-      assert_eq!(engine.empty_span_list, 0);
+      assert_eq!(addr(hit) - pool.root_addr(), 4 * G);
+      assert_eq!(engine.empty_span_list, 1);
       assert_eq!(engine.descriptors.live_constructions, 2);
-      // SAFETY: The aligned allocation remains live and owns the second span.
+      // SAFETY: The aligned allocation remains live and owns the first span.
       unsafe { engine.deallocate(pool, addr(hit)) };
       check(engine, pool, 0);
       assert_eq!(engine.purge_to_pool(pool), 130 * G);
@@ -1118,7 +1118,7 @@ mod span_tests {
         check(engine, pool, 1);
         let st = engine.stats();
         assert!(st.empty_cached_spans <= 2);
-        let meta_g = engine.descriptors.active_meta_granules();
+        let meta_g = engine.descriptors.meta_granules();
         if let Some(prev_meta) = stable_meta_granules {
           assert_eq!(
             meta_g, prev_meta,
@@ -1145,7 +1145,7 @@ mod span_tests {
       assert_eq!(engine.stats().empty_cached_spans, 0);
       assert_eq!(engine.stats().free_blocks, 0);
       assert_eq!(
-        pool.free_granule_count() + engine.descriptors.active_meta_granules(),
+        pool.free_granule_count() + engine.descriptors.meta_granules(),
         pool.num_data_granules()
       );
       assert_eq!(pool.largest_free_span_granules(), pool.free_granule_count());
