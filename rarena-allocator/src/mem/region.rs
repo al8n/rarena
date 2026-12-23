@@ -13,6 +13,7 @@ use super::{
   error::InitError,
   math::{abs_align_pad, align_down},
   options::MemoryOptions,
+  scrub::scrub,
 };
 #[cfg(any(feature = "std", feature = "alloc"))]
 use super::{error::OsError, options::BackingKind};
@@ -424,19 +425,20 @@ impl<'a> Region<'a> {
     Ok(())
   }
 
-  /// Makes the first `meta` bytes zero again, and all others accessible.
+  /// Makes the first `meta` bytes zero again, or every byte, and all of them accessible.
   ///
   /// # Safety
   /// Nobody uses the region or a block in it.
-  pub(crate) unsafe fn clear(&mut self, meta: usize) {
+  pub(crate) unsafe fn clear(&mut self, meta: usize, every_byte: bool) {
     #[cfg(rarena_asan_poison)]
     if self.is_owned() {
       // SAFETY: The caller has the whole window for itself.
       unsafe { super::granule::restore(self.usable_base, self.usable_len) };
     }
     debug_assert!(meta <= self.usable_len);
+    let len = if every_byte { self.usable_len } else { meta };
     // SAFETY: As above, and the arena has checked that the prefix fits into the window.
-    unsafe { self.usable_base.as_ptr().write_bytes(0, meta) };
+    unsafe { scrub(self.usable_base, len) };
   }
 
   /// Whether the window consists of explicit huge pages.

@@ -176,36 +176,36 @@ fn a_strict_arena_is_there_from_the_start() {
   }
 }
 
+fn layout(size: usize) -> Layout {
+  Layout::from_size_align(size, 8).unwrap()
+}
+
+/// A few blocks of many sizes, and then of one size until the arena is full.
+fn fill<A: Arena>(arena: &A) -> Vec<(NonNull<u8>, usize)> {
+  let mut blocks = Vec::new();
+  for (size, most) in [
+    (24, 4),
+    (64, 4),
+    (1000, 4),
+    (70_000, 1),
+    (40_000, 1),
+    (5000, 2),
+    (2048, usize::MAX),
+  ] {
+    for _ in 0..most {
+      let Ok(block) = arena.allocate_zeroed(layout(size)) else {
+        break;
+      };
+      // SAFETY: The block is new and has this size.
+      unsafe { block.cast::<u8>().write_bytes(0xA5, size) };
+      blocks.push((block.cast(), size));
+    }
+  }
+  blocks
+}
+
 #[test]
 fn an_arena_begins_again() {
-  fn layout(size: usize) -> Layout {
-    Layout::from_size_align(size, 8).unwrap()
-  }
-
-  /// A few blocks of many sizes, and then of one size until the arena is full.
-  fn fill<A: Arena>(arena: &A) -> Vec<(NonNull<u8>, usize)> {
-    let mut blocks = Vec::new();
-    for (size, most) in [
-      (24, 4),
-      (64, 4),
-      (1000, 4),
-      (70_000, 1),
-      (40_000, 1),
-      (5000, 2),
-      (2048, usize::MAX),
-    ] {
-      for _ in 0..most {
-        let Ok(block) = arena.allocate_zeroed(layout(size)) else {
-          break;
-        };
-        // SAFETY: The block is new and has this size.
-        unsafe { block.cast::<u8>().write_bytes(0xA5, size) };
-        blocks.push((block.cast(), size));
-      }
-    }
-    blocks
-  }
-
   fn check<A: Arena>() {
     let mut arena = A::try_new(options(256 << 10)).unwrap();
     let fresh = arena.stats();
@@ -235,6 +235,26 @@ fn an_arena_begins_again() {
 
   type Counted<E> = Detailed<Pages4K<E>>;
   for_all!(check, Counted);
+}
+
+#[test]
+fn a_reset_overwrites_forgotten_blocks() {
+  fn check<A: Arena>() {
+    let opts = options(256 << 10);
+    let memory = opts.memory().with_zero_on_free(true);
+    let mut arena = A::try_new(opts.with_memory(memory)).unwrap();
+    assert!(!fill(&arena).is_empty());
+    arena.reset();
+    let mut blocks = 0;
+    while let Ok(block) = arena.allocate(layout(1024)) {
+      // SAFETY: The block is live, and the reset has written all of its bytes.
+      let bytes = unsafe { core::slice::from_raw_parts(block.cast::<u8>().as_ptr(), 1024) };
+      assert!(bytes.chunks(16).all(|bytes| bytes != [0xA5; 16]));
+      blocks += 1;
+    }
+    assert!(blocks > 0);
+  }
+  for_all!(check, Pages4K);
 }
 
 #[test]
