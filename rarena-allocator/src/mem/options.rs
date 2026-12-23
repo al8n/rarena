@@ -46,29 +46,32 @@ impl Metrics for DetailedMetrics {
   type Storage = DetailedMetricsStorage;
 }
 
-/// Owned backing memory strategy selected by [`MemoryOptions`].
+/// Where an arena that makes its own memory gets it from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum BackingKind {
-  /// OS anonymous virtual memory (`mmap` on Unix, `VirtualAlloc` on Windows).
+  /// Pages of the system: `mmap` on Unix, `VirtualAlloc` on Windows. It needs `std`, and is the default
+  /// there.
   AnonymousMmap,
-  /// Aligned heap allocation via the global allocator (`alloc` or `std`).
+  /// One block of the global allocator. It cannot be locked in RAM, or consist of huge pages.
   AlignedHeap,
 }
 
-/// Purge mode for `purge(mode)`.
+/// What `purge` gives back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum PurgeMode {
-  /// Flush empty engine caches back into `GranulePool` without issuing OS memory advice.
+  /// The empty pages, spans and chunks that the engines keep. They become free granules, which every
+  /// engine of the arena can take. The system gets nothing.
   ToPool,
-  /// Run `ToPool` and then advise the OS to reclaim physical pages backing unlocked free runs.
+  /// The same, and then the RAM behind all free granules. The system takes it back, and the arena keeps
+  /// the addresses. Memory that is locked stays.
   ReleasePhysical,
 }
 
-/// Virtual-memory and backing configuration for `mem` arenas.
+/// Where the memory of an arena comes from, and what the system does with its pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(
   get(by = copy, const, attrs(inline)),
@@ -79,9 +82,10 @@ pub enum PurgeMode {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct MemoryOptions {
-  /// Requested virtual capacity in bytes for owned backings.
+  /// The length of the arena in bytes, with its own tables. It is rounded up to whole granules and
+  /// pages. An arena in memory of the caller is as long as that memory.
   virtual_capacity: usize,
-  /// Owned backing strategy (`AnonymousMmap` or `AlignedHeap`).
+  /// Where the memory comes from.
   backing: BackingKind,
   /// Which pages are brought into RAM when the arena is made. A locked arena has all of them there.
   prefault: PreFault,
@@ -91,14 +95,15 @@ pub struct MemoryOptions {
   /// Explicit huge pages stay in RAM without a lock, and no limit counts them. They are only brought
   /// in.
   mlock: bool,
-  /// Huge-page / large-page reservation policy.
+  /// How large the pages of the arena are.
   ///
   /// With [`HugePagePolicy::Transparent`], an arena that is as long as a huge page begins at one.
   /// Only whole ones inside the arena can be huge, so the best capacity is a multiple of their size.
   huge_pages: HugePagePolicy,
-  /// Fallback policy when explicit huge pages cannot be reserved.
+  /// What the constructor does if the system does not give it the explicit huge pages.
   huge_page_fallback: HugePageFallback,
-  /// Scrub freed user bytes before writing internal free metadata or returning tails.
+  /// Whether bytes are overwritten with zeros when the arena gets them back: a block that is freed, or
+  /// the end that a block gives up when it shrinks.
   zero_on_free: bool,
 }
 
@@ -108,7 +113,7 @@ impl MemoryOptions {
   pub(crate) const NO_MLOCK: InitError =
     InitError::UnsupportedOption(BadOption::new("memory.mlock"));
 
-  /// Creates default memory options (`64 MiB` virtual capacity).
+  /// 64 MiB of ordinary pages, which are neither locked nor brought in before they are used.
   #[inline]
   pub const fn new() -> Self {
     #[cfg(all(feature = "std", not(target_family = "wasm")))]
@@ -135,7 +140,10 @@ impl Default for MemoryOptions {
   }
 }
 
-/// Configuration for the epoch bump engine (`LocalEpochArena` and the epoch views).
+/// The options of the [`Epoch`](super::Epoch) engine, which allocates at a cursor.
+///
+/// It takes its memory from the arena in chunks. A chunk can be used again when all of its blocks are
+/// free.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(
   get(by = copy, const, attrs(inline)),
@@ -146,18 +154,23 @@ impl Default for MemoryOptions {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct EpochOptions {
-  /// Target size in bytes of each ordinary epoch chunk (rounded up to a multiple of granule size).
-  chunk_size: usize,
-  /// Number of ordinary chunks eagerly acquired at initialization (`0` enables lazy first-alloc init).
+  /// The length of a chunk in bytes, rounded up to whole granules.
   ///
-  /// `purge` leaves the engine as many, but they are no reserve: if an arena can serve a request only
-  /// with the memory of a chunk that has no live block, it does.
+  /// If the arena has no free run of that length, a chunk is only as long as its first block needs.
+  chunk_size: usize,
+  /// How many chunks a local arena takes when it is made. With 0, it takes the first one with its first
+  /// block, as every shard of a shared arena does.
+  ///
+  /// An engine also keeps as many chunks without a block for later, and `purge` leaves them there. They
+  /// are no reserve: if an arena can serve a request only with their memory, it does.
   initial_chunks: usize,
-  /// Optional hard cap on the owned chunks. A block that is larger than `chunk_size` gets a chunk of
-  /// its own, which counts like any other. A chunk that is shorter, because the pool had no longer
-  /// run, counts only as the part of a chunk that it is.
+  /// How many chunks the arena can have at once, in all of its shards together. `None` is no limit.
+  ///
+  /// A block that is larger than `chunk_size` gets a chunk of its own, which counts like any other. A
+  /// chunk that is shorter counts only as the part of a chunk that it is.
   max_chunks: Option<usize>,
-  /// Whether idle chunks above `initial_chunks` are automatically returned to `GranulePool`.
+  /// Whether an engine that has `initial_chunks` chunks without a block gives the next one back to the
+  /// arena at once. Otherwise it keeps all of them until somebody calls `purge`.
   release_excess_chunks: bool,
 }
 
@@ -167,7 +180,7 @@ impl EpochOptions {
   pub(crate) const BAD_MAX_CHUNKS: InitError =
     InitError::InvalidOptions(BadOption::new("epoch.max_chunks"));
 
-  /// Creates default epoch options (`1 MiB` chunks, `1` initial chunk, unbounded max chunks).
+  /// Chunks of 1 MiB, one of them from the start, and no limit.
   #[inline]
   pub const fn new() -> Self {
     Self {
@@ -186,7 +199,10 @@ impl Default for EpochOptions {
   }
 }
 
-/// Configuration for the TLSF engine (`TlsfCore` / `LocalTlsfArena` and composite TLSF views).
+/// The options of the [`Tlsf`](super::Tlsf) engine, which serves blocks of every size in constant time.
+///
+/// It takes its memory from the arena in spans. An arena with this engine alone is one span, so the
+/// options about spans do not count there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(
   get(by = copy, const, attrs(inline)),
@@ -197,28 +213,26 @@ impl Default for EpochOptions {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct TlsfOptions {
-  /// Target size in bytes of each fresh composite TLSF span (rounded up to a multiple of granule
-  /// size). Ignored by standalone `LocalTlsfArena`.
+  /// The length of a span in bytes, rounded up to whole granules.
   ///
   /// If the arena has no free run of that length, a span is only as long as its first block needs.
   span_size: usize,
-  /// Size threshold in bytes at or above which composite arenas route directly to `HugeSpan`
-  /// (rounded up to a multiple of granule size; defaults to `1 MiB`).
+  /// From this size on, in bytes and rounded up to whole granules, a block gets granules of its own.
   ///
-  /// A smaller block gets granules of its own only if no span can hold it.
+  /// A smaller one gets them only if no span can hold it.
   huge_direct_threshold: usize,
-  /// Minimum remainder size in bytes required to split a carved or grown/shrunk block. The
-  /// effective threshold is `max(M, split_threshold)`.
+  /// What a free block must have left over, in bytes, to be split. Otherwise the whole of it is given
+  /// out. The engine splits off no less than its smallest block, so 0 is that.
   split_threshold: usize,
-  /// Whether `grow` / `grow_zeroed` attempts to expand in place into a free physical successor.
+  /// Whether a block that grows takes the free memory behind it, if there is enough. Otherwise it always
+  /// moves.
   in_place_grow: bool,
-  /// Maximum number of empty composite TLSF spans cached before retiring directly to the pool.
+  /// How many spans without a block the engine keeps. In a shared arena, every shard has an engine.
   empty_span_cache_limit: usize,
 }
 
 impl TlsfOptions {
-  /// Creates default TLSF options (`4 MiB` composite spans, `1 MiB` huge-direct threshold,
-  /// minimum-block split threshold, in-place grow enabled, cache limit `2`).
+  /// Spans of 4 MiB, of which two are kept empty. Blocks from 1 MiB on get granules of their own.
   #[inline]
   pub const fn new() -> Self {
     Self {
@@ -269,8 +283,10 @@ impl Default for TlsfOptions {
   }
 }
 
-/// Configuration for the small-object slab engine (`LocalSlabArena` and composite
-/// slab views).
+/// The options of the [`Slab`](super::Slab) engine, which serves blocks of a few sizes from pages of
+/// slots.
+///
+/// The sizes and the length of a page are constants of the [`Config`](super::Config).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(
   get(by = copy, const, attrs(inline)),
@@ -281,13 +297,13 @@ impl Default for TlsfOptions {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct SlabOptions {
-  /// Maximum number of empty slab pages cached per size class before returning excess empty pages
-  /// immediately to `GranulePool`.
+  /// How many pages without a block the engine keeps for each size class. In a shared arena, every shard
+  /// has an engine.
   empty_page_cache_limit: usize,
 }
 
 impl SlabOptions {
-  /// Creates default slab options (`2` cached empty pages per size class).
+  /// Two empty pages are kept for each size class.
   #[inline]
   pub const fn new() -> Self {
     Self {
@@ -303,7 +319,10 @@ impl Default for SlabOptions {
   }
 }
 
-/// Configuration for concurrent (`Send + Sync`) sharded arenas.
+/// The options that only a [`SyncArena`](super::SyncArena) has.
+///
+/// Each thread allocates from a shard of its own, and a shard has its own engines. What another thread
+/// frees waits in the shard until its thread collects it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(
   get(by = copy, const, attrs(inline)),
@@ -314,23 +333,21 @@ impl Default for SlabOptions {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct SyncOptions {
-  /// Maximum number of dynamic thread-owned shards (`1..=4095`).
+  /// How many threads can have a shard of their own at once, from 1 to 4095.
   ///
   /// Every shard takes memory from the arena in units of its own: a TLSF span, an epoch chunk, and a
   /// granule for each size class that its thread uses. All shards together need the sum of these,
   /// times `max_shards`. A thread that finds no room for a whole span or chunk gets one that is only
   /// as long as its first block needs.
   ///
-  /// An additional permanent shared overflow shard (`index = max_shards`) always exists for
-  /// threads beyond this count, non-native-TLS or `no_std + alloc` callers, and thread-teardown
-  /// callers.
+  /// There is one more, which all others share: threads beyond this count, a thread that is ending, and
+  /// every thread on a target without native thread-locals or without `std`.
   max_shards: u16,
-  /// Maximum number of remote-free nodes opportunistically drained on a local fast-path
-  /// `allocate` before proceeding (`0` disables opportunistic fast-path draining; slow paths,
-  /// `stats`, `purge`, scavenge, and `Drop` always drain completely).
+  /// After how many allocations a thread collects what others have freed in its shard, and how many
+  /// blocks it takes at most each time. With 0, it does so only when its shard has no room.
   ///
-  /// The same count decides when a thread that has found no free shard looks for one again. With `0`,
-  /// it does so at each allocation.
+  /// The same count decides when a thread that has found no free shard looks for one again. With 0, it
+  /// does so at each allocation.
   remote_drain_batch: u16,
   /// Whether an allocation that finds no room, or that `EpochOptions::max_chunks` rules out, makes a
   /// pass over all shards and tries once more. The pass gives everything back that no block needs:
@@ -345,14 +362,10 @@ pub struct SyncOptions {
 }
 
 impl SyncOptions {
-  /// Maximum valid dynamic shard count (`4095`).
-  ///
-  /// Index `max_shards` is reserved for the permanent overflow shard, fitting all shard indices
-  /// `0..=4095` into 12 bits of the atomic page map entry.
+  /// The largest `max_shards`.
   pub const MAX_DYNAMIC_SHARDS: u16 = 4095;
 
-  /// Creates default concurrent arena options (`32` dynamic shards, `64`-node fast-path remote
-  /// drain batch, automatic scavenge on pool or chunk-cap exhaustion enabled).
+  /// 32 shards, which collect after 64 allocations, and a pass over all of them if there is no room.
   #[inline]
   pub const fn new() -> Self {
     Self {
@@ -370,7 +383,10 @@ impl Default for SyncOptions {
   }
 }
 
-/// Top-level configuration for `mem` arenas.
+/// What is said about an arena when it is made. A [`Config`](super::Config) says the rest at compile
+/// time.
+///
+/// An arena reads only the options of the engines that it has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(
   get(by = copy, const, attrs(inline)),
@@ -381,20 +397,20 @@ impl Default for SyncOptions {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct Options {
-  /// Virtual-memory and backing configuration.
+  /// The memory.
   memory: MemoryOptions,
-  /// Epoch engine configuration.
+  /// The epoch engine.
   epoch: EpochOptions,
-  /// TLSF engine configuration.
+  /// The TLSF engine.
   tlsf: TlsfOptions,
-  /// Slab engine configuration.
+  /// The slab engine.
   slab: SlabOptions,
-  /// Concurrent sharded arena configuration.
+  /// The shards of a shared arena.
   sync: SyncOptions,
 }
 
 impl Options {
-  /// Creates default arena options.
+  /// The defaults of all parts.
   #[inline]
   pub const fn new() -> Self {
     Self {
