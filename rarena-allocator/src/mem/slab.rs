@@ -17,7 +17,7 @@ use core::{
 use super::{config::Params, engine::Hybrid, granule::MetadataLayout};
 use super::{
   config::{
-    BitmapTier, ClassGeom, ClassTable, Config, LUT_NONE, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN,
+    BitmapTier, ClassGeom, ClassTable, Config, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN,
     assert_slab_config, bitmap_words,
   },
   error::InitError,
@@ -509,6 +509,8 @@ pub struct SlabEngine<C> {
   full_head: [u32; MAX_SLAB_CLASSES],
   empty_head: [u32; MAX_SLAB_CLASSES],
   empty_count: [u32; MAX_SLAB_CLASSES],
+  /// The sum of `empty_count`.
+  empty_pages: u32,
   _config: PhantomData<C>,
 }
 
@@ -545,6 +547,7 @@ impl<C: Config> SlabEngine<C> {
       full_head: [DESC_NONE; MAX_SLAB_CLASSES],
       empty_head: [DESC_NONE; MAX_SLAB_CLASSES],
       empty_count: [0; MAX_SLAB_CLASSES],
+      empty_pages: 0,
       _config: PhantomData,
     })
   }
@@ -800,6 +803,7 @@ impl<C: Config> SlabEngine<C> {
     }
     if let Some(cnt) = self.empty_count.get_mut(cls) {
       *cnt -= 1;
+      self.empty_pages -= 1;
     }
     if let Some(slot) = self.partial_head.get_mut(cls) {
       *slot = pid;
@@ -865,68 +869,84 @@ impl<C: Config> SlabEngine<C> {
     Ok(meta_ptr)
   }
 
-  /// Resolves a `Partial` page for requests outside the direct-mapped small-size fast path.
-  #[inline(never)]
-  fn allocate_general_meta(
-    &mut self,
-    pool: &mut GranulePool<C>,
-    size: usize,
-    align: usize,
-  ) -> Result<NonNull<u8>, AllocError> {
-    let cls = ClassTable::<C>::class_for_general(size, align).ok_or(AllocError)?;
-    if let Some(ptr) = self.partial_meta.get(cls).copied().flatten() {
-      return Ok(ptr);
-    }
-    let empty_id = self.empty_head.get(cls).copied().unwrap_or(DESC_NONE);
-    if empty_id != DESC_NONE {
-      return Ok(self.reactivate_empty_page(cls, empty_id));
-    }
-    self.acquire_fresh_page(pool, cls)
-  }
-
-  /// Cold miss path for direct-mapped small allocations (`size <= 256 * MIN_GUARANTEED_ALIGN`).
-  #[cold]
-  #[inline(never)]
-  fn acquire_partial_page_for_small_idx(
-    &mut self,
-    pool: &mut GranulePool<C>,
-    idx: usize,
-  ) -> Result<NonNull<u8>, AllocError> {
-    let cls = ClassTable::<C>::LUT_SMALL
-      .get(idx)
-      .copied()
-      .filter(|&c| c != LUT_NONE)
-      .ok_or(AllocError)? as usize;
-    let empty_id = self.empty_head.get(cls).copied().unwrap_or(DESC_NONE);
-    if empty_id != DESC_NONE {
-      return Ok(self.reactivate_empty_page(cls, empty_id));
-    }
-    self.acquire_fresh_page(pool, cls)
-  }
-
-  /// Allocates a slot fitting `layout` using direct-mapped peek-not-pop `Partial` lookup.
+  /// The index of a layout in `direct_meta`, if it is small enough for that table.
   #[inline(always)]
+  fn direct_index(layout: Layout) -> Option<usize> {
+    let small = layout.size() <= 256 * MIN_GUARANTEED_ALIGN;
+    (small && layout.align() <= MIN_GUARANTEED_ALIGN).then(|| {
+      (layout.size() + (MIN_GUARANTEED_ALIGN - 1)) >> MIN_GUARANTEED_ALIGN.trailing_zeros()
+    })
+  }
+
+  /// Allocates a slot fitting `layout` using direct-mapped peek-not-pop `Partial` lookup, and nothing
+  /// else.
+  #[inline(always)]
+  pub(crate) fn allocate_at_hand(&mut self, layout: Layout, zeroed: bool) -> Option<NonNull<[u8]>> {
+    let meta = self
+      .direct_meta
+      .get(Self::direct_index(layout)?)
+      .copied()??;
+    self.allocate_in_page(meta, zeroed).ok()
+  }
+
+  /// Whether a slot of some class can fit `layout`.
+  #[inline(always)]
+  pub(crate) fn may_fit(layout: Layout) -> bool {
+    layout.size().max(layout.align()) <= (1usize << C::SMALL_MAX_SHIFT)
+  }
+
+  /// Allocates a slot fitting `layout` in a page that the engine has: a `Partial` one, or an empty one
+  /// that it has kept.
+  #[inline(always)]
+  pub(crate) fn allocate_cached(&mut self, layout: Layout, zeroed: bool) -> Option<NonNull<[u8]>> {
+    let cls = ClassTable::<C>::class_for(layout.size(), layout.align())?;
+    let meta = match self.partial_meta.get(cls).copied()? {
+      Some(meta) => meta,
+      None => {
+        let empty_id = self.empty_head.get(cls).copied()?;
+        if empty_id == DESC_NONE {
+          return None;
+        }
+        self.reactivate_empty_page(cls, empty_id)
+      }
+    };
+    self.allocate_in_page(meta, zeroed).ok()
+  }
+
+  /// Allocates a slot fitting `layout` in a fresh page.
+  #[inline]
+  pub(crate) fn allocate_fresh(
+    &mut self,
+    pool: &mut GranulePool<C>,
+    layout: Layout,
+    zeroed: bool,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    let cls = ClassTable::<C>::class_for(layout.size(), layout.align()).ok_or(AllocError)?;
+    let meta = self.acquire_fresh_page(pool, cls)?;
+    self.allocate_in_page(meta, zeroed)
+  }
+
+  /// Allocates a slot fitting `layout`, wherever there is one.
+  #[cfg(test)]
   pub(crate) fn allocate(
     &mut self,
     pool: &mut GranulePool<C>,
     layout: Layout,
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, AllocError> {
-    let size = layout.size();
-    let align = layout.align();
-    let meta_raw = if size <= 256 * MIN_GUARANTEED_ALIGN && align <= MIN_GUARANTEED_ALIGN {
-      let idx = (size + (MIN_GUARANTEED_ALIGN - 1)) >> MIN_GUARANTEED_ALIGN.trailing_zeros();
-      match self.direct_meta.get(idx).copied().flatten() {
-        Some(ptr) => ptr,
-        None => self.acquire_partial_page_for_small_idx(pool, idx)?,
-      }
-    } else {
-      if size.max(align) > (1usize << C::SMALL_MAX_SHIFT) {
-        return Err(AllocError);
-      }
-      self.allocate_general_meta(pool, size, align)?
-    };
+    match self.allocate_cached(layout, zeroed) {
+      Some(block) => Ok(block),
+      None => self.allocate_fresh(pool, layout, zeroed),
+    }
+  }
 
+  /// Allocates a slot of the `Partial` page with the descriptor `meta_raw`.
+  #[inline(always)]
+  fn allocate_in_page(
+    &mut self,
+    meta_raw: NonNull<u8>,
+    zeroed: bool,
+  ) -> Result<NonNull<[u8]>, AllocError> {
     // Keep `partial_head[cls]` linked across the allocation unless this slot fills the page.
     let access = self.access();
     let (slot_ptr, slot_size, became_full, cls) = {
@@ -1023,6 +1043,7 @@ impl<C: Config> SlabEngine<C> {
         }
         if let Some(cnt) = self.empty_count.get_mut(cls) {
           *cnt += 1;
+          self.empty_pages += 1;
         }
       } else {
         self.retire_page(pool, pid);
@@ -1167,12 +1188,19 @@ impl<C: Config> SlabEngine<C> {
         Self::unlink(&mut self.empty_head, &mut self.descriptors, cls, pid);
         if let Some(cnt) = self.empty_count.get_mut(cls) {
           *cnt -= 1;
+          self.empty_pages -= 1;
         }
         self.retire_page(pool, pid);
         returned_pages += 1;
       }
     }
     returned_pages.saturating_mul(granule_size(C::GRANULE_SHIFT))
+  }
+
+  /// Whether a purge would give a page back.
+  #[inline]
+  pub(crate) fn has_empty_pages(&self) -> bool {
+    self.empty_pages != 0
   }
 
   /// Flushes all `EmptyCached` slab pages back to `GranulePool`, returning flushed bytes.
@@ -1490,6 +1518,7 @@ impl<C: Config> SlabEngine<C> {
       assert!(empty_seen as usize <= self.empty_page_cache_limit);
     }
 
+    assert_eq!(self.empty_pages, self.empty_count.iter().sum::<u32>());
     assert!(self.direct_meta[0].is_none());
     let lut = &ClassTable::<C>::LUT_SMALL;
     for (k, &cached) in self.direct_meta.iter().enumerate().skip(1) {

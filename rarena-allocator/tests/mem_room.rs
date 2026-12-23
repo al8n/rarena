@@ -13,9 +13,10 @@ use core::{
 };
 
 use rarena_allocator::mem::{
-  ArenaStats, BackingKind, EpochOptions, InitError, LocalHybridArena, LocalSlabTlsfArena,
-  LocalTlsfEpochArena, MemoryOptions, Options, PoolStats, PurgeMode, SyncHybridArena,
-  SyncSlabTlsfArena, SyncTlsfArena, SyncTlsfEpochArena, TlsfOptions,
+  ArenaStats, BackingKind, DiagnosticsSnapshot, EpochOptions, InitError, LocalEpochArena,
+  LocalHybridArena, LocalSlabArena, LocalSlabEpochArena, LocalSlabTlsfArena, LocalTlsfEpochArena,
+  MemoryOptions, Options, PoolStats, PurgeMode, SyncHybridArena, SyncSlabTlsfArena, SyncTlsfArena,
+  SyncTlsfEpochArena, TlsfOptions,
 };
 
 const KIB: usize = 1 << 10;
@@ -27,6 +28,7 @@ const CAPACITY: usize = if cfg!(miri) { 8 * MIB } else { 64 * MIB };
 trait Arena: Allocator + Sized {
   fn try_new(opts: Options) -> Result<Self, InitError>;
   fn stats(&self) -> ArenaStats;
+  fn take_diagnostics(&self) -> DiagnosticsSnapshot;
   fn purge(&self);
 
   fn pool(&self) -> PoolStats {
@@ -106,6 +108,10 @@ macro_rules! impl_arena {
         $unwrap!($name::stats(self))
       }
 
+      fn take_diagnostics(&self) -> DiagnosticsSnapshot {
+        $unwrap!($name::take_diagnostics(self))
+      }
+
       fn purge(&self) {
         $unwrap!($name::purge(self, PurgeMode::ToPool));
       }
@@ -124,6 +130,9 @@ macro_rules! impl_epoch_arena {
 }
 
 impl_arena!(
+  LocalSlabArena => fallible,
+  LocalEpochArena => fallible,
+  LocalSlabEpochArena => fallible,
   LocalSlabTlsfArena => fallible,
   LocalTlsfEpochArena => fallible,
   LocalHybridArena => fallible,
@@ -133,7 +142,7 @@ impl_arena!(
   SyncHybridArena => infallible,
 );
 
-impl_epoch_arena!(LocalTlsfEpochArena, LocalHybridArena);
+impl_epoch_arena!(LocalSlabEpochArena, LocalTlsfEpochArena, LocalHybridArena);
 
 /// Runs a function as a test for each arena that is named after it.
 macro_rules! test_for {
@@ -161,6 +170,28 @@ test_for!(
     local_tlsf_epoch LocalTlsfEpochArena,
     local_hybrid LocalHybridArena;
   epoch_view_serves_from_single_granules:
+    local_tlsf_epoch LocalTlsfEpochArena,
+    local_hybrid LocalHybridArena;
+  size_between_span_and_threshold:
+    local_slab_tlsf LocalSlabTlsfArena,
+    local_tlsf_epoch LocalTlsfEpochArena,
+    local_hybrid LocalHybridArena;
+  empty_arena_serves_half_of_itself:
+    local_slab_tlsf LocalSlabTlsfArena,
+    local_tlsf_epoch LocalTlsfEpochArena,
+    local_hybrid LocalHybridArena;
+  a_cached_page_serves_another_size:
+    local_slab LocalSlabArena,
+    local_slab_tlsf LocalSlabTlsfArena,
+    local_slab_epoch LocalSlabEpochArena,
+    local_hybrid LocalHybridArena;
+  an_empty_chunk_serves_another_size:
+    local_epoch LocalEpochArena,
+    local_slab_epoch LocalSlabEpochArena,
+    local_tlsf_epoch LocalTlsfEpochArena,
+    local_hybrid LocalHybridArena;
+  the_last_search_looks_at_every_run:
+    local_slab_tlsf LocalSlabTlsfArena,
     local_tlsf_epoch LocalTlsfEpochArena,
     local_hybrid LocalHybridArena;
 );
@@ -277,5 +308,143 @@ fn epoch_view_serves_from_single_granules<A: EpochArena>() {
     assert_eq!(arena.stats().total_live_allocs(), 0);
     // The active one stays.
     assert_eq!(arena.stats().epoch().unwrap().short_chunks(), 1);
+  }
+}
+
+/// Too large for a span, and too small to go to the pool at once.
+fn size_between_span_and_threshold<A: Arena>() {
+  let tlsf = TlsfOptions::new()
+    .with_span_size(4 * GRANULE)
+    .with_huge_direct_threshold(16 * GRANULE);
+  let epoch = EpochOptions::new().with_chunk_size(GRANULE);
+  let opts = options(CAPACITY / 4).with_tlsf(tlsf).with_epoch(epoch);
+  let arena = A::try_new(opts).unwrap();
+  for size in [4 * GRANULE, 8 * GRANULE, 16 * GRANULE - 1] {
+    let block = arena.alloc(size).unwrap();
+    assert_eq!(arena.stats().tlsf().unwrap().active_spans(), 0);
+    arena.free(block);
+  }
+  // Nothing had to go back for them.
+  assert_eq!(arena.take_diagnostics().scavenge_calls(), 0);
+}
+
+/// Three spans are filled and emptied. Two of them stay with their engine until something else needs
+/// the memory.
+fn empty_arena_serves_half_of_itself<A: Arena>() {
+  let capacity = CAPACITY / 4;
+  let span = capacity / 4;
+  let tlsf = TlsfOptions::new()
+    .with_span_size(span)
+    .with_huge_direct_threshold(span / 4);
+  let epoch = EpochOptions::new().with_chunk_size(span / 4);
+  let opts = options(capacity).with_tlsf(tlsf).with_epoch(epoch);
+  let arena = A::try_new(opts).unwrap();
+  let blocks: Vec<Block> = (0..12)
+    .map(|_| arena.alloc(span / 4 - 48).unwrap())
+    .collect();
+  for block in blocks {
+    arena.free(block);
+  }
+  assert_eq!(arena.stats().tlsf().unwrap().empty_cached_spans(), 2);
+
+  // More than the arena has. The spans stay where they are.
+  assert!(arena.alloc(capacity).is_none());
+  assert_eq!(arena.stats().tlsf().unwrap().empty_cached_spans(), 2);
+  assert_eq!(arena.take_diagnostics().scavenge_calls(), 0);
+
+  let half = arena.alloc(capacity / 2).unwrap();
+  let diagnostics = arena.take_diagnostics();
+  assert_eq!(diagnostics.scavenge_calls(), 1);
+  assert_eq!(diagnostics.purge_calls(), 0);
+  assert_eq!(diagnostics.oom_events(), 0);
+  arena.free(half);
+}
+
+/// The pool is empty, and the last page has just lost its blocks.
+fn a_cached_page_serves_another_size<A: Arena>() {
+  let tlsf = TlsfOptions::new()
+    .with_span_size(GRANULE)
+    .with_huge_direct_threshold(GRANULE);
+  let epoch = EpochOptions::new().with_chunk_size(GRANULE);
+  let opts = options(CAPACITY / 16).with_tlsf(tlsf).with_epoch(epoch);
+  let arena = A::try_new(opts).unwrap();
+  let mut blocks = arena.fill(8 * KIB);
+  assert_eq!(arena.pool().free_granules(), 0);
+  let _ = arena.take_diagnostics();
+  for block in blocks.drain(..8) {
+    arena.free(block);
+  }
+  assert_eq!(arena.stats().slab().unwrap().empty_cached_pages(), 1);
+
+  let other = arena.alloc(64).unwrap();
+  assert_eq!(arena.take_diagnostics().scavenge_calls(), 1);
+  // Nothing is cached any more, and the arena is full.
+  assert!(arena.alloc(8 * KIB).is_none());
+  let diagnostics = arena.take_diagnostics();
+  assert_eq!(diagnostics.scavenge_calls(), 0);
+  assert_eq!(diagnostics.oom_events(), 1);
+  for block in blocks.into_iter().chain([other]) {
+    arena.free(block);
+  }
+}
+
+/// The first chunk of the epoch engine takes a part of the arena, but it is no reserve.
+fn an_empty_chunk_serves_another_size<A: Arena>() {
+  let tlsf = TlsfOptions::new()
+    .with_span_size(GRANULE)
+    .with_huge_direct_threshold(GRANULE);
+  let epoch = EpochOptions::new().with_chunk_size(2 * GRANULE);
+  let opts = options(CAPACITY / 16).with_tlsf(tlsf).with_epoch(epoch);
+  let arena = A::try_new(opts).unwrap();
+  assert_eq!(arena.stats().epoch().unwrap().owned_ordinary_chunks(), 1);
+  let free = arena.pool().free_granules() as usize;
+
+  // The slab arena has no larger blocks. An epoch arena has no other engine that could need them.
+  let size = if arena.stats().tlsf().is_some() || arena.stats().slab().is_none() {
+    (free + 1) * GRANULE
+  } else {
+    8 * KIB
+  };
+  let blocks = arena.fill(size);
+  assert_eq!(
+    blocks.len(),
+    if size > GRANULE { 1 } else { (free + 2) * 8 }
+  );
+  assert_eq!(arena.take_diagnostics().scavenge_calls(), 1);
+  let live = arena.stats().epoch().unwrap().epoch_region_live_allocs();
+  assert_eq!(arena.stats().epoch().unwrap().owned_ordinary_chunks(), 0);
+  assert_eq!(arena.stats().epoch().unwrap().owned_oversize_chunks(), live);
+  for block in blocks {
+    arena.free(block);
+  }
+}
+
+/// Runs of 16 and of 17 granules share a bin. The only one of 17 is the last in it.
+fn the_last_search_looks_at_every_run<A: Arena>() {
+  const OTHERS: usize = 65;
+  let tlsf = TlsfOptions::new()
+    .with_span_size(GRANULE)
+    .with_huge_direct_threshold(GRANULE);
+  let epoch = EpochOptions::new().with_chunk_size(GRANULE);
+  let capacity = (OTHERS + 2) * 18 * GRANULE;
+  let opts = options(capacity).with_tlsf(tlsf).with_epoch(epoch);
+  let arena = A::try_new(opts).unwrap();
+  let mut runs = Vec::new();
+  let mut guards = Vec::new();
+  for i in 0..=OTHERS {
+    let granules = if i == 0 { 17 } else { 16 };
+    runs.push(arena.alloc(granules * GRANULE).unwrap());
+    guards.push(arena.alloc(GRANULE).unwrap());
+  }
+  // Nothing else is long enough.
+  guards.extend(arena.fill(GRANULE));
+  for run in runs {
+    arena.free(run);
+  }
+
+  let last = arena.alloc(17 * GRANULE).unwrap();
+  assert!(arena.alloc(17 * GRANULE).is_none());
+  for block in guards.into_iter().chain([last]) {
+    arena.free(block);
   }
 }

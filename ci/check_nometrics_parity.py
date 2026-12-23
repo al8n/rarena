@@ -239,7 +239,7 @@ def strip_metrics_from_inner_rs(source: str) -> str:
     if source.count(snapshot) != 2:
         raise ValueError("Expected exactly two metrics snapshots")
     out = source.replace(snapshot, "      metrics: None,\n")
-    if re.search(r"\.\s*metrics\b|\bMETRICS_ENABLED\b|\brecord_(?!hugepage_fallback\b|purge\b)", out):
+    if re.search(r"\.\s*metrics\b|\bMETRICS_ENABLED\b|\brecord_(?!hugepage_fallback\b|purge\b|scavenge\b)", out):
         raise ValueError("Residual metrics instrumentation remained after stripping local/inner.rs")
     check_phys_len_items(out, 2)
     return out
