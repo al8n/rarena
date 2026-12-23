@@ -1029,6 +1029,64 @@ fn many_threads_free_into_the_shard_of_one() {
   assert!(arena.try_destroy().is_ok());
 }
 
+fn slab_options(granules: usize, max_shards: u16) -> Options {
+  Options::new()
+    .with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AlignedHeap)
+        .with_virtual_capacity(granules * 4096),
+    )
+    .with_sync(SyncOptions::new().with_max_shards(max_shards))
+}
+
+fn allocate_and_free(arena: &impl Allocator, layout: Layout) {
+  let block = arena.allocate(layout).unwrap();
+  // SAFETY: The block is new.
+  unsafe { arena.deallocate(block.cast(), layout) };
+}
+
+/// A full arena that has a way out does not look through its shards for each block, but the shard of a
+/// thread that ends comes back with the next one.
+#[test]
+fn few_misses_make_a_pass_with_fallback() {
+  type Arena =
+    SyncSlabArena<'static, 12, 11, Small4KClasses, IntrusiveFreelist, FallbackGlobal, NoMetrics>;
+  const MISSES: usize = 1_000;
+
+  let l2k = Layout::from_size_align(2048, 8).unwrap();
+  let arena = Arena::try_new(slab_options(16, 2)).unwrap();
+  let mut blocks = Vec::new();
+  while arena.stats().fallback_live_allocs() == 0 {
+    blocks.push(arena.allocate(l2k).unwrap());
+  }
+  let _ = arena.take_diagnostics();
+  for _ in 0..MISSES {
+    allocate_and_free(&arena, l2k);
+  }
+  let diagnostics = arena.take_diagnostics();
+  assert_eq!(diagnostics.fallback_events(), MISSES as u64);
+  assert!((1..=16).contains(&diagnostics.scavenge_calls()));
+
+  // The thread takes the other shard, although the arena has nothing for it.
+  thread::scope(|s| {
+    let ends = s.spawn(|| allocate_and_free(&arena, l2k));
+    ends.join().unwrap();
+  });
+  let shards = || {
+    let sync = arena.stats().sync().unwrap();
+    (sync.abandoned_shards(), sync.free_shards())
+  };
+  assert_eq!(shards(), (1, 0));
+  allocate_and_free(&arena, l2k);
+  assert_eq!(shards(), (0, 1));
+
+  for block in blocks {
+    // SAFETY: All of them are live, with this layout.
+    unsafe { arena.deallocate(block.cast(), l2k) };
+  }
+  assert!(arena.try_destroy().is_ok());
+}
+
 #[cfg(all(target_os = "linux", not(miri)))]
 fn read_linux_rss_anon_kb() -> Option<usize> {
   let status = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -1217,14 +1275,14 @@ fn soak_idle_producer_reclamation_pool_and_max_chunks_scavenge() {
     });
 
     ep_parked.wait();
-    // Free remotely on main thread: global `total_epoch_chunks == 1 == max_chunks` because the
-    // idle producer still owns its empty `Active` chunk!
+    // Free remotely on main thread. The idle producer still owns its empty `Active` chunk, the only
+    // one that `max_chunks` allows!
     let item = ep_handoff.lock().unwrap().take().unwrap();
     // SAFETY: `item` is live with `item.layout`.
     unsafe { ep_arena.deallocate(item.ptr, item.layout) };
 
-    // Allocating on main thread hits `total_epoch_chunks >= max_chunks` and MUST trigger
-    // `scavenge_all_shards()`, retiring the idle producer's empty chunk without producer wakeup!
+    // Allocating on main thread hits `max_chunks` and MUST make a pass over all shards, retiring the
+    // idle producer's empty chunk without producer wakeup!
     let l2 = Layout::from_size_align(64, 8).unwrap();
     let fresh = ep_arena
       .allocate(l2)

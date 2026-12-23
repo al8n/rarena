@@ -71,11 +71,17 @@
 
 `mem`, FIXES
 
-- A local arena with a pool refused sizes from 8 KiB to 1 MiB once it had no free run of 4 MiB, although
-  it could be almost empty. Now a TLSF span or an epoch chunk is only as long as it has to be if the
-  pool has no longer run, and a block that fits into no span gets granules of its own.
+- An arena with a pool refused sizes from 8 KiB to 1 MiB once it had no free run of 4 MiB, although it
+  could be almost empty. With the default options, a shared arena refused the 16th thread. Now a TLSF
+  span or an epoch chunk is only as long as it has to be if the pool has no longer run, and a block that
+  fits into no span gets granules of its own.
 - A local arena empties its caches before it refuses a request. An arena without a live block could
   refuse half of its capacity.
+- A shared arena could refuse a block although the same thread had just freed enough, if another thread
+  was looking for free memory at that moment.
+- A shared arena with `FallbackGlobal` that is full no longer looks through all its shards at each
+  allocation.
+- `allocate_zeroed` of a huge block kept all other threads out of the pool while it wrote the zeros.
 - Each engine takes the memory for its descriptors when the arena is made: 64 bytes for each granule. An
   engine that was used late took it from the middle of the free memory, and split it for ever.
 - On Linux, an arena with `HugePagePolicy::Transparent` begins at a huge page if it is long enough for

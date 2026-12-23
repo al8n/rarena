@@ -12,9 +12,9 @@ use core::{
 };
 
 #[cfg(not(all(loom, test)))]
-pub use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+pub use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
 #[cfg(all(loom, test))]
-pub use loom::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+pub use loom::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
 
 #[cfg(rarena_asan_poison)]
 use super::super::granule::{invalidate, restore};
@@ -23,7 +23,7 @@ use super::super::{
   error::InitError,
   granule::{
     DESC_NONE, GranuleBin, LINK_NONE, PARTIAL_BIN_SCAN_LIMIT, RunIndex, SLOT_BYTES, Span, SpanLink,
-    map_granule_insert, map_granule_search,
+    has_exact_bin, map_granule_insert, map_granule_search,
   },
   math::{
     MAX_GRANULES, abs_align_pad, bytes_to_granules_ceil, checked_align_up, descriptor_granules,
@@ -386,6 +386,9 @@ pub(crate) struct SyncGranulePool<C> {
   pages: NonNull<AtomicU64>,
   bins: RunIndex,
   free_count: u32,
+  /// The threads that make their last attempt. While there is one, a search looks at all runs of a bin,
+  /// and not only at the first ones.
+  pub(crate) whole_bins: u32,
   #[cfg(rarena_asan_poison)]
   poison: bool,
   _config: PhantomData<C>,
@@ -434,6 +437,7 @@ impl<C: Config> SyncGranulePool<C> {
       pages,
       bins: RunIndex::EMPTY,
       free_count: 0,
+      whole_bins: 0,
       #[cfg(rarena_asan_poison)]
       poison,
       _config: PhantomData,
@@ -647,11 +651,11 @@ impl<C: Config> SyncGranulePool<C> {
     self.free_count -= len;
   }
 
-  fn find_span(&self, req: u32) -> Option<(u32, u32)> {
+  pub(crate) fn find_span(&self, req: u32) -> Option<(u32, u32)> {
     if !(1..=MAX_GRANULES).contains(&req) {
       return None;
     }
-    if req <= 15 {
+    if has_exact_bin(req) {
       let mask = self.bins.small_bitmap & (!0u16 << (req - 1));
       if mask != 0 {
         let i = mask.trailing_zeros();
@@ -667,8 +671,13 @@ impl<C: Config> SyncGranulePool<C> {
       return Some((start, self.page_relaxed(start).free_len()?));
     }
 
+    let limit = if self.whole_bins == 0 {
+      PARTIAL_BIN_SCAN_LIMIT
+    } else {
+      usize::MAX
+    };
     let mut cur = self.bins.head(map_granule_insert(req));
-    for _ in 0..PARTIAL_BIN_SCAN_LIMIT {
+    for _ in 0..limit {
       if cur == LINK_NONE {
         break;
       }
@@ -684,7 +693,8 @@ impl<C: Config> SyncGranulePool<C> {
   /// Unlinks an aligned run of `req` granules, leaving its `PageMap` entries `Unassigned` until
   /// the caller commits and publishes ownership via `publish_span_tag`.
   pub(crate) fn alloc_untagged_aligned(&mut self, req: u32, align: usize) -> Option<Span> {
-    if !(1..=MAX_GRANULES).contains(&req) || !align.is_power_of_two() {
+    // A full arena comes here for every block that it refuses.
+    if req > self.free_count || req == 0 || !align.is_power_of_two() {
       return None;
     }
     let align_g = u32::try_from((align >> C::GRANULE_SHIFT).max(1)).ok()?;
@@ -798,11 +808,7 @@ impl<C: Config> SyncGranulePool<C> {
   }
 
   /// Allocates a direct `HugeSpan` under `pool.lock` and publishes its boundary entries.
-  pub(crate) fn alloc_huge(
-    &mut self,
-    layout: Layout,
-    zeroed: bool,
-  ) -> Result<NonNull<[u8]>, AllocError> {
+  pub(crate) fn alloc_huge(&mut self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
     let req_g = bytes_to_granules_ceil(layout.size(), C::GRANULE_SHIFT).ok_or(AllocError)?;
     let span = self
       .alloc_untagged_aligned(req_g, layout.align())
@@ -813,10 +819,6 @@ impl<C: Config> SyncGranulePool<C> {
     }
     // SAFETY: Detached span lies inside the region window and is unpoisoned.
     let ptr = unsafe { self.ptr_at(span.offset) };
-    if zeroed {
-      // SAFETY: Exclusive ownership of the newly allocated span belongs to the caller.
-      unsafe { ptr.as_ptr().write_bytes(0, span.bytes) };
-    }
     Ok(NonNull::slice_from_raw_parts(ptr, span.bytes))
   }
 

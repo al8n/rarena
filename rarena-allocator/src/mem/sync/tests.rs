@@ -299,13 +299,14 @@ mod loom_models {
   };
 
   use super::super::{
-    Ordering, REMOTE_NONE, SHARD_STATE_ABANDONED, SHARD_STATE_ACTIVE, ShardSlot, SyncEpochArena,
-    SyncSlabArena, SyncTlsfArena, pack_presence_word,
+    Ordering, REMOTE_NONE, SHARD_STATE_ABANDONED, SHARD_STATE_ACTIVE, ShardSlot, SyncCell,
+    SyncEpochArena, SyncEpochInner, SyncHandle, SyncSlabArena, SyncSlabInner, SyncTlsfArena,
+    pack_presence_word,
     pool::{AtomicBool, AtomicPtr, AtomicUsize},
     pop_remote, push_remote, tls_binding,
   };
   use crate::mem::{
-    config::SizeClassTable,
+    config::{Config, SizeClassTable},
     error::DestroyError,
     options::{
       BackingKind, DetailedMetrics, EpochOptions, MemoryOptions, Options, PurgeMode, ReturnError,
@@ -847,6 +848,99 @@ mod loom_models {
       assert!(handle.take_diagnostics().scavenge_calls() >= 1);
       assert!(handle.try_destroy().is_ok());
     });
+  }
+
+  const L64: Layout = Layout::new::<[u64; 8]>();
+  const L256: Layout = Layout::new::<[u64; 32]>();
+
+  type Handle<C> = SyncHandle<SyncCell<'static, C>>;
+
+  /// The arena has one granule, and `f` gets the block that takes it. Meanwhile another thread makes a
+  /// pass over all shards, for nothing if it comes too early.
+  ///
+  /// The block lies in the shard of the thread that calls `f`. Every other thread uses the overflow
+  /// shard.
+  fn during_a_pass<C: Config>(
+    make: fn(Options) -> Handle<C>,
+    f: impl Fn(&Handle<C>, SendPtr) + Sync + Send + 'static,
+  ) {
+    check(move || {
+      let opts = Options::new()
+        .with_memory(
+          MemoryOptions::new()
+            .with_backing(BackingKind::AlignedHeap)
+            .with_virtual_capacity(3 * 4096),
+        )
+        .with_epoch(EpochOptions::new().with_chunk_size(4096))
+        .with_sync(SyncOptions::new().with_max_shards(1));
+      let handle = make(opts);
+      let block = SendPtr(handle.allocate(L256).unwrap().cast());
+
+      let other = handle.clone();
+      let pass = thread::spawn(move || other.cell.pass_after_miss());
+      f(&handle, block);
+      pass.join().unwrap();
+      assert!(handle.try_destroy().is_ok());
+    });
+  }
+
+  fn slab_handle(opts: Options) -> SyncHandle<SyncSlabInner<'static, 12, 11, Small4KClasses>> {
+    let arena = SyncSlabArena::<12, 11, Small4KClasses>::try_new(opts);
+    arena.unwrap().into_handle()
+  }
+
+  fn epoch_handle(opts: Options) -> SyncHandle<SyncEpochInner<'static, 12>> {
+    SyncEpochArena::<12>::try_new(opts).unwrap().into_handle()
+  }
+
+  /// Gives back the block that takes the only granule.
+  fn free_the_granule<C: Config>(handle: &Handle<C>, block: SendPtr) {
+    // SAFETY: Each model frees the block of `during_a_pass` once.
+    unsafe { handle.deallocate(block.ptr(), L256) };
+  }
+
+  /// Allocates a block that needs the granule. It was free before this call, and nobody else wants it.
+  fn take_the_granule<C: Config>(handle: &Handle<C>) {
+    let block = handle.allocate(L64).expect("a pass has missed a free");
+    // SAFETY: The block is new.
+    unsafe { handle.deallocate(block.cast(), L64) };
+  }
+
+  /// The pass can have left the shard already when the free comes.
+  #[test]
+  fn loom_l5c_a_free_into_the_own_shard_during_a_pass() {
+    during_a_pass(slab_handle, |handle, block| {
+      free_the_granule(handle, block);
+      take_the_granule(handle);
+    });
+  }
+
+  /// As before, but another thread learns of the free, and is the one that needs the granule.
+  #[test]
+  fn loom_l5d_a_free_into_the_shard_of_another_thread_during_a_pass() {
+    during_a_pass(slab_handle, |handle, block| {
+      free_the_granule(handle, block);
+      let other = handle.clone();
+      let needs = thread::spawn(move || take_the_granule(&other));
+      needs.join().unwrap();
+    });
+  }
+
+  /// A free from another thread takes no lock, so only the fences order it with the pass.
+  #[test]
+  fn loom_l5e_a_free_from_another_thread_during_a_pass() {
+    fn free_and_take<C: Config>(handle: &Handle<C>, block: SendPtr) {
+      let other = handle.clone();
+      let both = thread::spawn(move || {
+        free_the_granule(&other, block);
+        take_the_granule(&other);
+      });
+      both.join().unwrap();
+    }
+    // Onto the stack of the shard.
+    during_a_pass(slab_handle, free_and_take);
+    // Into the counter of a chunk.
+    during_a_pass(epoch_handle, free_and_take);
   }
 
   #[test]
