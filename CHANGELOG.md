@@ -124,6 +124,8 @@
   engine that was used late took it from the middle of the free memory, and split it for ever.
 - On Linux, an arena with `HugePagePolicy::Transparent` begins at a huge page if it is long enough for
   one. It could begin anywhere, and got one huge page less by that.
+- `with_zero_on_free(true)` holds for the blocks of the global allocator too. The compiler could leave the
+  zeros out before a block went back, and one that was resized left its bytes behind.
 - `with_mlock(true)` no longer fails for explicit huge pages beyond the limit for locked memory. They
   stay in RAM without a lock, and no limit counts them.
 
