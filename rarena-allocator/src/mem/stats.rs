@@ -194,7 +194,8 @@ pub struct DiagnosticsSnapshot {
   pub(crate) purge_calls: u64,
   /// Non-ZST allocator or maintenance calls rejected due to an in-flight/occupied state.
   pub(crate) reentry_rejected_events: u64,
-  /// Coalesced cross-shard scavenge passes executed on concurrent arenas.
+  /// How often the arena has emptied its caches because it could not serve a request with them. For a
+  /// shared arena, that is a pass over all shards. For a local one, it counts if it gave anything back.
   pub(crate) scavenge_calls: u64,
   /// Shard-binding misses that routed to the permanent overflow shard due to shard exhaustion.
   pub(crate) shard_overflow_events: u64,
@@ -444,6 +445,7 @@ pub(crate) struct DiagnosticsCounters {
   pub(crate) fallback_events: u64,
   pub(crate) hugepage_fallback_events: u64,
   pub(crate) purge_calls: u64,
+  pub(crate) scavenge_calls: u64,
 }
 
 impl DiagnosticsCounters {
@@ -468,6 +470,11 @@ impl DiagnosticsCounters {
   }
 
   #[inline]
+  pub(crate) fn record_scavenge(&mut self) {
+    self.scavenge_calls = self.scavenge_calls.saturating_add(1);
+  }
+
+  #[inline]
   pub(crate) fn take(&mut self, reentry_rejected_events: u64) -> DiagnosticsSnapshot {
     let snap = DiagnosticsSnapshot {
       oom_events: self.oom_events,
@@ -475,13 +482,14 @@ impl DiagnosticsCounters {
       hugepage_fallback_events: self.hugepage_fallback_events,
       purge_calls: self.purge_calls,
       reentry_rejected_events,
-      scavenge_calls: 0,
+      scavenge_calls: self.scavenge_calls,
       shard_overflow_events: 0,
     };
     self.oom_events = 0;
     self.fallback_events = 0;
     self.hugepage_fallback_events = 0;
     self.purge_calls = 0;
+    self.scavenge_calls = 0;
     snap
   }
 }

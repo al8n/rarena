@@ -1526,6 +1526,58 @@ const _: () = {
   assert!(align_of::<TlsfSpanMeta>() == 64);
 };
 
+/// Where the spans of a composite lie.
+#[derive(Clone, Copy)]
+pub(crate) struct SpanWindow {
+  pub(crate) root: NonNull<u8>,
+  pub(crate) usable_len: usize,
+  /// The offset of the first granule that can belong to a span.
+  pub(crate) first: usize,
+  pub(crate) page_shift: u32,
+}
+
+impl SpanWindow {
+  /// Whether a span of `count` granules holds a block of `layout`, wherever the span begins.
+  fn always_holds<P: TlsfProfile>(self, count: u32, layout: Layout) -> bool {
+    // Every granule is as good as the first one for an alignment up to that of a granule.
+    layout.align() <= granule_size(self.page_shift)
+      && granules_to_bytes(count, self.page_shift)
+        .and_then(|bytes| self.first.checked_add(bytes))
+        .and_then(|end| SpanBounds::new::<P>(self.root, self.usable_len, self.first, end).ok())
+        .and_then(|bounds| Carve::fresh::<P>(self.root, bounds, layout))
+        .is_some()
+  }
+
+  /// The length of the next span for `layout`, in granules, where `full` is the configured one and
+  /// `free` granules are free.
+  ///
+  /// If the pool has no run of that length, a span is as short as a huge span for this block alone
+  /// would be, and small blocks can use what is left of it. `None` if the block does not fit into such
+  /// a span, or not even into one of full length: then it is better off alone.
+  pub(crate) fn next_len<P: TlsfProfile>(
+    self,
+    full: u32,
+    layout: Layout,
+    free: u32,
+    has_run: impl FnOnce(u32) -> bool,
+  ) -> Option<u32> {
+    let alone = bytes_to_granules_ceil(layout.size(), self.page_shift)?;
+    // A full arena comes here for each block that it refuses.
+    if alone > free {
+      return None;
+    }
+    // Where a span begins decides about a stricter alignment. The transaction finds out.
+    let overaligned = layout.align() > granule_size(self.page_shift);
+    if !overaligned && !self.always_holds::<P>(full, layout) {
+      return None;
+    }
+    if has_run(full) {
+      return Some(full);
+    }
+    (alone < full && self.always_holds::<P>(alone, layout)).then_some(alone)
+  }
+}
+
 /// TLSF over spans of a granule pool.
 pub struct SpanTlsf<P: TlsfProfile, C> {
   core: TlsfCore<P>,
@@ -1656,36 +1708,6 @@ impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
     Ok(block)
   }
 
-  /// Whether a span of `count` granules holds a block of `layout`, wherever the span begins.
-  fn always_holds(&self, pool: &GranulePool<C>, count: u32, layout: Layout) -> bool {
-    // Every granule is as good as the first one for an alignment up to that of a granule.
-    let start = pool.metadata_reserved_bytes();
-    layout.align() <= granule_size(C::GRANULE_SHIFT)
-      && granules_to_bytes(count, C::GRANULE_SHIFT)
-        .and_then(|bytes| start.checked_add(bytes))
-        .and_then(|end| SpanBounds::new::<P>(self.root, self.usable_len, start, end).ok())
-        .and_then(|bounds| Carve::fresh::<P>(self.root, bounds, layout))
-        .is_some()
-  }
-
-  /// The length of the next span for `layout`, in granules.
-  ///
-  /// If the pool has no run of the configured length, a span is as short as a huge span for this
-  /// block alone would be, and small blocks can use what is left of it. `None` if the block does not
-  /// fit into such a span, or not even into one of full length: then it is better off alone.
-  fn fresh_len(&self, pool: &GranulePool<C>, layout: Layout) -> Option<u32> {
-    // Where a span begins decides about a stricter alignment. The transaction finds out.
-    let overaligned = layout.align() > granule_size(C::GRANULE_SHIFT);
-    if !overaligned && !self.always_holds(pool, self.span_granules, layout) {
-      return None;
-    }
-    if pool.find_span(self.span_granules).is_some() {
-      return Some(self.span_granules);
-    }
-    let alone = bytes_to_granules_ceil(layout.size(), C::GRANULE_SHIFT)?;
-    (alone < self.span_granules && self.always_holds(pool, alone, layout)).then_some(alone)
-  }
-
   #[cold]
   fn acquire_fresh(
     &mut self,
@@ -1694,7 +1716,20 @@ impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, AllocError> {
     let root = self.root;
-    let count = self.fresh_len(pool, layout).ok_or(AllocError)?;
+    let window = SpanWindow {
+      root,
+      usable_len: self.usable_len,
+      first: pool.metadata_reserved_bytes(),
+      page_shift: C::GRANULE_SHIFT,
+    };
+    let count = window
+      .next_len::<P>(
+        self.span_granules,
+        layout,
+        pool.free_granule_count(),
+        |count| pool.find_span(count).is_some(),
+      )
+      .ok_or(AllocError)?;
     let (_, (_, plan)) = self.descriptors.acquire(
       pool,
       count,
@@ -1897,6 +1932,12 @@ impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
   ) -> usize {
     self.options.set_empty_span_cache_limit(limit);
     self.drain_to(pool, limit)
+  }
+
+  /// Whether a purge would give a span back.
+  #[inline]
+  pub(crate) fn has_empty_spans(&self) -> bool {
+    self.empty_spans_cached != 0
   }
 
   pub(crate) fn purge_to_pool(&mut self, pool: &mut GranulePool<C>) -> usize {

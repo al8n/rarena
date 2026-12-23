@@ -431,6 +431,7 @@ fn c9_detailed_metrics_10_row_accounting_and_diagnostics() {
   );
 
   // Tight 4-granule AlignedHeap region (1 meta + 3 data; 1 InternalMeta + 1 ordinary 4 KiB chunk -> 1 free data granule).
+  // An empty chunk goes back to the pool for a request that needs it, so 2 granules can be had and 3 cannot.
   let opts = Options::new()
     .with_memory(
       MemoryOptions::new()
@@ -447,11 +448,8 @@ fn c9_detailed_metrics_10_row_accounting_and_diagnostics() {
   // 1. ReturnError: verify OOM increments failed_alloc_count + oom_events without touching live/peak/bytes_requested_total.
   let ret_arena =
     LocalEpochArena::<12, true, true, ReturnError, DetailedMetrics>::try_new(opts).expect("ret");
-  assert!(
-    ret_arena
-      .allocate(Layout::from_size_align(8192, 8).unwrap())
-      .is_err()
-  );
+  let l12k = Layout::from_size_align(12_288, 8).unwrap();
+  assert!(ret_arena.allocate(l12k).is_err());
   let st = ret_arena.stats().unwrap();
   let m = st.metrics().unwrap();
   assert_eq!(m.failed_alloc_count(), 1);
@@ -525,16 +523,16 @@ fn c9_detailed_metrics_10_row_accounting_and_diagnostics() {
   assert_eq!(m.fallback_alloc_count(), 1);
   assert_eq!(m.in_place_grow_hits(), 1);
 
-  // Direct Global alloc (8192):
-  let p_glb2 = fb.allocate_zeroed(l8k).unwrap();
+  // Direct Global alloc (12288):
+  let p_glb2 = fb.allocate_zeroed(l12k).unwrap();
   assert_eq!(fb.stats().unwrap().fallback_live_allocs(), 2);
   assert_eq!(fb.take_diagnostics().unwrap().fallback_events(), 1);
 
   // Mixed shrink(nonzero -> 0) on Global pointer: counts as dealloc_count += 1, NOT realloc_count!
   let prev_reallocs = fb.stats().unwrap().metrics().unwrap().realloc_count();
   let z0 = Layout::from_size_align(0, 8).unwrap();
-  // SAFETY: p_glb2 is live on Global with l8k.
-  let _ = unsafe { fb.shrink(p_glb2.cast(), l8k, z0) }.unwrap();
+  // SAFETY: p_glb2 is live on Global with l12k.
+  let _ = unsafe { fb.shrink(p_glb2.cast(), l12k, z0) }.unwrap();
   let st = fb.stats().unwrap();
   let m = st.metrics().unwrap();
   assert_eq!(st.fallback_live_allocs(), 1);
