@@ -1477,7 +1477,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
     let minimum = Shard::<C>::min_granules(&opts)?;
     let directories = Self::SLAB as usize + Self::SPANS as usize + Self::EPOCH as usize;
     let layout = SyncMetadataLayout::new(C::GRANULE_SHIFT, region.usable_len, directories)?;
-    if (layout.num_data_granules() as usize) < minimum {
+    if (layout.num_span_granules() as usize) < minimum {
       return Err(InitError::CapacityTooSmall);
     }
     region.initialize(layout.metadata_reserved_bytes, opts.memory())?;
@@ -2170,7 +2170,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
             );
           }
         } else if let Some(epoch_dir) = self.epoch_dir {
-          // SAFETY: `desc_id` was published via `PageMap` `Release` after `epoch_dir` `Release`.
+          // SAFETY: The page map names `desc_id` for the chunk of this live block.
           let chunk_ptr = unsafe {
             lookup_dir_slot::<SyncChunkMeta>(C::GRANULE_SHIFT, epoch_dir, desc_id).as_ptr()
           };
@@ -2480,7 +2480,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
     match owner {
       SyncPageOwner::BumpEpoch { desc_id, .. } => {
         if let Some(epoch_dir) = self.epoch_dir {
-          // SAFETY: `desc_id` was published via `PageMap` `Release` after `epoch_dir` `Release`.
+          // SAFETY: The page map names `desc_id` for the chunk of this live block.
           let chunk_ptr = unsafe {
             lookup_dir_slot::<SyncChunkMeta>(C::GRANULE_SHIFT, epoch_dir, desc_id).as_ptr()
           };

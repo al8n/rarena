@@ -26,9 +26,9 @@ use super::super::{
     map_granule_insert, map_granule_search,
   },
   math::{
-    MAX_GRANULES, abs_align_pad, bytes_to_granules_ceil, checked_align_up, granule_range_bytes,
-    granule_size, granules_to_bytes, is_valid_page_shift, meta_granules_for_descriptors,
-    metas_per_granule,
+    MAX_GRANULES, abs_align_pad, bytes_to_granules_ceil, checked_align_up, descriptor_granules,
+    granule_range_bytes, granule_size, granules_to_bytes, is_valid_page_shift,
+    meta_granules_for_descriptors, metas_per_granule,
   },
 };
 
@@ -237,13 +237,16 @@ impl SyncTagMode {
 /// `AtomicPtr<u8>`, `SpanLinks`, and aligned 64-bit `AtomicU64` `PageMap`).
 #[derive(Clone, Copy, Debug)]
 pub struct SyncMetadataLayout {
-  pub(crate) dir_len: usize,
+  #[cfg(test)]
+  dir_len: usize,
   dir_bytes_each: usize,
   directories: usize,
   links_off: usize,
   pub(crate) pagemap_off: usize,
   pub(crate) metadata_reserved_bytes: usize,
   num_data_granules: u32,
+  /// The data granules that hold the descriptors of each engine.
+  descriptor_granules: u32,
 }
 
 impl SyncMetadataLayout {
@@ -297,14 +300,17 @@ impl SyncMetadataLayout {
     if reserved as usize >= total {
       return Err(InitError::CapacityTooSmall);
     }
+    let num_data_granules = (total as u32) - reserved;
     Ok(Self {
+      #[cfg(test)]
       dir_len,
       dir_bytes_each,
       directories,
       links_off,
       pagemap_off,
       metadata_reserved_bytes: granules_to_bytes(reserved, page_shift).ok_or(overflow)?,
-      num_data_granules: (total as u32) - reserved,
+      num_data_granules,
+      descriptor_granules: descriptor_granules(num_data_granules, directories as u32, page_shift),
     })
   }
 
@@ -321,6 +327,14 @@ impl SyncMetadataLayout {
     self.num_data_granules
   }
 
+  /// The data granules that are left when every engine has its descriptors.
+  #[inline]
+  pub(crate) fn num_span_granules(&self) -> u32 {
+    self
+      .num_data_granules
+      .saturating_sub(self.descriptor_granules * self.directories as u32)
+  }
+
   #[cfg(test)]
   pub(crate) fn table_offsets(&self) -> (usize, usize, usize, usize, usize) {
     (
@@ -333,13 +347,14 @@ impl SyncMetadataLayout {
   }
 }
 
-/// Resolves a 64-byte descriptor slot from an atomic descriptor directory without holding
-/// `pool.lock`, synchronizing with the directory publication store via `Acquire`.
+/// Resolves a 64-byte descriptor slot from a descriptor directory without holding `pool.lock`.
+///
+/// Nothing changes a directory after the constructor of the arena, so it needs no synchronization of
+/// its own.
 ///
 /// # Safety
-/// `directory` must be a valid initialized atomic descriptor directory for a region with
-/// `page_shift >= 6`, and `id` must refer to a descriptor whose directory slot was published via
-/// `Release` before this lookup.
+/// `directory` must be the descriptor directory of a live region with `page_shift >= 6`, and `id`
+/// must be one of its descriptors.
 #[inline(always)]
 pub(crate) unsafe fn lookup_dir_slot<T>(
   page_shift: u32,
@@ -351,9 +366,9 @@ pub(crate) unsafe fn lookup_dir_slot<T>(
   let mask = (1usize << shift) - 1;
   let dir_idx = (id >> shift) as usize;
   let slot_idx = (id as usize) & mask;
-  // SAFETY: `dir_idx` was provisioned and published with `Release` before `id` became visible.
+  // SAFETY: Every descriptor lies in a granule that the constructor has written into the directory.
   unsafe {
-    let base = (&*directory.as_ptr().add(dir_idx)).load(Ordering::Acquire);
+    let base = (&*directory.as_ptr().add(dir_idx)).load(Ordering::Relaxed);
     NonNull::new_unchecked(base.byte_add(slot_idx * SLOT_BYTES).cast::<T>())
   }
 }
@@ -957,24 +972,16 @@ impl<C: Config> SyncGranulePool<C> {
   }
 }
 
-/// Detached descriptor reservation private to one `pool.lock` transaction.
-pub(crate) struct SyncReservation<T> {
-  pub(crate) id: u32,
-  slot: NonNull<T>,
-  fresh_meta: Option<(usize, u32)>,
-}
-
-/// Atomic-directory descriptor pool protected by `pool.lock` for allocation/retirement while
-/// supporting lock-free `Acquire` slot resolution via `directory`.
+/// Descriptor pool protected by `pool.lock` for allocation and retirement, while `directory`
+/// resolves a slot without the lock.
 pub(crate) struct SyncDescriptorPool<T> {
   directory: NonNull<AtomicPtr<u8>>,
-  dir_len: usize,
   slots_shift: u32,
-  max_ids: u32,
+  /// The slots, at least one for each granule that can be a span.
+  slots: u32,
   bump_next: u32,
-  bump_cap: u32,
   free_head: u32,
-  active_meta_granules: u32,
+  meta_granules: u32,
   marker: PhantomData<T>,
 }
 
@@ -984,34 +991,47 @@ pub(crate) struct SyncDescriptorPool<T> {
 unsafe impl<T> Send for SyncDescriptorPool<T> {}
 
 impl<T> SyncDescriptorPool<T> {
+  /// Takes the granules for every descriptor that the engine can need. A span never waits for one
+  /// later, and none of them ends up between spans that could be one run.
+  ///
   /// # Safety
   /// The caller exclusively assigns `directory` in `pool` to this descriptor pool and keeps the
-  /// underlying region alive for the lifetime of this pool.
+  /// underlying region alive for the lifetime of this pool. No other thread knows `pool` yet.
   pub(crate) unsafe fn new<C: Config>(
-    pool: &SyncGranulePool<C>,
+    pool: &mut SyncGranulePool<C>,
     directory: usize,
   ) -> Result<Self, InitError> {
     #[cfg(not(all(loom, test)))]
     const {
       assert!(size_of::<T>() == SLOT_BYTES && align_of::<T>() == SLOT_BYTES);
     }
-    let dir_ptr = pool
+    let directory = pool
       .directory_ptr(directory)
       .ok_or(InitError::InvalidOptions)?;
-    let slots = metas_per_granule(C::GRANULE_SHIFT);
-    let dir_len = pool.layout().dir_len;
-    let capacity = dir_len
-      .checked_mul(slots)
+    let meta_granules = pool.layout().descriptor_granules;
+    for entry in 0..meta_granules as usize {
+      let meta = pool
+        .alloc_untagged_aligned(1, granule_size(C::GRANULE_SHIFT))
+        .ok_or(InitError::CapacityTooSmall)?;
+      pool.store_page_relaxed(meta.start, AtomicPageMapEntry::INTERNAL_META);
+      // SAFETY: The directory has an entry for each granule of descriptors, and `meta.offset` lies
+      // in the live region window.
+      unsafe {
+        (&*directory.as_ptr().add(entry))
+          .store(pool.ptr_at(meta.offset).as_ptr(), Ordering::Relaxed);
+      }
+    }
+    let per_granule = metas_per_granule(C::GRANULE_SHIFT);
+    let slots = (meta_granules as usize)
+      .checked_mul(per_granule)
       .ok_or(InitError::ExceedsMaxGranules)?;
     Ok(Self {
-      directory: dir_ptr,
-      dir_len,
-      slots_shift: slots.trailing_zeros(),
-      max_ids: capacity.min(SYNC_MAX_DESC_IDS as usize) as u32,
+      directory,
+      slots_shift: per_granule.trailing_zeros(),
+      slots: slots.min(SYNC_MAX_DESC_IDS as usize) as u32,
       bump_next: 0,
-      bump_cap: 0,
       free_head: DESC_NONE,
-      active_meta_granules: 0,
+      meta_granules,
       marker: PhantomData,
     })
   }
@@ -1022,103 +1042,53 @@ impl<T> SyncDescriptorPool<T> {
   }
 
   #[inline]
-  pub(crate) fn active_meta_granules(&self) -> u32 {
-    self.active_meta_granules
+  pub(crate) fn meta_granules(&self) -> u32 {
+    self.meta_granules
   }
 
   /// # Safety
-  /// `id` must belong to a provisioned directory entry under `pool.lock`.
+  /// `id` must be below `slots`.
   #[inline]
   unsafe fn slot(&self, id: u32) -> NonNull<T> {
     let dir = (id >> self.slots_shift) as usize;
     let index = (id as usize) & ((1usize << self.slots_shift) - 1);
-    // SAFETY: Provisioned entries store root-derived aligned granule pointers.
+    // SAFETY: The directory stores a root-derived aligned pointer to each granule of slots.
     unsafe {
       let base = (&*self.directory.as_ptr().add(dir)).load(Ordering::Relaxed);
       NonNull::new_unchecked(base.byte_add(index * SLOT_BYTES).cast::<T>())
     }
   }
 
-  pub(crate) fn reserve_id<C: Config>(
-    &mut self,
-    pool: &mut SyncGranulePool<C>,
-  ) -> Result<SyncReservation<T>, AllocError> {
+  /// The ID that the next span gets. Nobody has it until [`Self::commit`].
+  #[inline]
+  fn next_id(&self) -> Option<u32> {
     if self.free_head != DESC_NONE {
-      let id = self.free_head;
-      // SAFETY: Recycled slot is provisioned and begins with an initialized `u32` free link.
-      let slot = unsafe { self.slot(id) };
-      // SAFETY: Only the initialized first `u32` link word is read from the detached `FreeLink`.
-      self.free_head = unsafe { slot.cast::<u32>().as_ptr().read() };
-      return Ok(SyncReservation {
-        id,
-        slot,
-        fresh_meta: None,
-      });
+      return Some(self.free_head);
     }
-
-    let mut fresh_meta = None;
-    if self.bump_next == self.bump_cap {
-      let dir = (self.bump_cap >> self.slots_shift) as usize;
-      if dir >= self.dir_len || self.bump_cap >= self.max_ids {
-        return Err(AllocError);
-      }
-      let meta = pool
-        .alloc_untagged_aligned(1, granule_size(C::GRANULE_SHIFT))
-        .ok_or(AllocError)?;
-      pool.store_page_release(meta.start, AtomicPageMapEntry::INTERNAL_META);
-      // SAFETY: `dir < self.dir_len` and `meta.offset` lies in the live region window.
-      unsafe {
-        (&*self.directory.as_ptr().add(dir))
-          .store(pool.ptr_at(meta.offset).as_ptr(), Ordering::Release);
-      }
-      self.bump_cap += (1usize << self.slots_shift) as u32;
-      self.active_meta_granules += 1;
-      fresh_meta = Some((dir, meta.start));
-    }
-    let id = self.bump_next;
-    self.bump_next += 1;
-    // SAFETY: `id < bump_cap` indexes a provisioned directory entry.
-    let slot = unsafe { self.slot(id) };
-    Ok(SyncReservation {
-      id,
-      slot,
-      fresh_meta,
-    })
+    (self.bump_next < self.slots).then_some(self.bump_next)
   }
 
-  fn restore_link(&mut self, id: u32, slot: NonNull<T>) {
-    // SAFETY: Detached or retired slot is exclusively owned under `pool.lock`.
-    unsafe { slot.cast::<u32>().as_ptr().write(self.free_head) };
-    self.free_head = id;
-  }
-
+  /// Writes the descriptor of a span that has passed all checks.
+  ///
   /// # Safety
-  /// `reservation` is the sole outstanding reservation and any acquired data span has been freed.
-  pub(crate) unsafe fn rollback_id<C: Config>(
-    &mut self,
-    pool: &mut SyncGranulePool<C>,
-    reservation: SyncReservation<T>,
-  ) {
-    if let Some((dir, g)) = reservation.fresh_meta {
-      // SAFETY: No reader observed any descriptor ID from this uncommitted directory entry.
-      unsafe {
-        (&*self.directory.as_ptr().add(dir)).store(ptr::null_mut(), Ordering::Relaxed);
-      }
-      self.bump_next -= 1;
-      self.bump_cap -= (1usize << self.slots_shift) as u32;
-      self.active_meta_granules -= 1;
-      pool.store_page_relaxed(g, AtomicPageMapEntry::UNASSIGNED);
-      pool.free_granules(g, 1);
+  /// `id` came from [`Self::next_id`], and nothing has changed since.
+  #[inline]
+  unsafe fn commit(&mut self, id: u32, value: T) {
+    // SAFETY: The next ID is below `slots`.
+    let slot = unsafe { self.slot(id) };
+    if self.free_head == id {
+      // SAFETY: A free slot begins with an initialized `u32` free link. Nothing else of it is read.
+      self.free_head = unsafe { slot.cast::<u32>().as_ptr().read() };
     } else {
-      self.restore_link(reservation.id, reservation.slot);
+      self.bump_next += 1;
     }
+    // SAFETY: Nobody refers to the detached slot, and no `PageMap` entry names `id` yet.
+    unsafe { ptr::write(slot.as_ptr(), value) };
   }
 
-  /// Executes the 5-phase atomic acquisition transaction:
-  /// 1. Reserve descriptor ID (no `Live` write yet).
-  /// 2. Acquire untagged data span and run pre-commit validation.
-  /// 3. Roll back cleanly on any failure (zero `Live` writes).
-  /// 4. Perform the single complete `ptr::write` into `Live`, then publish `PageMap` with `Release`.
+  /// Takes a span of the pool and gives it a descriptor:
+  /// 1. Acquire an untagged data span and run pre-commit validation. A failure changes nothing.
+  /// 2. Perform the single complete `ptr::write` into `Live`, then publish `PageMap` with `Release`.
   pub(crate) fn acquire<C: Config, V>(
     &mut self,
     pool: &mut SyncGranulePool<C>,
@@ -1128,23 +1098,16 @@ impl<T> SyncDescriptorPool<T> {
     validate: impl FnOnce(Span) -> Result<V, AllocError>,
     construct: impl FnOnce(Span, &V) -> T,
   ) -> Result<(u32, Span, V), AllocError> {
-    let reserved = self.reserve_id(pool)?;
-    let Some(span) = pool.alloc_untagged_aligned(count, align) else {
-      // SAFETY: No data span was acquired.
-      unsafe { self.rollback_id(pool, reserved) };
-      return Err(AllocError);
-    };
+    let id = self.next_id().ok_or(AllocError)?;
+    let span = pool
+      .alloc_untagged_aligned(count, align)
+      .ok_or(AllocError)?;
     let Ok(value) = validate(span) else {
       pool.free_granules(span.start, span.count);
-      // SAFETY: The untagged data span was returned above.
-      unsafe { self.rollback_id(pool, reserved) };
       return Err(AllocError);
     };
-    let id = reserved.id;
-    let desc = construct(span, &value);
-    // SAFETY: Exclusive reservation transitions cleanly from `Fresh`/`FreeLink` into `Live`
-    // via a single complete write before any `PageMap` entry publishes `id`.
-    unsafe { ptr::write(reserved.slot.as_ptr(), desc) };
+    // SAFETY: Only the pool has changed since `next_id`.
+    unsafe { self.commit(id, construct(span, &value)) };
     pool.publish_span_tag(span, tag(id));
     Ok((id, span, value))
   }
@@ -1158,8 +1121,11 @@ impl<T> SyncDescriptorPool<T> {
     // SAFETY: `id` refers to a quiescent `Live` slot owned exclusively under `pool.lock`.
     let slot = unsafe { self.slot(id) };
     // SAFETY: Quiescence guarantees zero remaining references; dropping retires any tracked
-    // internal fields (such as Loom atomic state) before writing the `FreeLink`.
-    unsafe { ptr::drop_in_place(slot.as_ptr()) };
-    self.restore_link(id, slot);
+    // internal fields (such as Loom atomic state) before the first word becomes the free link.
+    unsafe {
+      ptr::drop_in_place(slot.as_ptr());
+      slot.cast::<u32>().as_ptr().write(self.free_head);
+    }
+    self.free_head = id;
   }
 }
