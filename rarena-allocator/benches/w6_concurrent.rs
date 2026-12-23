@@ -1378,6 +1378,10 @@ fn run_callgrind_sync_hybrid(detailed: bool) {
     unsafe { arena.deallocate(warm.cast(), Layout::from_size_align(64, 8).unwrap()) };
     let cks = black_box(rarena_w6_sync_hybrid_hot_detailed(&arena, &mut buf));
     assert_ne!(cks, 0);
+    println!(
+      "counted {} allocations",
+      arena.stats().metrics().unwrap().alloc_count()
+    );
   } else {
     let arena = SyncHybridBench::<NoMetrics>::try_new(opts).expect("nometrics sync_hybrid");
     let warm = arena
