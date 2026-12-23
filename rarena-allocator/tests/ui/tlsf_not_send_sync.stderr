@@ -53,30 +53,6 @@ note: required by a bound in `assert_send`
 3 | fn assert_send<T: Send>() {}
   |                   ^^^^ required by this bound in `assert_send`
 
-error[E0277]: `Cell<rarena_allocator::mem::local::LocalBorrowState>` cannot be shared between threads safely
- --> tests/ui/tlsf_not_send_sync.rs:8:17
-  |
-8 |   assert_sync::<LocalTlsfArena<'static>>();
-  |                 ^^^^^^^^^^^^^^^^^^^^^^^ `Cell<rarena_allocator::mem::local::LocalBorrowState>` cannot be shared between threads safely
-  |
-  = help: within `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Tlsf>>`, the trait `Sync` is not implemented for `Cell<rarena_allocator::mem::local::LocalBorrowState>`
-  = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalTlsf<'static, TlsfSl5Align16Fl32, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Tlsf>>>`
- --> src/mem/local.rs
-  |
-  | pub(crate) struct LocalCell<A: LocalArenaBackend> {
-  |                   ^^^^^^^^^
-note: required because it appears within the type `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Tlsf>>`
- --> src/mem/local.rs
-  |
-  | pub struct LocalArena<'a, C: Config> {
-  |            ^^^^^^^^^^
-note: required by a bound in `assert_sync`
- --> tests/ui/tlsf_not_send_sync.rs:4:19
-  |
-4 | fn assert_sync<T: Sync>() {}
-  |                   ^^^^ required by this bound in `assert_sync`
-
 error[E0277]: `UnsafeCell<rarena_allocator::mem::local::inner::LocalTlsf<'static, TlsfSl5Align16Fl32, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Tlsf>>>` cannot be shared between threads safely
  --> tests/ui/tlsf_not_send_sync.rs:8:17
   |
@@ -108,30 +84,6 @@ error[E0277]: `Cell<usize>` cannot be shared between threads safely
   |
   = help: within `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Tlsf>>`, the trait `Sync` is not implemented for `Cell<usize>`
   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicUsize` instead
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalTlsf<'static, TlsfSl5Align16Fl32, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Tlsf>>>`
- --> src/mem/local.rs
-  |
-  | pub(crate) struct LocalCell<A: LocalArenaBackend> {
-  |                   ^^^^^^^^^
-note: required because it appears within the type `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Tlsf>>`
- --> src/mem/local.rs
-  |
-  | pub struct LocalArena<'a, C: Config> {
-  |            ^^^^^^^^^^
-note: required by a bound in `assert_sync`
- --> tests/ui/tlsf_not_send_sync.rs:4:19
-  |
-4 | fn assert_sync<T: Sync>() {}
-  |                   ^^^^ required by this bound in `assert_sync`
-
-error[E0277]: `Cell<u64>` cannot be shared between threads safely
- --> tests/ui/tlsf_not_send_sync.rs:8:17
-  |
-8 |   assert_sync::<LocalTlsfArena<'static>>();
-  |                 ^^^^^^^^^^^^^^^^^^^^^^^ `Cell<u64>` cannot be shared between threads safely
-  |
-  = help: within `rarena_allocator::mem::local::LocalArena<'static, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Tlsf>>`, the trait `Sync` is not implemented for `Cell<u64>`
-  = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicU64` instead
 note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalTlsf<'static, TlsfSl5Align16Fl32, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Tlsf>>>`
  --> src/mem/local.rs
   |

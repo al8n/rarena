@@ -2,7 +2,7 @@
 
 //! Isolated leak tests executed under Miri Job C (`-Zmiri-ignore-leaks`) and ASan
 //! (`detect_leaks=0`). Each test intentionally exercises safety-critical backing retention
-//! when allocations are forgotten or freed reentrantly / during thread teardown.
+//! when allocations are forgotten, or freed during thread teardown.
 
 use core::{
   alloc::{Allocator, GlobalAlloc, Layout},
@@ -16,9 +16,8 @@ use std::{
 
 use rarena_allocator::mem::{
   BackingKind, BitmapTracker, DefaultSlabClasses, DefaultTlsfProfile, DetailedMetrics,
-  EpochOptions, FallbackGlobal, IntrusiveFreelist, LocalEpochArena, LocalEpochArenaHandle,
-  LocalHybridArena, LocalHybridEpochHandle, LocalSlabArena, LocalSlabArenaHandle, LocalTlsfArena,
-  LocalTlsfArenaHandle, MemoryOptions, Options, ReturnError, TlsfOptions,
+  EpochOptions, IntrusiveFreelist, LocalEpochArena, LocalHybridArena, LocalSlabArena,
+  LocalTlsfArena, MemoryOptions, Options, ReturnError, TlsfOptions,
 };
 
 /// The size of the arenas whose backing the thread-exit tests count. No other test uses it.
@@ -27,26 +26,14 @@ const COUNTED_BACKING_BYTES: usize = 512 * 1024;
 struct LeakTestAllocator;
 
 thread_local! {
-  static IN_HOOK: Cell<bool> = const { Cell::new(false) };
-  static ON_ALLOC_HOOK: Cell<Option<fn()>> = const { Cell::new(None) };
   /// Where this thread counts the arena backings it frees. Without a destructor, so it can
   /// still be read while the thread's other destructors run.
   static BACKING_FREES: Cell<Option<&'static AtomicUsize>> = const { Cell::new(None) };
 }
 
-// SAFETY: delegates directly to System with a reentrancy-guarded test hook.
+// SAFETY: delegates directly to System.
 unsafe impl GlobalAlloc for LeakTestAllocator {
   unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-    let _ = IN_HOOK.try_with(|in_hook| {
-      if in_hook.get() {
-        return;
-      }
-      if let Ok(Some(hook)) = ON_ALLOC_HOOK.try_with(|h| h.take()) {
-        in_hook.set(true);
-        hook();
-        in_hook.set(false);
-      }
-    });
     // SAFETY: delegated to System.
     unsafe { System.alloc(layout) }
   }
@@ -92,94 +79,6 @@ fn c3_forgotten_owned_heap_allocation_leaks_backing_safely() {
 }
 
 #[test]
-fn c3_r64_retained_region_and_fallback_frees_and_shrink_to_zero() {
-  type Handle = LocalEpochArenaHandle<'static, 12, true, true, FallbackGlobal, DetailedMetrics>;
-
-  struct Ctx {
-    handle: Handle,
-    reg1: NonNull<u8>,
-    reg2: NonNull<u8>,
-    fb1: NonNull<u8>,
-  }
-
-  thread_local! {
-    static CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
-  }
-
-  let opts = Options::new()
-    .with_memory(
-      MemoryOptions::new()
-        .with_backing(BackingKind::AlignedHeap)
-        .with_virtual_capacity(4 * 4096),
-    )
-    .with_epoch(
-      EpochOptions::new()
-        .with_chunk_size(4096)
-        .with_initial_chunks(1)
-        .with_max_chunks(Some(1)),
-    );
-  let handle = LocalEpochArena::<12, true, true, FallbackGlobal, DetailedMetrics>::try_new(opts)
-    .unwrap()
-    .into_handle();
-
-  let l64 = Layout::from_size_align(64, 8).unwrap();
-  let l8k = Layout::from_size_align(8192, 8).unwrap();
-
-  let reg1 = handle.allocate(l64).unwrap();
-  let reg2 = handle.allocate(l64).unwrap();
-  let fb1 = handle.allocate(l8k).unwrap();
-
-  CTX.with(|c| {
-    *c.borrow_mut() = Some(Ctx {
-      handle: handle.clone(),
-      reg1: reg1.cast(),
-      reg2: reg2.cast(),
-      fb1: fb1.cast(),
-    });
-  });
-
-  fn retain_hook() {
-    CTX.with(|c| {
-      let ctx = c.borrow_mut().take().unwrap();
-      let l64 = Layout::from_size_align(64, 8).unwrap();
-      let l8k = Layout::from_size_align(8192, 8).unwrap();
-      let z0 = Layout::from_size_align(0, 8).unwrap();
-
-      // 1. Direct reentrant region deallocate -> retained_region_frees += 1.
-      // SAFETY: reg1 is live with l64; reentrant free is retained without mutating backend.
-      unsafe { ctx.handle.deallocate(ctx.reg1, l64) };
-      // 2. Reentrant mixed shrink(nonzero -> 0) on region ptr -> Ok(dangling), retained_region_frees += 1,
-      //    dealloc_count unchanged (R6.4)!
-      // SAFETY: reg2 is live with l64.
-      let s0 = unsafe { ctx.handle.shrink(ctx.reg2, l64, z0) }.expect("shrink to 0 Ok");
-      assert_eq!(s0.len(), 0);
-      // 3. Direct reentrant fallback deallocate -> retained_fallback_frees += 1.
-      // SAFETY: fb1 is live on Global with l8k; reentrant free is retained safely.
-      unsafe { ctx.handle.deallocate(ctx.fb1, l8k) };
-    });
-  }
-
-  ON_ALLOC_HOOK.with(|h| h.set(Some(retain_hook)));
-  let fb2 = handle.allocate(l8k).expect("trigger PinnedExternal");
-
-  let st = handle.stats().unwrap();
-  let m = st.metrics().unwrap();
-  assert_eq!(st.region_live_allocs(), 2);
-  assert_eq!(st.fallback_live_allocs(), 2);
-  assert_eq!(st.retained_region_frees(), 2);
-  assert_eq!(st.retained_fallback_frees(), 1);
-  // Backend DetailedMetrics was NEVER accessed during reentrancy!
-  assert_eq!(m.dealloc_count(), 0);
-  let diag = handle.take_diagnostics().unwrap();
-  assert_eq!(diag.reentry_rejected_events(), 3);
-
-  // Free fb2 normally; retained blocks keep backing safely leaked on drop.
-  // SAFETY: fb2 is live on Global with l8k.
-  unsafe { handle.deallocate(fb2.cast(), l8k) };
-  drop(handle);
-}
-
-#[test]
 fn c3_tlsf_forgotten_owned_heap_allocation_leaks_backing_safely() {
   let opts = Options::new().with_memory(
     MemoryOptions::new()
@@ -199,82 +98,6 @@ fn c3_tlsf_forgotten_owned_heap_allocation_leaks_backing_safely() {
     let bytes = core::slice::from_raw_parts(p.cast::<u8>().as_ptr(), 64);
     assert!(bytes.iter().all(|&b| b == 0xE8));
   }
-}
-
-#[test]
-fn c3_r64_tlsf_retained_region_and_fallback_frees() {
-  type Handle = LocalTlsfArenaHandle<'static, DefaultTlsfProfile, FallbackGlobal, DetailedMetrics>;
-
-  struct Ctx {
-    handle: Handle,
-    reg1: NonNull<u8>,
-    reg2: NonNull<u8>,
-    fb1: NonNull<u8>,
-  }
-
-  thread_local! {
-    static TLSF_CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
-  }
-
-  let opts = Options::new().with_memory(
-    MemoryOptions::new()
-      .with_backing(BackingKind::AlignedHeap)
-      .with_virtual_capacity(4096),
-  );
-  let handle = LocalTlsfArena::<DefaultTlsfProfile, FallbackGlobal, DetailedMetrics>::try_new(opts)
-    .unwrap()
-    .into_handle();
-
-  let l64 = Layout::from_size_align(64, 8).unwrap();
-  let l8k = Layout::from_size_align(8192, 8).unwrap();
-
-  let reg1 = handle.allocate(l64).unwrap();
-  let reg2 = handle.allocate(l64).unwrap();
-  let fb1 = handle.allocate(l8k).unwrap();
-
-  TLSF_CTX.with(|c| {
-    *c.borrow_mut() = Some(Ctx {
-      handle: handle.clone(),
-      reg1: reg1.cast(),
-      reg2: reg2.cast(),
-      fb1: fb1.cast(),
-    });
-  });
-
-  fn tlsf_retain_hook() {
-    TLSF_CTX.with(|c| {
-      let ctx = c.borrow_mut().take().unwrap();
-      let l64 = Layout::from_size_align(64, 8).unwrap();
-      let l8k = Layout::from_size_align(8192, 8).unwrap();
-      let z0 = Layout::from_size_align(0, 8).unwrap();
-
-      // SAFETY: reg1, reg2, fb1 are live; reentrant frees are retained safely without touching metrics.
-      unsafe {
-        ctx.handle.deallocate(ctx.reg1, l64);
-        assert_eq!(ctx.handle.shrink(ctx.reg2, l64, z0).unwrap().len(), 0);
-        ctx.handle.deallocate(ctx.fb1, l8k);
-      }
-    });
-  }
-
-  ON_ALLOC_HOOK.with(|h| h.set(Some(tlsf_retain_hook)));
-  let fb2 = handle.allocate(l8k).expect("trigger PinnedExternal");
-
-  let st = handle.stats().unwrap();
-  let m = st.metrics().unwrap();
-  assert_eq!(st.region_live_allocs(), 2);
-  assert_eq!(st.fallback_live_allocs(), 2);
-  assert_eq!(st.retained_region_frees(), 2);
-  assert_eq!(st.retained_fallback_frees(), 1);
-  assert_eq!(m.dealloc_count(), 0);
-  assert_eq!(
-    handle.take_diagnostics().unwrap().reentry_rejected_events(),
-    3
-  );
-
-  // SAFETY: fb2 is live on Global with l8k.
-  unsafe { handle.deallocate(fb2.cast(), l8k) };
-  drop(handle);
 }
 
 #[test]
@@ -329,97 +152,6 @@ fn slab_forgotten_owned_heap_allocation_leaks_backing_safely() {
         .all(|&b| b == 0xEA)
     );
   }
-}
-
-#[test]
-fn slab_retained_region_and_fallback_frees() {
-  type Handle = LocalSlabArenaHandle<
-    'static,
-    DefaultSlabClasses,
-    IntrusiveFreelist,
-    16,
-    13,
-    FallbackGlobal,
-    DetailedMetrics,
-  >;
-
-  struct Ctx {
-    handle: Handle,
-    reg1: NonNull<u8>,
-    reg2: NonNull<u8>,
-    fb1: NonNull<u8>,
-  }
-
-  thread_local! {
-    static SLAB_CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
-  }
-
-  let opts = Options::new().with_memory(
-    MemoryOptions::new()
-      .with_backing(BackingKind::AlignedHeap)
-      .with_virtual_capacity(256 * 1024),
-  );
-  let handle = LocalSlabArena::<
-    DefaultSlabClasses,
-    IntrusiveFreelist,
-    16,
-    13,
-    FallbackGlobal,
-    DetailedMetrics,
-  >::try_new(opts)
-  .unwrap()
-  .into_handle();
-
-  let l64 = Layout::from_size_align(64, 8).unwrap();
-  let l16k = Layout::from_size_align(16 * 1024, 8).unwrap();
-
-  let reg1 = handle.allocate(l64).unwrap();
-  let reg2 = handle.allocate(l64).unwrap();
-  let fb1 = handle.allocate(l16k).unwrap();
-
-  SLAB_CTX.with(|c| {
-    *c.borrow_mut() = Some(Ctx {
-      handle: handle.clone(),
-      reg1: reg1.cast(),
-      reg2: reg2.cast(),
-      fb1: fb1.cast(),
-    });
-  });
-
-  fn slab_retain_hook() {
-    SLAB_CTX.with(|c| {
-      let ctx = c.borrow_mut().take().unwrap();
-      let l64 = Layout::from_size_align(64, 8).unwrap();
-      let l16k = Layout::from_size_align(16 * 1024, 8).unwrap();
-      let z0 = Layout::from_size_align(0, 8).unwrap();
-
-      // SAFETY: reg1, reg2, fb1 are live; reentrant frees are retained safely without touching metrics.
-      unsafe {
-        ctx.handle.deallocate(ctx.reg1, l64);
-        assert_eq!(ctx.handle.shrink(ctx.reg2, l64, z0).unwrap().len(), 0);
-        ctx.handle.deallocate(ctx.fb1, l16k);
-      }
-    });
-  }
-
-  ON_ALLOC_HOOK.with(|h| h.set(Some(slab_retain_hook)));
-  let fb2 = handle.allocate(l16k).expect("trigger PinnedExternal");
-
-  let st = handle.stats().unwrap();
-  let m = st.metrics().unwrap();
-  assert_eq!(st.region_live_allocs(), 2);
-  assert_eq!(st.fallback_live_allocs(), 2);
-  assert_eq!(st.retained_region_frees(), 2);
-  assert_eq!(st.retained_fallback_frees(), 1);
-  assert_eq!(m.dealloc_count(), 0);
-  assert_eq!(
-    handle.take_diagnostics().unwrap().reentry_rejected_events(),
-    3
-  );
-
-  // SAFETY: fb2 is live on Global with l16k.
-  unsafe { handle.deallocate(fb2.cast(), l16k) };
-  drop(handle);
 }
 
 #[cfg(all(
@@ -646,7 +378,7 @@ mod tls_exit {
 }
 
 #[test]
-fn hybrid_forgotten_alloc_and_cross_view_retained_frees() {
+fn hybrid_forgotten_allocs_leak_backing_safely() {
   use rarena_allocator::mem::SizeClassTable;
 
   struct Small4K;
@@ -722,78 +454,6 @@ fn hybrid_forgotten_alloc_and_cross_view_retained_frees() {
         .all(|&b| b == 0xD4)
     );
   }
-
-  // Cross-view retained frees through LocalHybridEpochHandle during PinnedExternal.
-  type EpochHandle = LocalHybridEpochHandle<
-    'static,
-    Small4K,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    12,
-    11,
-    true,
-    true,
-    FallbackGlobal,
-    DetailedMetrics,
-  >;
-
-  struct Ctx {
-    epoch: EpochHandle,
-    reg: NonNull<u8>,
-    fb: NonNull<u8>,
-  }
-
-  thread_local! {
-    static HYB_CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
-  }
-
-  let handle = LocalHybridArena::<
-    Small4K,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    12,
-    11,
-    true,
-    true,
-    FallbackGlobal,
-    DetailedMetrics,
-  >::try_new(opts)
-  .unwrap()
-  .into_handle();
-  let l64k = Layout::from_size_align(64 * 1024, 64).unwrap();
-  let reg = handle.allocate(l64).unwrap();
-  let fb1 = handle.allocate(l64k).unwrap();
-
-  HYB_CTX.with(|c| {
-    *c.borrow_mut() = Some(Ctx {
-      epoch: handle.epoch(),
-      reg: reg.cast(),
-      fb: fb1.cast(),
-    });
-  });
-
-  fn hybrid_retain_hook() {
-    HYB_CTX.with(|c| {
-      let ctx = c.borrow_mut().take().unwrap();
-      let l64 = Layout::from_size_align(64, 8).unwrap();
-      let l64k = Layout::from_size_align(64 * 1024, 64).unwrap();
-      // SAFETY: reg and fb are live; reentrant frees are retained safely without touching metrics.
-      unsafe {
-        ctx.epoch.deallocate(ctx.reg, l64);
-        ctx.epoch.deallocate(ctx.fb, l64k);
-      }
-    });
-  }
-
-  ON_ALLOC_HOOK.with(|h| h.set(Some(hybrid_retain_hook)));
-  let fb2 = handle.allocate(l64k).expect("trigger PinnedExternal");
-  let st = handle.stats().unwrap();
-  assert_eq!(st.retained_region_frees(), 1);
-  assert_eq!(st.retained_fallback_frees(), 1);
-  assert_eq!(st.metrics().unwrap().dealloc_count(), 0);
-  // SAFETY: fb2 is live on Global with l64k.
-  unsafe { handle.deallocate(fb2.cast(), l64k) };
-  drop(handle);
 }
 
 #[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
