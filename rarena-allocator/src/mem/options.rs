@@ -117,8 +117,14 @@ pub struct MemoryOptions {
   /// Prefault policy applied at initialization.
   prefault: PreFault,
   /// Lock the initialized range in RAM (`mlock` / `VirtualLock`).
+  ///
+  /// Explicit huge pages stay in RAM without a lock, and no limit counts them. They are only brought
+  /// in.
   mlock: bool,
   /// Huge-page / large-page reservation policy.
+  ///
+  /// With [`HugePagePolicy::Transparent`], an arena that is as long as a huge page begins at one.
+  /// Only whole ones inside the arena can be huge, so the best capacity is a multiple of their size.
   huge_pages: HugePagePolicy,
   /// Fallback policy when explicit huge pages cannot be reserved.
   huge_page_fallback: HugePageFallback,

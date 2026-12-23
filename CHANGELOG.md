@@ -58,6 +58,13 @@
   event are gone. A free from another thread can be recycled as soon as it has returned, whatever
   other threads are in the middle of.
 
+`mem`, FIXES
+
+- On Linux, an arena with `HugePagePolicy::Transparent` begins at a huge page if it is long enough for
+  one. It could begin anywhere, and got one huge page less by that.
+- `with_mlock(true)` no longer fails for explicit huge pages beyond the limit for locked memory. They
+  stay in RAM without a lock, and no limit counts them.
+
 # 0.1.2 (January 6th, 2022)
 
 FEATURES
