@@ -8,14 +8,17 @@ use std::{alloc::Global, time::Instant};
 
 use rarena_allocator::mem::{
   BackingKind, BitmapTracker, DefaultSlabClasses, DefaultTlsfProfile, DetailedMetrics,
-  EpochOptions, FreeTracker, IntrusiveFreelist, LocalHybridArena, LocalSlabArena, MemoryOptions,
-  MetricsPolicy, NoMetrics, Options, ReturnError, TlsfOptions,
+  DiagnosticsSnapshot, EpochOptions, FallbackGlobal, FreeTracker, IntrusiveFreelist,
+  LocalHybridArena, LocalSlabArena, MemoryOptions, MetricsPolicy, NoMetrics, OomPolicy, Options,
+  ReturnError, TlsfOptions,
 };
 
 const W2_SEED: u64 = 0x5241_5245_4E41_0002;
 const W2_ACC_INIT: u64 = 0xCAFE_BABE_DEAD_BEEF;
 const W2_REF_CHECKSUM: u64 = 0x02E9_E5F6_B45D_B003;
 const W2_POOL_BYTES: usize = 64 * 1024 * 1024;
+/// About three quarters of what the objects of the trace need.
+const W2_FULL_BYTES: usize = 4 * 1024 * 1024;
 const W2_TABLE_LEN: usize = 4_096;
 const W2_STEPS: usize = 50_000;
 const W2_OPS_PER_ITER: f64 = W2_STEPS as f64;
@@ -110,19 +113,8 @@ impl<T: FreeTracker, M: MetricsPolicy> W2Target
   }
 }
 
-impl<T: FreeTracker, M: MetricsPolicy> W2Target
-  for LocalHybridArena<
-    '_,
-    DefaultSlabClasses,
-    T,
-    DefaultTlsfProfile,
-    16,
-    13,
-    true,
-    true,
-    ReturnError,
-    M,
-  >
+impl<T: FreeTracker, O: OomPolicy, M: MetricsPolicy> W2Target
+  for LocalHybridArena<'_, DefaultSlabClasses, T, DefaultTlsfProfile, 16, 13, true, true, O, M>
 {
   #[inline(always)]
   fn alloc(&mut self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
@@ -353,6 +345,73 @@ fn run_w2_iter_timed<T: W2Target>(
   Ok((acc, dt_ns))
 }
 
+/// How the objects of the trace come to an allocator.
+#[derive(Clone, Copy)]
+enum Trace {
+  /// Every object has to fit.
+  Whole,
+  /// The allocator has too little memory. Whenever it refuses an object, the trace drops others until
+  /// the object fits, as a cache does.
+  Evicting,
+}
+
+/// Executes the trace on an allocator that is full, and returns the time of its second half.
+fn run_w2_evicting<T: W2Target>(target: &mut T, table_len: usize, steps: usize) -> u128 {
+  debug_assert!(table_len.is_power_of_two());
+  let mask = table_len - 1;
+  let mut rng = SplitMix64::new(W2_SEED);
+  let mut table: Vec<Option<W2Entry>> = (0..table_len).map(|_| None).collect();
+  let mut hand = 0;
+  let mut start = Instant::now();
+  for step in 0..2 * steps {
+    if step == steps {
+      start = Instant::now();
+    }
+    let i = (rng.next() as usize) & mask;
+    if let Some(old) = table[i].take() {
+      drop_object(target, old);
+    }
+    let size = log_uniform(rng.next(), 4);
+    let layout = Layout::from_size_align(size, 8).unwrap();
+    let tag = rng.next();
+    let ptr = loop {
+      if let Ok(ptr) = target.alloc(layout) {
+        break ptr;
+      }
+      let victim = (0..table_len)
+        .map(|n| (hand + n) & mask)
+        .find(|&n| table[n].is_some())
+        .expect("an empty allocator serves an object");
+      hand = victim + 1;
+      drop_object(target, table[victim].take().unwrap());
+    };
+    // SAFETY: `ptr` is live with `size >= 16` bytes and aligned to 8.
+    unsafe {
+      write_u64(ptr, 0, tag);
+      write_u64(ptr, size - 8, tag.rotate_left(13));
+    }
+    table[i] = Some(W2Entry { ptr, layout, tag });
+  }
+  let nanos = start.elapsed().as_nanos();
+  for old in table.into_iter().flatten() {
+    drop_object(target, old);
+  }
+  nanos
+}
+
+fn drop_object<T: W2Target>(target: &mut T, old: W2Entry) {
+  // SAFETY: Both words were written when the object was made, and it is live.
+  let ends = unsafe {
+    (
+      read_u64(old.ptr, 0),
+      read_u64(old.ptr, old.layout.size() - 8),
+    )
+  };
+  assert_eq!(ends, (old.tag, old.tag.rotate_left(13)));
+  // SAFETY: The object is live with this layout, and the table no longer has it.
+  unsafe { target.dealloc(old.ptr, old.layout) };
+}
+
 fn make_rarena_opts() -> Options {
   Options::new().with_memory(
     MemoryOptions::new()
@@ -409,6 +468,47 @@ fn make_hybrid_opts() -> Options {
     .with_tlsf(TlsfOptions::new().with_span_size(1024 * 1024))
 }
 
+type FullHybrid<O> = LocalHybridArena<
+  'static,
+  DefaultSlabClasses,
+  IntrusiveFreelist,
+  DefaultTlsfProfile,
+  16,
+  13,
+  true,
+  true,
+  O,
+  NoMetrics,
+>;
+
+fn make_full_hybrid<O: OomPolicy>() -> FullHybrid<O> {
+  let opts = make_hybrid_opts().with_memory(
+    MemoryOptions::new()
+      .with_backing(BackingKind::AnonymousMmap)
+      .with_virtual_capacity(W2_FULL_BYTES),
+  );
+  FullHybrid::<O>::try_new(opts).expect("rarena hybrid init")
+}
+
+fn check_full_hybrid<O: OomPolicy>(arena: &FullHybrid<O>) -> DiagnosticsSnapshot {
+  assert_eq!(arena.stats().expect("stats").total_live_allocs(), 0);
+  let diag = arena.take_diagnostics().expect("diag");
+  assert_ne!(diag.oom_events() + diag.fallback_events(), 0);
+  diag
+}
+
+fn verify_full_hybrid(table: &mut Vec<W2Entry>) {
+  let mut arena = make_full_hybrid::<FallbackGlobal>();
+  let (cks, _) =
+    run_w2_iter_timed(&mut arena, table, W2_TABLE_LEN, W2_STEPS, false).expect("full hybrid W2");
+  assert_eq!(cks, W2_REF_CHECKSUM, "full hybrid W2 checksum mismatch");
+  println!("full, with a fallback: {:?}", check_full_hybrid(&arena));
+
+  let mut arena = make_full_hybrid::<ReturnError>();
+  run_w2_evicting(&mut arena, W2_TABLE_LEN, W2_STEPS);
+  println!("full, evicting: {:?}", check_full_hybrid(&arena));
+}
+
 fn verify_hybrid_variant<T: FreeTracker>(name: &str, table: &mut Vec<W2Entry>) {
   let mut arena = LocalHybridArena::<
     DefaultSlabClasses,
@@ -456,6 +556,7 @@ fn run_verify() {
   verify_slab_variant::<BitmapTracker>("LocalSlab[Bitmap]", &mut table);
   verify_hybrid_variant::<IntrusiveFreelist>("LocalHybrid[Freelist]", &mut table);
   verify_hybrid_variant::<BitmapTracker>("LocalHybrid[Bitmap]", &mut table);
+  verify_full_hybrid(&mut table);
 
   #[cfg(all(not(miri), not(target_family = "wasm"), any(unix, windows)))]
   {
@@ -499,24 +600,32 @@ fn run_verify() {
   );
 }
 
+fn time_iter<T: W2Target>(target: &mut T, trace: Trace, table: &mut Vec<W2Entry>) -> u128 {
+  match trace {
+    Trace::Whole => {
+      let (cks, dt_ns) =
+        run_w2_iter_timed(target, table, W2_TABLE_LEN, W2_STEPS, false).expect("W2 timed iter");
+      assert_eq!(black_box(cks), W2_REF_CHECKSUM);
+      dt_ns
+    }
+    Trace::Evicting => run_w2_evicting(target, W2_TABLE_LEN, W2_STEPS),
+  }
+}
+
 fn time_half_block<T: W2Target>(
   target: &mut T,
+  trace: Trace,
   table: &mut Vec<W2Entry>,
   samples: usize,
 ) -> Vec<f64> {
-  let mut out = Vec::with_capacity(samples);
-  for _ in 0..samples {
-    let (cks, dt_ns) =
-      run_w2_iter_timed(target, table, W2_TABLE_LEN, W2_STEPS, false).expect("W2 timed iter");
-    let cks = black_box(cks);
-    assert_eq!(cks, W2_REF_CHECKSUM);
-    out.push(dt_ns as f64 / W2_OPS_PER_ITER);
-  }
-  out
+  (0..samples)
+    .map(|_| time_iter(target, trace, table) as f64 / W2_OPS_PER_ITER)
+    .collect()
 }
 
 fn run_abba_target<A: W2Target>(
   rarena: &mut A,
+  trace: Trace,
   check_clean: impl FnOnce(&mut A),
   contender: &str,
   max_blocks: usize,
@@ -534,10 +643,11 @@ fn run_abba_target<A: W2Target>(
     not(target_os = "android")
   ))]
   let mut jemalloc = JemallocTarget;
-  let mut rlsf_backing = if contender == "rlsf" {
-    vec![MaybeUninit::<u8>::uninit(); W2_POOL_BYTES]
-  } else {
-    Vec::new()
+  let mut rlsf_backing = match (contender, trace) {
+    ("rlsf", Trace::Whole) => vec![MaybeUninit::<u8>::uninit(); W2_POOL_BYTES],
+    ("rlsf", Trace::Evicting) => vec![MaybeUninit::<u8>::uninit(); W2_FULL_BYTES],
+    (_, Trace::Whole) => Vec::new(),
+    (_, Trace::Evicting) => panic!("{contender} never refuses"),
   };
   let mut rlsf_target = if contender == "rlsf" {
     let mut pool = RlsfPool::new();
@@ -548,52 +658,21 @@ fn run_abba_target<A: W2Target>(
   };
 
   for _ in 0..3 {
-    assert_eq!(
-      run_w2_iter_timed(rarena, &mut table, W2_TABLE_LEN, W2_STEPS, false)
-        .unwrap()
-        .0,
-      W2_REF_CHECKSUM
-    );
+    time_iter(rarena, trace, &mut table);
     match contender {
       #[cfg(all(not(miri), not(target_family = "wasm"), any(unix, windows)))]
-      "mimalloc3" => assert_eq!(
-        run_w2_iter_timed(&mut mimalloc, &mut table, W2_TABLE_LEN, W2_STEPS, false)
-          .unwrap()
-          .0,
-        W2_REF_CHECKSUM
-      ),
+      "mimalloc3" => time_iter(&mut mimalloc, trace, &mut table),
       #[cfg(all(
         not(miri),
         unix,
         not(target_family = "wasm"),
         not(target_os = "android")
       ))]
-      "jemalloc" => assert_eq!(
-        run_w2_iter_timed(&mut jemalloc, &mut table, W2_TABLE_LEN, W2_STEPS, false)
-          .unwrap()
-          .0,
-        W2_REF_CHECKSUM
-      ),
-      "rlsf" => assert_eq!(
-        run_w2_iter_timed(
-          rlsf_target.as_mut().unwrap(),
-          &mut table,
-          W2_TABLE_LEN,
-          W2_STEPS,
-          false
-        )
-        .unwrap()
-        .0,
-        W2_REF_CHECKSUM
-      ),
-      "system" => assert_eq!(
-        run_w2_iter_timed(&mut system, &mut table, W2_TABLE_LEN, W2_STEPS, false)
-          .unwrap()
-          .0,
-        W2_REF_CHECKSUM
-      ),
+      "jemalloc" => time_iter(&mut jemalloc, trace, &mut table),
+      "rlsf" => time_iter(rlsf_target.as_mut().unwrap(), trace, &mut table),
+      "system" => time_iter(&mut system, trace, &mut table),
       other => panic!("unsupported contender: {other}"),
-    }
+    };
   }
 
   let mut json = String::new();
@@ -605,12 +684,12 @@ fn run_abba_target<A: W2Target>(
     if blk > 0 {
       json.push(',');
     }
-    let a1 = time_half_block(rarena, &mut table, samples);
+    let a1 = time_half_block(rarena, trace, &mut table, samples);
     let (b1, b2) = match contender {
       #[cfg(all(not(miri), not(target_family = "wasm"), any(unix, windows)))]
       "mimalloc3" => (
-        time_half_block(&mut mimalloc, &mut table, samples),
-        time_half_block(&mut mimalloc, &mut table, samples),
+        time_half_block(&mut mimalloc, trace, &mut table, samples),
+        time_half_block(&mut mimalloc, trace, &mut table, samples),
       ),
       #[cfg(all(
         not(miri),
@@ -619,23 +698,23 @@ fn run_abba_target<A: W2Target>(
         not(target_os = "android")
       ))]
       "jemalloc" => (
-        time_half_block(&mut jemalloc, &mut table, samples),
-        time_half_block(&mut jemalloc, &mut table, samples),
+        time_half_block(&mut jemalloc, trace, &mut table, samples),
+        time_half_block(&mut jemalloc, trace, &mut table, samples),
       ),
       "rlsf" => {
         let r = rlsf_target.as_mut().unwrap();
         (
-          time_half_block(r, &mut table, samples),
-          time_half_block(r, &mut table, samples),
+          time_half_block(r, trace, &mut table, samples),
+          time_half_block(r, trace, &mut table, samples),
         )
       }
       "system" => (
-        time_half_block(&mut system, &mut table, samples),
-        time_half_block(&mut system, &mut table, samples),
+        time_half_block(&mut system, trace, &mut table, samples),
+        time_half_block(&mut system, trace, &mut table, samples),
       ),
       other => panic!("unsupported contender: {other}"),
     };
-    let a2 = time_half_block(rarena, &mut table, samples);
+    let a2 = time_half_block(rarena, trace, &mut table, samples);
 
     json.push_str("{\"a1\":");
     push_f64_array(&mut json, &a1);
@@ -663,6 +742,7 @@ fn run_abba_for_tracker<T: FreeTracker>(contender: &str, max_blocks: usize, samp
     .expect("rarena slab init");
   run_abba_target(
     &mut rarena,
+    Trace::Whole,
     |a| {
       let st = a.stats().expect("stats");
       assert_eq!(st.region_live_allocs(), 0);
@@ -692,6 +772,7 @@ fn run_abba_for_hybrid<T: FreeTracker>(contender: &str, max_blocks: usize, sampl
   .expect("rarena hybrid init");
   run_abba_target(
     &mut rarena,
+    Trace::Whole,
     |a| {
       let st = a.stats().expect("stats");
       assert_eq!(st.region_live_allocs(), 0);
@@ -699,6 +780,24 @@ fn run_abba_for_hybrid<T: FreeTracker>(contender: &str, max_blocks: usize, sampl
       let diag = a.take_diagnostics().expect("diag");
       assert_eq!(diag.oom_events(), 0);
       assert_eq!(diag.fallback_events(), 0);
+    },
+    contender,
+    max_blocks,
+    samples,
+  );
+}
+
+fn run_abba_for_full_hybrid<O: OomPolicy>(
+  trace: Trace,
+  contender: &str,
+  max_blocks: usize,
+  samples: usize,
+) {
+  run_abba_target(
+    &mut make_full_hybrid::<O>(),
+    trace,
+    |arena| {
+      check_full_hybrid(arena);
     },
     contender,
     max_blocks,
@@ -1003,6 +1102,12 @@ fn main() {
       "bitmap" => run_abba_for_tracker::<BitmapTracker>(&contender, max_blocks, samples),
       "hybrid" => run_abba_for_hybrid::<IntrusiveFreelist>(&contender, max_blocks, samples),
       "hybrid-bitmap" => run_abba_for_hybrid::<BitmapTracker>(&contender, max_blocks, samples),
+      "hybrid-full-fallback" => {
+        run_abba_for_full_hybrid::<FallbackGlobal>(Trace::Whole, &contender, max_blocks, samples);
+      }
+      "hybrid-full-evicting" => {
+        run_abba_for_full_hybrid::<ReturnError>(Trace::Evicting, &contender, max_blocks, samples);
+      }
       other => panic!("unsupported variant: {other}"),
     }
     return;

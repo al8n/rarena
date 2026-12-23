@@ -169,6 +169,8 @@ jobs:
           python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Hybrid]" --variant hybrid --contender jemalloc --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_hyb_jemalloc.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Hybrid]" --variant hybrid --contender rlsf --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_hyb_rlsf.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Hybrid]" --variant hybrid --contender system --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_hyb_system.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Hybrid, full, fallback]" --variant hybrid-full-fallback --contender system --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_hyb_full_fallback.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Hybrid, full, evicting]" --variant hybrid-full-evicting --contender rlsf --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_hyb_full_evicting.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
           python3 ci/abba_w3.py --tally "$RUNNER_TEMP/w1-w2" | tee -a "$RUNNER_TEMP/w1-w2/summary.md"
           cat "$RUNNER_TEMP/w1-w2/summary.md" >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
