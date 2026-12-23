@@ -161,9 +161,9 @@ impl<'a, C: Config> LocalInner<'a, C> {
         unsafe { self.spans.deallocate(&mut self.pool, id, addr, old, freed) }
       }
       Some(PageOwner::HugeSpan { start, count }) if Self::SPANS => {
+        freed(granules_to_bytes(count, C::GRANULE_SHIFT).unwrap_or(0));
         // SAFETY: `[start, start + count)` is the live huge span that starts at `addr`.
         unsafe { self.spans.deallocate_huge(&mut self.pool, start, count) };
-        freed(granules_to_bytes(count, C::GRANULE_SHIFT).unwrap_or(0));
         false
       }
       Some(PageOwner::BumpEpoch(id)) if Self::EPOCH => {
@@ -751,16 +751,13 @@ impl<P: TlsfProfile, C: Config> Backend for LocalTlsf<'_, P, C> {
     _old: Layout,
     freed: impl FnOnce(&mut CountsOf<C>, usize),
   ) -> bool {
+    let root = self.region.usable_base;
     // SAFETY: The caller relinquishes the entire live block in this span.
-    let len = unsafe {
-      let len = self.core.usable_len(self.region.usable_base, addr);
-      self
-        .core
-        .deallocate(self.region.usable_base, addr, self.zero_on_free);
-      len
-    };
+    unsafe {
+      freed(&mut self.counts, self.core.usable_len(root, addr));
+      self.core.deallocate(root, addr, self.zero_on_free);
+    }
     self.region_live_allocs -= 1;
-    freed(&mut self.counts, len);
     false
   }
 
