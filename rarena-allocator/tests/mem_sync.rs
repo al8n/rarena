@@ -1029,6 +1029,9 @@ fn many_threads_free_into_the_shard_of_one() {
   assert!(arena.try_destroy().is_ok());
 }
 
+/// A shard looks at its stack once in so many of its own allocations.
+const BATCH: usize = SyncOptions::new().remote_drain_batch() as usize;
+
 fn slab_options(granules: usize, max_shards: u16) -> Options {
   Options::new()
     .with_memory(
@@ -1043,6 +1046,68 @@ fn allocate_and_free(arena: &impl Allocator, layout: Layout) {
   let block = arena.allocate(layout).unwrap();
   // SAFETY: The block is new.
   unsafe { arena.deallocate(block.cast(), layout) };
+}
+
+/// The thread remembers that it has no shard, in two arenas at once, and looks for one again only when
+/// the overflow shard looks at its stack.
+#[test]
+fn a_thread_without_a_shard_rarely_looks_for_one() {
+  let l64 = Layout::new::<[u64; 8]>();
+  let arenas = [(); 2]
+    .map(|()| SyncSlabArena::<12, 11, Small4KClasses>::try_new(slab_options(16, 1)).unwrap());
+  // This thread has the only shard of both.
+  for arena in &arenas {
+    allocate_and_free(arena, l64);
+  }
+  thread::scope(|s| {
+    s.spawn(|| {
+      for _ in 0..4 * BATCH {
+        for arena in &arenas {
+          allocate_and_free(arena, l64);
+        }
+      }
+    });
+  });
+  for arena in &arenas {
+    let events = arena.take_diagnostics().shard_overflow_events();
+    assert!((1..=5).contains(&events), "{events}");
+  }
+}
+
+/// A thread without a shard takes the one that another thread leaves behind.
+#[test]
+fn a_thread_without_a_shard_gets_one_later() {
+  let l64 = Layout::new::<[u64; 8]>();
+  let arena = SyncSlabArena::<12, 11, Small4KClasses>::try_new(slab_options(16, 1)).unwrap();
+  let step = Barrier::new(2);
+  let shards = || {
+    let sync = arena.stats().sync().unwrap();
+    (sync.active_shards(), sync.overflow_live_allocs())
+  };
+  thread::scope(|s| {
+    let owner = s.spawn(|| {
+      allocate_and_free(&arena, l64);
+      step.wait();
+      step.wait();
+    });
+    step.wait();
+    let first = arena.allocate(l64).unwrap();
+    allocate_and_free(&arena, l64);
+    assert_eq!(shards(), (1, 1));
+    step.wait();
+    owner.join().unwrap();
+
+    for _ in 0..BATCH + 1 {
+      allocate_and_free(&arena, l64);
+    }
+    let second = arena.allocate(l64).unwrap();
+    assert_eq!(shards(), (1, 1));
+    for block in [first, second] {
+      // SAFETY: Both are live, with this layout.
+      unsafe { arena.deallocate(block.cast(), l64) };
+    }
+  });
+  assert!(arena.try_destroy().is_ok());
 }
 
 /// A full arena that has a way out does not look through its shards for each block, but the shard of a
