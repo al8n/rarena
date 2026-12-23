@@ -28,6 +28,7 @@ use super::{
   math::{bytes_to_granules_ceil, checked_align_up, granule_size, granules_to_bytes, run_for},
   options::{Metrics, Options, PurgeMode},
   region::Region,
+  scrub::{resize_global, scrub},
   sealed,
   stats::{
     ArenaStats, DiagnosticsSnapshot, EpochStats, MetricsSnapshot, MetricsTracker, PoolStats,
@@ -1625,6 +1626,9 @@ impl<'a, C: Config> SyncCell<'a, C> {
   /// Nobody uses a block of the region any more.
   unsafe fn reset(&mut self) {
     let layout = self.pool.0.with(|pool| pool.granules.layout());
+    // Whoever forgets a block leaves its bytes behind.
+    let every_byte = self.zero_on_free
+      && self.drain_and_count_live() != self.fallback_live.0.allocs.load(Ordering::Relaxed);
     #[cfg(all(loom, test))]
     // SAFETY: Nobody uses the page map, and it is written anew below.
     unsafe {
@@ -1633,7 +1637,9 @@ impl<'a, C: Config> SyncCell<'a, C> {
     // SAFETY: The caller has the whole region for itself. The pool and the engines, which are the last
     // to refer to it, are replaced below.
     let pool = unsafe {
-      self.region.clear(layout.metadata_reserved_bytes);
+      self
+        .region
+        .clear(layout.metadata_reserved_bytes, every_byte);
       PoolState::new(
         self.region.usable_base,
         layout,
@@ -2231,7 +2237,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
     if Self::FALLBACK_GLOBAL && !self.in_region(addr) {
       if self.zero_on_free {
         // SAFETY: Caller relinquished `0..old.size()` on this `Global` allocation.
-        unsafe { ptr.as_ptr().write_bytes(0, old.size()) };
+        unsafe { scrub(ptr, old.size()) };
       }
       // SAFETY: Original `Global` pointer forwarded verbatim with zero locks held.
       unsafe { Global.deallocate(ptr, old) };
@@ -2262,13 +2268,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
         if self.zero_on_free {
           // Scrub large `HugeSpan` payload BEFORE acquiring `pool.lock`.
           // SAFETY: Caller exclusively owns `[off .. off + old_bytes)`.
-          unsafe {
-            self
-              .usable_base
-              .byte_add(off)
-              .as_ptr()
-              .write_bytes(0, old_bytes)
-          };
+          unsafe { scrub(self.usable_base.byte_add(off), old_bytes) };
         }
         if Self::METRICS_ENABLED {
           self.global_metrics.record_global_region_dealloc(old_bytes);
@@ -2309,13 +2309,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
         } else {
           if self.zero_on_free {
             // SAFETY: Caller exclusively owns `[off .. off + old.size())` prior to the push.
-            unsafe {
-              self
-                .usable_base
-                .byte_add(off)
-                .as_ptr()
-                .write_bytes(0, old.size());
-            }
+            unsafe { scrub(self.usable_base.byte_add(off), old.size()) };
           }
           if let Some(slot) = self.shards.as_slice().get(owner_shard as usize) {
             // SAFETY: The page map says that `off` names such a block, and the caller frees it.
@@ -2353,13 +2347,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
         } else {
           if self.zero_on_free {
             // SAFETY: Caller exclusively owns `[off .. off + old.size())` prior to the push.
-            unsafe {
-              self
-                .usable_base
-                .byte_add(off)
-                .as_ptr()
-                .write_bytes(0, old.size());
-            }
+            unsafe { scrub(self.usable_base.byte_add(off), old.size()) };
           }
           if let Some(slot) = self.shards.as_slice().get(owner_shard as usize) {
             // SAFETY: The page map says that `off` names such a block, and the caller frees it.
@@ -2409,13 +2397,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
           };
           if self.zero_on_free {
             // SAFETY: Caller exclusively owns `[off .. off + old.size())` prior to `Release` RMW.
-            unsafe {
-              self
-                .usable_base
-                .byte_add(off)
-                .as_ptr()
-                .write_bytes(0, old.size());
-            }
+            unsafe { scrub(self.usable_base.byte_add(off), old.size()) };
           }
           if Self::METRICS_ENABLED {
             self.global_metrics.record_global_region_dealloc(old.size());
@@ -2449,13 +2431,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
     let addr = ptr.addr().get();
     if Self::FALLBACK_GLOBAL && !self.in_region(addr) {
       // SAFETY: Incoming `Global` pointer forwarded verbatim with zero locks held.
-      let res = unsafe {
-        match kind {
-          Resize::Grow => Global.grow(ptr, old, new),
-          Resize::GrowZeroed => Global.grow_zeroed(ptr, old, new),
-          Resize::Shrink => Global.shrink(ptr, old, new),
-        }
-      };
+      let res = unsafe { resize_global(ptr, old, new, kind, self.zero_on_free) };
       if let Ok(block) = res {
         // The sum is right whatever other threads do between the two.
         let live = &self.fallback_live.0;
@@ -2721,13 +2697,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
           };
           if self.zero_on_free {
             // SAFETY: Source is relinquished before `remote_frees.fetch_add(1, Release)`.
-            unsafe {
-              self
-                .usable_base
-                .byte_add(off)
-                .as_ptr()
-                .write_bytes(0, old.size());
-            }
+            unsafe { scrub(self.usable_base.byte_add(off), old.size()) };
           }
           if Self::METRICS_ENABLED {
             if fallback {
@@ -2751,13 +2721,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
       | SyncPageOwner::TlsfSpan { owner_shard, .. } => {
         if self.zero_on_free {
           // SAFETY: Caller exclusively owns `[off .. off + old.size())` prior to the push.
-          unsafe {
-            self
-              .usable_base
-              .byte_add(off)
-              .as_ptr()
-              .write_bytes(0, old.size());
-          }
+          unsafe { scrub(self.usable_base.byte_add(off), old.size()) };
         }
         if Self::METRICS_ENABLED {
           if fallback {
@@ -2808,12 +2772,11 @@ impl<'a, C: Config> SyncCell<'a, C> {
           // Scrub discarded tail BEFORE acquiring `pool.lock`.
           // SAFETY: Caller exclusively owns `[off + new_bytes .. off + old_bytes)`.
           unsafe {
-            self
-              .usable_base
-              .byte_add(off + new_bytes)
-              .as_ptr()
-              .write_bytes(0, old_bytes - new_bytes);
-          }
+            scrub(
+              self.usable_base.byte_add(off + new_bytes),
+              old_bytes - new_bytes,
+            )
+          };
         }
         let shrunk = self
           .pool
@@ -2876,7 +2839,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
           .write_bytes(0, new_block.len() - old.size());
       }
       if self.zero_on_free {
-        src.as_ptr().write_bytes(0, old_bytes);
+        scrub(src, old_bytes);
       }
     }
     self
@@ -3321,6 +3284,8 @@ impl<'a, C: Config> SyncArena<'a, C> {
   }
 
   /// Empties the whole arena, whatever its blocks were. A block that was forgotten goes with the rest.
+  /// If there is one, an arena with [`zero_on_free`](super::MemoryOptions::zero_on_free) overwrites all
+  /// of its memory.
   ///
   /// A `Box` or a collection cannot lose its block here: it borrows the arena, or it keeps the count of
   /// the `Arc` above one. **A block that you have as a bare pointer ends here.** Do not use it any more, and

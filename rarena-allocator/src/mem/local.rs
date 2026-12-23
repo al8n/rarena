@@ -18,6 +18,8 @@ use std::alloc::Global;
 use super::footprint::Footprint;
 #[cfg(feature = "std")]
 use super::region::run_physical_purge_with_advisor;
+#[cfg(any(feature = "std", feature = "alloc"))]
+use super::scrub::{resize_global, scrub};
 use super::{
   config::{Config, assert_config},
   engine::{
@@ -396,7 +398,7 @@ impl<'a, E: Entry> Access<'a, E> {
     if Self::FALLBACK_GLOBAL && !self.backend().in_region(off) {
       if self.backend().zero_on_free() {
         // SAFETY: old fits this block and the caller transferred exclusive ownership.
-        unsafe { ptr.as_ptr().write_bytes(0, old.size()) };
+        unsafe { scrub(ptr, old.size()) };
       }
       // SAFETY: outside the region the original pointer belongs to Global, and old fits.
       self.external(|| unsafe { Global.deallocate(ptr, old) });
@@ -443,15 +445,10 @@ impl<'a, E: Entry> Access<'a, E> {
     if Self::FALLBACK_GLOBAL && !self.backend().in_region(addr) {
       #[cfg(any(feature = "std", feature = "alloc"))]
       if self.may_ask_global() {
+        let zero_on_free = self.backend().zero_on_free();
         // SAFETY: Global owns this exact incoming pointer. The caller guarantees
         // a fitting old layout and the size relation required by kind.
-        let result = self.external(|| unsafe {
-          match kind {
-            Resize::Grow => Global.grow(ptr, old, new),
-            Resize::GrowZeroed => Global.grow_zeroed(ptr, old, new),
-            Resize::Shrink => Global.shrink(ptr, old, new),
-          }
-        });
+        let result = self.external(|| unsafe { resize_global(ptr, old, new, kind, zero_on_free) });
         if let Ok(block) = result {
           let counts = self.backend().counts_mut();
           counts.fallback_live_bytes = counts.fallback_live_bytes - old.size() + new.size();
@@ -770,6 +767,8 @@ impl<'a, C: Config> LocalArena<'a, C> {
   }
 
   /// Empties the whole arena, whatever its blocks were. A block that was forgotten goes with the rest.
+  /// If there is one, an arena with [`zero_on_free`](super::MemoryOptions::zero_on_free) overwrites all
+  /// of its memory.
   ///
   /// A `Box` or a collection cannot lose its block here: it borrows the arena, or it keeps the count of
   /// the `Rc` above one. **A block that you have as a bare pointer ends here.** Do not use it any more, and

@@ -24,6 +24,7 @@ use super::{
   granule::{DESC_NONE, DescriptorPool, GranulePool, Span, TagMode},
   math::{granule_size, granules_to_bytes},
   options::SlabOptions,
+  scrub::scrub,
   stats::SlabStats,
 };
 
@@ -109,15 +110,6 @@ pub(crate) unsafe fn poison_fresh_page(page_base: NonNull<u8>, geom: ClassGeom, 
     // SAFETY: `[tail, page_size)` lies strictly past all slots on complete 8-byte shadow granules.
     unsafe { invalidate(page_base.byte_add(tail), page_size - tail) };
   }
-}
-
-/// # Safety
-/// The caller exclusively owns `[block, block + len)`.
-#[cold]
-#[inline(never)]
-pub(crate) unsafe fn scrub(block: NonNull<u8>, len: usize) {
-  // SAFETY: The caller relinquished these bytes before metadata update or reuse.
-  unsafe { block.as_ptr().write_bytes(0, len) };
 }
 
 /// Returns a bitmask with the lowest `n` bits set (`0..=64`).
