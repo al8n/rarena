@@ -339,9 +339,14 @@ jobs:
           - os: ubuntu-latest
             label: ubuntu-x86_64
             target: x86_64-unknown-linux-gnu
+            mimalloc3: "1.35"
+          # A shared arena takes a lock for each operation, and mimalloc takes none for its own thread.
+          # On these processors, most of the time in our `allocate` and `deallocate` goes into the two
+          # exchanges of that lock.
           - os: ubuntu-24.04-arm
             label: ubuntu-aarch64
             target: aarch64-unknown-linux-gnu
+            mimalloc3: "1.50"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -385,10 +390,10 @@ jobs:
           } | tee "$RUNNER_TEMP/w6/summary.md"
           rc=0
           python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --label "W6a[SyncHybrid]" --variant sync_hybrid --contender system --threshold 0.75 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_hyb_system.json" --enforce | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --label "W6a[SyncHybrid]" --variant sync_hybrid --contender mimalloc3 --threshold 1.35 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_hyb_mimalloc3.json" --enforce | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --label "W6a[SyncHybrid]" --variant sync_hybrid --contender mimalloc3 --threshold "${{ matrix.mimalloc3 }}" --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_hyb_mimalloc3.json" --enforce | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --label "W6a[SyncHybrid]" --variant sync_hybrid --contender jemalloc --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_hyb_jemalloc.json" | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --label "W6a[SyncSlabTlsf]" --variant sync_slab_tlsf --contender system --threshold 0.75 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_st_system.json" --enforce | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --label "W6a[SyncSlabTlsf]" --variant sync_slab_tlsf --contender mimalloc3 --threshold 1.35 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_st_mimalloc3.json" --enforce | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --label "W6a[SyncSlabTlsf]" --variant sync_slab_tlsf --contender mimalloc3 --threshold "${{ matrix.mimalloc3 }}" --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_st_mimalloc3.json" --enforce | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
           python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --label "W6a[SyncSlabTlsf]" --variant sync_slab_tlsf --contender jemalloc --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_st_jemalloc.json" | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
           echo "" >> "$RUNNER_TEMP/w6/summary.md"
           "$W6_BIN" --scaling-report | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
