@@ -5,16 +5,19 @@ use core::{
   mem::MaybeUninit,
   ptr::NonNull,
 };
+#[cfg(any(feature = "std", feature = "alloc"))]
+use std::rc::Rc;
 
 use rarena_allocator::mem::{
-  BitmapTracker, DefaultSlabClasses, DetailedMetrics, FreeTracker, GeometricClasses, InitError,
-  IntrusiveFreelist, LocalSlabArena, MemoryOptions, MetricsPolicy, NoMetrics, Options, PurgeMode,
-  ReturnError, SizeClassTable, SlabOptions,
+  BackingKind, DetailedMetrics, LocalArena, LocalSlabArena, MemoryOptions, Metrics,
+  MetricsSnapshot, NoMetrics, Options, PurgeMode, Slab, SlabOptions,
 };
 
-#[cfg(any(feature = "std", feature = "alloc"))]
-use rarena_allocator::mem::{BackingKind, FallbackGlobal, MetricsSnapshot};
+mod support;
 
+use support::config::{Bits, ClassList, Classes, Counting, Detailed, Fallback, Pages4K, Tracked};
+
+#[cfg(any(feature = "std", feature = "alloc"))]
 #[repr(C, align(4096))]
 struct Aligned4K([MaybeUninit<u8>; 4096]);
 
@@ -42,21 +45,21 @@ impl AlignedBacking {
 }
 
 struct Small4KClasses;
-impl SizeClassTable for Small4KClasses {
-  const SLOTS: &'static [usize] = &[8, 16, 24, 32, 64, 128, 256, 512, 1024, 2048];
+impl ClassList for Small4KClasses {
+  const SIZES: &'static [usize] = &[8, 16, 24, 32, 64, 128, 256, 512, 1024, 2048];
 }
 
 struct SparseCustomClasses;
-impl SizeClassTable for SparseCustomClasses {
-  const SLOTS: &'static [usize] = &[64, 512, 2048];
+impl ClassList for SparseCustomClasses {
+  const SIZES: &'static [usize] = &[64, 512, 2048];
 }
 
-fn check_allocator_contract_matrix<T: FreeTracker, M: MetricsPolicy>(zero_on_free: bool) {
+fn check_allocator_contract_matrix<const BITMAP: bool, M: Metrics>(zero_on_free: bool) {
   let mut backing = AlignedBacking::new(64 * 1024, 0xCC);
   let opts = Options::new()
     .with_memory(MemoryOptions::new().with_zero_on_free(zero_on_free))
     .with_slab(SlabOptions::new().with_empty_page_cache_limit(2));
-  let arena = LocalSlabArena::<Small4KClasses, T, 12, 11, ReturnError, M>::try_from_slice(
+  let arena = LocalArena::<Counting<Tracked<Classes<Pages4K<Slab>, Small4KClasses>, BITMAP>, M>>::try_from_slice(
     backing.as_mut_slice(),
     opts,
   )
@@ -90,7 +93,7 @@ fn check_allocator_contract_matrix<T: FreeTracker, M: MetricsPolicy>(zero_on_fre
       0
     );
   }
-  assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
+  assert_eq!(arena.stats().region_live_allocs(), 0);
 
   let l17 = Layout::from_size_align(17, 8).unwrap();
   let b1 = arena.allocate(l17).expect("nonzero allocate");
@@ -203,10 +206,10 @@ fn check_allocator_contract_matrix<T: FreeTracker, M: MetricsPolicy>(zero_on_fre
     arena.deallocate(g14_ip.cast(), l100);
   }
 
-  let st = arena.stats().unwrap();
+  let st = arena.stats();
   assert_eq!(st.region_live_allocs(), 0);
   assert_eq!(st.slab().unwrap().live_slots(), 0);
-  assert_eq!(arena.take_diagnostics().unwrap().oom_events(), 1);
+  assert_eq!(arena.take_diagnostics().oom_events(), 1);
   if let Some(m) = st.metrics() {
     assert_eq!(m.live_returned_bytes(), 0);
     assert_eq!(m.in_place_grow_hits(), 1);
@@ -218,21 +221,17 @@ fn check_allocator_contract_matrix<T: FreeTracker, M: MetricsPolicy>(zero_on_fre
 #[test]
 fn slab_allocator_contract_matrix() {
   for zero_on_free in [false, true] {
-    check_allocator_contract_matrix::<IntrusiveFreelist, NoMetrics>(zero_on_free);
-    check_allocator_contract_matrix::<IntrusiveFreelist, DetailedMetrics>(zero_on_free);
-    check_allocator_contract_matrix::<BitmapTracker, NoMetrics>(zero_on_free);
-    check_allocator_contract_matrix::<BitmapTracker, DetailedMetrics>(zero_on_free);
+    check_allocator_contract_matrix::<false, NoMetrics>(zero_on_free);
+    check_allocator_contract_matrix::<false, DetailedMetrics>(zero_on_free);
+    check_allocator_contract_matrix::<true, NoMetrics>(zero_on_free);
+    check_allocator_contract_matrix::<true, DetailedMetrics>(zero_on_free);
   }
 }
 
 #[test]
 fn slab_alignment_escalation_sparse_table_and_fallback() {
   let mut backing = AlignedBacking::new(256 * 1024, 0x00);
-  let arena = LocalSlabArena::<GeometricClasses, IntrusiveFreelist, 16, 13>::try_from_slice(
-    backing.as_mut_slice(),
-    Options::new(),
-  )
-  .unwrap();
+  let arena = LocalSlabArena::try_from_slice(backing.as_mut_slice(), Options::new()).unwrap();
 
   let l9_a16 = Layout::from_size_align(9, 16).unwrap();
   let p = arena.allocate(l9_a16).unwrap();
@@ -242,7 +241,7 @@ fn slab_alignment_escalation_sparse_table_and_fallback() {
   unsafe { arena.deallocate(p.cast(), l9_a16) };
 
   let mut sparse_buf = AlignedBacking::new(32 * 1024, 0x00);
-  let sparse = LocalSlabArena::<SparseCustomClasses, BitmapTracker, 12, 11>::try_from_slice(
+  let sparse = LocalArena::<Bits<Classes<Pages4K<Slab>, SparseCustomClasses>>>::try_from_slice(
     sparse_buf.as_mut_slice(),
     Options::new(),
   )
@@ -268,7 +267,7 @@ fn slab_alignment_escalation_sparse_table_and_fallback() {
     sparse.deallocate(b.cast(), l65);
     sparse.deallocate(c.cast(), l64_a1024);
   }
-  assert_eq!(sparse.stats().unwrap().region_live_allocs(), 0);
+  assert_eq!(sparse.stats().region_live_allocs(), 0);
 
   #[cfg(any(feature = "std", feature = "alloc"))]
   {
@@ -277,20 +276,12 @@ fn slab_alignment_escalation_sparse_table_and_fallback() {
         .with_backing(BackingKind::AlignedHeap)
         .with_virtual_capacity(256 * 1024),
     );
-    let fb = LocalSlabArena::<
-      DefaultSlabClasses,
-      BitmapTracker,
-      16,
-      13,
-      FallbackGlobal,
-      DetailedMetrics,
-    >::try_new(opts)
-    .unwrap();
+    let fb = LocalArena::<Detailed<Fallback<Bits<Slab>>>>::try_new(opts).unwrap();
     let l16k = Layout::from_size_align(16 * 1024, 64).unwrap();
     let l32k = Layout::from_size_align(32 * 1024, 64).unwrap();
     let p = fb.allocate_zeroed(l16k).expect("fallback alloc");
-    assert_eq!(fb.stats().unwrap().fallback_live_allocs(), 1);
-    assert_eq!(fb.take_diagnostics().unwrap().fallback_events(), 1);
+    assert_eq!(fb.stats().fallback_live_allocs(), 1);
+    assert_eq!(fb.take_diagnostics().fallback_events(), 1);
     // SAFETY: p is live on Global with l16k.
     unsafe {
       let q = fb.grow_zeroed(p.cast(), l16k, l32k).expect("Global grow");
@@ -301,18 +292,22 @@ fn slab_alignment_escalation_sparse_table_and_fallback() {
       );
       fb.deallocate(q.cast(), l32k);
     }
-    assert_eq!(fb.stats().unwrap().total_live_allocs(), 0);
+    assert_eq!(fb.stats().total_live_allocs(), 0);
   }
 }
 
 #[test]
 fn slab_external_slice_handles_moves_and_forgotten_allocation() {
-  fn exercise_external_slice<T: FreeTracker>() {
+  fn exercise_external_slice<const BITMAP: bool>() {
     // Unaligned slice prefix exercises inward PAGE_SHIFT alignment under Miri.
     let mut raw = vec![MaybeUninit::<u8>::new(0xDD); 36 * 1024 + 137];
     let slice = &mut raw[137..];
     let arena =
-      LocalSlabArena::<Small4KClasses, T, 12, 11>::try_from_slice(slice, Options::new()).unwrap();
+      LocalArena::<Tracked<Classes<Pages4K<Slab>, Small4KClasses>, BITMAP>>::try_from_slice(
+        slice,
+        Options::new(),
+      )
+      .unwrap();
 
     let l32 = Layout::from_size_align(32, 8).unwrap();
     let p1 = arena.allocate(l32).unwrap();
@@ -334,13 +329,13 @@ fn slab_external_slice_handles_moves_and_forgotten_allocation() {
 
     #[cfg(any(feature = "std", feature = "alloc"))]
     {
-      let handle = moved.into_handle();
-      let clone = handle.clone();
+      let handle = Rc::new(moved);
+      let clone = Rc::clone(&handle);
       let p3 = clone.allocate_zeroed(l32).unwrap();
       // Forgotten allocation on borrowed MaybeUninit external slice remains valid after arena drop.
       let _ = p3;
-      handle.set_slab_empty_page_cache_limit(0).unwrap();
-      let _ = handle.purge(PurgeMode::ToPool).unwrap();
+      handle.set_slab_empty_page_cache_limit(0);
+      let _ = handle.purge(PurgeMode::ToPool);
       drop(clone);
       drop(handle);
     }
@@ -348,8 +343,8 @@ fn slab_external_slice_handles_moves_and_forgotten_allocation() {
     drop(moved);
   }
 
-  exercise_external_slice::<IntrusiveFreelist>();
-  exercise_external_slice::<BitmapTracker>();
+  exercise_external_slice::<false>();
+  exercise_external_slice::<true>();
 }
 
 #[test]
@@ -365,39 +360,10 @@ fn slab_options_stats_accessors_and_serde() {
   assert_eq!(OPTS.slab().empty_page_cache_limit(), 5);
   assert_eq!(Options::new().slab().empty_page_cache_limit(), 2);
 
-  assert_eq!(
-    OPTS.validate_slab_external_slice::<11, 10>(),
-    Err(InitError::InvalidOptions)
-  );
-  assert_eq!(
-    OPTS.validate_slab_external_slice::<12, 12>(),
-    Err(InitError::InvalidOptions)
-  );
-
   #[cfg(any(feature = "std", feature = "alloc"))]
   {
-    let sz_no = core::mem::size_of::<
-      LocalSlabArena<
-        'static,
-        DefaultSlabClasses,
-        IntrusiveFreelist,
-        16,
-        13,
-        ReturnError,
-        NoMetrics,
-      >,
-    >();
-    let sz_det = core::mem::size_of::<
-      LocalSlabArena<
-        'static,
-        DefaultSlabClasses,
-        IntrusiveFreelist,
-        16,
-        13,
-        ReturnError,
-        DetailedMetrics,
-      >,
-    >();
+    let sz_no = core::mem::size_of::<LocalSlabArena<'static>>();
+    let sz_det = core::mem::size_of::<LocalArena<'static, Detailed<Slab>>>();
     assert_eq!(sz_det - sz_no, core::mem::size_of::<MetricsSnapshot>());
   }
 
@@ -562,15 +528,13 @@ const fn log_uniform(u: u64, min_exp: u32) -> usize {
 #[cfg(all(not(miri), any(feature = "std", feature = "alloc")))]
 #[test]
 fn slab_w1_w2_portable_checksums_and_index_2131_negative_control() {
-  fn check_w1_w2<T: FreeTracker>() {
+  fn check_w1_w2<const BITMAP: bool>() {
     let opts = Options::new().with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AlignedHeap)
         .with_virtual_capacity(32 * 1024 * 1024),
     );
-    let arena =
-      LocalSlabArena::<DefaultSlabClasses, T, 16, 13, ReturnError, NoMetrics>::try_new(opts)
-        .unwrap();
+    let arena = LocalArena::<Tracked<Slab, BITMAP>>::try_new(opts).unwrap();
 
     let sizes = [16usize, 32, 64, 128, 256, 512];
     let mut rng = SplitMix64(0x5241_5245_4E41_0001);
@@ -594,7 +558,7 @@ fn slab_w1_w2_portable_checksums_and_index_2131_negative_control() {
       acc = fold(acc, tag);
     }
     assert_eq!(acc, 0xDF29_BC3E_D126_0E49);
-    assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
+    assert_eq!(arena.stats().region_live_allocs(), 0);
 
     let mut rng = SplitMix64(0x5241_5245_4E41_0002);
     let mut acc = 0xCAFE_BABE_DEAD_BEEFu64;
@@ -713,24 +677,22 @@ fn slab_w1_w2_portable_checksums_and_index_2131_negative_control() {
       // SAFETY: p is live with l.
       unsafe { arena.deallocate(p, l) };
     }
-    assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
+    assert_eq!(arena.stats().region_live_allocs(), 0);
   }
 
-  check_w1_w2::<IntrusiveFreelist>();
-  check_w1_w2::<BitmapTracker>();
+  check_w1_w2::<false>();
+  check_w1_w2::<true>();
 }
 
 #[test]
 fn slab_mixed_lifetime_churn_and_cross_class_phase_shift() {
-  fn run_phase_shift<T: FreeTracker>() {
+  fn run_phase_shift<const BITMAP: bool>() {
     let mut backing = AlignedBacking::new(1024 * 1024, 0x00);
     let opts = Options::new().with_slab(SlabOptions::new().with_empty_page_cache_limit(2));
-    let arena = LocalSlabArena::<DefaultSlabClasses, T, 16, 13, ReturnError, DetailedMetrics>::try_from_slice(
-      backing.as_mut_slice(),
-      opts,
-    )
-    .unwrap();
-    let initial_data_granules = arena.stats().unwrap().pool().total_data_granules();
+    let arena =
+      LocalArena::<Detailed<Tracked<Slab, BITMAP>>>::try_from_slice(backing.as_mut_slice(), opts)
+        .unwrap();
+    let initial_data_granules = arena.stats().pool().total_data_granules();
 
     let l64 = Layout::from_size_align(64, 8).unwrap();
     let l256 = Layout::from_size_align(256, 8).unwrap();
@@ -755,7 +717,7 @@ fn slab_mixed_lifetime_churn_and_cross_class_phase_shift() {
         };
         burst.push((arena.allocate(layout).unwrap(), layout));
       }
-      let s = arena.stats().unwrap().slab().unwrap();
+      let s = arena.stats().slab().unwrap();
       max_pages_seen = max_pages_seen.max(s.partial_pages() + s.full_pages());
       for (p, l) in burst.drain(..) {
         // SAFETY: p is live with l.
@@ -775,12 +737,12 @@ fn slab_mixed_lifetime_churn_and_cross_class_phase_shift() {
         arena.deallocate(anchor.cast(), l256);
       }
     }
-    let st = arena.stats().unwrap();
+    let st = arena.stats();
     assert_eq!(st.region_live_allocs(), 0);
     assert_eq!(st.slab().unwrap().live_slots(), 0);
     assert_eq!(st.slab().unwrap().live_slot_bytes(), 0);
     assert_eq!(st.metrics().unwrap().live_returned_bytes(), 0);
-    let _ = arena.purge(PurgeMode::ToPool).unwrap();
+    let _ = arena.purge(PurgeMode::ToPool);
 
     // Cycle 32 B, 4 KiB, and 8 KiB waves with purge(ToPool) to ensure prior classes do not hoard granules.
     let l32 = Layout::from_size_align(32, 8).unwrap();
@@ -805,7 +767,7 @@ fn slab_mixed_lifetime_churn_and_cross_class_phase_shift() {
             Err(_) => break,
           }
         }
-        let st_peak = arena.stats().unwrap();
+        let st_peak = arena.stats();
         let slab_peak = st_peak.slab().unwrap();
         if !cfg!(miri) {
           assert!(
@@ -821,12 +783,12 @@ fn slab_mixed_lifetime_churn_and_cross_class_phase_shift() {
           // SAFETY: p is live with layout.
           unsafe { arena.deallocate(p.cast(), layout) };
         }
-        let rep1 = arena.purge(PurgeMode::ToPool).unwrap();
-        let rep2 = arena.purge(PurgeMode::ToPool).unwrap();
+        let rep1 = arena.purge(PurgeMode::ToPool);
+        let rep2 = arena.purge(PurgeMode::ToPool);
         assert_eq!(rep2.returned_to_pool_bytes(), 0);
         assert!(rep1.returned_to_pool_bytes() <= target_pages * 65_536);
 
-        let st_post = arena.stats().unwrap();
+        let st_post = arena.stats();
         assert_eq!(st_post.region_live_allocs(), 0);
         assert_eq!(st_post.slab().unwrap().empty_cached_pages(), 0);
         assert_eq!(st_post.slab().unwrap().partial_pages(), 0);
@@ -840,8 +802,8 @@ fn slab_mixed_lifetime_churn_and_cross_class_phase_shift() {
     }
   }
 
-  run_phase_shift::<IntrusiveFreelist>();
-  run_phase_shift::<BitmapTracker>();
+  run_phase_shift::<false>();
+  run_phase_shift::<true>();
 
   #[cfg(all(feature = "std", not(miri)))]
   {
@@ -852,15 +814,7 @@ fn slab_mixed_lifetime_churn_and_cross_class_phase_shift() {
           .with_virtual_capacity(2 * 1024 * 1024),
       )
       .with_slab(SlabOptions::new().with_empty_page_cache_limit(4));
-    let arena = LocalSlabArena::<
-      DefaultSlabClasses,
-      IntrusiveFreelist,
-      16,
-      13,
-      ReturnError,
-      NoMetrics,
-    >::try_new(opts)
-    .unwrap();
+    let arena = LocalSlabArena::try_new(opts).unwrap();
     let l4k = Layout::from_size_align(4096, 8).unwrap();
     let mut wave = Vec::new();
     for _ in 0..256 {
@@ -870,7 +824,7 @@ fn slab_mixed_lifetime_churn_and_cross_class_phase_shift() {
       // SAFETY: p is live with l4k.
       unsafe { arena.deallocate(p.cast(), l4k) };
     }
-    let r1 = arena.purge(PurgeMode::ReleasePhysical).unwrap();
+    let r1 = arena.purge(PurgeMode::ReleasePhysical);
     assert!(r1.returned_to_pool_bytes() > 0);
     assert_eq!(
       r1.advised_attempted_bytes(),
@@ -881,7 +835,7 @@ fn slab_mixed_lifetime_churn_and_cross_class_phase_shift() {
       r1.advised_attempted_bytes() + r1.skipped_bytes()
     );
 
-    let r2 = arena.purge(PurgeMode::ReleasePhysical).unwrap();
+    let r2 = arena.purge(PurgeMode::ReleasePhysical);
     assert_eq!(r2.returned_to_pool_bytes(), 0);
     assert_eq!(
       r2.advised_attempted_bytes(),
@@ -908,7 +862,7 @@ fn slab_mixed_lifetime_churn_and_cross_class_phase_shift() {
         arena.deallocate(p.cast(), l4k);
       }
     }
-    assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
+    assert_eq!(arena.stats().region_live_allocs(), 0);
   }
 }
 
@@ -924,8 +878,8 @@ fn asan_slab_uaf_and_redzone_overrun_negative_controls() {
     let l32 = Layout::from_size_align(32, 8).unwrap();
     match mode.as_str() {
       "freelist_uaf" => {
-        let arena = LocalSlabArena::<Small4KClasses, IntrusiveFreelist, 12, 11>::try_new(opts)
-          .expect("asan slab");
+        let arena =
+          LocalArena::<Classes<Pages4K<Slab>, Small4KClasses>>::try_new(opts).expect("asan slab");
         let blk = arena.allocate(l32).expect("alloc");
         // SAFETY: Intentional negative control: read freed slot after poison.
         unsafe {
@@ -935,8 +889,8 @@ fn asan_slab_uaf_and_redzone_overrun_negative_controls() {
         }
       }
       "freelist_overrun" => {
-        let arena = LocalSlabArena::<Small4KClasses, IntrusiveFreelist, 12, 11>::try_new(opts)
-          .expect("asan slab");
+        let arena =
+          LocalArena::<Classes<Pages4K<Slab>, Small4KClasses>>::try_new(opts).expect("asan slab");
         let first = arena.allocate(l32).expect("alloc first");
         // SAFETY: Intentional negative control: write 1 byte past first slot into poisoned slot 1.
         unsafe {
@@ -948,7 +902,7 @@ fn asan_slab_uaf_and_redzone_overrun_negative_controls() {
         }
       }
       "bitmap_uaf" => {
-        let arena = LocalSlabArena::<Small4KClasses, BitmapTracker, 12, 11>::try_new(opts)
+        let arena = LocalArena::<Bits<Classes<Pages4K<Slab>, Small4KClasses>>>::try_new(opts)
           .expect("asan slab");
         let blk = arena.allocate(l32).expect("alloc");
         // SAFETY: Intentional negative control: read freed bitmap slot after poison.
@@ -959,7 +913,7 @@ fn asan_slab_uaf_and_redzone_overrun_negative_controls() {
         }
       }
       "bitmap_overrun" => {
-        let arena = LocalSlabArena::<Small4KClasses, BitmapTracker, 12, 11>::try_new(opts)
+        let arena = LocalArena::<Bits<Classes<Pages4K<Slab>, Small4KClasses>>>::try_new(opts)
           .expect("asan slab");
         let first = arena.allocate(l32).expect("alloc first");
         // SAFETY: Intentional negative control: write 1 byte before slot 0 into poisoned bitmap header.

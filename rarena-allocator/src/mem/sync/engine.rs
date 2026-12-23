@@ -9,7 +9,7 @@ use super::{
     error::InitError,
     local::Resize,
     math::bytes_to_granules_ceil,
-    options::Options,
+    options::{EpochOptions, Options},
     slab::SlabEngine,
     stats::ArenaStats,
   },
@@ -202,7 +202,7 @@ impl<C: Config> ShardEngine<C> for SyncSlabShard<C> {
     directory: Option<NonNull<AtomicPtr<u8>>>,
     opts: &Options,
   ) -> Result<Self, InitError> {
-    let directory = directory.ok_or(InitError::InvalidOptions)?;
+    let directory = directory.ok_or(InitError::CapacityTooSmall)?;
     Ok(SyncSlabShard::new(
       at,
       directory,
@@ -289,7 +289,7 @@ impl<P: TlsfProfile, C: Config> ShardEngine<C> for SyncTlsfShard<P, C> {
     directory: Option<NonNull<AtomicPtr<u8>>>,
     opts: &Options,
   ) -> Result<Self, InitError> {
-    let directory = directory.ok_or(InitError::InvalidOptions)?;
+    let directory = directory.ok_or(InitError::CapacityTooSmall)?;
     let span_granules = opts.tlsf().span_granules::<P>(C::GRANULE_SHIFT)?;
     Ok(SyncTlsfShard::new(
       at,
@@ -373,7 +373,7 @@ impl<C: Config> ShardEngine<C> for SyncEpochShard<C> {
   fn min_granules(opts: &Options) -> Result<usize, InitError> {
     bytes_to_granules_ceil(opts.epoch().chunk_size(), C::GRANULE_SHIFT)
       .map(|chunk| chunk as usize)
-      .ok_or(InitError::InvalidOptions)
+      .ok_or(EpochOptions::BAD_CHUNK_SIZE)
   }
 
   fn new(
@@ -381,7 +381,7 @@ impl<C: Config> ShardEngine<C> for SyncEpochShard<C> {
     directory: Option<NonNull<AtomicPtr<u8>>>,
     opts: &Options,
   ) -> Result<Self, InitError> {
-    let directory = directory.ok_or(InitError::InvalidOptions)?;
+    let directory = directory.ok_or(InitError::CapacityTooSmall)?;
     SyncEpochShard::new(at, directory, opts.epoch(), opts.memory().zero_on_free())
   }
 

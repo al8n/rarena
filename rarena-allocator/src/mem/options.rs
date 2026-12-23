@@ -1,12 +1,9 @@
-//! Configuration types and sealed policy traits for `mem` arenas.
+//! What is fixed about an arena when it is made, and its metrics.
 
 use super::{
-  config::{
-    TlsfProfile, is_valid_small_max_shift, tlsf_max_block_size, tlsf_max_span_bytes,
-    tlsf_min_block_size,
-  },
-  error::InitError,
-  math::{bytes_to_granules_ceil, granule_size, granules_to_bytes, is_valid_page_shift},
+  config::{TlsfProfile, tlsf_max_block_size, tlsf_max_span_bytes, tlsf_min_block_size},
+  error::{BadOption, InitError},
+  math::{bytes_to_granules_ceil, granules_to_bytes},
   sealed,
   stats::{DetailedMetricsStorage, MetricsTracker, NoMetricsStorage},
 };
@@ -14,68 +11,37 @@ use super::{
 use crate::page_policy::is_valid_explicit_shift;
 use crate::page_policy::{HugePageFallback, HugePagePolicy, PreFault};
 
-/// Sealed out-of-memory policy controlling whether exhausted region allocations return an error
-/// or fall back to `std::alloc::Global`.
-pub trait OomPolicy: sealed::Sealed + 'static {
-  /// Whether exhausted region allocations fall back to the global allocator.
-  const FALLBACK_GLOBAL: bool;
-}
-
-/// Out-of-memory policy that returns [`core::alloc::AllocError`] without calling any global
-/// allocator.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct ReturnError;
-
-impl sealed::Sealed for ReturnError {}
-
-impl OomPolicy for ReturnError {
-  const FALLBACK_GLOBAL: bool = false;
-}
-
-/// Out-of-memory policy that falls back to `std::alloc::Global` when the arena region is exhausted.
-#[cfg(any(feature = "std", feature = "alloc"))]
-#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct FallbackGlobal;
-
-#[cfg(any(feature = "std", feature = "alloc"))]
-impl sealed::Sealed for FallbackGlobal {}
-
-#[cfg(any(feature = "std", feature = "alloc"))]
-impl OomPolicy for FallbackGlobal {
-  const FALLBACK_GLOBAL: bool = true;
-}
-
-/// Sealed compile-time metrics policy controlling per-operation accounting overhead.
+/// What an arena counts: [`NoMetrics`] or [`DetailedMetrics`].
 ///
-/// [`NoMetrics`] (the default) uses a zero-sized tracker and adds zero memory or instruction
-/// overhead to allocation fast paths.
-pub trait MetricsPolicy: sealed::Sealed + 'static {
-  /// Whether detailed hot-path metrics counters are enabled.
+/// Without them, an arena still knows how much of its memory is in use, and how many of its blocks are
+/// live. The metrics count every operation on the way.
+#[diagnostic::on_unimplemented(
+  message = "`{Self}` does not say what an arena counts",
+  label = "expected `NoMetrics` or `DetailedMetrics`"
+)]
+pub trait Metrics: sealed::Sealed + 'static {
+  #[doc(hidden)]
   const ENABLED: bool;
-
   #[doc(hidden)]
   type Storage: MetricsTracker;
 }
 
-/// Zero-overhead metrics policy (`0` bytes storage, `0` hot-path instructions).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// Counts nothing. It takes no memory and no instruction.
+#[derive(Debug, Clone, Copy)]
 pub struct NoMetrics;
 
 impl sealed::Sealed for NoMetrics {}
-
-impl MetricsPolicy for NoMetrics {
+impl Metrics for NoMetrics {
   const ENABLED: bool = false;
   type Storage = NoMetricsStorage;
 }
 
-/// Detailed metrics policy recording byte and operation counters across all routes.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// Counts the operations and their bytes, for [`ArenaStats::metrics`](super::ArenaStats::metrics).
+#[derive(Debug, Clone, Copy)]
 pub struct DetailedMetrics;
 
 impl sealed::Sealed for DetailedMetrics {}
-
-impl MetricsPolicy for DetailedMetrics {
+impl Metrics for DetailedMetrics {
   const ENABLED: bool = true;
   type Storage = DetailedMetricsStorage;
 }
@@ -83,6 +49,7 @@ impl MetricsPolicy for DetailedMetrics {
 /// Owned backing memory strategy selected by [`MemoryOptions`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum BackingKind {
   /// OS anonymous virtual memory (`mmap` on Unix, `VirtualAlloc` on Windows).
   AnonymousMmap,
@@ -93,6 +60,7 @@ pub enum BackingKind {
 /// Purge mode for `purge(mode)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum PurgeMode {
   /// Flush empty engine caches back into `GranulePool` without issuing OS memory advice.
   ToPool,
@@ -109,14 +77,16 @@ pub enum PurgeMode {
   view = none
 )]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct MemoryOptions {
   /// Requested virtual capacity in bytes for owned backings.
   virtual_capacity: usize,
   /// Owned backing strategy (`AnonymousMmap` or `AlignedHeap`).
   backing: BackingKind,
-  /// Prefault policy applied at initialization.
+  /// Which pages are brought into RAM when the arena is made. A locked arena has all of them there.
   prefault: PreFault,
-  /// Lock the initialized range in RAM (`mlock` / `VirtualLock`).
+  /// Whether the whole region is locked in RAM (`mlock`, or `VirtualLock` on Windows), whatever
+  /// `prefault` says.
   ///
   /// Explicit huge pages stay in RAM without a lock, and no limit counts them. They are only brought
   /// in.
@@ -133,6 +103,11 @@ pub struct MemoryOptions {
 }
 
 impl MemoryOptions {
+  pub(crate) const BAD_BACKING: InitError =
+    InitError::UnsupportedOption(BadOption::new("memory.backing"));
+  pub(crate) const NO_MLOCK: InitError =
+    InitError::UnsupportedOption(BadOption::new("memory.mlock"));
+
   /// Creates default memory options (`64 MiB` virtual capacity).
   #[inline]
   pub const fn new() -> Self {
@@ -169,6 +144,7 @@ impl Default for MemoryOptions {
   view = none
 )]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct EpochOptions {
   /// Target size in bytes of each ordinary epoch chunk (rounded up to a multiple of granule size).
   chunk_size: usize,
@@ -186,6 +162,11 @@ pub struct EpochOptions {
 }
 
 impl EpochOptions {
+  pub(crate) const BAD_CHUNK_SIZE: InitError =
+    InitError::InvalidOptions(BadOption::new("epoch.chunk_size"));
+  pub(crate) const BAD_MAX_CHUNKS: InitError =
+    InitError::InvalidOptions(BadOption::new("epoch.max_chunks"));
+
   /// Creates default epoch options (`1 MiB` chunks, `1` initial chunk, unbounded max chunks).
   #[inline]
   pub const fn new() -> Self {
@@ -214,6 +195,7 @@ impl Default for EpochOptions {
   view = none
 )]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct TlsfOptions {
   /// Target size in bytes of each fresh composite TLSF span (rounded up to a multiple of granule
   /// size). Ignored by standalone `LocalTlsfArena`.
@@ -248,28 +230,18 @@ impl TlsfOptions {
     }
   }
 
-  /// Validates post-rounding composite physical TLSF span geometry against `PAGE_SHIFT` and `P`.
-  ///
-  /// Returns the rounded span length in granules on success.
-  pub const fn validate_composite_span<const PAGE_SHIFT: u32, P: TlsfProfile>(
-    &self,
-  ) -> Result<u32, InitError> {
-    self.span_granules::<P>(PAGE_SHIFT)
-  }
-
-  /// `validate_composite_span` for a granule size that is a constant of a configuration.
+  /// The length of a span in granules, if a composite can work with it.
   pub(crate) const fn span_granules<P: TlsfProfile>(
     &self,
     page_shift: u32,
   ) -> Result<u32, InitError> {
-    if !is_valid_page_shift(page_shift) {
-      return Err(InitError::InvalidOptions);
+    if self.span_size == 0 {
+      return Err(InitError::InvalidOptions(BadOption::new("tlsf.span_size")));
     }
-    if P::MIN_ALIGN > granule_size(page_shift) {
-      return Err(InitError::InvalidOptions);
-    }
-    if self.span_size == 0 || self.huge_direct_threshold == 0 {
-      return Err(InitError::InvalidOptions);
+    if self.huge_direct_threshold == 0 {
+      return Err(InitError::InvalidOptions(BadOption::new(
+        "tlsf.huge_direct_threshold",
+      )));
     }
     let Some(span_granules) = bytes_to_granules_ceil(self.span_size, page_shift) else {
       return Err(InitError::ExceedsProfileLimit);
@@ -307,6 +279,7 @@ impl Default for TlsfOptions {
   view = none
 )]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct SlabOptions {
   /// Maximum number of empty slab pages cached per size class before returning excess empty pages
   /// immediately to `GranulePool`.
@@ -339,6 +312,7 @@ impl Default for SlabOptions {
   view = none
 )]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct SyncOptions {
   /// Maximum number of dynamic thread-owned shards (`1..=4095`).
   ///
@@ -363,9 +337,9 @@ pub struct SyncOptions {
   /// what other threads have freed, the empty pages, spans and chunks that a shard keeps, and the
   /// shards of threads that have ended.
   ///
-  /// A pass takes the lock of every shard. With `ReturnError` there is one for each refusal, so a
+  /// A pass takes the lock of every shard. Without a fallback there is one for each refusal, so a
   /// cache that is always full, and drops an entry whenever it is refused a block, can be faster
-  /// without. With `FallbackGlobal`, a pass that did not help is followed by 63 such allocations that
+  /// without. With one, a pass that did not help is followed by 63 such allocations that
   /// go to the global allocator at once, or fewer if a thread ends.
   scavenge_on_oom: bool,
 }
@@ -405,19 +379,17 @@ impl Default for SyncOptions {
   view = none
 )]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct Options {
   /// Virtual-memory and backing configuration.
   memory: MemoryOptions,
   /// Epoch engine configuration.
   epoch: EpochOptions,
   /// TLSF engine configuration.
-  #[cfg_attr(feature = "serde", serde(default))]
   tlsf: TlsfOptions,
   /// Slab engine configuration.
-  #[cfg_attr(feature = "serde", serde(default))]
   slab: SlabOptions,
   /// Concurrent sharded arena configuration.
-  #[cfg_attr(feature = "serde", serde(default))]
   sync: SyncOptions,
 }
 
@@ -434,39 +406,50 @@ impl Options {
     }
   }
 
-  /// Validates concurrent sharding option invariants (`1 <= max_shards <= 4095`).
+  /// Options for an arena of which nothing is left to chance: its memory is there and locked in RAM
+  /// before the constructor returns, and a constructor that cannot promise that returns an error.
+  ///
+  /// `capacity` is rounded up to whole granules and pages.
+  ///
+  /// With [`OnExhausted::ReturnError`](super::OnExhausted::ReturnError), which is the default, such an
+  /// arena asks neither the system nor the global allocator for memory from then on until it is
+  /// dropped, and gives none back. Two calls are an exception: `purge` with
+  /// [`PurgeMode::ReleasePhysical`], which exists for that, and the first use on each thread of a
+  /// thread-local handle or of a shared arena, where the standard library registers a destructor. A
+  /// shared arena can also wait in the kernel for one of its locks.
+  ///
+  /// The limit for locked memory is often a few megabytes. `footprint` says how much an arena needs.
   #[inline]
-  pub const fn validate_sync(&self) -> Result<(), InitError> {
+  pub const fn strict(capacity: usize) -> Self {
+    let mut opts = Self::new();
+    opts.memory.virtual_capacity = capacity;
+    opts.memory.prefault = PreFault::All;
+    opts.memory.mlock = true;
+    opts.memory.huge_page_fallback = HugePageFallback::Error;
+    opts
+  }
+
+  /// Whether a shared arena can have so many shards.
+  #[cfg(all(
+    any(feature = "std", feature = "alloc"),
+    target_has_atomic = "64",
+    target_has_atomic = "ptr"
+  ))]
+  pub(super) const fn validate_sync(&self) -> Result<(), InitError> {
     if self.sync.max_shards == 0 || self.sync.max_shards > SyncOptions::MAX_DYNAMIC_SHARDS {
-      return Err(InitError::InvalidOptions);
+      return Err(InitError::InvalidOptions(BadOption::new("sync.max_shards")));
     }
     Ok(())
   }
 
-  /// Validates common option invariants for the given `PAGE_SHIFT` (`12..=20`) for an owned backing.
-  pub const fn validate<const PAGE_SHIFT: u32>(&self) -> Result<(), InitError> {
-    if !is_valid_page_shift(PAGE_SHIFT) {
-      return Err(InitError::InvalidOptions);
+  /// The checks for the arena that is one TLSF span.
+  pub(super) const fn validate_tlsf_standalone<P: TlsfProfile>(
+    &self,
+    owned: bool,
+  ) -> Result<(), InitError> {
+    if !owned {
+      return self.validate_external_backing();
     }
-    if let Err(err) = self.validate_owned_backing() {
-      return Err(err);
-    }
-    self.validate_epoch_common(PAGE_SHIFT)
-  }
-
-  /// Validates option invariants for a caller-supplied external slice backing (`try_from_slice`).
-  pub const fn validate_external_slice<const PAGE_SHIFT: u32>(&self) -> Result<(), InitError> {
-    if !is_valid_page_shift(PAGE_SHIFT) {
-      return Err(InitError::InvalidOptions);
-    }
-    if let Err(err) = self.validate_external_backing() {
-      return Err(err);
-    }
-    self.validate_epoch_common(PAGE_SHIFT)
-  }
-
-  /// Validates option invariants for a standalone `LocalTlsfArena` with an owned backing.
-  pub const fn validate_tlsf_standalone<P: TlsfProfile>(&self) -> Result<(), InitError> {
     if let Err(err) = self.validate_owned_backing() {
       return Err(err);
     }
@@ -474,164 +457,6 @@ impl Options {
       return Err(InitError::ExceedsProfileLimit);
     }
     Ok(())
-  }
-
-  /// Validates option invariants for a standalone `LocalTlsfArena` backed by an external slice.
-  pub const fn validate_tlsf_standalone_external_slice(&self) -> Result<(), InitError> {
-    self.validate_external_backing()
-  }
-
-  /// Validates option invariants and post-rounding TLSF span geometry for a composite arena with
-  /// an owned backing, returning the rounded span length in granules.
-  pub const fn validate_tlsf_composite<const PAGE_SHIFT: u32, P: TlsfProfile>(
-    &self,
-  ) -> Result<u32, InitError> {
-    if let Err(err) = self.validate_owned_backing() {
-      return Err(err);
-    }
-    self.tlsf.validate_composite_span::<PAGE_SHIFT, P>()
-  }
-
-  /// Validates option invariants and post-rounding TLSF span geometry for a composite arena backed
-  /// by an external slice, returning the rounded span length in granules.
-  pub const fn validate_tlsf_composite_external_slice<const PAGE_SHIFT: u32, P: TlsfProfile>(
-    &self,
-  ) -> Result<u32, InitError> {
-    if let Err(err) = self.validate_external_backing() {
-      return Err(err);
-    }
-    self.tlsf.validate_composite_span::<PAGE_SHIFT, P>()
-  }
-
-  /// Validates option invariants for a standalone `LocalSlabArena` with an owned backing.
-  pub const fn validate_slab<const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32>(
-    &self,
-  ) -> Result<(), InitError> {
-    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
-      return Err(InitError::InvalidOptions);
-    }
-    self.validate_owned_backing()
-  }
-
-  /// Validates option invariants for a standalone `LocalSlabArena` backed by an external slice.
-  pub const fn validate_slab_external_slice<const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32>(
-    &self,
-  ) -> Result<(), InitError> {
-    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
-      return Err(InitError::InvalidOptions);
-    }
-    self.validate_external_backing()
-  }
-
-  /// Validates option invariants for a `LocalSlabTlsfArena` with an owned backing, returning the
-  /// rounded composite TLSF span length in granules.
-  pub const fn validate_slab_tlsf<
-    const PAGE_SHIFT: u32,
-    const SMALL_MAX_SHIFT: u32,
-    P: TlsfProfile,
-  >(
-    &self,
-  ) -> Result<u32, InitError> {
-    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
-      return Err(InitError::InvalidOptions);
-    }
-    self.validate_tlsf_composite::<PAGE_SHIFT, P>()
-  }
-
-  /// Validates option invariants for a `LocalSlabTlsfArena` backed by an external slice, returning
-  /// the rounded composite TLSF span length in granules.
-  pub const fn validate_slab_tlsf_external_slice<
-    const PAGE_SHIFT: u32,
-    const SMALL_MAX_SHIFT: u32,
-    P: TlsfProfile,
-  >(
-    &self,
-  ) -> Result<u32, InitError> {
-    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
-      return Err(InitError::InvalidOptions);
-    }
-    self.validate_tlsf_composite_external_slice::<PAGE_SHIFT, P>()
-  }
-
-  /// Validates option invariants for a `LocalTlsfEpochArena` with an owned backing, returning the
-  /// rounded composite TLSF span length in granules.
-  pub const fn validate_tlsf_epoch<const PAGE_SHIFT: u32, P: TlsfProfile>(
-    &self,
-  ) -> Result<u32, InitError> {
-    if let Err(err) = self.validate::<PAGE_SHIFT>() {
-      return Err(err);
-    }
-    self.tlsf.validate_composite_span::<PAGE_SHIFT, P>()
-  }
-
-  /// Validates option invariants for a `LocalTlsfEpochArena` backed by an external slice,
-  /// returning the rounded composite TLSF span length in granules.
-  pub const fn validate_tlsf_epoch_external_slice<const PAGE_SHIFT: u32, P: TlsfProfile>(
-    &self,
-  ) -> Result<u32, InitError> {
-    if let Err(err) = self.validate_external_slice::<PAGE_SHIFT>() {
-      return Err(err);
-    }
-    self.tlsf.validate_composite_span::<PAGE_SHIFT, P>()
-  }
-
-  /// Validates option invariants for a `LocalSlabEpochArena` with an owned backing.
-  pub const fn validate_slab_epoch<const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32>(
-    &self,
-  ) -> Result<(), InitError> {
-    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
-      return Err(InitError::InvalidOptions);
-    }
-    self.validate::<PAGE_SHIFT>()
-  }
-
-  /// Validates option invariants for a `LocalSlabEpochArena` backed by an external slice.
-  pub const fn validate_slab_epoch_external_slice<
-    const PAGE_SHIFT: u32,
-    const SMALL_MAX_SHIFT: u32,
-  >(
-    &self,
-  ) -> Result<(), InitError> {
-    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
-      return Err(InitError::InvalidOptions);
-    }
-    self.validate_external_slice::<PAGE_SHIFT>()
-  }
-
-  /// Validates option invariants for a `LocalHybridArena` with an owned backing, returning the
-  /// rounded composite TLSF span length in granules.
-  pub const fn validate_hybrid<
-    const PAGE_SHIFT: u32,
-    const SMALL_MAX_SHIFT: u32,
-    P: TlsfProfile,
-  >(
-    &self,
-  ) -> Result<u32, InitError> {
-    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
-      return Err(InitError::InvalidOptions);
-    }
-    if let Err(err) = self.validate::<PAGE_SHIFT>() {
-      return Err(err);
-    }
-    self.tlsf.validate_composite_span::<PAGE_SHIFT, P>()
-  }
-
-  /// Validates option invariants for a `LocalHybridArena` backed by an external slice, returning
-  /// the rounded composite TLSF span length in granules.
-  pub const fn validate_hybrid_external_slice<
-    const PAGE_SHIFT: u32,
-    const SMALL_MAX_SHIFT: u32,
-    P: TlsfProfile,
-  >(
-    &self,
-  ) -> Result<u32, InitError> {
-    if !is_valid_small_max_shift(SMALL_MAX_SHIFT, PAGE_SHIFT) {
-      return Err(InitError::InvalidOptions);
-    }
-    if let Err(err) = self.validate_external_slice::<PAGE_SHIFT>() {
-      return Err(err);
-    }
-    self.tlsf.validate_composite_span::<PAGE_SHIFT, P>()
   }
 
   /// The checks that do not depend on the size classes or on TLSF, for a granule size that is a
@@ -642,9 +467,6 @@ impl Options {
     owned: bool,
     epoch: bool,
   ) -> Result<(), InitError> {
-    if !is_valid_page_shift(page_shift) {
-      return Err(InitError::InvalidOptions);
-    }
     let backing = if owned {
       self.validate_owned_backing()
     } else {
@@ -662,52 +484,41 @@ impl Options {
     }
     #[cfg(not(any(feature = "std", feature = "alloc")))]
     {
-      Err(InitError::UnsupportedOption)
+      Err(MemoryOptions::BAD_BACKING)
     }
     #[cfg(any(feature = "std", feature = "alloc"))]
-    {
-      match self.memory.backing {
-        BackingKind::AnonymousMmap => {
-          #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
-          {
-            return Err(InitError::UnsupportedOption);
-          }
-          #[cfg(all(feature = "std", not(target_family = "wasm")))]
-          if let HugePagePolicy::ExplicitShift(shift) = self.memory.huge_pages
-            && !is_valid_explicit_shift(shift)
-          {
-            return Err(InitError::InvalidOptions);
-          }
-        }
-        BackingKind::AlignedHeap => {
-          if self.memory.mlock {
-            return Err(InitError::UnsupportedOption);
-          }
-          if !matches!(self.memory.huge_pages, HugePagePolicy::None) {
-            return Err(InitError::UnsupportedOption);
-          }
-        }
-      }
-      Ok(())
+    match self.memory.backing {
+      #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
+      BackingKind::AnonymousMmap => Err(MemoryOptions::BAD_BACKING),
+      #[cfg(all(feature = "std", not(target_family = "wasm")))]
+      BackingKind::AnonymousMmap => match self.memory.huge_pages {
+        HugePagePolicy::ExplicitShift(shift) if !is_valid_explicit_shift(shift) => Err(
+          InitError::InvalidOptions(BadOption::new("memory.huge_pages")),
+        ),
+        _ => Ok(()),
+      },
+      BackingKind::AlignedHeap => self.validate_external_backing(),
     }
   }
 
+  /// Only memory that the arena has mapped itself can be locked, and can consist of huge pages.
   const fn validate_external_backing(&self) -> Result<(), InitError> {
     if self.memory.mlock {
-      return Err(InitError::UnsupportedOption);
+      return Err(MemoryOptions::NO_MLOCK);
     }
     if !matches!(self.memory.huge_pages, HugePagePolicy::None) {
-      return Err(InitError::UnsupportedOption);
+      return Err(InitError::UnsupportedOption(BadOption::new(
+        "memory.huge_pages",
+      )));
     }
     Ok(())
   }
 
   const fn validate_epoch_common(&self, page_shift: u32) -> Result<(), InitError> {
-    if self.epoch.chunk_size == 0 {
-      return Err(InitError::InvalidOptions);
-    }
-    if bytes_to_granules_ceil(self.epoch.chunk_size, page_shift).is_none() {
-      return Err(InitError::InvalidOptions);
+    if self.epoch.chunk_size == 0
+      || bytes_to_granules_ceil(self.epoch.chunk_size, page_shift).is_none()
+    {
+      return Err(EpochOptions::BAD_CHUNK_SIZE);
     }
     let min_chunks = if self.epoch.initial_chunks > 1 {
       self.epoch.initial_chunks
@@ -717,7 +528,7 @@ impl Options {
     if let Some(max_chunks) = self.epoch.max_chunks
       && max_chunks < min_chunks
     {
-      return Err(InitError::InvalidOptions);
+      return Err(EpochOptions::BAD_MAX_CHUNKS);
     }
     Ok(())
   }

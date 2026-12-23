@@ -21,17 +21,13 @@ use std::{
 };
 
 use rarena_allocator::mem::{
-  BackingKind, BitmapTracker, DefaultTlsfProfile, DestroyError, DetailedMetrics, EpochOptions,
-  FallbackGlobal, IntrusiveFreelist, MemoryOptions, NoMetrics, Options, PurgeMode, ResetError,
-  ReturnError, SizeClassTable, SlabOptions, SyncEpochArena, SyncHybridArena, SyncHybridArenaHandle,
-  SyncOptions, SyncSlabArena, SyncSlabEpochArena, SyncSlabTlsfArena, SyncTlsfArena,
-  SyncTlsfEpochArena, TlsfOptions,
+  BackingKind, Epoch, EpochOptions, EpochView, Hybrid, MemoryOptions, Options, PurgeMode, Slab,
+  SlabEpoch, SlabOptions, SlabTlsf, SyncArena, SyncOptions, Tlsf, TlsfEpoch, TlsfOptions,
 };
 
-struct Small4KClasses;
-impl SizeClassTable for Small4KClasses {
-  const SLOTS: &'static [usize] = &[8, 16, 32, 64, 128, 256, 512, 1024, 2048];
-}
+mod support;
+
+use support::config::{Bits, Detailed, Fallback, Pages4K, Reuse};
 
 #[derive(Clone, Copy)]
 struct SendBlock {
@@ -252,75 +248,43 @@ fn all_seven_sync_arenas_14_row_allocator_contract_local_and_foreign() {
     )
     .with_sync(SyncOptions::new().with_max_shards(4));
 
-  // 1. SyncSlabArena (IntrusiveFreelist & BitmapTracker)
-  let slab_fl = SyncSlabArena::<
-    12,
-    11,
-    Small4KClasses,
-    IntrusiveFreelist,
-    ReturnError,
-    DetailedMetrics,
-  >::try_new(base_opts)
-  .unwrap();
+  // 1. The slab engine, with a list and with a bitmap
+  let slab_fl = SyncArena::<Detailed<Pages4K<Slab>>>::try_new(base_opts).unwrap();
   exercise_14_rows_local_and_foreign(&slab_fl, 24, 256, 16, 8);
   assert_eq!(slab_fl.stats().region_live_allocs(), 0);
   assert!(slab_fl.try_destroy().is_ok());
 
-  let slab_bm =
-    SyncSlabArena::<12, 11, Small4KClasses, BitmapTracker, ReturnError, NoMetrics>::try_new(
-      base_opts,
-    )
-    .unwrap();
+  let slab_bm = SyncArena::<Bits<Pages4K<Slab>>>::try_new(base_opts).unwrap();
   exercise_14_rows_local_and_foreign(&slab_bm, 32, 512, 16, 8);
   assert!(slab_bm.try_destroy().is_ok());
 
   // 2. SyncTlsfArena
-  let tlsf =
-    SyncTlsfArena::<12, DefaultTlsfProfile, ReturnError, DetailedMetrics>::try_new(base_opts)
-      .unwrap();
+  let tlsf = SyncArena::<Detailed<Pages4K<Tlsf>>>::try_new(base_opts).unwrap();
   exercise_14_rows_local_and_foreign(&tlsf, 64, 512, 32, 16);
   assert_eq!(tlsf.stats().region_live_allocs(), 0);
   assert!(tlsf.try_destroy().is_ok());
 
-  // 3. SyncEpochArena + SyncEpochRef + SyncHandle + SyncEpochHandle (including 1-byte align-1!)
-  let epoch =
-    SyncEpochArena::<12, true, true, ReturnError, DetailedMetrics>::try_new(base_opts).unwrap();
+  // 3. The epoch engine: the arena, its view, and both behind an `Arc` (one byte is a size, too)
+  let epoch = SyncArena::<Detailed<Pages4K<Epoch>>>::try_new(base_opts).unwrap();
   exercise_14_rows_local_and_foreign(&epoch, 1, 7, 1, 1);
   exercise_14_rows_local_and_foreign(&epoch.epoch(), 3, 64, 2, 1);
-  let epoch_h = epoch.into_handle();
-  let epoch_eh = epoch_h.epoch();
+  let epoch_h = Arc::new(epoch);
+  let epoch_eh = EpochView::new(Arc::clone(&epoch_h));
   exercise_14_rows_local_and_foreign(&epoch_h, 17, 128, 9, 1);
   exercise_14_rows_local_and_foreign(&epoch_eh, 5, 4500, 3, 1);
   epoch_h.try_reset_all().unwrap();
   assert_eq!(epoch_h.stats().region_live_allocs(), 0);
   drop(epoch_eh);
-  assert!(epoch_h.try_destroy().is_ok());
+  assert!(Arc::into_inner(epoch_h).unwrap().try_destroy().is_ok());
 
   // 4. SyncSlabTlsfArena
-  let st = SyncSlabTlsfArena::<
-    12,
-    11,
-    Small4KClasses,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    ReturnError,
-    DetailedMetrics,
-  >::try_new(base_opts)
-  .unwrap();
+  let st = SyncArena::<Detailed<Pages4K<SlabTlsf>>>::try_new(base_opts).unwrap();
   exercise_14_rows_local_and_foreign(&st, 32, 3000, 24, 8);
   assert_eq!(st.stats().region_live_allocs(), 0);
   assert!(st.try_destroy().is_ok());
 
   // 5. SyncTlsfEpochArena
-  let te = SyncTlsfEpochArena::<
-    12,
-    DefaultTlsfProfile,
-    true,
-    true,
-    ReturnError,
-    DetailedMetrics,
-  >::try_new(base_opts)
-  .unwrap();
+  let te = SyncArena::<Detailed<Pages4K<TlsfEpoch>>>::try_new(base_opts).unwrap();
   exercise_14_rows_local_and_foreign(&te, 64, 512, 32, 16);
   exercise_14_rows_local_and_foreign(&te.epoch(), 1, 9, 1, 1);
   te.try_reset_all().unwrap();
@@ -328,17 +292,7 @@ fn all_seven_sync_arenas_14_row_allocator_contract_local_and_foreign() {
   assert!(te.try_destroy().is_ok());
 
   // 6. SyncSlabEpochArena (primary must NEVER fall through into Epoch for non-slab sizes!)
-  let se = SyncSlabEpochArena::<
-    12,
-    11,
-    Small4KClasses,
-    IntrusiveFreelist,
-    true,
-    true,
-    ReturnError,
-    DetailedMetrics,
-  >::try_new(base_opts)
-  .unwrap();
+  let se = SyncArena::<Detailed<Pages4K<SlabEpoch>>>::try_new(base_opts).unwrap();
   assert!(
     se.allocate(Layout::from_size_align(3000, 8).unwrap())
       .is_err()
@@ -350,29 +304,18 @@ fn all_seven_sync_arenas_14_row_allocator_contract_local_and_foreign() {
   assert_eq!(se.stats().region_live_allocs(), 0);
   assert!(se.try_destroy().is_ok());
 
-  // 7. SyncHybridArena + SyncEpochRef + SyncHandle + SyncEpochHandle
-  let hyb = SyncHybridArena::<
-    12,
-    11,
-    Small4KClasses,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    true,
-    true,
-    ReturnError,
-    DetailedMetrics,
-  >::try_new(base_opts)
-  .unwrap();
+  // 7. All three engines, in the same four ways
+  let hyb = SyncArena::<Detailed<Pages4K<Hybrid>>>::try_new(base_opts).unwrap();
   exercise_14_rows_local_and_foreign(&hyb, 32, 3000, 16, 8);
   exercise_14_rows_local_and_foreign(&hyb.epoch(), 1, 64, 1, 1);
-  let hh = hyb.into_handle();
-  let he = hh.epoch();
+  let hh = Arc::new(hyb);
+  let he = EpochView::new(Arc::clone(&hh));
   exercise_14_rows_local_and_foreign(&hh, 64, 20 * 1024, 32, 8);
   exercise_14_rows_local_and_foreign(&he, 13, 256, 5, 1);
   hh.try_reset_all().unwrap();
   assert_eq!(hh.stats().region_live_allocs(), 0);
   drop(he);
-  assert!(hh.try_destroy().is_ok());
+  assert!(Arc::into_inner(hh).unwrap().try_destroy().is_ok());
 }
 
 #[test]
@@ -391,18 +334,7 @@ fn cross_view_primary_and_epoch_foreign_relocation_and_accounting() {
     )
     .with_sync(SyncOptions::new().with_max_shards(4));
 
-  let arena = SyncHybridArena::<
-    12,
-    11,
-    Small4KClasses,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    true,
-    true,
-    ReturnError,
-    DetailedMetrics,
-  >::try_new(opts)
-  .unwrap();
+  let arena = SyncArena::<Detailed<Pages4K<Hybrid>>>::try_new(opts).unwrap();
 
   let l64 = Layout::from_size_align(64, 8).unwrap();
   let l256 = Layout::from_size_align(256, 8).unwrap();
@@ -502,8 +434,7 @@ fn hugespan_four_path_concurrent_resize_and_zero_on_free() {
     )
     .with_sync(SyncOptions::new().with_max_shards(4));
 
-  let arena =
-    SyncTlsfArena::<12, DefaultTlsfProfile, ReturnError, DetailedMetrics>::try_new(opts).unwrap();
+  let arena = SyncArena::<Detailed<Pages4K<Tlsf>>>::try_new(opts).unwrap();
   let l4k = Layout::from_size_align(4096, 4096).unwrap();
   let l5k = Layout::from_size_align(5000, 4096).unwrap();
   let l8k = Layout::from_size_align(8192, 4096).unwrap();
@@ -599,19 +530,7 @@ fn detailed_metrics_net_peak_remote_realloc_and_fallback_reentry() {
     )
     .with_sync(SyncOptions::new().with_max_shards(4));
 
-  let handle = SyncHybridArena::<
-    12,
-    11,
-    Small4KClasses,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    true,
-    true,
-    FallbackGlobal,
-    DetailedMetrics,
-  >::try_new(opts)
-  .unwrap()
-  .into_handle();
+  let handle = Arc::new(SyncArena::<Detailed<Fallback<Pages4K<Hybrid>>>>::try_new(opts).unwrap());
 
   // 1. Net byte-delta peak on known-prev_phys local relocation (HugeSpan 8 KiB -> 4 KiB shrink
   //    or local slab grow 64 -> 128 must NOT double-count peak).
@@ -655,20 +574,9 @@ fn detailed_metrics_net_peak_remote_realloc_and_fallback_reentry() {
   assert_eq!(m.realloc_count(), 2);
   assert_eq!(m.dealloc_count(), 2);
 
-  // 3. Reentrant custom GlobalAlloc callback during FallbackGlobal proves ZERO locks are held
+  // 3. Reentrant custom GlobalAlloc callback during a fallback proves ZERO locks are held
   //    across Global calls (zero deadlock!).
-  type HybHandle = SyncHybridArenaHandle<
-    'static,
-    12,
-    11,
-    Small4KClasses,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    true,
-    true,
-    FallbackGlobal,
-    DetailedMetrics,
-  >;
+  type HybHandle = Arc<SyncArena<'static, Detailed<Fallback<Pages4K<Hybrid>>>>>;
 
   thread_local! {
     static REENTRANT_HANDLE: RefCell<Option<HybHandle>> = const { RefCell::new(None) };
@@ -694,13 +602,15 @@ fn detailed_metrics_net_peak_remote_realloc_and_fallback_reentry() {
   }
 
   ON_ALLOC_HOOK.with(|h| h.set(Some(reentrant_alloc_callback)));
-  // Request larger than the entire 24*4096 region forces FallbackGlobal.
+  // Request larger than the entire 24*4096 region forces the fallback.
   let l_huge_fb = Layout::from_size_align(128 * 1024, 16).unwrap();
   let l_huge_fb2 = Layout::from_size_align(144 * 1024, 16).unwrap();
-  let fb = handle.allocate(l_huge_fb).expect("FallbackGlobal alloc");
+  let fb = handle
+    .allocate(l_huge_fb)
+    .expect("a block from the fallback");
   assert!(REENTRANT_RAN.with(Cell::get));
   assert_eq!(handle.stats().fallback_live_allocs(), 1);
-  // SAFETY: `fb` is a live FallbackGlobal allocation.
+  // SAFETY: `fb` is a live block from the fallback.
   let fb = unsafe { handle.grow_zeroed(fb.cast(), l_huge_fb, l_huge_fb2) }.unwrap();
   // SAFETY: `fb` is live with `l_huge_fb2`.
   unsafe { handle.deallocate(fb.cast(), l_huge_fb2) };
@@ -720,7 +630,7 @@ fn detailed_metrics_net_peak_remote_realloc_and_fallback_reentry() {
   assert_eq!(handle.take_diagnostics().fallback_events(), 0);
   // Metrics are never reset by take_diagnostics().
   assert_eq!(handle.stats().metrics().unwrap().fallback_alloc_count(), 1);
-  assert!(handle.try_destroy().is_ok());
+  assert!(Arc::into_inner(handle).unwrap().try_destroy().is_ok());
 }
 
 #[test]
@@ -740,7 +650,7 @@ fn concurrent_cache_limit_updates_are_linearizable() {
     )
     .with_sync(SyncOptions::new().with_max_shards(4));
 
-  let arena = SyncSlabTlsfArena::<12, 11, Small4KClasses>::try_new(opts).unwrap();
+  let arena = SyncArena::<Pages4K<SlabTlsf>>::try_new(opts).unwrap();
   let observed_slab = Mutex::new(Vec::new());
   let observed_tlsf = Mutex::new(Vec::new());
   let updates = [1usize, 3, 0, 4];
@@ -798,7 +708,7 @@ fn external_slice_scoped_threads_all_sync_arenas_and_non_poisoning() {
   let unaligned = &mut raw_slice[37..byte_len - 19];
 
   {
-    let arena = SyncHybridArena::<12, 11, Small4KClasses>::try_from_slice(unaligned, opts).unwrap();
+    let arena = SyncArena::<Pages4K<Hybrid>>::try_from_slice(unaligned, opts).unwrap();
     let l64 = Layout::from_size_align(64, 8).unwrap();
     let l3000 = Layout::from_size_align(3000, 16).unwrap();
 
@@ -860,19 +770,7 @@ fn multithread_tsan_stress_all_seven_arenas() {
     )
     .with_sync(SyncOptions::new().with_max_shards(4));
 
-  let handle = SyncHybridArena::<
-    12,
-    11,
-    Small4KClasses,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    true,
-    true,
-    ReturnError,
-    DetailedMetrics,
-  >::try_new(opts)
-  .unwrap()
-  .into_handle();
+  let handle = Arc::new(SyncArena::<Detailed<Pages4K<Hybrid>>>::try_new(opts).unwrap());
 
   let inbox: Vec<Mutex<Vec<SendBlock>>> = (0..threads).map(|_| Mutex::new(Vec::new())).collect();
   let inbox = Arc::new(inbox);
@@ -933,9 +831,9 @@ fn multithread_tsan_stress_all_seven_arenas() {
           if step % 16 == 0 {
             let _ = h.stats();
             let _ = h.purge(PurgeMode::ToPool);
-            eh.advance_epoch();
-            eh.reset_idle();
-            let _ = eh.try_reset_all();
+            h.advance_epoch();
+            h.reset_idle();
+            let _ = h.try_reset_all();
           }
         }
         bar.wait();
@@ -974,7 +872,7 @@ fn many_threads_free_into_the_shard_of_one() {
         .with_span_size(8192)
         .with_huge_direct_threshold(16 * 1024),
     );
-  let arena = SyncHybridArena::<12, 11, Small4KClasses>::try_new(opts).unwrap();
+  let arena = SyncArena::<Pages4K<Hybrid>>::try_new(opts).unwrap();
 
   // Every byte of a block has the same value. If a block were handed out twice, its bytes would mix.
   let fill = |round: usize| -> Vec<SendBlock> {
@@ -1053,8 +951,7 @@ fn allocate_and_free(arena: &impl Allocator, layout: Layout) {
 #[test]
 fn a_thread_without_a_shard_rarely_looks_for_one() {
   let l64 = Layout::new::<[u64; 8]>();
-  let arenas = [(); 2]
-    .map(|()| SyncSlabArena::<12, 11, Small4KClasses>::try_new(slab_options(16, 1)).unwrap());
+  let arenas = [(); 2].map(|()| SyncArena::<Pages4K<Slab>>::try_new(slab_options(16, 1)).unwrap());
   // This thread has the only shard of both.
   for arena in &arenas {
     allocate_and_free(arena, l64);
@@ -1078,7 +975,7 @@ fn a_thread_without_a_shard_rarely_looks_for_one() {
 #[test]
 fn a_thread_without_a_shard_gets_one_later() {
   let l64 = Layout::new::<[u64; 8]>();
-  let arena = SyncSlabArena::<12, 11, Small4KClasses>::try_new(slab_options(16, 1)).unwrap();
+  let arena = SyncArena::<Pages4K<Slab>>::try_new(slab_options(16, 1)).unwrap();
   let step = Barrier::new(2);
   let shards = || {
     let sync = arena.stats().sync().unwrap();
@@ -1114,8 +1011,7 @@ fn a_thread_without_a_shard_gets_one_later() {
 /// thread that ends comes back with the next one.
 #[test]
 fn few_misses_make_a_pass_with_fallback() {
-  type Arena =
-    SyncSlabArena<'static, 12, 11, Small4KClasses, IntrusiveFreelist, FallbackGlobal, NoMetrics>;
+  type Arena = SyncArena<'static, Fallback<Pages4K<Slab>>>;
   const MISSES: usize = 1_000;
 
   let l2k = Layout::from_size_align(2048, 8).unwrap();
@@ -1201,7 +1097,7 @@ fn soak_idle_producer_reclamation_pool_and_max_chunks_scavenge() {
         .with_scavenge_on_oom(true),
     );
 
-  let arena = SyncHybridArena::<12, 11, Small4KClasses>::try_new(opts).unwrap();
+  let arena = SyncArena::<Pages4K<Hybrid>>::try_new(opts).unwrap();
   let handoff = Mutex::new(Vec::with_capacity(count));
   let producer_parked = Barrier::new(2);
   let release_producer = AtomicBool::new(false);
@@ -1316,7 +1212,7 @@ fn soak_idle_producer_reclamation_pool_and_max_chunks_scavenge() {
         .with_scavenge_on_oom(true),
     );
 
-  let ep_arena = SyncEpochArena::<12>::try_new(ep_opts).unwrap();
+  let ep_arena = SyncArena::<Pages4K<Epoch>>::try_new(ep_opts).unwrap();
   let ep_handoff = Mutex::new(None::<SendBlock>);
   let ep_parked = Barrier::new(2);
   let ep_release = AtomicBool::new(false);
@@ -1384,7 +1280,7 @@ fn soak_short_lived_worker_churn_and_oversubscription() {
     )
     .with_sync(SyncOptions::new().with_max_shards(max_shards));
 
-  let arena = SyncHybridArena::<12, 11, Small4KClasses>::try_new(opts).unwrap();
+  let arena = SyncArena::<Pages4K<Hybrid>>::try_new(opts).unwrap();
   let l64 = Layout::from_size_align(64, 8).unwrap();
 
   // Short-lived worker waves (512 worker lifetimes natively).
@@ -1471,7 +1367,7 @@ fn soak_cross_size_class_phase_shift_and_span_retirement_unpoisoning() {
     )
     .with_sync(SyncOptions::new().with_max_shards(4));
 
-  let arena = SyncHybridArena::<12, 11, Small4KClasses>::try_new(opts).unwrap();
+  let arena = SyncArena::<Pages4K<Hybrid>>::try_new(opts).unwrap();
   let phases = [
     Layout::from_size_align(32, 8).unwrap(),
     Layout::from_size_align(2048, 8).unwrap(),
@@ -1543,7 +1439,7 @@ fn peek_only_deallocate_no_adopt_non_auto_reset_cursor_and_tls_lru_eviction() {
         .with_virtual_capacity(16 * 4096),
     )
     .with_sync(SyncOptions::new().with_max_shards(2));
-  let slab = SyncSlabArena::<12, 11, Small4KClasses>::try_new(slab_opts).unwrap();
+  let slab = SyncArena::<Pages4K<Slab>>::try_new(slab_opts).unwrap();
   let l64 = Layout::from_size_align(64, 8).unwrap();
 
   let produced = thread::scope(|s| {
@@ -1598,7 +1494,7 @@ fn peek_only_deallocate_no_adopt_non_auto_reset_cursor_and_tls_lru_eviction() {
         .with_initial_chunks(1),
     )
     .with_sync(SyncOptions::new().with_max_shards(2));
-  let ep = SyncEpochArena::<12, true, false>::try_new(ep_opts).unwrap();
+  let ep = SyncArena::<Reuse<Pages4K<Epoch>, true, false>>::try_new(ep_opts).unwrap();
   let mut ep_blocks = Vec::with_capacity(chunk_count);
   let l2k = Layout::from_size_align(2048, 8).unwrap();
   for _ in 0..chunk_count {
@@ -1634,7 +1530,7 @@ fn peek_only_deallocate_no_adopt_non_auto_reset_cursor_and_tls_lru_eviction() {
   //    abandonment + reaping of evicted shards.
   let arena_count = if cfg!(miri) { 10 } else { 12 };
   let arenas: Vec<_> = (0..arena_count)
-    .map(|_| SyncSlabArena::<12, 11, Small4KClasses>::try_new(slab_opts).unwrap())
+    .map(|_| SyncArena::<Pages4K<Slab>>::try_new(slab_opts).unwrap())
     .collect();
   thread::scope(|s| {
     let arenas_ref = &arenas;
@@ -1660,7 +1556,7 @@ fn peek_only_deallocate_no_adopt_non_auto_reset_cursor_and_tls_lru_eviction() {
 }
 
 #[test]
-fn handle_try_destroy_reports_shared_handles_and_busy() {
+fn an_arena_behind_an_arc_is_destroyed_by_its_last_owner() {
   let opts = Options::new()
     .with_memory(
       MemoryOptions::new()
@@ -1670,28 +1566,24 @@ fn handle_try_destroy_reports_shared_handles_and_busy() {
     .with_epoch(EpochOptions::new().with_chunk_size(4096))
     .with_sync(SyncOptions::new().with_max_shards(2));
 
-  let h1 = SyncEpochArena::<12>::try_new(opts).unwrap().into_handle();
-  let h2 = h1.clone();
-  let h3 = h1.epoch();
+  let first = Arc::new(SyncArena::<Pages4K<Epoch>>::try_new(opts).unwrap());
+  let second = Arc::clone(&first);
+  let view = EpochView::new(Arc::clone(&first));
+  drop(second);
+  assert!(Arc::into_inner(first).is_none(), "the view still has it");
 
-  let (h1, err) = h1.try_destroy().unwrap_err();
-  assert_eq!(err, DestroyError::SharedHandles { strong_count: 3 });
-
-  drop(h3);
-  let (h1, err) = h1.try_destroy().unwrap_err();
-  assert_eq!(err, DestroyError::SharedHandles { strong_count: 2 });
-
-  drop(h2);
+  let arena = Arc::into_inner(view.into_arena()).unwrap();
   let l = Layout::from_size_align(64, 8).unwrap();
-  let p = h1.allocate(l).unwrap();
-  assert_eq!(h1.try_reset_all(), Err(ResetError::Busy { live_allocs: 1 }));
-  let (h1, err) = h1.try_destroy().unwrap_err();
-  assert_eq!(err, DestroyError::Busy { live_allocs: 1 });
+  let p = arena.allocate(l).unwrap();
+  assert_eq!(arena.try_reset_all().unwrap_err().live_allocs(), 1);
+  let busy = arena.try_destroy().unwrap_err();
+  assert_eq!(busy.live_allocs(), 1);
 
+  let arena = busy.into_arena();
   // SAFETY: `p` is live with `l`.
-  unsafe { h1.deallocate(p.cast(), l) };
-  h1.try_reset_all().unwrap();
-  assert!(h1.try_destroy().is_ok());
+  unsafe { arena.deallocate(p.cast(), l) };
+  arena.try_reset_all().unwrap();
+  assert!(arena.try_destroy().is_ok());
 }
 
 #[cfg(feature = "serde")]
@@ -1839,7 +1731,7 @@ fn asan_sync_uaf_remote_and_redzone_negative_controls() {
 
     match mode.as_str() {
       "local_slab_uaf" => {
-        let arena = SyncSlabArena::<12, 11, Small4KClasses>::try_new(opts).unwrap();
+        let arena = SyncArena::<Pages4K<Slab>>::try_new(opts).unwrap();
         let blk = arena.allocate(l32).unwrap();
         // SAFETY: Intentional negative control: read freed slab slot after poison.
         unsafe {
@@ -1849,7 +1741,7 @@ fn asan_sync_uaf_remote_and_redzone_negative_controls() {
         }
       }
       "remote_slab_uaf" => {
-        let arena = SyncSlabArena::<12, 11, Small4KClasses>::try_new(opts).unwrap();
+        let arena = SyncArena::<Pages4K<Slab>>::try_new(opts).unwrap();
         let blk = arena.allocate(l32).unwrap();
         // SAFETY: Exclusive write before handing off to foreign thread.
         unsafe { blk.cast::<u8>().as_ptr().write_bytes(0x22, 32) };
@@ -1874,7 +1766,7 @@ fn asan_sync_uaf_remote_and_redzone_negative_controls() {
         }
       }
       "slab_redzone_overrun" => {
-        let arena = SyncSlabArena::<12, 11, Small4KClasses>::try_new(opts).unwrap();
+        let arena = SyncArena::<Pages4K<Slab>>::try_new(opts).unwrap();
         let first = arena.allocate(l32).unwrap();
         // SAFETY: Intentional negative control: write 1 byte past first slot into poisoned neighbor.
         unsafe {
@@ -1886,7 +1778,7 @@ fn asan_sync_uaf_remote_and_redzone_negative_controls() {
         }
       }
       "tlsf_uaf" => {
-        let arena = SyncTlsfArena::<12>::try_new(opts).unwrap();
+        let arena = SyncArena::<Pages4K<Tlsf>>::try_new(opts).unwrap();
         let blk = arena.allocate(l128).unwrap();
         // SAFETY: Intentional negative control: read freed TLSF block after poison.
         unsafe {

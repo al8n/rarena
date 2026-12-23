@@ -17,13 +17,13 @@ use core::{
 ))]
 use super::sync::{ShardEngine, SyncEpochShard, SyncSlabShard, SyncTlsfShard};
 use super::{
-  config::{ClassTable, Config, DefaultTlsfProfile, TlsfProfile},
+  config::{ClassTable, Config, FullTlsf, TlsfProfile},
   epoch::EpochEngine,
-  error::{InitError, ResetError},
+  error::{Busy, InitError},
   granule::GranulePool,
   local::{LocalInner, LocalTlsf, Resize, SliceBackend},
   math::{checked_align_up, granule_size, run_for},
-  options::Options,
+  options::{NoMetrics, Options},
   sealed,
   slab::SlabEngine,
   stats::ArenaStats,
@@ -36,6 +36,10 @@ pub(super) type SpansOf<C> = <<C as Config>::Engines as Engines>::Spans<C>;
 pub(super) type EpochOf<C> = <<C as Config>::Engines as Engines>::Epoch<C>;
 
 /// One of the seven combinations of engines.
+#[diagnostic::on_unimplemented(
+  message = "`{Self}` is not one of the seven engine combinations",
+  label = "expected `Slab`, `Tlsf`, `Epoch`, `SlabTlsf`, `TlsfEpoch`, `SlabEpoch` or `Hybrid`"
+)]
 pub trait Engines: sealed::Sealed + Sized + 'static {
   #[doc(hidden)]
   type Slab<C: Config>: Engine<C>;
@@ -48,19 +52,35 @@ pub trait Engines: sealed::Sealed + Sized + 'static {
   type Local<'a, C: Config>: SliceBackend<'a>;
 }
 
-/// The combinations with a slab engine.
+/// The combinations with a slab engine: [`Slab`], [`SlabTlsf`], [`SlabEpoch`] and [`Hybrid`].
+#[diagnostic::on_unimplemented(
+  message = "`{Self}` has no slab engine",
+  label = "this needs `Slab`, `SlabTlsf`, `SlabEpoch` or `Hybrid`"
+)]
 pub trait HasSlab: Engines {}
 
-/// The combinations with a TLSF engine.
+/// The combinations with a TLSF engine: [`Tlsf`], [`SlabTlsf`], [`TlsfEpoch`] and [`Hybrid`].
+#[diagnostic::on_unimplemented(
+  message = "`{Self}` has no TLSF engine",
+  label = "this needs `Tlsf`, `SlabTlsf`, `TlsfEpoch` or `Hybrid`"
+)]
 pub trait HasTlsf: Engines {}
 
-/// The combinations with an epoch engine.
+/// The combinations with an epoch engine: [`Epoch`], [`TlsfEpoch`], [`SlabEpoch`] and [`Hybrid`].
+#[diagnostic::on_unimplemented(
+  message = "`{Self}` has no epoch engine",
+  label = "this needs `Epoch`, `TlsfEpoch`, `SlabEpoch` or `Hybrid`"
+)]
 pub trait HasEpoch: Engines {}
 
 /// Slots of fixed sizes, for small objects.
 pub struct Slab;
 
 impl sealed::Sealed for Slab {}
+impl Config for Slab {
+  type Engines = Self;
+  type Metrics = NoMetrics;
+}
 impl Engines for Slab {
   type Slab<C: Config> = SlabEngine<C>;
   type Spans<C: Config> = Absent;
@@ -70,9 +90,13 @@ impl Engines for Slab {
 impl HasSlab for Slab {}
 
 /// Blocks of any size, which merge with their neighbors when they are freed.
-pub struct Tlsf<P = DefaultTlsfProfile>(PhantomData<P>);
+pub struct Tlsf<P = FullTlsf>(PhantomData<P>);
 
 impl<P: TlsfProfile> sealed::Sealed for Tlsf<P> {}
+impl<P: TlsfProfile> Config for Tlsf<P> {
+  type Engines = Self;
+  type Metrics = NoMetrics;
+}
 impl<P: TlsfProfile> Engines for Tlsf<P> {
   type Slab<C: Config> = Absent;
   type Spans<C: Config> = Spans<P, C>;
@@ -86,6 +110,10 @@ impl<P: TlsfProfile> HasTlsf for Tlsf<P> {}
 pub struct Epoch;
 
 impl sealed::Sealed for Epoch {}
+impl Config for Epoch {
+  type Engines = Self;
+  type Metrics = NoMetrics;
+}
 impl Engines for Epoch {
   type Slab<C: Config> = Absent;
   type Spans<C: Config> = Absent;
@@ -95,9 +123,13 @@ impl Engines for Epoch {
 impl HasEpoch for Epoch {}
 
 /// [`Slab`] for the sizes that it has, and [`Tlsf`] for the others.
-pub struct SlabTlsf<P = DefaultTlsfProfile>(PhantomData<P>);
+pub struct SlabTlsf<P = FullTlsf>(PhantomData<P>);
 
 impl<P: TlsfProfile> sealed::Sealed for SlabTlsf<P> {}
+impl<P: TlsfProfile> Config for SlabTlsf<P> {
+  type Engines = Self;
+  type Metrics = NoMetrics;
+}
 impl<P: TlsfProfile> Engines for SlabTlsf<P> {
   type Slab<C: Config> = SlabEngine<C>;
   type Spans<C: Config> = Spans<P, C>;
@@ -108,9 +140,13 @@ impl<P: TlsfProfile> HasSlab for SlabTlsf<P> {}
 impl<P: TlsfProfile> HasTlsf for SlabTlsf<P> {}
 
 /// [`Tlsf`], and [`Epoch`] through a view of its own.
-pub struct TlsfEpoch<P = DefaultTlsfProfile>(PhantomData<P>);
+pub struct TlsfEpoch<P = FullTlsf>(PhantomData<P>);
 
 impl<P: TlsfProfile> sealed::Sealed for TlsfEpoch<P> {}
+impl<P: TlsfProfile> Config for TlsfEpoch<P> {
+  type Engines = Self;
+  type Metrics = NoMetrics;
+}
 impl<P: TlsfProfile> Engines for TlsfEpoch<P> {
   type Slab<C: Config> = Absent;
   type Spans<C: Config> = Spans<P, C>;
@@ -124,6 +160,10 @@ impl<P: TlsfProfile> HasEpoch for TlsfEpoch<P> {}
 pub struct SlabEpoch;
 
 impl sealed::Sealed for SlabEpoch {}
+impl Config for SlabEpoch {
+  type Engines = Self;
+  type Metrics = NoMetrics;
+}
 impl Engines for SlabEpoch {
   type Slab<C: Config> = SlabEngine<C>;
   type Spans<C: Config> = Absent;
@@ -135,9 +175,13 @@ impl HasEpoch for SlabEpoch {}
 
 /// [`Slab`] for the sizes that it has, [`Tlsf`] for the others, and [`Epoch`] through a view of its
 /// own.
-pub struct Hybrid<P = DefaultTlsfProfile>(PhantomData<P>);
+pub struct Hybrid<P = FullTlsf>(PhantomData<P>);
 
 impl<P: TlsfProfile> sealed::Sealed for Hybrid<P> {}
+impl<P: TlsfProfile> Config for Hybrid<P> {
+  type Engines = Self;
+  type Metrics = NoMetrics;
+}
 impl<P: TlsfProfile> Engines for Hybrid<P> {
   type Slab<C: Config> = SlabEngine<C>;
   type Spans<C: Config> = Spans<P, C>;
@@ -343,9 +387,12 @@ pub trait Engine<C: Config>: Sized {
     self.purge(pool);
   }
 
-  /// Change how many empty pages of a class, or empty spans, stay with the engine.
+  /// Change how many empty pages of a class, or empty spans, stay with the engine. Return the old
+  /// number.
   #[inline(always)]
-  fn set_cache_limit(&mut self, _pool: &mut GranulePool<C>, _limit: usize) {}
+  fn set_cache_limit(&mut self, _pool: &mut GranulePool<C>, _limit: usize) -> usize {
+    0
+  }
 
   #[inline(always)]
   fn advance_epoch(&mut self, _pool: &mut GranulePool<C>) {}
@@ -354,7 +401,7 @@ pub trait Engine<C: Config>: Sized {
   fn reset_idle(&mut self, _pool: &mut GranulePool<C>) {}
 
   #[inline(always)]
-  fn try_reset_all(&mut self, _pool: &mut GranulePool<C>) -> Result<(), ResetError> {
+  fn try_reset_all(&mut self, _pool: &mut GranulePool<C>) -> Result<(), Busy> {
     Ok(())
   }
 
@@ -507,8 +554,8 @@ impl<C: Config> Engine<C> for SlabEngine<C> {
     ClassTable::<C>::class_for_general(layout.size(), layout.align()).map(|_| 1)
   }
 
-  fn set_cache_limit(&mut self, pool: &mut GranulePool<C>, limit: usize) {
-    self.set_empty_page_cache_limit(pool, limit);
+  fn set_cache_limit(&mut self, pool: &mut GranulePool<C>, limit: usize) -> usize {
+    self.set_empty_page_cache_limit(pool, limit)
   }
 
   #[cfg(test)]
@@ -687,8 +734,8 @@ impl<P: TlsfProfile, C: Config> Engine<C> for Spans<P, C> {
     self.tlsf.purge_to_pool(pool)
   }
 
-  fn set_cache_limit(&mut self, pool: &mut GranulePool<C>, limit: usize) {
-    self.tlsf.set_empty_span_cache_limit(pool, limit);
+  fn set_cache_limit(&mut self, pool: &mut GranulePool<C>, limit: usize) -> usize {
+    self.tlsf.set_empty_span_cache_limit(pool, limit)
   }
 
   #[cfg(test)]
@@ -834,7 +881,7 @@ impl<C: Config> Engine<C> for EpochEngine<C> {
     EpochEngine::reset_idle(self, pool);
   }
 
-  fn try_reset_all(&mut self, pool: &mut GranulePool<C>) -> Result<(), ResetError> {
+  fn try_reset_all(&mut self, pool: &mut GranulePool<C>) -> Result<(), Busy> {
     EpochEngine::try_reset_all(self, pool)
   }
 

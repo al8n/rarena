@@ -13,13 +13,18 @@
 ))]
 extern crate alloc as std;
 
+// The configurations of the unit tests are those of the integration tests, which name this crate.
+#[cfg(all(test, feature = "mem"))]
+extern crate self as rarena_allocator;
+
 #[cfg(any(
   feature = "mem",
   all(feature = "offset", any(feature = "std", feature = "alloc"))
 ))]
 mod page_policy;
 
-/// Virtual-memory and local/TLS arena allocators (`v0.8` `core::alloc::Allocator` surface).
+// The module has its own documentation. Another line here would make rustdoc look for its links outside
+// the module.
 #[cfg(feature = "mem")]
 #[cfg_attr(docsrs, doc(cfg(feature = "mem")))]
 pub mod mem;

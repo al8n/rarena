@@ -5,18 +5,19 @@ use core::{
 
 use super::{
   super::{
+    Slab,
     config::{
-      BitmapTier, BitmapTracker, FreeTracker, GeometricClasses, IntrusiveFreelist,
-      MIN_GUARANTEED_ALIGN, SizeClassTable, SlabConfigError, SlabTable, bitmap_data_origin,
-      bitmap_l1_words, bitmap_tier, bitmap_words, build_lut_small, max_bitmap_slots, slot_align,
-      slot_magic_mul, validate_slab_config,
+      BitmapTier, ClassTable, Config, ConfigError, DEFAULT_SIZE_CLASSES, MIN_GUARANTEED_ALIGN,
+      bitmap_data_origin, bitmap_l1_words, bitmap_tier, bitmap_words, check_config,
+      max_bitmap_slots, slot_align, slot_magic_mul,
     },
-    granule::{FaultPoint, GranuleSpanPool, MetadataLayout},
+    granule::{FaultPoint, GranulePool, MetadataLayout},
     math::granule_size,
     options::SlabOptions,
     region::Region,
+    test_config::{Bits, ClassList, Classes, Granules, Pages4K, Tracked},
   },
-  PageListState, SlabCore, SlabMeta,
+  PageListState, SlabEngine, SlabMeta,
 };
 
 #[repr(C, align(4096))]
@@ -45,41 +46,31 @@ impl AlignedBacking {
   }
 }
 
-fn make_slab<
-  C: SizeClassTable,
-  T: FreeTracker,
-  const PAGE_SHIFT: u32,
-  const SMALL_MAX_SHIFT: u32,
->(
+fn make_slab<C: Config>(
   buf: &mut [MaybeUninit<u8>],
   opts: SlabOptions,
   zero_on_free: bool,
-) -> (
-  Region<'_>,
-  GranuleSpanPool<PAGE_SHIFT, C, T, SMALL_MAX_SHIFT>,
-  SlabCore<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>,
-) {
-  let mut region = Region::try_from_slice(buf, granule_size(PAGE_SHIFT)).expect("region");
-  let layout =
-    SlabCore::<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>::layout(region.usable_len).expect("slab layout");
+) -> (Region<'_>, GranulePool<C>, SlabEngine<C>) {
+  let mut region = Region::try_from_slice(buf, granule_size(C::GRANULE_SHIFT)).expect("region");
+  let layout = SlabEngine::<C>::layout(region.usable_len).expect("slab layout");
   region
     .initialize(
       layout.metadata_reserved_bytes,
       super::super::MemoryOptions::new(),
     )
     .expect("init");
-  // SAFETY: region's prefix is zeroed and aligned to granule_size(PAGE_SHIFT).
+  // SAFETY: region's prefix is zeroed and aligned to granule_size(C::GRANULE_SHIFT).
   let mut pool = unsafe {
-    GranuleSpanPool::<PAGE_SHIFT, C, T, SMALL_MAX_SHIFT>::new(
+    GranulePool::<C>::new(
       region.usable_base,
       layout,
       #[cfg(rarena_asan_poison)]
       false,
     )
   };
-  // SAFETY: pool is fresh and exclusively paired with this SlabCore for its lifetime.
+  // SAFETY: pool is fresh and exclusively paired with this engine for its lifetime.
   let slab = unsafe {
-    SlabCore::new(
+    SlabEngine::new(
       &mut pool,
       opts,
       zero_on_free,
@@ -92,18 +83,18 @@ fn make_slab<
 }
 
 struct FourAndTwoSlots4K;
-impl SizeClassTable for FourAndTwoSlots4K {
-  const SLOTS: &'static [usize] = &[1024, 2048];
+impl ClassList for FourAndTwoSlots4K {
+  const SIZES: &'static [usize] = &[1024, 2048];
 }
 
 struct SparseCustom4K;
-impl SizeClassTable for SparseCustom4K {
-  const SLOTS: &'static [usize] = &[64, 512, 2048];
+impl ClassList for SparseCustom4K {
+  const SIZES: &'static [usize] = &[64, 512, 2048];
 }
 
 struct TierB4K;
-impl SizeClassTable for TierB4K {
-  const SLOTS: &'static [usize] = &[32, 64, 512, 2048];
+impl ClassList for TierB4K {
+  const SIZES: &'static [usize] = &[32, 64, 512, 2048];
 }
 
 #[test]
@@ -178,17 +169,16 @@ fn exact_bitmap_geometry_vectors_and_all_page_shifts() {
 
 #[test]
 fn geometric_classes_waste_bounds_and_alignment_escalation() {
-  assert_eq!(GeometricClasses::SLOTS.len(), 36);
-  assert_eq!(GeometricClasses::SLOTS[0], 8);
-  assert_eq!(GeometricClasses::SLOTS[35], 8192);
+  assert_eq!(DEFAULT_SIZE_CLASSES.len(), 36);
+  assert_eq!(DEFAULT_SIZE_CLASSES[0], 8);
+  assert_eq!(DEFAULT_SIZE_CLASSES[35], 8192);
 
   let mut max_waste_1_8 = 0.0f64;
   let mut max_waste_9_64 = 0.0f64;
   let mut max_waste_65_8192 = 0.0f64;
   for size in 1usize..=8192 {
-    let cls = SlabTable::<GeometricClasses, IntrusiveFreelist, 16, 13>::class_for(size, 1)
-      .expect("class_for");
-    let slot = GeometricClasses::SLOTS[cls];
+    let cls = ClassTable::<Slab>::class_for(size, 1).expect("class_for");
+    let slot = DEFAULT_SIZE_CLASSES[cls];
     assert!(slot >= size);
     let over_req = (slot - size) as f64 / size as f64;
     if size <= 8 {
@@ -205,24 +195,20 @@ fn geometric_classes_waste_bounds_and_alignment_escalation() {
   assert!(max_waste_65_8192 <= 0.2497);
   assert!((max_waste_65_8192 - (1023.0 / 4097.0)).abs() < 1e-12);
 
-  let c9_a16 = SlabTable::<GeometricClasses, IntrusiveFreelist, 16, 13>::class_for(9, 16).unwrap();
-  assert_eq!(GeometricClasses::SLOTS[c9_a16], 16);
-  let c17_a16 =
-    SlabTable::<GeometricClasses, IntrusiveFreelist, 16, 13>::class_for(17, 16).unwrap();
-  assert_eq!(GeometricClasses::SLOTS[c17_a16], 32);
-  let c80_a64 =
-    SlabTable::<GeometricClasses, IntrusiveFreelist, 16, 13>::class_for(80, 64).unwrap();
-  assert_eq!(GeometricClasses::SLOTS[c80_a64], 128);
-  assert!(SlabTable::<GeometricClasses, IntrusiveFreelist, 16, 13>::class_for(8193, 8).is_none());
-  assert!(
-    SlabTable::<GeometricClasses, IntrusiveFreelist, 16, 13>::class_for(64, 16_384).is_none()
-  );
-  assert!(SlabTable::<GeometricClasses, IntrusiveFreelist, 16, 13>::class_for(0, 8).is_none());
+  let c9_a16 = ClassTable::<Slab>::class_for(9, 16).unwrap();
+  assert_eq!(DEFAULT_SIZE_CLASSES[c9_a16], 16);
+  let c17_a16 = ClassTable::<Slab>::class_for(17, 16).unwrap();
+  assert_eq!(DEFAULT_SIZE_CLASSES[c17_a16], 32);
+  let c80_a64 = ClassTable::<Slab>::class_for(80, 64).unwrap();
+  assert_eq!(DEFAULT_SIZE_CLASSES[c80_a64], 128);
+  assert!(ClassTable::<Slab>::class_for(8193, 8).is_none());
+  assert!(ClassTable::<Slab>::class_for(64, 16_384).is_none());
+  assert!(ClassTable::<Slab>::class_for(0, 8).is_none());
 }
 
 #[test]
 fn custom_sparse_lut_and_validator_rejections() {
-  let lut = build_lut_small::<SparseCustom4K>();
+  let lut = ClassTable::<Classes<Pages4K<Slab>, SparseCustom4K>>::LUT_SMALL;
   assert_eq!(lut[0], u8::MAX);
   for (k, &actual) in lut.iter().enumerate().skip(1) {
     let req = k * MIN_GUARANTEED_ALIGN;
@@ -239,33 +225,33 @@ fn custom_sparse_lut_and_validator_rejections() {
   }
 
   assert_eq!(
-    SlabTable::<SparseCustom4K, BitmapTracker, 12, 11>::class_for(1, 1),
+    ClassTable::<Bits<Classes<Pages4K<Slab>, SparseCustom4K>>>::class_for(1, 1),
     Some(0)
   );
   assert_eq!(
-    SlabTable::<SparseCustom4K, BitmapTracker, 12, 11>::class_for(65, 8),
+    ClassTable::<Bits<Classes<Pages4K<Slab>, SparseCustom4K>>>::class_for(65, 8),
     Some(1)
   );
   assert_eq!(
-    SlabTable::<SparseCustom4K, BitmapTracker, 12, 11>::class_for(64, 256),
+    ClassTable::<Bits<Classes<Pages4K<Slab>, SparseCustom4K>>>::class_for(64, 256),
     Some(1)
   );
   assert_eq!(
-    SlabTable::<SparseCustom4K, BitmapTracker, 12, 11>::class_for(64, 1024),
+    ClassTable::<Bits<Classes<Pages4K<Slab>, SparseCustom4K>>>::class_for(64, 1024),
     Some(2)
   );
   assert_eq!(
-    SlabTable::<SparseCustom4K, BitmapTracker, 12, 11>::class_for(2049, 8),
+    ClassTable::<Bits<Classes<Pages4K<Slab>, SparseCustom4K>>>::class_for(2049, 8),
     None
   );
 
   struct EmptyTable;
-  impl SizeClassTable for EmptyTable {
-    const SLOTS: &'static [usize] = &[];
+  impl ClassList for EmptyTable {
+    const SIZES: &'static [usize] = &[];
   }
   struct TooManyClasses;
-  impl SizeClassTable for TooManyClasses {
-    const SLOTS: &'static [usize] = &[
+  impl ClassList for TooManyClasses {
+    const SIZES: &'static [usize] = &[
       8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168,
       176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 264, 272, 280, 288, 296, 304, 312,
       320, 328, 336, 344, 352, 360, 368, 376, 384, 392, 400, 408, 416, 424, 432, 440, 448, 456,
@@ -273,71 +259,89 @@ fn custom_sparse_lut_and_validator_rejections() {
     ];
   }
   struct NotStrictlyIncreasing;
-  impl SizeClassTable for NotStrictlyIncreasing {
-    const SLOTS: &'static [usize] = &[64, 64, 2048];
+  impl ClassList for NotStrictlyIncreasing {
+    const SIZES: &'static [usize] = &[64, 64, 2048];
   }
   struct BelowWordSize;
-  impl SizeClassTable for BelowWordSize {
-    const SLOTS: &'static [usize] = &[2, 2048];
+  impl ClassList for BelowWordSize {
+    const SIZES: &'static [usize] = &[2, 2048];
   }
   struct BadAlignMultiple;
-  impl SizeClassTable for BadAlignMultiple {
-    const SLOTS: &'static [usize] = &[size_of::<usize>() + 1, 2048];
+  impl ClassList for BadAlignMultiple {
+    const SIZES: &'static [usize] = &[size_of::<usize>() + 1, 2048];
   }
-  struct BadLastSlot;
-  impl SizeClassTable for BadLastSlot {
-    const SLOTS: &'static [usize] = &[64, 1024];
+  struct NoPowerOfTwo;
+  impl ClassList for NoPowerOfTwo {
+    const SIZES: &'static [usize] = &[64, 1000];
+  }
+  struct OneSlotPerPage;
+  impl ClassList for OneSlotPerPage {
+    const SIZES: &'static [usize] = &[64, 4096];
   }
 
+  type Listed<L> = Classes<Pages4K<Slab>, L>;
+  let checks = [
+    (
+      check_config::<Granules<Slab, 11>>(),
+      ConfigError::GranuleShift,
+    ),
+    (
+      check_config::<Granules<Slab, 21>>(),
+      ConfigError::GranuleShift,
+    ),
+    (
+      check_config::<Listed<EmptyTable>>(),
+      ConfigError::ClassCount,
+    ),
+    (
+      check_config::<Listed<TooManyClasses>>(),
+      ConfigError::ClassCount,
+    ),
+    (
+      check_config::<Listed<NotStrictlyIncreasing>>(),
+      ConfigError::ClassesNotIncreasing,
+    ),
+    (
+      check_config::<Listed<BelowWordSize>>(),
+      ConfigError::ClassBelowWord,
+    ),
+    (
+      check_config::<Listed<BadAlignMultiple>>(),
+      ConfigError::ClassNotAligned,
+    ),
+    (
+      check_config::<Listed<NoPowerOfTwo>>(),
+      ConfigError::LastClassNotPowerOfTwo,
+    ),
+    (
+      check_config::<Listed<OneSlotPerPage>>(),
+      ConfigError::ClassAboveHalfGranule,
+    ),
+    // The default classes go up to 8 KiB.
+    (
+      check_config::<Granules<Slab, 13>>(),
+      ConfigError::ClassAboveHalfGranule,
+    ),
+  ];
+  for (found, expected) in checks {
+    assert_eq!(found, Err(expected));
+  }
+  assert_eq!(check_config::<Listed<SparseCustom4K>>(), Ok(()));
+  // Without a slab engine, nobody asks for the classes.
   assert_eq!(
-    validate_slab_config::<SparseCustom4K, IntrusiveFreelist, 11, 10>(),
-    Err(SlabConfigError::InvalidPageShift)
-  );
-  assert_eq!(
-    validate_slab_config::<SparseCustom4K, IntrusiveFreelist, 21, 11>(),
-    Err(SlabConfigError::InvalidPageShift)
-  );
-  assert_eq!(
-    validate_slab_config::<SparseCustom4K, IntrusiveFreelist, 12, 12>(),
-    Err(SlabConfigError::InvalidSmallMaxShift)
-  );
-  assert_eq!(
-    validate_slab_config::<SparseCustom4K, IntrusiveFreelist, 12, 3>(),
-    Err(SlabConfigError::InvalidSmallMaxShift)
-  );
-  assert_eq!(
-    validate_slab_config::<EmptyTable, IntrusiveFreelist, 12, 11>(),
-    Err(SlabConfigError::InvalidClassCount)
-  );
-  assert_eq!(
-    validate_slab_config::<TooManyClasses, IntrusiveFreelist, 12, 10>(),
-    Err(SlabConfigError::InvalidClassCount)
-  );
-  assert_eq!(
-    validate_slab_config::<NotStrictlyIncreasing, IntrusiveFreelist, 12, 11>(),
-    Err(SlabConfigError::SlotsNotStrictlyIncreasing)
-  );
-  assert_eq!(
-    validate_slab_config::<BelowWordSize, IntrusiveFreelist, 12, 11>(),
-    Err(SlabConfigError::SlotBelowWordSize)
-  );
-  assert_eq!(
-    validate_slab_config::<BadAlignMultiple, IntrusiveFreelist, 12, 11>(),
-    Err(SlabConfigError::SlotNotAlignedMultiple)
-  );
-  assert_eq!(
-    validate_slab_config::<BadLastSlot, IntrusiveFreelist, 12, 11>(),
-    Err(SlabConfigError::LastSlotMismatch)
+    check_config::<Classes<Pages4K<super::super::Epoch>, EmptyTable>>(),
+    Ok(())
   );
 }
 
-fn run_4_slot_and_2_slot_bijection<T: FreeTracker>() {
+fn run_4_slot_and_2_slot_bijection<const BITMAP: bool>() {
   let mut backing = AlignedBacking::new(64 * 1024, 0xCC);
-  let (_region, mut pool, mut slab) = make_slab::<FourAndTwoSlots4K, T, 12, 11>(
-    backing.as_mut_slice(),
-    SlabOptions::new().with_empty_page_cache_limit(2),
-    false,
-  );
+  let (_region, mut pool, mut slab) =
+    make_slab::<Tracked<Classes<Pages4K<Slab>, FourAndTwoSlots4K>, BITMAP>>(
+      backing.as_mut_slice(),
+      SlabOptions::new().with_empty_page_cache_limit(2),
+      false,
+    );
   slab.verify_invariants(&pool);
 
   let l1024 = Layout::from_size_align(1024, 8).unwrap();
@@ -472,14 +476,14 @@ fn run_4_slot_and_2_slot_bijection<T: FreeTracker>() {
 
 #[test]
 fn four_slot_and_two_slot_bijection_freelist_and_bitmap() {
-  run_4_slot_and_2_slot_bijection::<IntrusiveFreelist>();
-  run_4_slot_and_2_slot_bijection::<BitmapTracker>();
+  run_4_slot_and_2_slot_bijection::<false>();
+  run_4_slot_and_2_slot_bijection::<true>();
 }
 
 #[test]
 fn bitmap_tier_b_and_tier_c_full_lifecycle() {
   let mut backing = AlignedBacking::new(64 * 1024, 0x5A);
-  let (_region, mut pool, mut slab) = make_slab::<TierB4K, BitmapTracker, 12, 11>(
+  let (_region, mut pool, mut slab) = make_slab::<Bits<Classes<Pages4K<Slab>, TierB4K>>>(
     backing.as_mut_slice(),
     SlabOptions::new().with_empty_page_cache_limit(1),
     true,
@@ -510,7 +514,7 @@ fn bitmap_tier_b_and_tier_c_full_lifecycle() {
   assert_eq!(slab.stats().partial_pages(), 1);
   for i in (1..cap).step_by(2) {
     let p = slab.allocate(&mut pool, l32, false).unwrap();
-    // SAFETY: p was scrubbed on dealloc and BitmapTracker does not overwrite payload.
+    // SAFETY: p was scrubbed when it was freed, and a bitmap leaves the payload alone.
     unsafe {
       assert_eq!(p.cast::<u64>().as_ptr().read(), 0);
       p.cast::<u64>().as_ptr().write(i as u64 ^ 0x1234_5678);
@@ -527,7 +531,7 @@ fn bitmap_tier_b_and_tier_c_full_lifecycle() {
   assert_eq!(slab.stats().empty_cached_pages(), 1);
 
   let mut backing64 = AlignedBacking::new(512 * 1024, 0xA5);
-  let (_region64, mut pool64, mut slab64) = make_slab::<GeometricClasses, BitmapTracker, 16, 13>(
+  let (_region64, mut pool64, mut slab64) = make_slab::<Bits<Slab>>(
     backing64.as_mut_slice(),
     SlabOptions::new().with_empty_page_cache_limit(1),
     false,
@@ -569,7 +573,7 @@ fn bitmap_tier_b_and_tier_c_full_lifecycle() {
 #[test]
 fn slab_descriptor_rollback_zero_live_constructions_and_lifo_reuse() {
   let mut backing = AlignedBacking::new(64 * 1024, 0xEE);
-  let (_region, mut pool, mut slab) = make_slab::<FourAndTwoSlots4K, IntrusiveFreelist, 12, 11>(
+  let (_region, mut pool, mut slab) = make_slab::<Classes<Pages4K<Slab>, FourAndTwoSlots4K>>(
     backing.as_mut_slice(),
     SlabOptions::new().with_empty_page_cache_limit(0),
     false,
@@ -631,7 +635,7 @@ fn slab_descriptor_rollback_zero_live_constructions_and_lifo_reuse() {
 #[test]
 fn cache_drain_reuse_and_limit_reduction() {
   let mut backing = AlignedBacking::new(64 * 1024, 0x00);
-  let (_region, mut pool, mut slab) = make_slab::<FourAndTwoSlots4K, BitmapTracker, 12, 11>(
+  let (_region, mut pool, mut slab) = make_slab::<Bits<Classes<Pages4K<Slab>, FourAndTwoSlots4K>>>(
     backing.as_mut_slice(),
     SlabOptions::new().with_empty_page_cache_limit(3),
     false,
@@ -675,7 +679,7 @@ fn cache_drain_reuse_and_limit_reduction() {
 
   let tiny = MetadataLayout::new::<12>(8192, 1).unwrap();
   assert_eq!(tiny.num_data_granules(), 1);
-  assert!(SlabCore::<FourAndTwoSlots4K, IntrusiveFreelist, 12, 11>::layout(8192).is_err());
+  assert!(SlabEngine::<Classes<Pages4K<Slab>, FourAndTwoSlots4K>>::layout(8192).is_err());
   assert_eq!(size_of::<SlabMeta>(), 64);
   assert_eq!(PageListState::Partial as u8, 0);
 }
@@ -683,17 +687,17 @@ fn cache_drain_reuse_and_limit_reduction() {
 #[cfg(rarena_asan_poison)]
 #[test]
 fn slab_forgotten_borrowed_arena_leaves_every_byte_accessible() {
-  use super::super::{LocalSlabArena, Options};
+  use super::super::{LocalArena, Options};
   use core::{alloc::Allocator, ptr};
 
   unsafe extern "C" {
     fn __asan_address_is_poisoned(addr: *const u8) -> core::ffi::c_int;
   }
 
-  fn check_borrowed<T: FreeTracker>() {
+  fn check_borrowed<const BITMAP: bool>() {
     let mut backing = AlignedBacking::new(32 * 1024, 0x11);
     {
-      let arena = LocalSlabArena::<TierB4K, T, 12, 11>::try_from_slice(
+      let arena = LocalArena::<Tracked<Classes<Pages4K<Slab>, TierB4K>, BITMAP>>::try_from_slice(
         backing.as_mut_slice(),
         Options::new(),
       )
@@ -713,21 +717,21 @@ fn slab_forgotten_borrowed_arena_leaves_every_byte_accessible() {
     }
   }
 
-  check_borrowed::<IntrusiveFreelist>();
-  check_borrowed::<BitmapTracker>();
+  check_borrowed::<false>();
+  check_borrowed::<true>();
 }
 
 #[cfg(all(rarena_asan_poison, any(feature = "std", feature = "alloc")))]
 #[test]
 fn slab_owned_storage_slot_uaf_and_redzone_poisoned_until_clean_drop() {
-  use super::super::{BackingKind, LocalSlabArena, MemoryOptions, Options, PurgeMode};
+  use super::super::{BackingKind, LocalArena, MemoryOptions, Options, PurgeMode};
   use core::alloc::Allocator;
 
   unsafe extern "C" {
     fn __asan_address_is_poisoned(addr: *const u8) -> core::ffi::c_int;
   }
 
-  fn check_owned<T: FreeTracker>(expect_header_redzone: bool) {
+  fn check_owned<const BITMAP: bool>(expect_header_redzone: bool) {
     let opts = Options::new()
       .with_memory(
         MemoryOptions::new()
@@ -735,7 +739,8 @@ fn slab_owned_storage_slot_uaf_and_redzone_poisoned_until_clean_drop() {
           .with_virtual_capacity(64 * 1024),
       )
       .with_slab(SlabOptions::new().with_empty_page_cache_limit(1));
-    let arena = LocalSlabArena::<TierB4K, T, 12, 11>::try_new(opts).unwrap();
+    let arena =
+      LocalArena::<Tracked<Classes<Pages4K<Slab>, TierB4K>, BITMAP>>::try_new(opts).unwrap();
     let l32 = Layout::from_size_align(32, 8).unwrap();
     let blk = arena.allocate(l32).unwrap();
     let ptr = blk.cast::<u8>();
@@ -752,9 +757,9 @@ fn slab_owned_storage_slot_uaf_and_redzone_poisoned_until_clean_drop() {
       arena.deallocate(ptr, l32);
       assert_ne!(__asan_address_is_poisoned(ptr.as_ptr()), 0);
       assert_ne!(__asan_address_is_poisoned(ptr.byte_add(31).as_ptr()), 0);
-      let rep = arena.purge(PurgeMode::ToPool).unwrap();
+      let rep = arena.purge(PurgeMode::ToPool);
       assert_eq!(rep.returned_to_pool_bytes(), 4096);
-      // Free granules stay poisoned inside GranuleSpanPool until reallocated or dropped cleanly.
+      // Free granules stay poisoned in the pool until they are used again, or the arena is dropped.
       assert_ne!(__asan_address_is_poisoned(ptr.as_ptr()), 0);
       let blk2 = arena.allocate(l32).unwrap();
       let ptr2 = blk2.cast::<u8>();
@@ -765,8 +770,8 @@ fn slab_owned_storage_slot_uaf_and_redzone_poisoned_until_clean_drop() {
     drop(arena);
   }
 
-  check_owned::<IntrusiveFreelist>(false);
-  check_owned::<BitmapTracker>(true);
+  check_owned::<false>(false);
+  check_owned::<true>(true);
 }
 
 #[cfg(all(rarena_asan_poison, any(feature = "std", feature = "alloc")))]
@@ -871,12 +876,10 @@ fn slab_poison_fresh_page_respects_sub_8_byte_slot_granules() {
 ))]
 #[test]
 fn slab_owned_32bit_odd_4b_classes_remain_accessible_under_asan() {
-  use super::super::{
-    BackingKind, DefaultSlabClasses, LocalSlabArena, MemoryOptions, Options, PurgeMode,
-  };
+  use super::super::{BackingKind, LocalArena, MemoryOptions, Options, PurgeMode};
   use core::alloc::Allocator;
 
-  fn check<T: FreeTracker>() {
+  fn check<const BITMAP: bool>() {
     let opts = Options::new()
       .with_memory(
         MemoryOptions::new()
@@ -885,7 +888,7 @@ fn slab_owned_32bit_odd_4b_classes_remain_accessible_under_asan() {
           .with_zero_on_free(true),
       )
       .with_slab(SlabOptions::new().with_empty_page_cache_limit(1));
-    let arena = LocalSlabArena::<DefaultSlabClasses, T, 15, 13>::try_new(opts).unwrap();
+    let arena = LocalArena::<Tracked<Granules<Slab, 15>, BITMAP>>::try_new(opts).unwrap();
     for size in [4usize, 12, 20, 28] {
       let layout = Layout::from_size_align(size, 4).unwrap();
       let blk = arena.allocate_zeroed(layout).unwrap();
@@ -902,23 +905,25 @@ fn slab_owned_32bit_odd_4b_classes_remain_accessible_under_asan() {
         arena.deallocate(blk2.cast(), layout);
       }
     }
-    let _ = arena.purge(PurgeMode::ToPool).unwrap();
+    arena.purge(PurgeMode::ToPool);
   }
 
-  check::<IntrusiveFreelist>();
-  check::<BitmapTracker>();
+  check::<false>();
+  check::<true>();
 }
 
 #[test]
 fn local_slab_arena_verify_invariants() {
-  use super::super::{LocalSlabArena, Options, PurgeMode};
+  use super::super::{LocalArena, Options, PurgeMode};
   use core::alloc::Allocator;
 
-  fn check<T: FreeTracker>() {
+  fn check<const BITMAP: bool>() {
     let mut backing = AlignedBacking::new(32 * 1024, 0x22);
-    let mut arena =
-      LocalSlabArena::<TierB4K, T, 12, 11>::try_from_slice(backing.as_mut_slice(), Options::new())
-        .unwrap();
+    let mut arena = LocalArena::<Tracked<Classes<Pages4K<Slab>, TierB4K>, BITMAP>>::try_from_slice(
+      backing.as_mut_slice(),
+      Options::new(),
+    )
+    .unwrap();
     let l32 = Layout::from_size_align(32, 8).unwrap();
     let p1 = arena.allocate(l32).unwrap();
     let p2 = arena.allocate(l32).unwrap();
@@ -929,10 +934,10 @@ fn local_slab_arena_verify_invariants() {
       arena.deallocate(p2.cast(), l32);
     }
     arena.verify_invariants();
-    let _ = arena.purge(PurgeMode::ToPool).unwrap();
+    arena.purge(PurgeMode::ToPool);
     arena.verify_invariants();
   }
 
-  check::<IntrusiveFreelist>();
-  check::<BitmapTracker>();
+  check::<false>();
+  check::<true>();
 }

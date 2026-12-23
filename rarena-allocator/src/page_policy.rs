@@ -5,6 +5,7 @@
 /// Every other page is brought in by its first use, which waits for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum PreFault {
   /// Do not prefault data pages at initialization.
   None,
@@ -171,6 +172,7 @@ impl HugePagePolicy {
 /// Fallback behavior when explicit huge pages / large pages cannot be reserved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum HugePageFallback {
   /// Fall back to regular OS pages. The arena can be asked whether that has happened.
   Regular,

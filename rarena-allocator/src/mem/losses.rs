@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 static REGIONS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_has_atomic = "ptr")]
 static BYTES: AtomicUsize = AtomicUsize::new(0);
-#[cfg(all(feature = "std", target_has_atomic = "ptr"))]
+#[cfg(target_has_atomic = "ptr")]
 static LATE_FREES: AtomicUsize = AtomicUsize::new(0);
 
 /// What the arenas of this process have lost. [`losses`] returns it.
@@ -21,8 +21,8 @@ pub struct Losses {
   regions: usize,
   /// The capacity of these regions in bytes.
   bytes: usize,
-  /// Frees through a thread-local handle that had no arena, because it was not initialized yet or its
-  /// thread was ending. They did nothing.
+  /// Frees through a handle that had no arena, because it was not initialized yet or its thread was
+  /// ending. They did nothing.
   late_frees: usize,
 }
 
@@ -35,10 +35,7 @@ pub fn losses() -> Losses {
   Losses {
     regions: REGIONS.load(Ordering::Relaxed),
     bytes: BYTES.load(Ordering::Relaxed),
-    #[cfg(feature = "std")]
     late_frees: LATE_FREES.load(Ordering::Relaxed),
-    #[cfg(not(feature = "std"))]
-    late_frees: 0,
   }
 }
 
@@ -56,13 +53,9 @@ pub(super) fn record_region(bytes: usize) {
 }
 
 /// Counts a free through a handle without an arena.
-#[cfg(all(feature = "std", target_has_atomic = "ptr"))]
-#[allow(
-  dead_code,
-  reason = "Only the targets with native thread-local storage have such a handle"
-)]
 #[cold]
 #[inline]
 pub(super) fn record_late_free() {
+  #[cfg(target_has_atomic = "ptr")]
   LATE_FREES.fetch_add(1, Ordering::Relaxed);
 }

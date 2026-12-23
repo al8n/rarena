@@ -1,10 +1,7 @@
 pub(crate) use invariants::{verify_composite_invariants, verify_standalone_invariants};
 
 mod profile_tests {
-  use core::{
-    any::TypeId,
-    mem::{align_of, size_of},
-  };
+  use core::mem::{align_of, size_of};
 
   use super::super::{
     NONE, TlsfCore, TlsfSpanMeta, W, in_bin, mapping_insert, mapping_search, req_block_size,
@@ -12,7 +9,7 @@ mod profile_tests {
   };
   use crate::mem::{
     config::{
-      DefaultTlsfProfile, TestTlsfFl14, TlsfProfile, tlsf_fl_shift, tlsf_max_block_size,
+      CompactTlsf, FullTlsf, TestTlsfFl14, TlsfProfile, tlsf_fl_shift, tlsf_max_block_size,
       tlsf_min_block_size,
     },
     error::InitError,
@@ -180,12 +177,9 @@ mod profile_tests {
       assert_eq!(req_block_size::<P>(usize::MAX), None);
     }
 
-    check::<DefaultTlsfProfile>();
+    check::<FullTlsf>();
+    check::<CompactTlsf>();
     check::<TestTlsfFl14>();
-    #[cfg(target_pointer_width = "64")]
-    check::<crate::mem::config::TlsfSl4Align16Fl28>();
-    #[cfg(target_pointer_width = "32")]
-    check::<crate::mem::config::TlsfSl4Align8Fl28>();
   }
 
   #[test]
@@ -193,60 +187,39 @@ mod profile_tests {
     assert_eq!(size_of::<TlsfSpanMeta>(), 64);
     assert_eq!(align_of::<TlsfSpanMeta>(), 64);
     check_profile::<TestTlsfFl14>();
-    check_profile::<DefaultTlsfProfile>();
+    check_profile::<FullTlsf>();
+    check_profile::<CompactTlsf>();
 
     #[cfg(target_pointer_width = "64")]
     {
-      use crate::mem::config::{TlsfSl4Align16Fl28, TlsfSl5Align16Fl32};
-
-      check_profile::<TlsfSl4Align16Fl28>();
-      check_profile::<TlsfSl5Align16Fl32>();
       let extra = if cfg!(rarena_asan_poison) { 8 } else { 0 };
-      assert_eq!(size_of::<TlsfCore<TlsfSl4Align16Fl28>>(), 3_176 + extra);
-      assert_eq!(size_of::<TlsfCore<TlsfSl5Align16Fl32>>(), 7_288 + extra);
-      assert_eq!(align_of::<TlsfCore<TlsfSl4Align16Fl28>>(), 8);
-      assert_eq!(align_of::<TlsfCore<TlsfSl5Align16Fl32>>(), 8);
-      assert_eq!(
-        TypeId::of::<DefaultTlsfProfile>(),
-        TypeId::of::<TlsfSl5Align16Fl32>()
-      );
+      assert_eq!(size_of::<TlsfCore<CompactTlsf>>(), 3_176 + extra);
+      assert_eq!(size_of::<TlsfCore<FullTlsf>>(), 7_288 + extra);
+      assert_eq!(align_of::<TlsfCore<CompactTlsf>>(), 8);
+      assert_eq!(align_of::<TlsfCore<FullTlsf>>(), 8);
     }
 
     #[cfg(target_pointer_width = "32")]
     {
-      use crate::mem::config::{TlsfSl4Align8Fl28, TlsfSl5Align8Fl28};
-
-      check_profile::<TlsfSl4Align8Fl28>();
-      check_profile::<TlsfSl5Align8Fl28>();
       let alignment = align_of::<u64>().max(align_of::<usize>());
       let extra = usize::from(cfg!(rarena_asan_poison));
       let aligned_size = |size: usize| (size + extra + alignment - 1) & !(alignment - 1);
-      assert_eq!(
-        size_of::<TlsfCore<TlsfSl4Align8Fl28>>(),
-        aligned_size(1_708)
-      );
-      assert_eq!(
-        size_of::<TlsfCore<TlsfSl5Align8Fl28>>(),
-        aligned_size(3_308)
-      );
-      assert_eq!(align_of::<TlsfCore<TlsfSl4Align8Fl28>>(), alignment);
-      assert_eq!(align_of::<TlsfCore<TlsfSl5Align8Fl28>>(), alignment);
-      assert_eq!(mapping_insert::<TlsfSl5Align8Fl28>(16), (0, 0));
-      assert_eq!(mapping_insert::<TlsfSl5Align8Fl28>(24), (0, 1));
-      assert_eq!(mapping_insert::<TlsfSl5Align8Fl28>(32), (1, 0));
-      assert_eq!(
-        TypeId::of::<DefaultTlsfProfile>(),
-        TypeId::of::<TlsfSl5Align8Fl28>()
-      );
+      assert_eq!(size_of::<TlsfCore<CompactTlsf>>(), aligned_size(1_708));
+      assert_eq!(size_of::<TlsfCore<FullTlsf>>(), aligned_size(3_308));
+      assert_eq!(align_of::<TlsfCore<CompactTlsf>>(), alignment);
+      assert_eq!(align_of::<TlsfCore<FullTlsf>>(), alignment);
+      assert_eq!(mapping_insert::<FullTlsf>(16), (0, 0));
+      assert_eq!(mapping_insert::<FullTlsf>(24), (0, 1));
+      assert_eq!(mapping_insert::<FullTlsf>(32), (1, 0));
     }
   }
 
   #[test]
   fn composite_span_is_checked_after_granule_rounding() {
     let opts = TlsfOptions::new().with_span_size(16 * 1024);
-    assert_eq!(opts.validate_composite_span::<12, TestTlsfFl14>(), Ok(4));
+    assert_eq!(opts.span_granules::<TestTlsfFl14>(12), Ok(4));
     assert_eq!(
-      opts.validate_composite_span::<16, TestTlsfFl14>(),
+      opts.span_granules::<TestTlsfFl14>(16),
       Err(InitError::ExceedsProfileLimit)
     );
   }
@@ -256,18 +229,13 @@ mod profile_tests {
   fn compact_profile_rejects_two_gib_standalone_span() {
     use crate::mem::options::{BackingKind, MemoryOptions, Options};
 
-    #[cfg(target_pointer_width = "32")]
-    use crate::mem::config::TlsfSl4Align8Fl28 as CompactProfile;
-    #[cfg(target_pointer_width = "64")]
-    use crate::mem::config::TlsfSl4Align16Fl28 as CompactProfile;
-
     let opts = Options::new().with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AlignedHeap)
         .with_virtual_capacity(2usize << 30),
     );
     assert_eq!(
-      opts.validate_tlsf_standalone::<CompactProfile>(),
+      opts.validate_tlsf_standalone::<CompactTlsf>(true),
       Err(InitError::ExceedsProfileLimit)
     );
   }
@@ -489,17 +457,18 @@ mod span_tests {
   use super::super::*;
   use super::invariants::verify_composite_invariants;
   use crate::mem::{
-    LocalTlsfArena, Options,
+    Hybrid, LocalTlsfArena, Options,
     granule::{FaultPoint, MetadataLayout},
+    test_config::Pages4K,
   };
   use core::{alloc::Allocator, mem::MaybeUninit};
 
   const G: usize = 4096;
-  const A: usize = DefaultTlsfProfile::MIN_ALIGN;
-  type Engine = CompositeTlsf<DefaultTlsfProfile, 12>;
-  type Pool = GranuleSpanPool<12>;
+  const A: usize = FullTlsf::MIN_ALIGN;
+  type Engine = SpanTlsf<FullTlsf, Pages4K<Hybrid>>;
+  type Pool = GranulePool<Pages4K<Hybrid>>;
 
-  fn check_for<P: TlsfProfile>(engine: &CompositeTlsf<P, 12>, pool: &Pool, live: usize) {
+  fn check_for<P: TlsfProfile>(engine: &SpanTlsf<P, Pages4K<Hybrid>>, pool: &Pool, live: usize) {
     // SAFETY: Tests inspect a stable engine paired with its original pool.
     assert_eq!(unsafe { verify_composite_invariants(engine, pool) }, live);
   }
@@ -510,7 +479,7 @@ mod span_tests {
 
   fn with_engine_for<P: TlsfProfile, const N: usize>(
     opts: TlsfOptions,
-    test: impl FnOnce(&mut CompositeTlsf<P, 12>, &mut Pool),
+    test: impl FnOnce(&mut SpanTlsf<P, Pages4K<Hybrid>>, &mut Pool),
   ) {
     // Supply actual 8 KiB alignment even under symbolic alignment checking.
     #[repr(C, align(8192))]
@@ -531,7 +500,7 @@ mod span_tests {
     };
     // SAFETY: Directory 1 is fresh and reserved exclusively for this engine.
     let mut engine = unsafe {
-      CompositeTlsf::<P, 12>::new(
+      SpanTlsf::<P, Pages4K<Hybrid>>::new(
         &mut pool,
         1,
         opts,
@@ -557,7 +526,7 @@ mod span_tests {
   }
 
   fn with_engine<const N: usize>(opts: TlsfOptions, test: impl FnOnce(&mut Engine, &mut Pool)) {
-    with_engine_for::<DefaultTlsfProfile, N>(opts, test);
+    with_engine_for::<FullTlsf, N>(opts, test);
   }
 
   fn addr(block: NonNull<[u8]>) -> usize {
@@ -600,7 +569,7 @@ mod span_tests {
         let block = engine.allocate(pool, small, true).unwrap();
         check(engine, pool, 1);
         assert_eq!(engine.descriptors.live_constructions, pass + 1);
-        assert_eq!(block.len(), tlsf_min_block_size::<DefaultTlsfProfile>() - W);
+        assert_eq!(block.len(), tlsf_min_block_size::<FullTlsf>() - W);
         assert_eq!(pool.tlsf_span_id(addr(block) - pool.root_addr()), Some(0));
         // SAFETY: The complete returned payload was explicitly zeroed.
         unsafe {
@@ -653,7 +622,8 @@ mod span_tests {
       // SAFETY: The reactivated span was live throughout both purges.
       unsafe { engine.deallocate(pool, addr(hit)) };
       check(engine, pool, 0);
-      assert_eq!(engine.set_empty_span_cache_limit(pool, 0), 2 * G);
+      assert_eq!(engine.set_empty_span_cache_limit(pool, 0), 2);
+      assert_eq!(pool.free_granule_count(), 6);
       check(engine, pool, 0);
       assert_eq!(engine.stats().empty_span_cache_limit, 0);
       assert_eq!(engine.stats().free_blocks, 0);
@@ -752,19 +722,16 @@ mod span_tests {
   #[test]
   fn c6_sole_2064_byte_free_block_reaches_step_b_with_no_higher_mask() {
     let mut bytes = Storage([MaybeUninit::uninit(); G]);
-    let mut arena = LocalTlsfArena::<DefaultTlsfProfile>::try_from_slice(
-      &mut bytes.0[..2064 + A],
-      Options::new(),
-    )
-    .unwrap();
+    let mut arena =
+      LocalTlsfArena::try_from_slice(&mut bytes.0[..2064 + A], Options::new()).unwrap();
     arena.verify_invariants();
-    let stats = arena.stats().unwrap().tlsf.unwrap();
+    let stats = arena.stats().tlsf.unwrap();
     assert_eq!((stats.free_blocks, stats.free_bytes), (1, 2064));
     let layout = Layout::from_size_align(2064 - W, 1).unwrap();
     let block = arena.allocate(layout).unwrap();
     arena.verify_invariants();
     assert_eq!(block.len(), layout.size());
-    assert_eq!(arena.stats().unwrap().tlsf.unwrap().free_blocks, 0);
+    assert_eq!(arena.stats().tlsf.unwrap().free_blocks, 0);
     // SAFETY: This is the sole live allocation, with its requested layout.
     unsafe { arena.deallocate(block.cast(), layout) };
     arena.verify_invariants();
@@ -777,16 +744,16 @@ mod span_tests {
   }
 
   fn check_same_bin_merge(merge: Merge) {
-    const M: usize = tlsf_min_block_size::<DefaultTlsfProfile>();
+    const M: usize = tlsf_min_block_size::<FullTlsf>();
     const BLOCK: usize = 2048;
     const PEERS: usize = PARTIAL_BIN_SCAN_LIMIT + 1;
     const BASE: usize = A + (PEERS + 1) * (BLOCK + M);
 
     // On both word widths, adding M stays in [2048, 2112) but Step A
     // rounds the enlarged request up to the next bin.
-    let bin = mapping_insert::<DefaultTlsfProfile>(BLOCK);
-    assert_eq!(mapping_insert::<DefaultTlsfProfile>(BLOCK + M), bin);
-    assert!(mapping_search::<DefaultTlsfProfile>(BLOCK + M).unwrap() > bin);
+    let bin = mapping_insert::<FullTlsf>(BLOCK);
+    assert_eq!(mapping_insert::<FullTlsf>(BLOCK + M), bin);
+    assert!(mapping_search::<FullTlsf>(BLOCK + M).unwrap() > bin);
     let layout = |size| Layout::from_size_align(size - W, A).unwrap();
     let small = layout(M);
     let peer = layout(BLOCK);
@@ -796,11 +763,8 @@ mod span_tests {
       Merge::Shrink => (layout(2 * M), peer, M),
     };
     let mut bytes = Storage([MaybeUninit::uninit(); BASE + M]);
-    let mut arena = LocalTlsfArena::<DefaultTlsfProfile>::try_from_slice(
-      &mut bytes.0[..BASE + retained],
-      Options::new(),
-    )
-    .unwrap();
+    let mut arena =
+      LocalTlsfArena::try_from_slice(&mut bytes.0[..BASE + retained], Options::new()).unwrap();
     let first = arena.allocate(left).unwrap();
     let second = arena.allocate(right).unwrap();
     let expected = addr(first) + retained;
@@ -823,7 +787,7 @@ mod span_tests {
         arena.deallocate(block.cast(), peer);
       }
     }
-    let stats = arena.stats().unwrap().tlsf.unwrap();
+    let stats = arena.stats().tlsf.unwrap();
     assert_eq!(stats.free_blocks, PEERS + 1);
     assert_eq!(stats.largest_free_block_bytes, BLOCK);
 
@@ -874,13 +838,10 @@ mod span_tests {
 
   #[test]
   fn c6_growth_and_coalescing_exclude_live_successor_and_sentinel() {
-    let m = tlsf_min_block_size::<DefaultTlsfProfile>();
+    let m = tlsf_min_block_size::<FullTlsf>();
     let mut bytes = Storage([MaybeUninit::uninit(); G]);
-    let mut arena = LocalTlsfArena::<DefaultTlsfProfile>::try_from_slice(
-      &mut bytes.0[..2 * m + A],
-      Options::new(),
-    )
-    .unwrap();
+    let mut arena =
+      LocalTlsfArena::try_from_slice(&mut bytes.0[..2 * m + A], Options::new()).unwrap();
     let small = Layout::new::<u8>();
     let larger = Layout::from_size_align(m, 1).unwrap();
     let first = arena.allocate(small).unwrap();
@@ -910,28 +871,25 @@ mod span_tests {
     // SAFETY: The failed grows kept both original allocations live.
     unsafe { arena.deallocate(first.cast(), small) };
     arena.verify_invariants();
-    assert_eq!(arena.stats().unwrap().tlsf.unwrap().free_bytes, m);
+    assert_eq!(arena.stats().tlsf.unwrap().free_bytes, m);
     // SAFETY: The successor remained live when its predecessor was freed.
     unsafe { arena.deallocate(second.cast(), small) };
     arena.verify_invariants();
-    assert_eq!(arena.stats().unwrap().tlsf.unwrap().free_bytes, 2 * m);
+    assert_eq!(arena.stats().tlsf.unwrap().free_bytes, 2 * m);
   }
 
   #[test]
   fn c5_tlsf_post_init_base_residues_and_absolute_alignment() {
     let mut bytes = Storage([MaybeUninit::uninit(); G]);
     for residue in [0, 16, 32, 48] {
-      let mut arena = LocalTlsfArena::<DefaultTlsfProfile>::try_from_slice(
-        &mut bytes.0[residue..],
-        Options::new(),
-      )
-      .unwrap();
+      let mut arena =
+        LocalTlsfArena::try_from_slice(&mut bytes.0[residue..], Options::new()).unwrap();
       let small = Layout::new::<u8>();
       let first = arena.allocate(small).unwrap();
       arena.verify_invariants();
       // The first unpadded payload is A bytes past the actual usable root.
       assert_eq!((addr(first) - A) % 64, residue);
-      assert_eq!(arena.stats().unwrap().pool.usable_window_bytes, G - residue);
+      assert_eq!(arena.stats().pool.usable_window_bytes, G - residue);
       let aligned = Layout::from_size_align(79, 256).unwrap();
       let next = arena.allocate(aligned).unwrap();
       arena.verify_invariants();
@@ -951,7 +909,7 @@ mod span_tests {
       .with_span_size(G)
       .with_empty_span_cache_limit(0);
     with_engine::<{ 8 * G }>(opts, |engine, pool| {
-      let m = tlsf_min_block_size::<DefaultTlsfProfile>();
+      let m = tlsf_min_block_size::<FullTlsf>();
       let small = Layout::new::<u8>();
       let split = Layout::from_size_align(4 * m - W, 1).unwrap();
       // A remnant of one alignment unit is smaller than M on both defaults.
@@ -999,14 +957,13 @@ mod span_tests {
   fn c6_failed_realign_preserves_all_returned_bytes_with_a_fitting_layout() {
     let mut bytes = Storage([MaybeUninit::uninit(); G]);
     let options = Options::new().with_tlsf(TlsfOptions::new().with_split_threshold(usize::MAX));
-    let mut arena =
-      LocalTlsfArena::<DefaultTlsfProfile>::try_from_slice(&mut bytes.0, options).unwrap();
+    let mut arena = LocalTlsfArena::try_from_slice(&mut bytes.0, options).unwrap();
     let block = arena.allocate(Layout::new::<u8>()).unwrap();
     arena.verify_invariants();
     assert_eq!(block.len(), G - A - W);
     assert_ne!(addr(block) % (2 * A), 0);
     let old = Layout::from_size_align(73, 1).unwrap();
-    let before = arena.stats().unwrap();
+    let before = arena.stats();
     // SAFETY: Every byte of this sole allocation belongs to the caller.
     unsafe { block.cast::<u8>().as_ptr().write_bytes(0xe3, block.len()) };
     for size in [128, 16] {
@@ -1022,7 +979,7 @@ mod span_tests {
       };
       assert!(result.is_err());
       arena.verify_invariants();
-      assert_eq!(arena.stats().unwrap(), before);
+      assert_eq!(arena.stats(), before);
       for i in 0..block.len() {
         // SAFETY: Both errors leave the full original block initialized.
         assert_eq!(
@@ -1045,13 +1002,13 @@ mod span_tests {
       fn __asan_address_is_poisoned(addr: *const u8) -> core::ffi::c_int;
     }
 
-    let m = tlsf_min_block_size::<DefaultTlsfProfile>();
+    let m = tlsf_min_block_size::<FullTlsf>();
     let opts = Options::new().with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AlignedHeap)
         .with_virtual_capacity(2 * m + A),
     );
-    let mut arena = LocalTlsfArena::<DefaultTlsfProfile>::try_new(opts).unwrap();
+    let mut arena = LocalTlsfArena::try_new(opts).unwrap();
     let small = Layout::new::<u8>();
     let first = arena.allocate(small).unwrap();
     arena.verify_invariants();

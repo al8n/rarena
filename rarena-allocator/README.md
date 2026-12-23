@@ -3,7 +3,7 @@
 </div>
 <div align="center">
 
-Lock-free ARENA allocator which can be used in both memory and on-disk.
+Arenas in memory that are allocators, and lock-free arenas that can live in a file.
 
 [<img alt="github" src="https://img.shields.io/badge/github-al8n/rarena--allocator-8da0cb?style=for-the-badge&logo=Github" height="22">][Github-url]
 <img alt="LoC" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fgist.githubusercontent.com%2Fal8n%2F327b2a8aef9003246e45c6e47fe63937%2Fraw%2Frarena-allocator" height="22">
@@ -19,7 +19,53 @@ Lock-free ARENA allocator which can be used in both memory and on-disk.
 
 ## Introduction
 
-`rarena-allocator` is a lock-free, concurrent-safe ARENA allocator for Rust. The underlying memory can be backed by either a heap allocation or a memory-mapped file, enabling persistence and recovery across process restarts.
+`rarena-allocator` has arenas for two purposes, each behind a feature of its own:
+
+- **`mem`** (on by default): arenas in memory that implement `core::alloc::Allocator`. A `Box`, a `Vec` and every other collection that takes an allocator can live in one.
+- **`offset`**: lock-free arenas whose blocks have an offset instead of an address. The memory can be a mapped file, which can be opened again after a restart.
+
+## `mem`: Arenas That Are Allocators
+
+`LocalArena` is for one thread, and threads share a `SyncArena`. Both take one region of memory from the system, from the global allocator or from you, and hand out blocks from nothing else.
+
+```rust
+# #[cfg(all(
+#   feature = "mem",
+#   feature = "std",
+#   target_has_atomic = "64",
+#   target_has_atomic = "ptr"
+# ))]
+# {
+use std::sync::Arc;
+use rarena_allocator::mem::{LocalHybridArena, Options, SyncHybridArena};
+
+// 64 MiB of address space. The system gives RAM only for what is used.
+let arena = LocalHybridArena::try_new(Options::new()).unwrap();
+let mut names = Vec::new_in(&arena);
+names.push("in the arena");
+
+// An `Arc` of an arena is an allocator too, so its blocks can go to other threads.
+let shared = Arc::new(SyncHybridArena::try_new(Options::new()).unwrap());
+let page = Box::new_in([0u8; 4096], shared.clone());
+std::thread::spawn(move || drop(page)).join().unwrap();
+assert_eq!(shared.stats().region_live_allocs(), 0);
+# }
+```
+
+An arena has up to three engines over the same memory. The seven combinations are types, and each has an alias for either arena, such as `LocalSlabArena` and `SyncTlsfEpochArena`:
+
+| Engine  | Good for                                                                        |
+|---------|---------------------------------------------------------------------------------|
+| `Slab`  | Small objects of a few sizes, up to 8 KiB by default                            |
+| `Tlsf`  | Blocks of any size, each of which is freed on its own                           |
+| `Epoch` | Blocks that go at about the same time. `arena.epoch()` is the way to this engine |
+
+- **`Config`** is where a type of yours fixes the size classes, the length of a granule, the metrics, and whether a full arena asks the global allocator.
+- **`Options`** say the rest when an arena is made: capacity, huge pages, `mlock`, and the limits of each engine. `Options::strict` is for an arena that never waits for memory later, and `footprint` tells beforehand how much memory one takes.
+- **`thread_local_arena!`** and **`static_arena!`** make an allocator without a size, for collections that should not carry a pointer.
+- **Without `std` and `alloc`**, a `LocalArena` works on a slice of yours.
+
+## `offset`: Arenas Whose Blocks Have an Offset
 
 ### Key Features
 
@@ -37,7 +83,7 @@ Lock-free ARENA allocator which can be used in both memory and on-disk.
 
 Both implement the `Allocator` trait, which provides methods for allocating bytes, typed values, and aligned memory, as well as reading/writing integers in various byte orders and LEB128 varint encoding.
 
-## Quick Start
+### Quick Start
 
 ```rust
 # #[cfg(all(feature = "offset", feature = "std"))]
@@ -96,7 +142,7 @@ let arena = unsafe {
 assert_eq!(unsafe { arena.get_bytes(offset, 5) }, b"hello");
 ```
 
-## Freelist Strategies
+### Freelist Strategies
 
 The allocation policy first tries the main (bump) allocator, which is increase-only and very fast. When the main memory is exhausted, the arena falls back to a freelist of previously deallocated segments. Before an allocation fails, free segments that touch each other are joined, and the arena tries once more.
 
@@ -128,7 +174,7 @@ The allocation policy first tries the main (bump) allocator, which is increase-o
 
 Remaining segments are reinserted only if they are larger than `Options::minimum_segment_size()`.
 
-## Memory Layout
+### Memory Layout
 
 - **Pure layout** -- Used by `AlignedVec` and anonymous mmap. Cannot be recovered across restarts.
 
@@ -163,8 +209,8 @@ rarena-allocator = "0.8"
 |------------------|---------|----------------------------------------------------------------------------------|
 | `std`            | Yes     | Standard library support (independent capability tier)                           |
 | `alloc`          | No      | `no_std` with `alloc` crate (independent capability tier)                        |
-| `mem`            | Yes     | Virtual-memory and local/TLS `core::alloc::Allocator` arenas (`v0.8` surface)    |
-| `offset`         | No      | Legacy offset-addressed lock-free arena allocator (`v0.7` surface)               |
+| `mem`            | Yes     | Arenas in memory that implement `core::alloc::Allocator`                         |
+| `offset`         | No      | Lock-free arenas whose blocks have an offset                                     |
 | `memmap`         | No      | File-backed and anonymous memory-mapped arenas (requires `std` + `offset`)       |
 | `allocator_api2` | No      | Optional `allocator-api2` trait integration on `offset` arenas                   |
 | `serde`          | No      | Serialization for `mem` options, statistics, and diagnostics snapshots           |
@@ -177,7 +223,7 @@ rarena-allocator = "0.8"
   rarena-allocator = { version = "0.8", default-features = false, features = ["mem"] }
   ```
 
-- Legacy `offset` surface with `std` and memory-mapped files:
+- `offset` with `std` and memory-mapped files:
 
   ```toml
   [dependencies]
@@ -186,7 +232,7 @@ rarena-allocator = "0.8"
 
 ## Benchmarks
 
-Each benchmark allocates 1000 chunks per iteration. Mutex-based allocators use a simple bump allocator behind a lock for a fair comparison. Results collected on Apple M-series, `cargo bench`.
+These are numbers of the `offset` arenas. Each benchmark allocates 1000 chunks per iteration. Mutex-based allocators use a simple bump allocator behind a lock for a fair comparison. Results collected on Apple M-series, `cargo bench`.
 
 ### Why the Comparison Matters
 

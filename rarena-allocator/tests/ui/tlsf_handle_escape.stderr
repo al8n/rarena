@@ -1,7 +1,0 @@
-error[E0515]: cannot return value referencing local variable `buf`
- --> tests/ui/tlsf_handle_escape.rs:8:3
-  |
-7 |     LocalTlsfArena::<DefaultTlsfProfile>::try_from_slice(&mut buf, Options::new()).unwrap();
-  |                                                          -------- `buf` is borrowed here
-8 |   arena.into_handle().clone()
-  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^ returns a value referencing data owned by the current function

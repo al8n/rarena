@@ -54,18 +54,48 @@
 
 `mem`, BREAKING CHANGES
 
+- An arena has one type parameter, its `Config`: `LocalArena<'_, C>` and `SyncArena<'_, C>`. The
+  combinations of engines, from `Slab` to `Hybrid`, are configurations with the default of everything
+  else, and `LocalHybridArena<'_>` and the 13 names like it are arenas with these. A type that
+  implements `Config` replaces all other parameters and what stood behind them:
+  - `ON_EXHAUSTED`: `OomPolicy`, `ReturnError` and `FallbackGlobal`.
+  - `SIZE_CLASSES`: `SizeClassTable`, `DefaultSlabClasses`, `GeometricClasses`, `GeometricClasses32`, and
+    the parameter for the largest slot.
+  - `SLOT_TRACKER`: `FreeTracker`, `IntrusiveFreelist` and `BitmapTracker`.
+  - `GRANULE_SHIFT`, `EPOCH_TAIL_REUSE` and `EPOCH_AUTO_RESET`: the parameters for the size of a page and
+    for the two switches of the epoch engine.
+  - `type Metrics`: `MetricsPolicy`.
+- The TLSF profiles are `FullTlsf` and `CompactTlsf` on every target, and a parameter of the engines:
+  `Hybrid<CompactTlsf>`.
+- `Rc` and `Arc` of an arena replace `LocalHandle`, `SyncHandle` and their aliases. `EpochView` replaces
+  the handles and the references to the epoch engine.
+- `thread_local_arena!` replaces `define_tls_arena!`, and names a configuration instead of a backend. Its
+  handles have `init`, `with`, `epoch` and `try_destroy`. `with` leads to all other methods.
+- The control methods return their value, and no `Result`. The errors that are left are `InitError`,
+  `Busy` with the number of live blocks and the arena, and `DestroyError` for a thread-local handle.
+  `InitError` names the option that is wrong, and has the number of the system's error.
+- `Options::validate`, the 16 functions like it and `TlsfOptions::validate_composite_span` are gone.
+  `footprint` of an arena type makes the checks of its constructor.
+- `with_mlock(true)` locks the whole region. With `PreFault::Bytes`, it locked only that part.
+- Every enum of the options and errors is `#[non_exhaustive]`. A name that is wrong in serialized
+  options is an error, and one that is missing has its default.
 - `SyncStats::stalled_queues_observed` and the field `sync_stalled_queues_observed` of the tracing
   event are gone. A free from another thread can be recycled as soon as it has returned, whatever
   other threads are in the middle of.
 - `EpochOptions::initial_chunks` is no reserve any more. An arena gives an empty chunk back if it can
   serve a request only with that memory.
 - `ArenaStats::retained_region_frees` and `retained_fallback_frees`,
-  `DiagnosticsSnapshot::reentry_rejected_events`, their fields in the tracing events, and `InFlight` in
-  all errors but `DestroyError`. Nothing is retained or rejected any more, see below. `ControlError` has
-  no value: the control methods of a local arena always succeed.
+  `DiagnosticsSnapshot::reentry_rejected_events`, and their fields in the tracing events are gone.
+  Nothing is retained or rejected any more, see below.
 
 `mem`, FEATURES
 
+- `static_arena!` makes a type without a size that stands for one shared arena in a `static`.
+- `footprint` tells how much memory an arena takes, before there is one.
+- `Options::strict` is for an arena whose memory is there and locked before the constructor returns. From
+  then on, it asks neither the system nor the global allocator for memory.
+- `reset` empties a whole arena, with every block that was forgotten.
+- `base`, `bounds` and `contains` tell where the memory of an arena is, and whether a block is from it.
 - `try_destroy` for the local arenas. It returns an arena that still has a live block. Dropping such an
   arena loses its memory.
 - `losses()`: the regions that this process has lost in that way, their bytes, and the frees through a

@@ -5,15 +5,23 @@ use core::{
   mem::{MaybeUninit, size_of},
   ptr::NonNull,
 };
+#[cfg(any(feature = "std", feature = "alloc"))]
+use std::rc::Rc;
 
 use rarena_allocator::mem::{
-  DefaultTlsfProfile, DetailedMetrics, InitError, LocalTlsfArena, MemoryOptions, MetricsPolicy,
-  NoMetrics, Options, PurgeMode, ReturnError, TlsfOptions, TlsfProfile,
+  BackingKind, CompactTlsf, DetailedMetrics, FullTlsf, InitError, LocalArena, LocalTlsfArena,
+  MemoryOptions, Metrics, MetricsSnapshot, NoMetrics, Options, PurgeMode, Tlsf, TlsfOptions,
+  TlsfProfile,
+};
+
+mod support;
+
+use support::{
+  bad_option,
+  config::{Counting, Detailed, Fallback},
 };
 
 #[cfg(any(feature = "std", feature = "alloc"))]
-use rarena_allocator::mem::{BackingKind, FallbackGlobal, MetricsSnapshot};
-
 #[repr(C, align(64))]
 struct Aligned64([MaybeUninit<u8>; 64]);
 
@@ -40,16 +48,13 @@ impl AlignedBacking {
   }
 }
 
-fn check_14_row_tlsf_matrix<M: MetricsPolicy>(in_place_grow: bool, zero_on_free: bool) {
+fn check_14_row_tlsf_matrix<M: Metrics>(in_place_grow: bool, zero_on_free: bool) {
   let mut backing = AlignedBacking::new(16 * 1024, 0xCC);
   let opts = Options::new()
     .with_memory(MemoryOptions::new().with_zero_on_free(zero_on_free))
     .with_tlsf(TlsfOptions::new().with_in_place_grow(in_place_grow));
-  let arena = LocalTlsfArena::<DefaultTlsfProfile, ReturnError, M>::try_from_slice(
-    backing.as_mut_slice(),
-    opts,
-  )
-  .expect("try_from_slice");
+  let arena = LocalArena::<Counting<Tlsf, M>>::try_from_slice(backing.as_mut_slice(), opts)
+    .expect("try_from_slice");
 
   let zst_l = Layout::from_size_align(0, 16).unwrap();
   // Rows 1, 2, 5, 6, 8, 10: pure ZST operations succeed with zero state mutation.
@@ -74,7 +79,7 @@ fn check_14_row_tlsf_matrix<M: MetricsPolicy>(in_place_grow: bool, zero_on_free:
       0
     );
   }
-  assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
+  assert_eq!(arena.stats().region_live_allocs(), 0);
 
   // Row 3 & Row 4: nonzero allocate and allocate_zeroed (explicitly zeroed over dirty 0xCC).
   let l17 = Layout::from_size_align(17, 8).unwrap();
@@ -170,7 +175,7 @@ fn check_14_row_tlsf_matrix<M: MetricsPolicy>(in_place_grow: bool, zero_on_free:
   // SAFETY: g14 is live with l32.
   unsafe { arena.deallocate(g14.cast(), l32) };
 
-  assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
+  assert_eq!(arena.stats().region_live_allocs(), 0);
 }
 
 #[test]
@@ -185,11 +190,8 @@ fn c6_allocator_14_row_matrix_standalone_tlsf() {
 
 fn check_profile_smoke<P: TlsfProfile>() {
   let mut backing = AlignedBacking::new(8192, 0xA5);
-  let arena = LocalTlsfArena::<P, ReturnError, NoMetrics>::try_from_slice(
-    backing.as_mut_slice(),
-    Options::new(),
-  )
-  .expect("profile try_from_slice");
+  let arena = LocalArena::<Tlsf<P>>::try_from_slice(backing.as_mut_slice(), Options::new())
+    .expect("profile try_from_slice");
   let l1 = Layout::from_size_align(1, 1).unwrap();
   let l2 = Layout::from_size_align(300, 64).unwrap();
   let p = arena.allocate_zeroed(l1).expect("1B alloc");
@@ -210,47 +212,24 @@ fn check_profile_smoke<P: TlsfProfile>() {
     );
     arena.deallocate(q.cast(), l2);
   }
-  assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
+  assert_eq!(arena.stats().region_live_allocs(), 0);
 }
 
 #[test]
 fn c6_n2_all_width_profiles_and_2gib_rejection() {
-  #[cfg(target_pointer_width = "64")]
+  check_profile_smoke::<FullTlsf>();
+  check_profile_smoke::<CompactTlsf>();
+  #[cfg(any(feature = "std", feature = "alloc"))]
   {
-    use rarena_allocator::mem::{TlsfSl4Align16Fl28, TlsfSl5Align16Fl32};
-    check_profile_smoke::<TlsfSl4Align16Fl28>();
-    check_profile_smoke::<TlsfSl5Align16Fl32>();
-    #[cfg(any(feature = "std", feature = "alloc"))]
-    {
-      let opts = Options::new().with_memory(
-        MemoryOptions::new()
-          .with_backing(BackingKind::AlignedHeap)
-          .with_virtual_capacity(2 * 1024 * 1024 * 1024),
-      );
-      assert_eq!(
-        LocalTlsfArena::<TlsfSl4Align16Fl28>::try_new(opts).err(),
-        Some(InitError::ExceedsProfileLimit)
-      );
-    }
-  }
-
-  #[cfg(target_pointer_width = "32")]
-  {
-    use rarena_allocator::mem::{TlsfSl4Align8Fl28, TlsfSl5Align8Fl28};
-    check_profile_smoke::<TlsfSl4Align8Fl28>();
-    check_profile_smoke::<TlsfSl5Align8Fl28>();
-    #[cfg(any(feature = "std", feature = "alloc"))]
-    {
-      let opts = Options::new().with_memory(
-        MemoryOptions::new()
-          .with_backing(BackingKind::AlignedHeap)
-          .with_virtual_capacity(2usize << 30),
-      );
-      assert_eq!(
-        LocalTlsfArena::<TlsfSl4Align8Fl28>::try_new(opts).err(),
-        Some(InitError::ExceedsProfileLimit)
-      );
-    }
+    let opts = Options::new().with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AlignedHeap)
+        .with_virtual_capacity(2usize << 30),
+    );
+    assert_eq!(
+      LocalArena::<Tlsf<CompactTlsf>>::try_new(opts).err(),
+      Some(InitError::ExceedsProfileLimit)
+    );
   }
 }
 
@@ -258,11 +237,7 @@ fn c6_n2_all_width_profiles_and_2gib_rejection() {
 fn c6_zero_on_free_scrubs_payload_and_shrink_tail() {
   let mut backing = AlignedBacking::new(4096, 0xEE);
   let opts = Options::new().with_memory(MemoryOptions::new().with_zero_on_free(true));
-  let arena = LocalTlsfArena::<DefaultTlsfProfile, ReturnError, NoMetrics>::try_from_slice(
-    backing.as_mut_slice(),
-    opts,
-  )
-  .expect("init");
+  let arena = LocalTlsfArena::try_from_slice(backing.as_mut_slice(), opts).expect("init");
 
   let l512 = Layout::from_size_align(512, 8).unwrap();
   let l64 = Layout::from_size_align(64, 8).unwrap();
@@ -316,17 +291,14 @@ fn c6_zero_on_free_scrubs_payload_and_shrink_tail() {
     arena.deallocate(again.cast(), l_exact);
     arena.deallocate(guard.cast(), l64);
   }
-  assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
+  assert_eq!(arena.stats().region_live_allocs(), 0);
 }
 
 #[test]
 fn c3_tlsf_arena_move_and_shared_handles() {
   let mut backing = AlignedBacking::new(8192, 0);
-  let arena = LocalTlsfArena::<DefaultTlsfProfile, ReturnError, DetailedMetrics>::try_from_slice(
-    backing.as_mut_slice(),
-    Options::new(),
-  )
-  .expect("init");
+  let arena = LocalArena::<Detailed<Tlsf>>::try_from_slice(backing.as_mut_slice(), Options::new())
+    .expect("init");
   let l64 = Layout::from_size_align(64, 16).unwrap();
   let p = arena.allocate(l64).expect("alloc before move");
   let addr = p.cast::<u8>().addr().get();
@@ -335,7 +307,7 @@ fn c3_tlsf_arena_move_and_shared_handles() {
 
   let moved = arena;
   let q = moved.allocate(l64).expect("alloc after move");
-  assert_eq!(moved.stats().unwrap().region_live_allocs(), 2);
+  assert_eq!(moved.stats().region_live_allocs(), 2);
   // SAFETY: p and q are live; p's address is unchanged after moving the arena.
   unsafe {
     assert_eq!(p.cast::<u8>().addr().get(), addr);
@@ -347,21 +319,21 @@ fn c3_tlsf_arena_move_and_shared_handles() {
     moved.deallocate(q.cast(), l64);
     moved.deallocate(p.cast(), l64);
   }
-  assert_eq!(moved.stats().unwrap().region_live_allocs(), 0);
+  assert_eq!(moved.stats().region_live_allocs(), 0);
 
   #[cfg(any(feature = "std", feature = "alloc"))]
   {
-    let h1 = moved.into_handle();
-    let h2 = h1.clone();
+    let h1 = Rc::new(moved);
+    let h2 = Rc::clone(&h1);
     let a = h1.allocate(l64).unwrap();
     let b = h2.allocate(l64).unwrap();
-    assert_eq!(h2.stats().unwrap().region_live_allocs(), 2);
+    assert_eq!(h2.stats().region_live_allocs(), 2);
     // SAFETY: a and b are live with l64 in the shared handle domain.
     unsafe {
       h2.deallocate(a.cast(), l64);
       h1.deallocate(b.cast(), l64);
     }
-    assert_eq!(h1.stats().unwrap().region_live_allocs(), 0);
+    assert_eq!(h1.stats().region_live_allocs(), 0);
   }
 }
 
@@ -369,8 +341,7 @@ fn c3_tlsf_arena_move_and_shared_handles() {
 #[test]
 fn c9_tlsf_detailed_metrics_10_row_accounting_and_diagnostics() {
   assert_eq!(
-    size_of::<LocalTlsfArena<'static, DefaultTlsfProfile, ReturnError, DetailedMetrics>>()
-      - size_of::<LocalTlsfArena<'static, DefaultTlsfProfile, ReturnError, NoMetrics>>(),
+    size_of::<LocalArena<'static, Detailed<Tlsf>>>() - size_of::<LocalTlsfArena<'static>>(),
     size_of::<MetricsSnapshot>()
   );
 
@@ -380,50 +351,37 @@ fn c9_tlsf_detailed_metrics_10_row_accounting_and_diagnostics() {
       .with_virtual_capacity(4096),
   );
 
-  // 1. ReturnError OOM increments failed_alloc_count + oom_events without changing live/peak/requested.
-  let ret_arena =
-    LocalTlsfArena::<DefaultTlsfProfile, ReturnError, DetailedMetrics>::try_new(opts).expect("ret");
+  // 1. Without a fallback, OOM increments failed_alloc_count + oom_events without changing live/peak/requested.
+  let ret_arena = LocalArena::<Detailed<Tlsf>>::try_new(opts).expect("ret");
   assert!(
     ret_arena
       .allocate(Layout::from_size_align(8192, 8).unwrap())
       .is_err()
   );
-  let m = ret_arena.stats().unwrap().metrics().unwrap();
+  let m = ret_arena.stats().metrics().unwrap();
   assert_eq!(m.failed_alloc_count(), 1);
   assert_eq!(m.alloc_count(), 0);
   assert_eq!(m.bytes_requested_total(), 0);
-  let diag = ret_arena.take_diagnostics().unwrap();
+  let diag = ret_arena.take_diagnostics();
   assert_eq!(diag.oom_events(), 1);
   assert_eq!(diag.fallback_events(), 0);
-  assert_eq!(ret_arena.take_diagnostics().unwrap().oom_events(), 0);
-  assert_eq!(
-    ret_arena
-      .stats()
-      .unwrap()
-      .metrics()
-      .unwrap()
-      .failed_alloc_count(),
-    1
-  );
+  assert_eq!(ret_arena.take_diagnostics().oom_events(), 0);
+  assert_eq!(ret_arena.stats().metrics().unwrap().failed_alloc_count(), 1);
 
-  // 2. FallbackGlobal: verify every source x destination route with exact physical prev_phys!
-  let fb =
-    LocalTlsfArena::<DefaultTlsfProfile, FallbackGlobal, DetailedMetrics>::try_new(opts).unwrap();
+  // 2. With one: verify every source x destination route with exact physical prev_phys!
+  let fb = LocalArena::<Detailed<Fallback<Tlsf>>>::try_new(opts).unwrap();
   let l17 = Layout::from_size_align(17, 8).unwrap();
   let p_reg = fb.allocate(l17).unwrap();
   let phys1 = p_reg.len();
   assert!(phys1 >= 17);
-  assert_eq!(
-    fb.stats().unwrap().metrics().unwrap().live_returned_bytes(),
-    phys1
-  );
+  assert_eq!(fb.stats().metrics().unwrap().live_returned_bytes(), phys1);
 
   // Case 1 in-place grow inside existing physical block (17 -> phys1): in_place_grow_hits += 1.
   let l_same_phys = Layout::from_size_align(phys1, 8).unwrap();
   // SAFETY: p_reg is live with l17.
   let p_reg = unsafe { fb.grow(p_reg.cast(), l17, l_same_phys) }.unwrap();
   assert_eq!(p_reg.len(), phys1);
-  let m = fb.stats().unwrap().metrics().unwrap();
+  let m = fb.stats().metrics().unwrap();
   assert_eq!(m.in_place_grow_hits(), if phys1 > 17 { 1 } else { 0 });
   assert_eq!(m.tail_lifo_hits(), 0);
   assert_eq!(m.live_returned_bytes(), phys1);
@@ -433,7 +391,7 @@ fn c9_tlsf_detailed_metrics_10_row_accounting_and_diagnostics() {
   // SAFETY: p_reg is live with l_same_phys.
   let p_reg = unsafe { fb.grow(p_reg.cast(), l_same_phys, l_same_phys) }.unwrap();
   assert_eq!(
-    fb.stats().unwrap().metrics().unwrap().in_place_grow_hits(),
+    fb.stats().metrics().unwrap().in_place_grow_hits(),
     prev_hits
   );
 
@@ -443,7 +401,7 @@ fn c9_tlsf_detailed_metrics_10_row_accounting_and_diagnostics() {
   let p_reg = unsafe { fb.grow_zeroed(p_reg.cast(), l_same_phys, l256) }.unwrap();
   let phys2 = p_reg.len();
   assert!(phys2 >= 256);
-  let m = fb.stats().unwrap().metrics().unwrap();
+  let m = fb.stats().metrics().unwrap();
   assert_eq!(m.in_place_grow_hits(), prev_hits + 1);
   assert_eq!(m.tail_lifo_hits(), 0);
   assert_eq!(m.live_returned_bytes(), phys2);
@@ -453,14 +411,14 @@ fn c9_tlsf_detailed_metrics_10_row_accounting_and_diagnostics() {
   let l8k = Layout::from_size_align(8192, 8).unwrap();
   // SAFETY: p_reg is live with l256.
   let p_glb = unsafe { fb.grow(p_reg.cast(), l256, l8k) }.unwrap();
-  let st = fb.stats().unwrap();
+  let st = fb.stats();
   let m = st.metrics().unwrap();
   assert_eq!(st.region_live_allocs(), 0);
   assert_eq!(st.fallback_live_allocs(), 1);
   assert_eq!(m.live_returned_bytes(), 0);
   assert_eq!(m.peak_live_returned_bytes(), phys2);
   assert_eq!(m.fallback_alloc_count(), 1);
-  assert_eq!(fb.take_diagnostics().unwrap().fallback_events(), 1);
+  assert_eq!(fb.take_diagnostics().fallback_events(), 1);
 
   // Global -> Global grow_zeroed (8192 -> 16384):
   let l16k = Layout::from_size_align(16384, 8).unwrap();
@@ -469,12 +427,12 @@ fn c9_tlsf_detailed_metrics_10_row_accounting_and_diagnostics() {
 
   // Direct Global alloc (8192) + mixed shrink(nonzero -> 0):
   let p_glb2 = fb.allocate_zeroed(l8k).unwrap();
-  assert_eq!(fb.take_diagnostics().unwrap().fallback_events(), 1);
-  let reallocs_before = fb.stats().unwrap().metrics().unwrap().realloc_count();
+  assert_eq!(fb.take_diagnostics().fallback_events(), 1);
+  let reallocs_before = fb.stats().metrics().unwrap().realloc_count();
   let z0 = Layout::from_size_align(0, 8).unwrap();
   // SAFETY: p_glb2 is live on Global with l8k.
   let _ = unsafe { fb.shrink(p_glb2.cast(), l8k, z0) }.unwrap();
-  let m = fb.stats().unwrap().metrics().unwrap();
+  let m = fb.stats().metrics().unwrap();
   assert_eq!(m.realloc_count(), reallocs_before);
   assert_eq!(m.dealloc_count(), 1);
   assert_eq!(m.fallback_dealloc_count(), 1);
@@ -482,15 +440,10 @@ fn c9_tlsf_detailed_metrics_10_row_accounting_and_diagnostics() {
   // Free remaining Global block and verify purge returns empty report + increments purge_calls.
   // SAFETY: p_glb is live on Global with l16k.
   unsafe { fb.deallocate(p_glb.cast(), l16k) };
-  assert_eq!(fb.stats().unwrap().total_live_allocs(), 0);
-  assert_eq!(fb.purge(PurgeMode::ToPool).unwrap().scanned_free_bytes(), 0);
-  assert_eq!(
-    fb.purge(PurgeMode::ReleasePhysical)
-      .unwrap()
-      .scanned_free_bytes(),
-    0
-  );
-  assert_eq!(fb.take_diagnostics().unwrap().purge_calls(), 2);
+  assert_eq!(fb.stats().total_live_allocs(), 0);
+  assert_eq!(fb.purge(PurgeMode::ToPool).scanned_free_bytes(), 0);
+  assert_eq!(fb.purge(PurgeMode::ReleasePhysical).scanned_free_bytes(), 0);
+  assert_eq!(fb.take_diagnostics().purge_calls(), 2);
 }
 
 #[derive(Clone, Copy)]
@@ -514,16 +467,13 @@ struct LiveSlot {
   fill: u8,
 }
 
-fn run_shadow_fuzz<M: MetricsPolicy>(seed: u64, steps: usize, in_place_grow: bool) {
+fn run_shadow_fuzz<M: Metrics>(seed: u64, steps: usize, in_place_grow: bool) {
   let mut backing = AlignedBacking::new(64 * 1024, 0xAA);
   let opts = Options::new()
     .with_memory(MemoryOptions::new().with_zero_on_free(true))
     .with_tlsf(TlsfOptions::new().with_in_place_grow(in_place_grow));
-  let arena = LocalTlsfArena::<DefaultTlsfProfile, ReturnError, M>::try_from_slice(
-    backing.as_mut_slice(),
-    opts,
-  )
-  .expect("fuzz init");
+  let arena = LocalArena::<Counting<Tlsf, M>>::try_from_slice(backing.as_mut_slice(), opts)
+    .expect("fuzz init");
 
   let mut rng = SplitMix64(seed);
   let mut live: Vec<LiveSlot> = Vec::with_capacity(64);
@@ -662,7 +612,7 @@ fn run_shadow_fuzz<M: MetricsPolicy>(seed: u64, steps: usize, in_place_grow: boo
       exp_deallocs += 1;
     }
 
-    let st = arena.stats().unwrap();
+    let st = arena.stats();
     assert_eq!(st.region_live_allocs(), live.len());
     if let Some(m) = st.metrics() {
       assert_eq!(m.live_returned_bytes(), exp_live_bytes);
@@ -680,7 +630,7 @@ fn run_shadow_fuzz<M: MetricsPolicy>(seed: u64, steps: usize, in_place_grow: boo
     // SAFETY: slot is still live.
     unsafe { arena.deallocate(slot.ptr, old_layout) };
   }
-  let st = arena.stats().unwrap();
+  let st = arena.stats();
   assert_eq!(st.region_live_allocs(), 0);
   if let Some(m) = st.metrics() {
     assert_eq!(m.live_returned_bytes(), 0);
@@ -708,8 +658,7 @@ fn c5_tlsf_mmap_prefault_and_hugepage_fallback() {
       .with_virtual_capacity(512 * 1024)
       .with_prefault(PreFault::Bytes(usize::MAX)),
   );
-  let arena =
-    LocalTlsfArena::<DefaultTlsfProfile, ReturnError, NoMetrics>::try_new(opts).expect("mmap tlsf");
+  let arena = LocalTlsfArena::try_new(opts).expect("mmap tlsf");
   let l = Layout::from_size_align(128, 64).unwrap();
   let p = arena.allocate_zeroed(l).unwrap();
   assert!(p.cast::<u8>().addr().get().is_multiple_of(64));
@@ -723,10 +672,7 @@ fn c5_tlsf_mmap_prefault_and_hugepage_fallback() {
     arena.deallocate(p.cast(), l);
   }
   assert_eq!(
-    arena
-      .purge(PurgeMode::ReleasePhysical)
-      .unwrap()
-      .scanned_free_bytes(),
+    arena.purge(PurgeMode::ReleasePhysical).scanned_free_bytes(),
     0
   );
 
@@ -737,10 +683,9 @@ fn c5_tlsf_mmap_prefault_and_hugepage_fallback() {
       .with_huge_pages(HugePagePolicy::Explicit1GiB)
       .with_huge_page_fallback(HugePageFallback::Regular),
   );
-  let hp_arena = LocalTlsfArena::<DefaultTlsfProfile, ReturnError, NoMetrics>::try_new(hp_opts)
-    .expect("hugepage fallback regular");
-  let diag = hp_arena.take_diagnostics().unwrap();
-  if hp_arena.stats().unwrap().pool().usable_window_bytes() < (1 << 30) {
+  let hp_arena = LocalTlsfArena::try_new(hp_opts).expect("hugepage fallback regular");
+  let diag = hp_arena.take_diagnostics();
+  if hp_arena.stats().pool().usable_window_bytes() < (1 << 30) {
     assert_eq!(diag.hugepage_fallback_events(), 1);
   }
 }
@@ -759,13 +704,10 @@ fn external_slice_tlsf_base_residues_16_32_48_mod_64() {
     let slice = &mut raw[pad_to_64 + residue..pad_to_64 + residue + 12 * 1024];
     assert_eq!(slice.as_ptr().addr() % 64, residue);
     let req_cap = slice.len();
-    let arena = LocalTlsfArena::<DefaultTlsfProfile, ReturnError, DetailedMetrics>::try_from_slice(
-      slice,
-      Options::new(),
-    )
-    .expect("residue slice init");
+    let arena = LocalArena::<Detailed<Tlsf>>::try_from_slice(slice, Options::new())
+      .expect("residue slice init");
 
-    let st = arena.stats().unwrap();
+    let st = arena.stats();
     let pool = st.pool();
     assert_eq!(pool.requested_capacity(), req_cap);
     assert_eq!(pool.raw_reserved_bytes(), req_cap);
@@ -774,7 +716,7 @@ fn external_slice_tlsf_base_residues_16_32_48_mod_64() {
     assert_eq!(pool.user_data_bytes(), pool.usable_window_bytes());
 
     let first = arena.allocate(Layout::new::<u8>()).unwrap();
-    let effective_usable_base = first.cast::<u8>().addr().get() - DefaultTlsfProfile::MIN_ALIGN;
+    let effective_usable_base = first.cast::<u8>().addr().get() - FullTlsf::MIN_ALIGN;
     assert_eq!(effective_usable_base % 64, residue);
 
     let mut live = vec![(first, Layout::new::<u8>())];
@@ -816,7 +758,7 @@ fn external_slice_tlsf_base_residues_16_32_48_mod_64() {
       // SAFETY: blk is live with layout.
       unsafe { arena.deallocate(blk.cast(), layout) };
     }
-    assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
+    assert_eq!(arena.stats().region_live_allocs(), 0);
   }
 }
 
@@ -824,11 +766,7 @@ fn external_slice_tlsf_base_residues_16_32_48_mod_64() {
 fn external_slice_tlsf_forgotten_alloc_reclaim() {
   let mut raw = vec![MaybeUninit::<u8>::new(0xBB); 8192 + 17];
   let slice = &mut raw[17..];
-  let arena = LocalTlsfArena::<DefaultTlsfProfile, ReturnError, NoMetrics>::try_from_slice(
-    slice,
-    Options::new(),
-  )
-  .expect("unaligned slice");
+  let arena = LocalTlsfArena::try_from_slice(slice, Options::new()).expect("unaligned slice");
   let l = Layout::from_size_align(128, 32).unwrap();
   let p = arena.allocate(l).unwrap();
   // SAFETY: p is live over 0..128.
@@ -1031,10 +969,9 @@ fn c11_long_running_pool_reclamation_and_purge_idempotency() {
       .with_backing(backing)
       .with_virtual_capacity(capacity),
   );
-  let arena = LocalTlsfArena::<DefaultTlsfProfile, ReturnError, DetailedMetrics>::try_new(opts)
-    .expect("preallocated TLSF arena");
+  let arena = LocalArena::<Detailed<Tlsf>>::try_new(opts).expect("preallocated TLSF arena");
 
-  let init_stats = arena.stats().expect("initial stats");
+  let init_stats = arena.stats();
   let init_tlsf = init_stats.tlsf().expect("tlsf stats");
   let init_committed = init_stats.pool().committed_bytes();
   assert_eq!(init_tlsf.free_blocks(), 1);
@@ -1120,7 +1057,7 @@ fn c11_long_running_pool_reclamation_and_purge_idempotency() {
       drain_idx += 1;
     }
 
-    let st = arena.stats().expect("wave stats");
+    let st = arena.stats();
     let metrics = st.metrics().expect("detailed metrics");
     assert_eq!(st.pool().committed_bytes(), init_committed);
     assert_eq!(st.fallback_live_allocs(), 0);
@@ -1148,7 +1085,7 @@ fn c11_long_running_pool_reclamation_and_purge_idempotency() {
           arena.deallocate(ptr, layout);
         }
       }
-      let mid = arena.stats().expect("mid stats");
+      let mid = arena.stats();
       let mid_tlsf = mid.tlsf().expect("mid tlsf");
       assert_eq!(mid.region_live_allocs(), 0);
       assert_eq!(mid.metrics().unwrap().live_returned_bytes(), 0);
@@ -1168,7 +1105,7 @@ fn c11_long_running_pool_reclamation_and_purge_idempotency() {
     }
   }
 
-  let drained = arena.stats().expect("drained stats");
+  let drained = arena.stats();
   let drained_tlsf = drained.tlsf().expect("drained tlsf");
   let drained_metrics = drained.metrics().expect("drained metrics");
   assert_eq!(drained.region_live_allocs(), 0);
@@ -1180,24 +1117,18 @@ fn c11_long_running_pool_reclamation_and_purge_idempotency() {
 
   // Explicit purge calls are safe, idempotent, and preserve full-capacity reuse.
   for mode in [PurgeMode::ToPool, PurgeMode::ReleasePhysical] {
-    let r1 = arena.purge(mode).expect("purge 1");
-    let r2 = arena.purge(mode).expect("purge 2");
+    let r1 = arena.purge(mode);
+    let r2 = arena.purge(mode);
     assert_eq!(r1.returned_to_pool_bytes(), 0);
     assert_eq!(r2.returned_to_pool_bytes(), 0);
     assert_eq!(r1.failed_bytes(), 0);
     assert_eq!(r2.failed_bytes(), 0);
   }
-  assert_eq!(
-    arena.stats().expect("post-purge stats").tlsf(),
-    Some(init_tlsf)
-  );
+  assert_eq!(arena.stats().tlsf(), Some(init_tlsf));
 
   // Near-full-capacity single allocation succeeds after full churn + purge.
-  let full_layout = Layout::from_size_align(
-    init_free_bytes - size_of::<usize>(),
-    DefaultTlsfProfile::MIN_ALIGN,
-  )
-  .unwrap();
+  let full_layout =
+    Layout::from_size_align(init_free_bytes - size_of::<usize>(), FullTlsf::MIN_ALIGN).unwrap();
   let full = arena
     .allocate(full_layout)
     .expect("near-full-capacity allocation must succeed after churn and purge");
@@ -1217,7 +1148,7 @@ fn c11_long_running_pool_reclamation_and_purge_idempotency() {
     );
     arena.deallocate(full.cast(), full_layout);
   }
-  let final_stats = arena.stats().expect("final stats");
+  let final_stats = arena.stats();
   assert_eq!(final_stats.region_live_allocs(), 0);
   assert_eq!(final_stats.metrics().unwrap().live_returned_bytes(), 0);
   assert_eq!(final_stats.tlsf(), Some(init_tlsf));
@@ -1261,12 +1192,8 @@ fn tlsf_options_and_stats_const_accessors_builders_and_setters() {
   assert_eq!(opts.tlsf().empty_span_cache_limit(), 5);
 
   let mut backing = AlignedBacking::new(4096, 0);
-  let arena = LocalTlsfArena::<DefaultTlsfProfile, ReturnError, NoMetrics>::try_from_slice(
-    backing.as_mut_slice(),
-    Options::new(),
-  )
-  .expect("init");
-  let st = arena.stats().unwrap();
+  let arena = LocalTlsfArena::try_from_slice(backing.as_mut_slice(), Options::new()).expect("init");
+  let st = arena.stats();
   let t = st.tlsf().expect("tlsf stats");
   assert_eq!(t.free_blocks(), 1);
   assert!(t.free_bytes() > 0);
@@ -1286,8 +1213,8 @@ fn tlsf_options_and_stats_const_accessors_builders_and_setters() {
           .with_huge_pages(HugePagePolicy::ExplicitShift(bad_shift)),
       );
       assert_eq!(
-        bad_opts.validate_tlsf_standalone::<DefaultTlsfProfile>(),
-        Err(InitError::InvalidOptions)
+        bad_option(LocalTlsfArena::try_new(bad_opts)),
+        "memory.huge_pages"
       );
     }
   }
@@ -1302,8 +1229,7 @@ fn c6_asan_uaf_and_redzone_overrun_negative_controls() {
         .with_backing(BackingKind::AlignedHeap)
         .with_virtual_capacity(4096),
     );
-    let arena = LocalTlsfArena::<DefaultTlsfProfile, ReturnError, NoMetrics>::try_new(opts)
-      .expect("asan arena");
+    let arena = LocalTlsfArena::try_new(opts).expect("asan arena");
     let l = Layout::from_size_align(32, 8).unwrap();
     match mode.as_str() {
       "uaf" => {

@@ -107,7 +107,7 @@ pub struct TlsfStats {
 #[view(get(by = copy, const, attrs(inline)), view = none)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct SlabStats {
-  /// Number of configured size classes in the active [`SizeClassTable`](super::SizeClassTable).
+  /// The number of [`SIZE_CLASSES`](super::Config::SIZE_CLASSES).
   pub(crate) class_count: usize,
   /// Number of slab pages currently on `Partial` lists (`0 < used < slot_cap`).
   pub(crate) partial_pages: usize,
@@ -125,7 +125,7 @@ pub struct SlabStats {
   pub(crate) free_slots_in_partial_pages: usize,
 }
 
-/// Optional detailed hot-path metrics snapshot (present only when `MetricsPolicy = DetailedMetrics`).
+/// What an arena with [`DetailedMetrics`](super::DetailedMetrics) has counted.
 ///
 /// These counters are never reset by `take_diagnostics()`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vitrina::View)]
@@ -142,9 +142,9 @@ pub struct MetricsSnapshot {
   pub(crate) dealloc_count: u64,
   /// Cumulative successful nonzero-to-nonzero `grow`, `grow_zeroed`, and `shrink` operations.
   pub(crate) realloc_count: u64,
-  /// Cumulative allocations/relocations satisfied by `FallbackGlobal`.
+  /// Cumulative allocations/relocations served by the global allocator.
   pub(crate) fallback_alloc_count: u64,
-  /// Cumulative deallocations forwarded to `FallbackGlobal`.
+  /// Cumulative deallocations of blocks from the global allocator.
   pub(crate) fallback_dealloc_count: u64,
   /// Cumulative backend-admitted operations that returned `Err(AllocError)`.
   pub(crate) failed_alloc_count: u64,
@@ -219,7 +219,7 @@ pub struct ArenaStats {
   pub(crate) sync: Option<SyncStats>,
   /// Mandatory non-resettable count of currently live in-region allocations.
   pub(crate) region_live_allocs: usize,
-  /// Mandatory non-resettable count of currently live `FallbackGlobal` allocations.
+  /// How many blocks of the global allocator are live.
   pub(crate) fallback_live_allocs: usize,
   /// The bytes of these allocations: by so much does the arena exceed its capacity now.
   pub(crate) fallback_live_bytes: usize,
@@ -264,6 +264,8 @@ pub trait MetricsTracker: Default + Copy {
   fn record_failed_alloc(&mut self);
   fn record_tail_lifo_hit(&mut self);
   fn record_in_place_grow_hit(&mut self);
+  /// All blocks of the region are gone.
+  fn record_reset(&mut self) {}
   fn snapshot(&self) -> Option<MetricsSnapshot>;
 }
 
@@ -340,6 +342,10 @@ impl MetricsTracker for DetailedMetricsStorage {
     target_has_atomic = "ptr"
   ))]
   type GlobalSync = super::sync::DetailedSyncMetricsStorage;
+
+  fn record_reset(&mut self) {
+    self.inner.live_returned_bytes = 0;
+  }
 
   #[inline]
   fn record_region_alloc(&mut self, requested: usize, returned: usize) {
