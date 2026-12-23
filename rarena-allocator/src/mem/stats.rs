@@ -335,6 +335,8 @@ pub struct DetailedMetricsStorage {
   inner: MetricsSnapshot,
 }
 
+// Nothing here saturates: no process lives until a count of events or a sum of bytes exceeds a `u64`, and
+// what is live fits into the region. A saturating operation takes four instructions instead of one.
 impl MetricsTracker for DetailedMetricsStorage {
   const ENABLED: bool = true;
 
@@ -347,25 +349,25 @@ impl MetricsTracker for DetailedMetricsStorage {
 
   #[inline]
   fn record_region_alloc(&mut self, requested: usize, returned: usize) {
-    self.inner.live_returned_bytes = self.inner.live_returned_bytes.saturating_add(returned);
+    self.inner.live_returned_bytes = self.inner.live_returned_bytes.wrapping_add(returned);
     if self.inner.live_returned_bytes > self.inner.peak_live_returned_bytes {
       self.inner.peak_live_returned_bytes = self.inner.live_returned_bytes;
     }
-    self.inner.alloc_count = self.inner.alloc_count.saturating_add(1);
+    self.inner.alloc_count = self.inner.alloc_count.wrapping_add(1);
     self.inner.bytes_requested_total = self
       .inner
       .bytes_requested_total
-      .saturating_add(requested as u64);
+      .wrapping_add(requested as u64);
   }
 
   #[inline]
   fn record_fallback_alloc(&mut self, requested: usize) {
-    self.inner.alloc_count = self.inner.alloc_count.saturating_add(1);
-    self.inner.fallback_alloc_count = self.inner.fallback_alloc_count.saturating_add(1);
+    self.inner.alloc_count = self.inner.alloc_count.wrapping_add(1);
+    self.inner.fallback_alloc_count = self.inner.fallback_alloc_count.wrapping_add(1);
     self.inner.bytes_requested_total = self
       .inner
       .bytes_requested_total
-      .saturating_add(requested as u64);
+      .wrapping_add(requested as u64);
   }
 
   #[inline]
@@ -378,63 +380,63 @@ impl MetricsTracker for DetailedMetricsStorage {
     self.inner.live_returned_bytes = self
       .inner
       .live_returned_bytes
-      .saturating_sub(prev_phys)
-      .saturating_add(new_returned);
+      .wrapping_sub(prev_phys)
+      .wrapping_add(new_returned);
     if self.inner.live_returned_bytes > self.inner.peak_live_returned_bytes {
       self.inner.peak_live_returned_bytes = self.inner.live_returned_bytes;
     }
-    self.inner.realloc_count = self.inner.realloc_count.saturating_add(1);
+    self.inner.realloc_count = self.inner.realloc_count.wrapping_add(1);
     self.inner.bytes_requested_total = self
       .inner
       .bytes_requested_total
-      .saturating_add(new_requested as u64);
+      .wrapping_add(new_requested as u64);
   }
 
   #[inline]
   fn record_region_to_global_realloc(&mut self, prev_phys: usize, new_requested: usize) {
-    self.inner.live_returned_bytes = self.inner.live_returned_bytes.saturating_sub(prev_phys);
-    self.inner.realloc_count = self.inner.realloc_count.saturating_add(1);
-    self.inner.fallback_alloc_count = self.inner.fallback_alloc_count.saturating_add(1);
+    self.inner.live_returned_bytes = self.inner.live_returned_bytes.wrapping_sub(prev_phys);
+    self.inner.realloc_count = self.inner.realloc_count.wrapping_add(1);
+    self.inner.fallback_alloc_count = self.inner.fallback_alloc_count.wrapping_add(1);
     self.inner.bytes_requested_total = self
       .inner
       .bytes_requested_total
-      .saturating_add(new_requested as u64);
+      .wrapping_add(new_requested as u64);
   }
 
   #[inline]
   fn record_global_to_global_realloc(&mut self, new_requested: usize) {
-    self.inner.realloc_count = self.inner.realloc_count.saturating_add(1);
+    self.inner.realloc_count = self.inner.realloc_count.wrapping_add(1);
     self.inner.bytes_requested_total = self
       .inner
       .bytes_requested_total
-      .saturating_add(new_requested as u64);
+      .wrapping_add(new_requested as u64);
   }
 
   #[inline]
   fn record_region_dealloc(&mut self, prev_phys: usize) {
-    self.inner.live_returned_bytes = self.inner.live_returned_bytes.saturating_sub(prev_phys);
-    self.inner.dealloc_count = self.inner.dealloc_count.saturating_add(1);
+    self.inner.live_returned_bytes = self.inner.live_returned_bytes.wrapping_sub(prev_phys);
+    self.inner.dealloc_count = self.inner.dealloc_count.wrapping_add(1);
   }
 
   #[inline]
   fn record_fallback_dealloc(&mut self) {
-    self.inner.dealloc_count = self.inner.dealloc_count.saturating_add(1);
-    self.inner.fallback_dealloc_count = self.inner.fallback_dealloc_count.saturating_add(1);
+    self.inner.dealloc_count = self.inner.dealloc_count.wrapping_add(1);
+    self.inner.fallback_dealloc_count = self.inner.fallback_dealloc_count.wrapping_add(1);
   }
 
   #[inline]
   fn record_failed_alloc(&mut self) {
-    self.inner.failed_alloc_count = self.inner.failed_alloc_count.saturating_add(1);
+    self.inner.failed_alloc_count = self.inner.failed_alloc_count.wrapping_add(1);
   }
 
   #[inline]
   fn record_tail_lifo_hit(&mut self) {
-    self.inner.tail_lifo_hits = self.inner.tail_lifo_hits.saturating_add(1);
+    self.inner.tail_lifo_hits = self.inner.tail_lifo_hits.wrapping_add(1);
   }
 
   #[inline]
   fn record_in_place_grow_hit(&mut self) {
-    self.inner.in_place_grow_hits = self.inner.in_place_grow_hits.saturating_add(1);
+    self.inner.in_place_grow_hits = self.inner.in_place_grow_hits.wrapping_add(1);
   }
 
   #[inline]
