@@ -425,7 +425,7 @@ impl Options {
   /// [`PreFault::None`]: the first use of each page waits until the system has provided it.
   ///
   /// The pages of a file are read, and not written to. The first write to each of them still takes
-  /// a short fault.
+  /// a short fault. A locked arena (`with_mlock`) has all of its pages in RAM anyway.
   #[inline]
   pub const fn with_prefault(mut self, prefault: PreFault) -> Self {
     self.prefault = prefault;
@@ -508,7 +508,8 @@ impl Options {
   ///
   /// It fails with [`Error::OutOfMemory`] if there is no memory for the capacity, and with
   /// [`Error::InsufficientSpace`] if the capacity does not hold the data of the arena itself, so a
-  /// capacity is required.
+  /// capacity is required. Every arena also takes a small [`Box`] or two for itself: without memory
+  /// for these, the process ends.
   ///
   /// The heap can neither lock the arena in RAM (`with_mlock`) nor give it explicit huge pages: that
   /// takes `map_anon`. So it also fails, with `Error::Io(ErrorKind::Unsupported)`, for a lock and

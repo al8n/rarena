@@ -25,11 +25,11 @@
 `offset`, FEATURES
 
 - `Options::with_huge_pages(HugePagePolicy::Transparent)`: on Linux, an anonymous arena begins at a
-  multiple of 2 MiB and gets huge pages wherever the system has one, without any setup.
-  `Allocator::huge_pages` tells what an arena got.
-- `Options::with_prefault` brings the pages of an arena into RAM beforehand, and
-  `Options::with_mlock` locks them there. A lock that the system refuses is an error with the limit in
-  its text.
+  huge page and gets them wherever the system has one, without any setup. `Allocator::huge_pages`
+  tells what an arena got.
+- `Options::with_prefault` brings the pages of an arena into RAM beforehand. `Options::with_mlock`
+  locks the whole arena there. If the system refuses the lock, the constructors and
+  `unsync::Arena::truncate` return an error with the limit in its text.
 - `Allocator::close` writes the arena to its file and reports the error that dropping it cannot.
 - `RecoveryMode::DiscardFreelist` ignores the free list that a file stores, valid or not. Use it for
   a file that is not trusted: a valid list can name bytes that are still in use.
@@ -39,9 +39,10 @@
 
 - An anonymous arena over huge pages gives its pages back when it is dropped or grows. They stayed
   taken until the process ended if the capacity was not a multiple of the page.
-- A constructor that fails removes the file that it has created.
-- Without memory for an arena on the heap, `Options::alloc`, `truncate` and `try_truncate` return an
-  error. They ended the process.
+- A constructor that fails removes the file that it has created. So no other process may open the path
+  before the constructor has returned.
+- Without memory for an arena on the heap, `Options::alloc`, `try_truncate` and, with `memmap`,
+  `truncate` return an error. They ended the process.
 - An arena that keeps replacing its objects no longer decays into free spans that are too small for
   any request. Free neighbours are joined before an allocation fails, and a freed span loses none of
   its bytes.

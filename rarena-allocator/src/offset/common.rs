@@ -126,7 +126,8 @@ impl AlignedVec {
       align,
     };
     // SAFETY: These are bytes of the new block, which nobody else knows yet, and zeros stay zeros.
-    unsafe { super::pages::touch(vec.ptr.as_ptr(), resident.min(capacity)) }.then_some(vec)
+    unsafe { super::pages::touch(vec.ptr.as_ptr(), resident.min(capacity)) }.ok()?;
+    Some(vec)
   }
 
   #[inline]

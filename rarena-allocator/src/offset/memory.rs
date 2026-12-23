@@ -7,7 +7,7 @@ use std::boxed::Box;
 use memmap2::MmapOptions;
 
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-use super::pages::{AnonMap, LOCK_ON_WINDOWS, lock, settle_file, unsupported};
+use super::pages::{AnonMap, LOCK_ON_WINDOWS, lock, settle_file, unlock, unsupported};
 use super::{
   common::*,
   freelist::SegregatedIndex,
@@ -1823,13 +1823,8 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) unsafe fn munlock(&self, offset: usize, len: usize) -> std::io::Result<()> {
     self.check_lockable(offset, len)?;
-    #[cfg(not(windows))]
-    if len > 0 {
-      // SAFETY: Checked `offset + len <= cap`; `self.ptr` points into the live mapping.
-      unsafe { rustix::mm::munlock(self.ptr.add(offset) as _, len) }
-        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
-    }
-    Ok(())
+    // SAFETY: Checked `offset + len <= cap`; `self.ptr` points into the live mapping.
+    unsafe { unlock(self.ptr.add(offset), len) }
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]

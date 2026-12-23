@@ -164,9 +164,14 @@ impl Options {
   /// Sets the pages that an anonymous memory map consists of. Defaults to [`HugePagePolicy::None`].
   ///
   /// **[`HugePagePolicy::Transparent`] is the choice for most arenas.** On Linux, the arena begins
-  /// at a multiple of 2 MiB, and the system takes huge pages wherever it has one. It never fails.
-  /// Only whole pages inside the arena can be huge, so the best capacity is a multiple of 2 MiB,
-  /// and an arena that is smaller has none.
+  /// at a huge page, and the system takes one wherever it has it. It never fails. These pages have
+  /// 2 MiB on x86-64, and on AArch64 with ordinary pages of 4 KiB. Only whole ones inside the arena
+  /// can be huge, so the best capacity is a multiple of their size, and an arena that is smaller has
+  /// none.
+  ///
+  /// For a memtable, take [`PreFault::All`](crate::offset::PreFault::All) as well
+  /// ([`with_prefault`](Self::with_prefault)). Otherwise the first write to each huge page waits
+  /// until the system has found the page and filled it with zeros.
   ///
   /// The explicit policies (`MAP_HUGETLB` on Linux) take pages that were set aside for the whole
   /// system, for example with `sysctl vm.nr_hugepages=16` for pages of 2 MiB:
@@ -174,6 +179,7 @@ impl Options {
   /// - The capacity is rounded up to whole pages, and the arena can use all of it.
   /// - [`with_huge_page_fallback`](Self::with_huge_page_fallback) says what happens if there are too
   ///   few of them, or if the system has no pages of this size.
+  /// - An arena that grows takes its new pages before it gives the old ones back.
   /// - The exponent of the size must be from 12 to 31. Creating the arena fails with
   ///   `ErrorKind::InvalidInput` for any other.
   ///
@@ -209,9 +215,9 @@ impl Options {
 
   /// Sets whether the memory map is locked in RAM (`mlock`), so that the system never swaps it out.
   ///
-  /// Defaults to `false`. Locking brings the pages in, so [`with_prefault`](Self::with_prefault) is
-  /// not needed for that. With [`PreFault::Bytes`](crate::offset::PreFault::Bytes), only the bytes
-  /// that it names are locked. Locking a copy-on-write map copies its pages.
+  /// Defaults to `false`. The lock is for the whole capacity, and brings all of its pages into RAM,
+  /// whatever [`with_prefault`](Self::with_prefault) says. To lock a part, use [`Allocator::mlock`].
+  /// Locking a copy-on-write map copies its pages.
   ///
   /// A process may only lock so much memory in all: `RLIMIT_MEMLOCK` on Linux, which `ulimit -l`
   /// shows. If the system refuses the lock, creating the arena fails with
@@ -443,7 +449,8 @@ impl Options {
 
   /// Creates or opens a writable allocator backed by a file memory map.
   ///
-  /// The header of a new arena is on disk when this returns.
+  /// The header of a new arena is on disk when this returns. If it fails, it removes the file that it
+  /// has created. So no other process may open the path before this has returned.
   ///
   /// ## Safety
   /// As for [`Options::map`]. This arena also hands out the bytes that the freelist in the file

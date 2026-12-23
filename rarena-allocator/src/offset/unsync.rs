@@ -1064,6 +1064,9 @@ impl Arena {
   ///
   /// If `size` is smaller than [`allocated`](Allocator::allocated), the arena is clamped to
   /// `allocated`. After an error the arena is what it was before, but its file can be longer.
+  ///
+  /// `Error::Io` has the kind of an error of the system, and not its text. With the feature `memmap`,
+  /// [`truncate`](Self::truncate) returns the text too. It names the limit if a lock was refused.
   pub fn try_truncate(&mut self, mut size: usize) -> Result<(), Error> {
     if self.ro {
       return Err(Error::ReadOnly);
@@ -1142,8 +1145,9 @@ impl Arena {
   /// Truncates or grows the arena to a new capacity.
   ///
   /// # Panics
-  /// Panics if the arena is read-only, if sibling clones or owned sub-bumps exist, or if `size`
-  /// exceeds arena limits. Prefer [`try_truncate`](Self::try_truncate) for fallible handling.
+  /// Panics if the arena is read-only, if sibling clones or owned sub-bumps exist, if `size`
+  /// exceeds arena limits, or if there is no memory. Prefer [`try_truncate`](Self::try_truncate) for
+  /// fallible handling.
   #[cfg(not(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))]
   pub fn truncate(&mut self, size: usize) {
     self.try_truncate(size).expect("cannot truncate arena");
