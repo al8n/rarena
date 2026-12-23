@@ -942,6 +942,10 @@ fn run_callgrind_detailed() {
   let mut bufs = Vec::with_capacity(14);
   let cks = black_box(rarena_w3_hot_detailed(&mut arena, &mut bufs));
   assert_ne!(cks, 0);
+  println!(
+    "counted {} allocations",
+    arena.stats().unwrap().metrics().unwrap().alloc_count()
+  );
 }
 
 #[unsafe(no_mangle)]
@@ -1009,6 +1013,10 @@ fn run_callgrind_hybrid(detailed: bool) {
     .expect("hybrid arena");
     let cks = black_box(rarena_w3_hybrid_hot_detailed(&mut arena, &mut bufs));
     assert_ne!(cks, 0);
+    println!(
+      "counted {} allocations",
+      arena.stats().unwrap().metrics().unwrap().alloc_count()
+    );
   } else {
     let mut arena = LocalHybridArena::<
       DefaultSlabClasses,

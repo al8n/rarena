@@ -800,6 +800,10 @@ fn run_callgrind_freelist(detailed: bool) {
     .expect("arena");
     let cks = black_box(rarena_w2_freelist_hot_detailed(&mut arena, &mut table));
     assert_ne!(cks, 0);
+    println!(
+      "counted {} allocations",
+      arena.stats().unwrap().metrics().unwrap().alloc_count()
+    );
   } else {
     let mut arena = LocalSlabArena::<
       DefaultSlabClasses,
@@ -830,6 +834,10 @@ fn run_callgrind_bitmap(detailed: bool) {
     .expect("arena");
     let cks = black_box(rarena_w2_bitmap_hot_detailed(&mut arena, &mut table));
     assert_ne!(cks, 0);
+    println!(
+      "counted {} allocations",
+      arena.stats().unwrap().metrics().unwrap().alloc_count()
+    );
   } else {
     let mut arena = LocalSlabArena::<
       DefaultSlabClasses,
@@ -914,6 +922,10 @@ fn run_callgrind_hybrid(detailed: bool) {
     .expect("hybrid arena");
     let cks = black_box(rarena_w2_hybrid_hot_detailed(&mut arena, &mut table));
     assert_ne!(cks, 0);
+    println!(
+      "counted {} allocations",
+      arena.stats().unwrap().metrics().unwrap().alloc_count()
+    );
   } else {
     let mut arena = LocalHybridArena::<
       DefaultSlabClasses,

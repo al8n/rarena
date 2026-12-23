@@ -6,6 +6,7 @@ base. Each row of `ROWS` must
 - take the same number of instructions as the stripped copy (`NoMetrics` costs nothing),
 - take at most 1.02 times the instructions of the merge base, without and with metrics,
 - stay below its ceiling.
+With metrics, the bench also has to say how many allocations they have counted.
 """
 
 from __future__ import annotations
@@ -72,6 +73,9 @@ SIZES = (
 )
 
 MAX_BASE_RATIO = 1.02
+
+# Every trace allocates hundreds of blocks. One or two come from a warm-up.
+MIN_COUNTED = 100
 
 EXPECTED_METRICS_GUARDS = (
     ("record_failed_alloc",),
@@ -529,8 +533,20 @@ class Failure:
 Counts = Mapping[tuple[str, str], int]
 
 
-def judge(rows: Sequence[Row], head: Counts, stripped: Counts, base: Counts) -> list[Failure]:
-    """Every reason to fail. A count that `stripped` or `base` lacks has nothing to be compared with."""
+def counted_allocations(output: str) -> int:
+    """What a bench with metrics says that they have counted."""
+    found = re.search(r"(?m)^counted (\d+) allocations$", output)
+    return int(found[1]) if found else 0
+
+
+def judge(
+    rows: Sequence[Row], head: Counts, stripped: Counts, base: Counts, counted: Mapping[str, int]
+) -> list[Failure]:
+    """Every reason to fail. A count that `stripped` or `base` lacks has nothing to be compared with.
+
+    `counted` has the allocations that the metrics of a row have counted. The instructions do not tell
+    whether metrics are on: they can make the compiler inline less, and that can outweigh them.
+    """
     failures = []
     for row in rows:
         for variant, ceiling in row.ceilings().items():
@@ -550,8 +566,8 @@ def judge(rows: Sequence[Row], head: Counts, stripped: Counts, base: Counts) -> 
                 fail("stripped", f"{count - stripped[key]:+d} against the stripped copy")
             if key in base and count > base[key] * MAX_BASE_RATIO:
                 fail("base", f"{count / base[key]:.6f} times the {base[key]} of the merge base")
-            if variant == "detailed" and count <= head[row.label, "nometrics"]:
-                fail(None, "no more than without metrics, so the metrics are not on")
+            if variant == "detailed" and counted.get(row.label, 0) < MIN_COUNTED:
+                fail(None, f"but its metrics have counted {counted.get(row.label, 0)} allocations, so they are not on")
     return failures
 
 
@@ -656,10 +672,11 @@ def markdown(
     return "\n".join(lines) + "\n"
 
 
-def run_callgrind(bench_bin: pathlib.Path, toggle_fn: str, flag: str, out_file: pathlib.Path) -> int:
+def run_callgrind(bench_bin: pathlib.Path, toggle_fn: str, flag: str, out_file: pathlib.Path) -> tuple[int, str]:
+    """The instructions of the function, and what the bench has printed."""
     if out_file.exists():
         out_file.unlink()
-    subprocess.run(
+    output = subprocess.run(
         [
             "valgrind",
             "--tool=callgrind",
@@ -670,8 +687,10 @@ def run_callgrind(bench_bin: pathlib.Path, toggle_fn: str, flag: str, out_file: 
             flag,
         ],
         check=True,
-    )
-    return parse_callgrind_ir(out_file)
+        stdout=subprocess.PIPE,
+        text=True,
+    ).stdout
+    return parse_callgrind_ir(out_file), output
 
 
 def run_selftest() -> int:
@@ -893,10 +912,13 @@ def run_judge_selftest(repo_root: pathlib.Path) -> None:
         for row in ROWS if row.ceiling_detailed is not None
     }
 
+    everything = {row.label: MIN_COUNTED for row in ROWS}
+
     def failures(
-        changes: Counts = {}, *, stripped: Counts = stripped, base: Counts = head
+        changes: Counts = {}, *, stripped: Counts = stripped, base: Counts = head,
+        counted: Mapping[str, int] = everything,
     ) -> list[tuple[str, str, str | None]]:
-        found = judge(ROWS, {**head, **changes}, stripped, base)
+        found = judge(ROWS, {**head, **changes}, stripped, base, counted)
         return [(failure.label, failure.variant, failure.other) for failure in found]
 
     assert failures() == []
@@ -914,7 +936,11 @@ def run_judge_selftest(repo_root: pathlib.Path) -> None:
     high = {shared: ROWS[-1].ceiling + 1}
     assert failures(high, stripped=stripped | high, base=head | high) == [(*shared, None)]
     assert failures({hybrid: head[hybrid] + 1}) == [(*hybrid, "stripped")]
-    assert failures({slab: head["W1[Freelist]", "nometrics"]}) == [(*slab, None)]
+    # Metrics may cost nothing, but they have to count.
+    assert failures({slab: head["W1[Freelist]", "nometrics"]}) == []
+    assert failures(counted=everything | {slab[0]: 1}) == [(*slab, None)]
+    assert counted_allocations("W1\ncounted 2001 allocations\n") == 2001
+    assert counted_allocations("counted no allocations\n") == 0
     assert (*hybrid, None) in failures({hybrid: 0})
 
     sizes = {label: (8, 8) for label, _, _ in SIZES}
@@ -992,6 +1018,7 @@ def main(argv: Sequence[str]) -> int:
         return work_dir / f"cg.{row.symbol}.{variant}.{tree}.out"
 
     counts: dict[str, dict[tuple[str, str], int]] = {"head": {}, "stripped": {}, "base": {}}
+    counted: dict[str, int] = {}
     for row in ROWS:
         for variant in row.ceilings():
             measured = ["head"]
@@ -1000,12 +1027,14 @@ def main(argv: Sequence[str]) -> int:
             if "base" in trees and knows(trees["base"], row, variant):
                 measured.append("base")
             for tree in measured:
-                counts[tree][row.label, variant] = run_callgrind(
+                counts[tree][row.label, variant], output = run_callgrind(
                     binaries[tree, row.bench],
                     f"{row.symbol}_{variant}",
                     f"{row.flag}-{variant}",
                     out_file(tree, row, variant),
                 )
+                if (tree, variant) == ("head", "detailed"):
+                    counted[row.label] = counted_allocations(output)
 
     table = markdown(counts["head"], counts["stripped"], counts["base"], sizes, code)
     print(table)
@@ -1018,7 +1047,7 @@ def main(argv: Sequence[str]) -> int:
         for label, (ours, theirs) in sizes.items() if ours != theirs
     ]
     rows = {row.label: row for row in ROWS}
-    for failure in judge(ROWS, counts["head"], counts["stripped"], counts["base"]):
+    for failure in judge(ROWS, counts["head"], counts["stripped"], counts["base"], counted):
         errors.append(failure.text)
         if failure.other:
             row = rows[failure.label]
