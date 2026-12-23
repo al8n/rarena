@@ -333,10 +333,27 @@ mod loom_models {
     }
   }
 
-  fn builder() -> loom::model::Builder {
-    let mut b = loom::model::Builder::new();
-    b.preemption_bound = Some(2);
-    b
+  /// Checks a model in a thread with a stack of 256 KiB.
+  ///
+  /// The threads of a model have 32 KiB, and its first one cannot get more. That is little for the
+  /// constructor of an arena: a shard with a TLSF engine has more than 7 KiB, and is passed on by value.
+  /// The first thread only waits for this one, so there are no more orders to check.
+  fn check(model: impl Fn() + Sync + Send + 'static) {
+    /// Loom calls them bytes and takes words.
+    const STACK: usize = (256 << 10) / size_of::<usize>();
+
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(2);
+    let model = std::sync::Arc::new(model);
+    builder.check(move || {
+      let model = std::sync::Arc::clone(&model);
+      thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || model())
+        .unwrap()
+        .join()
+        .unwrap();
+    });
   }
 
   /// Two threads push one block each, at the offsets 64 and 128.
@@ -348,7 +365,7 @@ mod loom_models {
     #[repr(C, align(64))]
     struct Buf([u8; 256]);
 
-    builder().check(move || {
+    check(move || {
       let mut buf = Box::new(Buf([0u8; 256]));
       let root = NonNull::new(buf.0.as_mut_ptr()).unwrap();
       let send_root = SendPtr(root);
@@ -402,7 +419,7 @@ mod loom_models {
 
   #[test]
   fn loom_l2_shard_abandon_adopt_reap_and_peek_only_free() {
-    builder().check(|| {
+    check(|| {
       let opts = Options::new()
         .with_memory(
           MemoryOptions::new()
@@ -470,7 +487,7 @@ mod loom_models {
 
   #[test]
   fn loom_l2b_idle_producer_purge_reclaims_remote_free() {
-    builder().check(|| {
+    check(|| {
       let opts = Options::new()
         .with_memory(
           MemoryOptions::new()
@@ -526,7 +543,7 @@ mod loom_models {
   #[test]
   fn loom_l3_pagemap_publication_and_gen_wraparound() {
     // Part A: wraparound `gen = 2 -> 1`, `wrap_epoch = 0 -> 1` rejects stale pre-wrap CAS.
-    builder().check(|| {
+    check(|| {
       let opts = Options::new()
         .with_memory(
           MemoryOptions::new()
@@ -574,7 +591,7 @@ mod loom_models {
     });
 
     // Part B: terminal Exhausted transition falls back cleanly to OVERFLOW_SHARD without deadlock.
-    builder().check(|| {
+    check(|| {
       let opts = Options::new()
         .with_memory(
           MemoryOptions::new()
@@ -624,7 +641,7 @@ mod loom_models {
 
   #[test]
   fn loom_l4_epoch_counter_remote_free_and_auto_reset() {
-    builder().check(|| {
+    check(|| {
       let opts = Options::new()
         .with_memory(
           MemoryOptions::new()
@@ -706,7 +723,7 @@ mod loom_models {
 
   #[test]
   fn loom_l5a_purge_release_physical_vs_foreign_free_and_huge_resize() {
-    builder().check(|| {
+    check(|| {
       let opts = Options::new()
         .with_memory(
           MemoryOptions::new()
@@ -773,7 +790,7 @@ mod loom_models {
 
   #[test]
   fn loom_l5b_coalesced_scavenge_prevents_spurious_oom() {
-    builder().check(|| {
+    check(|| {
       let opts = Options::new()
         .with_memory(
           MemoryOptions::new()
@@ -834,7 +851,7 @@ mod loom_models {
 
   #[test]
   fn loom_l6a_try_reset_all_ascending_barrier() {
-    builder().check(|| {
+    check(|| {
       let opts = Options::new()
         .with_memory(
           MemoryOptions::new()
@@ -888,7 +905,7 @@ mod loom_models {
 
   #[test]
   fn loom_l6b_handle_try_destroy_races_sibling_drop() {
-    builder().check(|| {
+    check(|| {
       let opts = Options::new()
         .with_memory(
           MemoryOptions::new()
