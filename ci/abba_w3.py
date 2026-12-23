@@ -19,7 +19,7 @@ import pathlib
 import statistics
 import subprocess
 import sys
-from typing import Dict, List, Mapping, Sequence, Tuple
+from typing import Callable, Dict, List, Mapping, Sequence, Tuple
 
 
 BOOTSTRAP_SEED = 0xB007_5747_0000_0001
@@ -168,15 +168,17 @@ def format_run(run: Mapping[str, object]) -> Tuple[str, str]:
     return f"{run['geom_mean']:.4f}", f"[{run['ci_lo']:.4f}, {run['ci_hi']:.4f}]"
 
 
-def annotation(label: str, contender: str, report: Mapping[str, object]) -> str | None:
-    """The workflow command that makes GitHub show a gate that has decided nothing.
+def annotation(label: str, contender: str, report: Mapping[str, object], enforced: bool) -> str | None:
+    """The workflow command that makes GitHub show a row that is above its threshold, or has decided nothing,
+    and does not fail the job.
 
-    Such a gate does not fail: on shared runners it would fail most of the time, and nobody reads a
-    gate that is red by noise.
+    An inconclusive gate never fails: on shared runners it would fail most of the time, and nobody reads
+    a gate that is red by noise.
     """
-    if report["threshold"] is None or report["final_verdict"] != "INCONCLUSIVE":
+    verdict = report["final_verdict"]
+    if report["threshold"] is None or not (verdict == "INCONCLUSIVE" or verdict == "FAIL" and not enforced):
         return None
-    title = f"{label} vs {contender} is inconclusive"
+    title = f"{label} vs {contender} is {'inconclusive' if verdict == 'INCONCLUSIVE' else 'above its threshold'}"
     # A colon would end the title, and labels can have some.
     for char, code in ("%", "%25"), (":", "%3A"), (",", "%2C"):
         title = title.replace(char, code)
@@ -237,21 +239,38 @@ def run_selftest() -> int:
         return {"final_verdict": verdict, "threshold": threshold, "runs": [run]}
 
     undecided = report("INCONCLUSIVE", 1.35)
-    assert annotation("W3[Hybrid::epoch]", "bumpalo", undecided) == (
-        "::warning title=W3[Hybrid%3A%3Aepoch] vs bumpalo is inconclusive::"
-        "1.2500 [1.2500, 1.2500], the threshold is 1.35"
-    )
-    assert annotation("W1", "rlsf", report("INCONCLUSIVE", 1.35, res_noisy)) == (
+    for enforced in (True, False):
+        assert annotation("W3[Hybrid::epoch]", "bumpalo", undecided, enforced) == (
+            "::warning title=W3[Hybrid%3A%3Aepoch] vs bumpalo is inconclusive::"
+            "1.2500 [1.2500, 1.2500], the threshold is 1.35"
+        )
+    assert annotation("W1", "rlsf", report("INCONCLUSIVE", 1.35, res_noisy), True) == (
         "::warning title=W1 vs rlsf is inconclusive::"
         "noisy runner (exceeded rejected-block cap), the threshold is 1.35"
     )
-    decided = [report("PASS", 1.35), report("FAIL", 1.35)]
+    decided = [report("PASS", 1.35), report("FAIL", 1.20)]
     noisy_row_without_gate = report("INCONCLUSIVE", None)
     for quiet in (*decided, noisy_row_without_gate, report("INFORMATIONAL", None)):
-        assert annotation("W1", "rlsf", quiet) is None
+        assert annotation("W1", "rlsf", quiet, True) is None
+    # A row that does not fail the job says that it is above its threshold
+    assert annotation("W1", "rlsf", decided[0], False) is None
+    assert annotation("W1", "rlsf", decided[1], False) == (
+        "::warning title=W1 vs rlsf is above its threshold::"
+        "1.2500 [1.2500, 1.2500], the threshold is 1.20"
+    )
     assert tally([undecided, *decided, noisy_row_without_gate, report("PASS", 1.0)]) == (
         "Rows with a threshold: 2 passed, 1 failed, 1 inconclusive."
     )
+
+    # 7. Two builds in turns: the row of the base is what the contender is elsewhere
+    def bench(path: str, _contender: str, blocks: int, samples: int, _variant: str | None) -> Dict[str, object]:
+        ours = [10.0 if path == "head" else 40.0] * samples
+        return {"blocks": [{"a1": ours, "b1": [1.0] * samples, "b2": [1.0] * samples, "a2": ours}] * blocks}
+
+    in_turns = invoke_in_turns("head", "base", 10, 50, None, bench)
+    assert len(in_turns) == 10 and len(in_turns[0]["a1"]) == 100
+    res_turns = eval_single_run(in_turns, threshold=1.10, resamples=500)
+    assert res_turns["verdict"] == "PASS" and abs(float(res_turns["geom_mean"]) - 0.25) < 1e-9
 
     print("abba_w3.py selftest: OK")
     return 0
@@ -280,6 +299,28 @@ def invoke_bench(
     return json.loads(out)
 
 
+def invoke_in_turns(
+    bench_bin: str,
+    base_bin: str,
+    blocks: int,
+    samples: int,
+    variant: str | None,
+    invoke: Callable[..., Dict[str, object]] = invoke_bench,
+) -> List[Dict[str, List[float]]]:
+    """Blocks like those of a bench, where A is our row in one build and B the same row in another.
+
+    Each part of a block is a process of its own. The bench times a contender too, which nobody reads here.
+    """
+    def ours(path: str) -> List[float]:
+        block = invoke(path, "system", 1, samples, variant)["blocks"][0]
+        return [*block["a1"], *block["a2"]]
+
+    return [
+        {"a1": ours(bench_bin), "b1": ours(base_bin), "b2": ours(base_bin), "a2": ours(bench_bin)}
+        for _ in range(blocks)
+    ]
+
+
 def main(argv: Sequence[str]) -> int:
     ap = argparse.ArgumentParser(description="Run and evaluate rarena ABBA benchmark gate")
     ap.add_argument("--selftest", action="store_true", help="Run offline statistical selftests")
@@ -287,6 +328,7 @@ def main(argv: Sequence[str]) -> int:
     ap.add_argument("--workload", default="W3_json_packvec_frame", help="Workload ID for report")
     ap.add_argument("--label", default="W3", help="Short workload label for summary table")
     ap.add_argument("--contender", help="Contender name (system, bumpalo, rlsf, mimalloc3, jemalloc)")
+    ap.add_argument("--base-bin", help="Compare with the same row of this build, instead of a contender")
     ap.add_argument("--variant", default=None, help="Optional rarena variant flag (e.g. freelist, bitmap)")
     ap.add_argument("--threshold", type=float, default=None, help="Gate CI_hi threshold (omit for Informational)")
     ap.add_argument("--blocks", type=int, default=10, help="Required accepted ABBA blocks (default: 10)")
@@ -303,22 +345,27 @@ def main(argv: Sequence[str]) -> int:
         print(f"\n{tally(reports)}")
         return 0
 
-    if not args.bench_bin or not args.contender:
-        ap.error("--bench-bin and --contender are required unless --selftest is set")
+    if not args.bench_bin or bool(args.contender) == bool(args.base_bin):
+        ap.error("--bench-bin and either --contender or --base-bin are required unless --selftest is set")
 
     max_blocks = args.blocks + MAX_REJECTED_BLOCKS + 1
-    runs: List[Dict[str, object]] = []
-    raw0 = invoke_bench(args.bench_bin, args.contender, max_blocks, args.samples, args.variant)
-    eval0 = eval_single_run(raw0["blocks"], args.threshold, required_blocks=args.blocks)
-    eval0["checksum"] = raw0["checksum"]
-    runs.append(eval0)
+    contender = args.contender or "the merge base"
 
+    def run() -> Dict[str, object]:
+        if args.base_bin:
+            raw = {"blocks": invoke_in_turns(args.bench_bin, args.base_bin, max_blocks, args.samples, args.variant)}
+        else:
+            raw = invoke_bench(args.bench_bin, args.contender, max_blocks, args.samples, args.variant)
+        evaluated = eval_single_run(raw["blocks"], args.threshold, required_blocks=args.blocks)
+        evaluated["checksum"] = raw.get("checksum")
+        return evaluated
+
+    eval0 = run()
+    runs: List[Dict[str, object]] = [eval0]
     rerun_verdicts: List[str] = []
     if eval0["verdict"] == "INCONCLUSIVE":
         for _ in range(2):
-            raw = invoke_bench(args.bench_bin, args.contender, max_blocks, args.samples, args.variant)
-            ev = eval_single_run(raw["blocks"], args.threshold, required_blocks=args.blocks)
-            ev["checksum"] = raw["checksum"]
+            ev = run()
             runs.append(ev)
             rerun_verdicts.append(str(ev["verdict"]))
             if ev["verdict"] == "FAIL":
@@ -328,7 +375,7 @@ def main(argv: Sequence[str]) -> int:
     report = {
         "workload": args.workload,
         "variant": args.variant,
-        "contender": args.contender,
+        "contender": contender,
         "threshold": args.threshold,
         "final_verdict": final_verdict,
         "runs": runs,
@@ -339,8 +386,8 @@ def main(argv: Sequence[str]) -> int:
 
     gm, ci = format_run(runs[-1])
     thr = f"<= {args.threshold:.2f}" if args.threshold is not None else "Informational"
-    print(f"| {args.label} vs {args.contender} | {gm} | {ci} | {thr} | {final_verdict} |")
-    warning = annotation(args.label, args.contender, report)
+    print(f"| {args.label} vs {contender} | {gm} | {ci} | {thr} | {final_verdict} |")
+    warning = annotation(args.label, contender, report, args.enforce)
     if warning:
         # Standard output is the Markdown summary. GitHub reads commands from standard error as well.
         print(warning, file=sys.stderr)
