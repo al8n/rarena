@@ -1,37 +1,15 @@
-error[E0277]: the trait bound `LocalTlsfInner<'static>: LocalEpochBackend` is not satisfied
+error[E0277]: the trait bound `rarena_allocator::mem::local::inner::LocalTlsf<'static, TlsfSl5Align16Fl32, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Tlsf>>: LocalEpochBackend` is not satisfied
  --> tests/ui/tls_tlsf_no_epoch_view.rs:6:27
   |
 6 |   let _ = TlsfOnly::new().epoch();
-  |                           ^^^^^ the trait `LocalEpochBackend` is not implemented for `LocalTlsfInner<'static>`
+  |                           ^^^^^ unsatisfied trait bound
   |
-help: the following other types implement trait `LocalEpochBackend`
- --> src/mem/local.rs
+  = help: the trait `LocalEpochBackend` is not implemented for `rarena_allocator::mem::local::inner::LocalTlsf<'static, TlsfSl5Align16Fl32, rarena_allocator::mem::config::Params<rarena_allocator::mem::engine::Tlsf>>`
+help: the trait `LocalEpochBackend` is implemented for `rarena_allocator::mem::local::inner::LocalInner<'_, C>`
+ --> src/mem/local/inner.rs
   |
-  | / impl<const P: u32, const T: bool, const R: bool, O: OomPolicy, M: MetricsPolicy> LocalEpochBackend
-  | |   for LocalEpochInner<'_, P, T, R, O, M>
-  | |________________________________________^ `LocalEpochInner<'_, P, T, R, O, M>`
-...
-  | / impl<TP: TlsfProfile, const P: u32, const TL: bool, const AR: bool, O: OomPolicy, M: MetricsPolicy>
-  | |   LocalEpochBackend for LocalTlsfEpochInner<'_, TP, P, TL, AR, O, M>
-  | |____________________________________________________________________^ `LocalTlsfEpochInner<'_, TP, P, TL, AR, O, M>`
-...
-  | / impl<
-  | |   C: SizeClassTable,
-  | |   T: FreeTracker,
-  | |   const P: u32,
-... |
-  | |   M: MetricsPolicy,
-  | | > LocalEpochBackend for LocalSlabEpochInner<'_, C, T, P, S, TL, AR, O, M>
-  | |_________________________________________________________________________^ `LocalSlabEpochInner<'_, C, T, P, S, TL, AR, O, M>`
-...
-  | / impl<
-  | |   C: SizeClassTable,
-  | |   T: FreeTracker,
-  | |   TP: TlsfProfile,
-... |
-  | |   M: MetricsPolicy,
-  | | > LocalEpochBackend for LocalHybridInner<'_, C, T, TP, P, S, TL, AR, O, M>
-  | |__________________________________________________________________________^ `LocalHybridInner<'_, C, T, TP, P, S, TL, AR, O, M>`
+  | impl<C: Config> LocalEpochBackend for LocalInner<'_, C> where C::Engines: HasEpoch {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 note: required by a bound in `TlsfOnly::epoch`
  --> tests/ui/tls_tlsf_no_epoch_view.rs:3:1
   |

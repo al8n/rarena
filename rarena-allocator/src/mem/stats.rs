@@ -9,7 +9,7 @@
 #[view(get(by = copy, const, attrs(inline)), view = none)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct PurgeReport {
-  /// Bytes flushed from engine caches into `GranuleSpanPool` in Step 1.
+  /// Bytes flushed from engine caches into `GranulePool` in Step 1.
   pub(crate) returned_to_pool_bytes: usize,
   /// Total free-run bytes inspected in Step 2 (`0` for `PurgeMode::ToPool`).
   pub(crate) scanned_free_bytes: usize,
@@ -23,7 +23,7 @@ pub struct PurgeReport {
   pub(crate) failed_bytes: usize,
 }
 
-/// Level-0 virtual-memory region and `GranuleSpanPool` capacity and occupancy statistics.
+/// Level-0 virtual-memory region and `GranulePool` capacity and occupancy statistics.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(get(by = copy, const, attrs(inline)), view = none)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
@@ -44,9 +44,9 @@ pub struct PoolStats {
   pub(crate) internal_meta_active_bytes: usize,
   /// Total number of operational data granules (`0..total_data_granules`).
   pub(crate) total_data_granules: u32,
-  /// Total number of free granules currently indexed in `GranuleSpanPool`.
+  /// Total number of free granules currently indexed in `GranulePool`.
   pub(crate) free_granules: u32,
-  /// Exact length (in granules) of the largest maximal free run currently in `GranuleSpanPool`.
+  /// Exact length (in granules) of the largest maximal free run currently in `GranulePool`.
   pub(crate) largest_free_span_granules: u32,
   /// Bytes locked in RAM (`mlock` / `VirtualLock`).
   pub(crate) locked_bytes: usize,
@@ -144,7 +144,7 @@ pub struct MetricsSnapshot {
   pub(crate) failed_alloc_count: u64,
   /// Cumulative requested bytes across successful allocations and reallocations.
   pub(crate) bytes_requested_total: u64,
-  /// Cumulative `EpochCore` `Active`-chunk in-place tail LIFO hits (`TAIL_LIFO == true`).
+  /// Cumulative in-place tail LIFO hits in the `Active` chunk of the epoch engine (`TAIL_LIFO == true`).
   pub(crate) tail_lifo_hits: u64,
   /// Cumulative in-place region `grow` / `grow_zeroed` hits (`old.size() > 0 && new.size() > old.size()`).
   pub(crate) in_place_grow_hits: u64,

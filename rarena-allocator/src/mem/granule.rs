@@ -12,12 +12,18 @@ use core::{
 };
 
 use super::{
+  config::Config,
   error::InitError,
   math::{
     MAX_GRANULES, abs_align_pad, bytes_to_granules_ceil, checked_align_up, granule_range_bytes,
     granule_size, granules_to_bytes, is_valid_page_shift, meta_granules_for_descriptors,
     metas_per_granule,
   },
+};
+#[cfg(test)]
+use super::{
+  config::{DefaultSlabClasses, IntrusiveFreelist, Params},
+  engine::Hybrid,
 };
 
 pub(crate) const DESC_NONE: u32 = u32::MAX;
@@ -170,14 +176,15 @@ pub(crate) struct MetadataLayout {
 }
 
 impl MetadataLayout {
-  pub(crate) fn new<const PAGE_SHIFT: u32>(
+  pub(crate) fn for_granules(
+    page_shift: u32,
     usable_len: usize,
     directories: usize,
   ) -> Result<Self, InitError> {
-    if !is_valid_page_shift(PAGE_SHIFT) || !(1..=3).contains(&directories) {
+    if !is_valid_page_shift(page_shift) || !(1..=3).contains(&directories) {
       return Err(InitError::InvalidOptions);
     }
-    let total = usable_len >> PAGE_SHIFT;
+    let total = usable_len >> page_shift;
     if total > MAX_GRANULES as usize {
       return Err(InitError::ExceedsMaxGranules);
     }
@@ -185,7 +192,7 @@ impl MetadataLayout {
       return Err(InitError::CapacityTooSmall);
     }
     let overflow = InitError::ExceedsMaxGranules;
-    let dir_len = meta_granules_for_descriptors(total, PAGE_SHIFT).ok_or(overflow)?;
+    let dir_len = meta_granules_for_descriptors(total, page_shift).ok_or(overflow)?;
     let dir_bytes_each = dir_len.checked_mul(size_of::<*mut u8>()).ok_or(overflow)?;
     let dir_end = dir_bytes_each.checked_mul(directories).ok_or(overflow)?;
     let links_off = checked_align_up(dir_end, align_of::<SpanLink>()).ok_or(overflow)?;
@@ -200,7 +207,7 @@ impl MetadataLayout {
           .ok_or(overflow)?,
       )
       .ok_or(overflow)?;
-    let reserved = bytes_to_granules_ceil(end, PAGE_SHIFT).ok_or(overflow)?;
+    let reserved = bytes_to_granules_ceil(end, page_shift).ok_or(overflow)?;
     if reserved as usize >= total {
       return Err(InitError::CapacityTooSmall);
     }
@@ -210,7 +217,7 @@ impl MetadataLayout {
       directories,
       links_off,
       pagemap_off,
-      metadata_reserved_bytes: granules_to_bytes(reserved, PAGE_SHIFT).ok_or(overflow)?,
+      metadata_reserved_bytes: granules_to_bytes(reserved, page_shift).ok_or(overflow)?,
       num_data_granules: (total as u32) - reserved,
     })
   }
@@ -357,7 +364,7 @@ pub(crate) struct Span {
 /// The root keeps the provenance of the entire, exclusively borrowed region.
 /// Moving this control structure never moves any of the pointed-to storage.
 #[repr(C)]
-pub(crate) struct GranuleSpanPool<const PAGE_SHIFT: u32> {
+pub struct GranulePool<C> {
   root: NonNull<u8>,
   layout: MetadataLayout,
   links: NonNull<SpanLink>,
@@ -366,11 +373,12 @@ pub(crate) struct GranuleSpanPool<const PAGE_SHIFT: u32> {
   free_count: u32,
   #[cfg(rarena_asan_poison)]
   poison: bool,
+  _config: PhantomData<C>,
 }
 
-impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
+impl<C: Config> GranulePool<C> {
   /// # Safety
-  /// The region at root must match this layout and PAGE_SHIFT, be granule-aligned,
+  /// The region at root must match this layout and the granules of C, be granule-aligned,
   /// nonwrapping and at most isize::MAX bytes long, with the prefix zeroed.
   /// The pool and its associated descriptor pools must have exclusive use of
   /// that region for their entire lifetimes. Manual ASan poisoning requires an owned backing.
@@ -400,6 +408,7 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
       free_count: 0,
       #[cfg(rarena_asan_poison)]
       poison,
+      _config: PhantomData,
     };
     pool.insert_run(0, layout.num_data_granules);
     #[cfg(rarena_asan_poison)]
@@ -408,6 +417,13 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
       unsafe { invalidate(pool.ptr_at(span.offset), span.bytes) };
     }
     pool
+  }
+
+  /// Whether the engines of this pool poison what they do not lend out.
+  #[cfg(rarena_asan_poison)]
+  #[inline]
+  pub(crate) fn poisons(&self) -> bool {
+    self.poison
   }
 
   #[inline]
@@ -435,11 +451,11 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
     granule_range_bytes(
       start,
       count,
-      PAGE_SHIFT,
+      C::GRANULE_SHIFT,
       self
         .root_addr()
         .checked_add(self.metadata_reserved_bytes())?,
-      granules_to_bytes(self.num_data_granules(), PAGE_SHIFT)?,
+      granules_to_bytes(self.num_data_granules(), C::GRANULE_SHIFT)?,
     )
   }
 
@@ -465,7 +481,7 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
   #[cfg(test)]
   #[inline(always)]
   pub(crate) fn slab_id(&self, off: usize) -> Option<u32> {
-    let g = off.checked_sub(self.metadata_reserved_bytes())? >> PAGE_SHIFT;
+    let g = off.checked_sub(self.metadata_reserved_bytes())? >> C::GRANULE_SHIFT;
     self.page(u32::try_from(g).ok()?).slab_id()
   }
 
@@ -478,7 +494,7 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
       .addr()
       .get()
       .wrapping_add(self.layout.metadata_reserved_bytes);
-    let g = addr.checked_sub(data_base)? >> PAGE_SHIFT;
+    let g = addr.checked_sub(data_base)? >> C::GRANULE_SHIFT;
     if g >= self.layout.num_data_granules as usize {
       return None;
     }
@@ -487,28 +503,21 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
   }
 
   /// Resolves a `SmallSlab` descriptor ID directly from an absolute byte address.
-  #[inline(always)]
+  #[cfg(test)]
   pub(crate) fn slab_id_for_addr(&self, addr: usize) -> Option<u32> {
     self.page_entry_for_addr(addr)?.1.slab_id()
   }
 
   #[inline]
   pub(crate) fn epoch_id(&self, off: usize) -> Option<u32> {
-    let g = off.checked_sub(self.metadata_reserved_bytes())? >> PAGE_SHIFT;
+    let g = off.checked_sub(self.metadata_reserved_bytes())? >> C::GRANULE_SHIFT;
     self.page(u32::try_from(g).ok()?).epoch_id()
-  }
-
-  /// Resolves the physical engine owner directly from an absolute byte address in one table load.
-  #[inline(always)]
-  pub(crate) fn owner_for_addr(&self, addr: usize) -> Option<PageOwner> {
-    let (g, entry) = self.page_entry_for_addr(addr)?;
-    entry.owner(g)
   }
 
   /// Look up an active or cached TLSF span by its usable-root-relative byte offset.
   #[inline]
   pub(crate) fn tlsf_span_id(&self, off: usize) -> Option<u32> {
-    let g = off.checked_sub(self.metadata_reserved_bytes())? >> PAGE_SHIFT;
+    let g = off.checked_sub(self.metadata_reserved_bytes())? >> C::GRANULE_SHIFT;
     self.page(u32::try_from(g).ok()?).tlsf_span_id()
   }
 
@@ -653,19 +662,19 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
       return None;
     }
     let tag = mode.entry(req)?;
-    let align_g = u32::try_from((align >> PAGE_SHIFT).max(1)).ok()?;
+    let align_g = u32::try_from((align >> C::GRANULE_SHIFT).max(1)).ok()?;
     let total = req.checked_add(align_g - 1)?;
     if total > MAX_GRANULES {
       return None;
     }
-    granules_to_bytes(req, PAGE_SHIFT)?;
+    granules_to_bytes(req, C::GRANULE_SHIFT)?;
     let (start, found) = self.find_span(total)?;
     let (rel_start, _) = self.data_range(start, found)?;
     let base = self
       .root_addr()
       .checked_add(self.metadata_reserved_bytes())?;
     let pad = abs_align_pad(base, rel_start, align)?;
-    let prefix = u32::try_from(pad >> PAGE_SHIFT).ok()?;
+    let prefix = u32::try_from(pad >> C::GRANULE_SHIFT).ok()?;
     let aligned = start.checked_add(prefix)?;
     let end = aligned.checked_add(req)?;
     let found_end = start.checked_add(found)?;
@@ -816,7 +825,7 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
   }
 }
 
-impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
+impl<C: Config> GranulePool<C> {
   /// Allocates a direct `HugeSpan` of `ceil(layout.size() / G)` contiguous granules aligned to
   /// `max(G, layout.align())`.
   pub(crate) fn alloc_huge(
@@ -824,7 +833,7 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
     layout: Layout,
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, AllocError> {
-    let req_g = bytes_to_granules_ceil(layout.size(), PAGE_SHIFT).ok_or(AllocError)?;
+    let req_g = bytes_to_granules_ceil(layout.size(), C::GRANULE_SHIFT).ok_or(AllocError)?;
     let span = self
       .alloc_granules_aligned(req_g, layout.align(), TagMode::HugeSpan)
       .ok_or(AllocError)?;
@@ -872,7 +881,7 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
     if !aligned {
       return None;
     }
-    let new_g = bytes_to_granules_ceil(new.size(), PAGE_SHIFT)?;
+    let new_g = bytes_to_granules_ceil(new.size(), C::GRANULE_SHIFT)?;
     if new_g == old_g {
       if grow_zeroed {
         // SAFETY: `old` fits the live block and the caller owns `old.size()..span.bytes`.
@@ -886,7 +895,7 @@ impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
       return Some(NonNull::slice_from_raw_parts(source, span.bytes));
     }
     if new_g < old_g {
-      let bytes = granules_to_bytes(new_g, PAGE_SHIFT)?;
+      let bytes = granules_to_bytes(new_g, C::GRANULE_SHIFT)?;
       if zero_on_free {
         // SAFETY: The discarded tail is still exclusively owned by the source.
         unsafe {
@@ -1041,8 +1050,8 @@ impl<T: Copy> DescriptorPool<T> {
   /// # Safety
   /// The caller exclusively claims the zeroed directory for this engine and
   /// keeps its pool alive until after the descriptor pool is retired.
-  pub(crate) unsafe fn new<const PAGE_SHIFT: u32>(
-    pool: &GranuleSpanPool<PAGE_SHIFT>,
+  pub(crate) unsafe fn new<C: Config>(
+    pool: &GranulePool<C>,
     directory: usize,
     tag_max_ids: u32,
   ) -> Result<Self, InitError> {
@@ -1056,7 +1065,7 @@ impl<T: Copy> DescriptorPool<T> {
       .layout
       .directory_offset(directory)
       .ok_or(InitError::InvalidOptions)?;
-    let slots = metas_per_granule(PAGE_SHIFT);
+    let slots = metas_per_granule(C::GRANULE_SHIFT);
     let dir_len = pool.layout.dir_len;
     let capacity = dir_len
       .checked_mul(slots)
@@ -1089,7 +1098,7 @@ impl<T: Copy> DescriptorPool<T> {
   /// that any bytes of the slot itself have been initialized.
   #[inline]
   unsafe fn slot(&self, id: u32) -> NonNull<T> {
-    // Slots per granule is exactly 2^(PAGE_SHIFT - 6). Use the quotient and
+    // Slots per granule is exactly 2^(GRANULE_SHIFT - 6). Use the quotient and
     // remainder directly, without a variable divide on the allocation path.
     let dir = (id >> self.slots_shift) as usize;
     let index = id as usize & ((1usize << self.slots_shift) - 1);
@@ -1102,13 +1111,13 @@ impl<T: Copy> DescriptorPool<T> {
   }
 
   /// # Safety
-  /// The ID must belong to a provisioned directory entry for a pool with `PAGE_SHIFT`.
+  /// The ID must belong to a provisioned directory entry for a pool of `C`.
   #[inline(always)]
-  pub(crate) unsafe fn slot_ptr_const<const PAGE_SHIFT: u32>(&self, id: u32) -> NonNull<u8> {
+  pub(crate) unsafe fn slot_ptr_const<C: Config>(&self, id: u32) -> NonNull<u8> {
     const {
-      assert!(PAGE_SHIFT >= 6);
+      assert!(C::GRANULE_SHIFT >= 6);
     }
-    let shift = PAGE_SHIFT - 6;
+    let shift = C::GRANULE_SHIFT - 6;
     let mask = (1usize << shift) - 1;
     let dir = (id >> shift) as usize;
     let index = (id as usize) & mask;
@@ -1137,16 +1146,16 @@ impl<T: Copy> DescriptorPool<T> {
   }
 
   /// # Safety
-  /// `id` must be Live in this directory and `PAGE_SHIFT` must match the backing pool.
+  /// `id` must be Live in this directory and `C` must be the configuration of the backing pool.
   #[inline(always)]
-  pub(crate) unsafe fn get_mut_const<const PAGE_SHIFT: u32>(&mut self, id: u32) -> &mut T {
+  pub(crate) unsafe fn get_mut_const<C: Config>(&mut self, id: u32) -> &mut T {
     // SAFETY: The mutable pool borrow excludes all other slot accesses.
-    unsafe { self.slot_ptr_const::<PAGE_SHIFT>(id).cast::<T>().as_mut() }
+    unsafe { self.slot_ptr_const::<C>(id).cast::<T>().as_mut() }
   }
 
-  pub(crate) fn reserve_id<const PAGE_SHIFT: u32>(
+  pub(crate) fn reserve_id<C: Config>(
     &mut self,
-    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    pool: &mut GranulePool<C>,
   ) -> Result<Reservation<T>, AllocError> {
     if self.free_head != DESC_NONE {
       let id = self.free_head;
@@ -1169,7 +1178,7 @@ impl<T: Copy> DescriptorPool<T> {
         return Err(AllocError);
       }
       let meta = pool
-        .alloc_granules_aligned(1, granule_size(PAGE_SHIFT), TagMode::InternalMeta)
+        .alloc_granules_aligned(1, granule_size(C::GRANULE_SHIFT), TagMode::InternalMeta)
         .ok_or(AllocError)?;
       // SAFETY: This checked, freshly reserved granule is disjoint from the
       // directory, and dir is in range. The slots themselves remain untouched.
@@ -1205,9 +1214,9 @@ impl<T: Copy> DescriptorPool<T> {
   /// # Safety
   /// The reservation is the sole outstanding reservation of this pool and
   /// the transaction has already returned any data span it acquired.
-  pub(crate) unsafe fn rollback_id<const PAGE_SHIFT: u32>(
+  pub(crate) unsafe fn rollback_id<C: Config>(
     &mut self,
-    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    pool: &mut GranulePool<C>,
     reservation: Reservation<T>,
   ) {
     if let Some((dir, g)) = reservation.fresh_meta {
@@ -1238,9 +1247,10 @@ impl<T: Copy> DescriptorPool<T> {
 
   /// The callbacks are private engine logic. All fit checks belong in validate.
   /// construct is infallible and called exactly once, after every rollback point.
-  pub(crate) fn acquire<const PAGE_SHIFT: u32, V: Copy>(
+  #[inline]
+  pub(crate) fn acquire<C: Config, V: Copy>(
     &mut self,
-    pool: &mut GranuleSpanPool<PAGE_SHIFT>,
+    pool: &mut GranulePool<C>,
     count: u32,
     align: usize,
     tag: impl FnOnce(u32) -> TagMode,
@@ -1330,12 +1340,28 @@ impl<T: Copy> DescriptorPool<T> {
   }
 }
 
+/// The pool with its parameters spelled out, for the unit tests.
+#[cfg(test)]
+pub(crate) type GranuleSpanPool<
+  const PAGE_SHIFT: u32,
+  C = DefaultSlabClasses,
+  T = IntrusiveFreelist,
+  const SMALL_MAX_SHIFT: u32 = 13,
+> = GranulePool<Params<Hybrid, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>>;
+
 #[cfg(test)]
 #[allow(
   dead_code,
   reason = "Boundary oracle for width-dependent C2 metadata tests"
 )]
 impl MetadataLayout {
+  pub(crate) fn new<const PAGE_SHIFT: u32>(
+    usable_len: usize,
+    directories: usize,
+  ) -> Result<Self, InitError> {
+    Self::for_granules(PAGE_SHIFT, usable_len, directories)
+  }
+
   pub(crate) fn table_offsets(&self) -> (usize, usize, usize, usize) {
     (
       self.dir_len,
@@ -1351,7 +1377,7 @@ impl MetadataLayout {
   dead_code,
   reason = "Physical partition and index oracle for C1 tests and shadow fuzzing"
 )]
-impl<const PAGE_SHIFT: u32> GranuleSpanPool<PAGE_SHIFT> {
+impl<C: Config> GranulePool<C> {
   /// Walk physical memory independently of the search index. Interior free
   /// granules can contain obsolete non-free huge-span boundary markers.
   pub(crate) fn verify_invariants(&self) {
