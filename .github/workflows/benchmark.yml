@@ -424,7 +424,7 @@ jobs:
           key: ubuntu-callgrind-reg-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: |
             ubuntu-callgrind-reg-
-      - name: Verify 0-instruction and 0-byte NoMetrics parity (W1–W5, standalone + hybrid) and W1–W5 Ir regression via Callgrind
+      - name: Compare the instructions of W1 to W6 with the stripped copy, the merge base and the ceilings
         shell: bash
         run: |
           set -euo pipefail

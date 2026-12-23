@@ -1,23 +1,77 @@
 #!/usr/bin/env python3
-"""Verify 0-byte and 0-instruction Callgrind Ir parity for NoMetrics (Revision 8 §7.2).
+"""Count the instructions of the workloads W1 to W6 with Callgrind, and judge them.
 
-Compiles the real workspace benchmarks alongside a genuinely uninstrumented copy
-(with the `Accounting::metrics` field and complete metrics guards removed from
-`local.rs`) in a temporary directory, then compares arena sizes and Callgrind
-`Ir` for W1, W2, W3, W4 and W5 against the uninstrumented and detailed variants.
+Three trees are built: this one, a copy whose metrics are stripped from the sources, and the merge
+base. Each row of `ROWS` must
+- take the same number of instructions as the stripped copy (`NoMetrics` costs nothing),
+- take at most 1.02 times the instructions of the merge base, without and with metrics,
+- stay below its ceiling.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import pathlib
 import re
 import shutil
 import subprocess
 import sys
-from typing import Sequence
+from typing import Mapping, Sequence
 
+
+@dataclasses.dataclass(frozen=True)
+class Row:
+    """A measured loop. Its symbol and its flag end in the name of a variant."""
+
+    label: str
+    bench: str
+    symbol: str
+    flag: str
+    ceiling: int
+    ceiling_detailed: int | None
+
+    def ceilings(self) -> dict[str, int]:
+        """The most instructions that each variant may take."""
+        ceilings = {"nometrics": self.ceiling}
+        if self.ceiling_detailed is not None:
+            ceilings["detailed"] = self.ceiling_detailed
+        return ceilings
+
+
+# A ceiling is the count on `main`, plus 1%, rounded up to a thousand. The merge base lets 2% pass, so
+# without ceilings a row could rise with every pull request. The 1% is for glibc, which picks its
+# `memcpy` by the processor. Raising one is a decision: it gets a commit that says what it buys.
+ROWS = (
+    Row("W1[Freelist]", "w1_slab", "rarena_w1_freelist_hot", "--callgrind", 146_000, 196_000),
+    Row("W1[Bitmap]", "w1_slab", "rarena_w1_bitmap_hot", "--callgrind-bitmap", 205_000, 213_000),
+    Row("W1[Hybrid]", "w1_slab", "rarena_w1_hybrid_hot", "--callgrind-hybrid", 178_000, 207_000),
+    # The bench has this one without metrics only, and it is not compared with the stripped copy.
+    Row("W1[Hybrid, TLS handle]", "w1_slab", "rarena_w1_tls_hybrid_hot", "--callgrind-tls", 186_000, None),
+    Row("W2[Freelist]", "w2_churn", "rarena_w2_freelist_hot", "--callgrind", 493_000, 664_000),
+    Row("W2[Bitmap]", "w2_churn", "rarena_w2_bitmap_hot", "--callgrind-bitmap", 659_000, 721_000),
+    Row("W2[Hybrid]", "w2_churn", "rarena_w2_hybrid_hot", "--callgrind-hybrid", 591_000, 685_000),
+    Row("W3", "w3_epoch", "rarena_w3_hot", "--callgrind", 112_000, 148_000),
+    Row("W3[Hybrid::epoch]", "w3_epoch", "rarena_w3_hybrid_hot", "--callgrind-hybrid", 112_000, 207_000),
+    Row("W4", "w4_tlsf", "rarena_w4_hot", "--callgrind", 172_000, 185_000),
+    Row("W4[Hybrid]", "w4_tlsf", "rarena_w4_hybrid_hot", "--callgrind-hybrid", 132_000, 152_000),
+    Row("W5", "w5_overaligned", "rarena_w5_hot", "--callgrind", 1_183_000, 1_282_000),
+    Row("W5[Hybrid]", "w5_overaligned", "rarena_w5_hybrid_hot", "--callgrind-hybrid", 1_106_000, 1_252_000),
+    Row("W6[SyncHybrid 1T]", "w6_concurrent", "rarena_w6_sync_hybrid_hot", "--callgrind", 407_000, 420_000),
+)
+
+# The arenas whose size metrics must not change: the label, the bench and the flag that prints it.
+SIZES = (
+    ("LocalSlabArena[Freelist]", "w1_slab", "--print-nometrics-size"),
+    ("LocalSlabArena[Bitmap]", "w1_slab", "--print-bitmap-nometrics-size"),
+    ("LocalHybridArena", "w1_slab", "--print-hybrid-nometrics-size"),
+    ("LocalEpochArena", "w3_epoch", "--print-nometrics-size"),
+    ("LocalTlsfArena", "w4_tlsf", "--print-nometrics-size"),
+    ("SyncHybridArena", "w6_concurrent", "--print-nometrics-size"),
+)
+
+MAX_BASE_RATIO = 1.02
 
 EXPECTED_METRICS_GUARDS = (
     ("record_failed_alloc",),
@@ -431,21 +485,81 @@ def parse_callgrind_self_ir(path: pathlib.Path) -> dict[str, int]:
     return functions
 
 
-def print_callgrind_fn_diff(label: str, nm_path: pathlib.Path, un_path: pathlib.Path) -> None:
-    """Print a best-effort diagnostic without changing the parity gate."""
+def print_callgrind_fn_diff(
+    label: str, head_path: pathlib.Path, other_path: pathlib.Path, other: str
+) -> None:
+    """Print where the instructions come from. It decides nothing."""
     try:
-        nm = parse_callgrind_self_ir(nm_path)
-        un = parse_callgrind_self_ir(un_path)
-        diffs = [(name, nm.get(name, 0), un.get(name, 0)) for name in nm.keys() | un.keys()]
+        head = parse_callgrind_self_ir(head_path)
+        before = parse_callgrind_self_ir(other_path)
+        diffs = [(name, head.get(name, 0), before.get(name, 0)) for name in head.keys() | before.keys()]
         diffs = [item for item in diffs if item[1] != item[2]]
         diffs.sort(key=lambda item: (-abs(item[1] - item[2]), item[0]))
-        print(f"{label} top 15 differing functions by self Ir (NoMetrics - Uninstrumented):", file=sys.stderr)
-        for name, real, stripped in diffs[:15]:
-            print(f"  {real - stripped:+d} ({real} vs {stripped}) {name}", file=sys.stderr)
+        print(f"{label}: the functions that differ most in self Ir (head - {other}):", file=sys.stderr)
+        for name, ours, theirs in diffs[:15]:
+            print(f"  {ours - theirs:+d} ({ours} vs {theirs}) {name}", file=sys.stderr)
         if not diffs:
-            print("  No differing function costs found", file=sys.stderr)
+            print("  No function differs", file=sys.stderr)
     except Exception as exc:
-        print(f"{label} function self Ir diagnostic unavailable: {exc}", file=sys.stderr)
+        print(f"{label}: no comparison by function: {exc}", file=sys.stderr)
+
+
+@dataclasses.dataclass(frozen=True)
+class Failure:
+    label: str
+    variant: str
+    # The tree that the count was compared with, if there is one.
+    other: str | None
+    text: str
+
+
+# Instructions by the label of a row and the name of a variant.
+Counts = Mapping[tuple[str, str], int]
+
+
+def judge(rows: Sequence[Row], head: Counts, stripped: Counts, base: Counts) -> list[Failure]:
+    """Every reason to fail. A count that `stripped` or `base` lacks has nothing to be compared with."""
+    failures = []
+    for row in rows:
+        for variant, ceiling in row.ceilings().items():
+            key = (row.label, variant)
+            count = head[key]
+
+            def fail(other: str | None, text: str) -> None:
+                failures.append(
+                    Failure(row.label, variant, other, f"{row.label} {variant}: {count} instructions, {text}")
+                )
+
+            if count <= 0:
+                fail(None, "so nothing was measured")
+            if count > ceiling:
+                fail(None, f"above the ceiling of {ceiling}")
+            if key in stripped and count != stripped[key]:
+                fail("stripped", f"{count - stripped[key]:+d} against the stripped copy")
+            if key in base and count > base[key] * MAX_BASE_RATIO:
+                fail("base", f"{count / base[key]:.6f} times the {base[key]} of the merge base")
+            if variant == "detailed" and count <= head[row.label, "nometrics"]:
+                fail(None, "no more than without metrics, so the metrics are not on")
+    return failures
+
+
+def check_distinct(bench: str, binaries: Sequence[pathlib.Path]) -> None:
+    """Refuse to compare a binary with itself.
+
+    Cargo names the files of a workspace member after its path inside the workspace. If the trees shared
+    a target directory, the last build would overwrite the others, and every row would be equal.
+    """
+    if len({binary.resolve() for binary in binaries}) != len(binaries):
+        raise RuntimeError(f"{bench}: two trees built the same file: {', '.join(map(str, binaries))}")
+
+
+def knows(root: pathlib.Path, row: Row, variant: str) -> bool:
+    """Whether the bench of an older tree has this row. Given a flag that it lacks, it would run whole."""
+    bench = root / "rarena-allocator" / "benches" / f"{row.bench}.rs"
+    if not bench.exists():
+        return False
+    source = bench.read_text(encoding="utf-8")
+    return f'"{row.flag}-{variant}"' in source and f"fn {row.symbol}_{variant}(" in source
 
 
 def build_bench(manifest_dir: pathlib.Path, bench_name: str) -> pathlib.Path:
@@ -482,9 +596,52 @@ def build_bench(manifest_dir: pathlib.Path, bench_name: str) -> pathlib.Path:
     return exes[-1]
 
 
-def measure_size(bench_bin: pathlib.Path, flag: str = "--print-nometrics-size") -> int:
-    out = subprocess.check_output([str(bench_bin), flag], text=True).strip()
-    return int(out)
+def measure_size(bench_bin: pathlib.Path, flag: str) -> int:
+    return int(subprocess.check_output([str(bench_bin), flag], text=True))
+
+
+def code_size(binary: pathlib.Path) -> int:
+    """The bytes of code and constants, the first column of `size`."""
+    return int(subprocess.check_output(["size", str(binary)], text=True).splitlines()[1].split()[0])
+
+
+def markdown(
+    head: Counts, stripped: Counts, base: Counts,
+    sizes: Mapping[str, tuple[int, int]], code: Mapping[str, tuple[int, int | None]],
+) -> str:
+    """The summary: sizes and instructions, and then the code of each bench."""
+    lines = [
+        "## Sizes and Callgrind `Ir`",
+        "",
+        "| Metric | `NoMetrics` | Uninstrumented | `DetailedMetrics` | Delta (`NoMetrics - Uninstr`) "
+        "| Ceiling | Merge base (`head / base`, at most 1.02) |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for label, (ours, theirs) in sizes.items():
+        lines.append(f"| `size_of::<{label}>()` (bytes) | {ours} | {theirs} | — | {ours - theirs} | — | — |")
+    for row in ROWS:
+        plain, detailed = (row.label, "nometrics"), (row.label, "detailed")
+        if plain in stripped:
+            delta = str(head[plain] - stripped[plain])
+        else:
+            # The thread-local row: 1,000 pairs, so 2,000 operations that look their slot up.
+            per_operation = (head[plain] - head["W1[Hybrid]", "nometrics"]) / 2000
+            delta = f"{per_operation:+.1f} per operation against a direct owner"
+        compared = [
+            f"{base[key]} ({head[key] / base[key]:.6f}x)" if key in base else "no base"
+            for key in (plain, detailed) if key in head
+        ]
+        lines.append(
+            f"| Callgrind `Ir` ({row.label}) | {head[plain]} | {stripped.get(plain, '—')} | {head.get(detailed, '—')} "
+            f"| {delta} | {' / '.join(map(str, row.ceilings().values()))} | {' / '.join(compared)} |"
+        )
+    lines += ["", "| Code of the bench (bytes) | Head | Merge base | Ratio |", "| :--- | ---: | ---: | ---: |"]
+    for bench, (ours, theirs) in code.items():
+        lines.append(
+            f"| {bench} | {ours} | — | — |" if theirs is None
+            else f"| {bench} | {ours} | {theirs} | {ours / theirs:.4f}x |"
+        )
+    return "\n".join(lines) + "\n"
 
 
 def run_callgrind(bench_bin: pathlib.Path, toggle_fn: str, flag: str, out_file: pathlib.Path) -> int:
@@ -640,7 +797,7 @@ def run_selftest() -> int:
 
         output = io.StringIO()
         with contextlib.redirect_stderr(output):
-            print_callgrind_fn_diff("W4", nm, un)
+            print_callgrind_fn_diff("W4", nm, un, "base")
         lines = output.getvalue().splitlines()
         assert len(lines) == 4
         assert "+80 (130 vs 50) alpha" in lines[1]
@@ -654,7 +811,7 @@ def run_selftest() -> int:
         un.write_text("events: Ir\nfn=empty\n1 0\n", encoding="utf-8")
         output = io.StringIO()
         with contextlib.redirect_stderr(output):
-            print_callgrind_fn_diff("W5", nm, un)
+            print_callgrind_fn_diff("W5", nm, un, "base")
         lines = output.getvalue().splitlines()
         assert len(lines) == 16 and lines[1].endswith("rank15")
         assert all(not line.endswith("rank00") for line in lines)
@@ -662,8 +819,8 @@ def run_selftest() -> int:
         nm.write_text("events: Dr\n", encoding="utf-8")
         output = io.StringIO()
         with contextlib.redirect_stderr(output):
-            print_callgrind_fn_diff("W3", nm, un)
-        assert "W3 function self Ir diagnostic unavailable:" in output.getvalue()
+            print_callgrind_fn_diff("W3", nm, un, "base")
+        assert "W3: no comparison by function:" in output.getvalue()
 
     print("check_nometrics_parity.py selftest (local.rs): OK")
 
@@ -685,16 +842,73 @@ def run_selftest() -> int:
     else:
         raise AssertionError("sync stripper accepted unrelated statement inside metrics guard")
 
+    run_judge_selftest(local_rs.parents[3])
     print("check_nometrics_parity.py selftest: OK")
     return 0
 
 
+def run_judge_selftest(repo_root: pathlib.Path) -> None:
+    for row in ROWS:
+        for variant in row.ceilings():
+            assert knows(repo_root, row, variant), f"{row.bench} has no {row.label} {variant}"
+    assert not knows(repo_root, dataclasses.replace(ROWS[0], bench="w9_missing"), "nometrics")
+    assert not knows(repo_root, dataclasses.replace(ROWS[0], flag="--callgrind-missing"), "nometrics")
+
+    # Every count 3% below its ceiling, so that the merge base decides and not the ceiling.
+    head = {
+        (row.label, variant): ceiling * 97 // 100
+        for row in ROWS for variant, ceiling in row.ceilings().items()
+    }
+    stripped = {
+        (row.label, "nometrics"): head[row.label, "nometrics"]
+        for row in ROWS if row.ceiling_detailed is not None
+    }
+
+    def failures(
+        changes: Counts = {}, *, stripped: Counts = stripped, base: Counts = head
+    ) -> list[tuple[str, str, str | None]]:
+        found = judge(ROWS, {**head, **changes}, stripped, base)
+        return [(failure.label, failure.variant, failure.other) for failure in found]
+
+    assert failures() == []
+    assert failures(base={}) == []
+
+    hybrid = ("W1[Hybrid]", "nometrics")
+    slower = {hybrid: head[hybrid] * 1021 // 1000}
+    assert slower[hybrid] < ROWS[2].ceiling
+    assert failures(slower, stripped=stripped | slower) == [(*hybrid, "base")]
+    # Equal without metrics, and 5% dearer with them.
+    slab = ("W1[Freelist]", "detailed")
+    assert failures(base=head | {slab: head[slab] * 100 // 105}) == [(*slab, "base")]
+    # A merge base that is just as high does not help a row above its ceiling.
+    shared = ("W6[SyncHybrid 1T]", "nometrics")
+    high = {shared: ROWS[-1].ceiling + 1}
+    assert failures(high, stripped=stripped | high, base=head | high) == [(*shared, None)]
+    assert failures({hybrid: head[hybrid] + 1}) == [(*hybrid, "stripped")]
+    assert failures({slab: head["W1[Freelist]", "nometrics"]}) == [(*slab, None)]
+    assert (*hybrid, None) in failures({hybrid: 0})
+
+    sizes = {label: (8, 8) for label, _, _ in SIZES}
+    table = markdown(head, stripped, head, sizes, {"w1_slab": (10, 8), "w2_churn": (10, None)})
+    assert table.count("(1.000000x)") == len(head) and "no base" not in table
+    assert "| w1_slab | 10 | 8 | 1.2500x |" in table and "| w2_churn | 10 | — | — |" in table
+    assert markdown(head, stripped, {}, sizes, {}).count("no base") == len(head)
+
+    check_distinct("w1_slab", [pathlib.Path("a/w1"), pathlib.Path("b/w1")])
+    try:
+        check_distinct("w1_slab", [pathlib.Path("a/w1"), pathlib.Path("b/w1"), pathlib.Path("a/../a/w1")])
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("one file was accepted for two trees")
+
+
 def main(argv: Sequence[str]) -> int:
-    ap = argparse.ArgumentParser(description="Check 0-byte and 0-Ir NoMetrics parity")
+    ap = argparse.ArgumentParser(description="Count the instructions of W1 to W6, and judge them")
     ap.add_argument("--selftest", action="store_true", help="Run offline selftests")
     ap.add_argument("--repo-root", default=".", help="Workspace root directory")
-    ap.add_argument("--base-dir", help="Optional merge-base checkout directory for W1-W5 Ir regression checks (<= 1.02)")
-    ap.add_argument("--work-dir", help="Temporary directory for uninstrumented build and outputs")
+    ap.add_argument("--base-dir", help="Optional checkout of the merge base to compare with")
+    ap.add_argument("--work-dir", help="Temporary directory for the stripped copy and the outputs")
     ap.add_argument("--summary-out", help="Optional Markdown file to append summary table to")
     args = ap.parse_args(argv)
 
@@ -727,296 +941,72 @@ def main(argv: Sequence[str]) -> int:
         encoding="utf-8",
     )
 
-    real_w1 = build_bench(repo_root, "w1_slab")
-    uninstr_w1 = build_bench(uninstr_dir, "w1_slab")
-    real_w2 = build_bench(repo_root, "w2_churn")
-    uninstr_w2 = build_bench(uninstr_dir, "w2_churn")
-    real_w3 = build_bench(repo_root, "w3_epoch")
-    uninstr_w3 = build_bench(uninstr_dir, "w3_epoch")
-    real_w4 = build_bench(repo_root, "w4_tlsf")
-    uninstr_w4 = build_bench(uninstr_dir, "w4_tlsf")
-    real_w5 = build_bench(repo_root, "w5_overaligned")
-    uninstr_w5 = build_bench(uninstr_dir, "w5_overaligned")
-    real_w6 = build_bench(repo_root, "w6_concurrent")
-    uninstr_w6 = build_bench(uninstr_dir, "w6_concurrent")
-
-    w1_fl_size_real = measure_size(real_w1, "--print-nometrics-size")
-    w1_fl_size_uninstr = measure_size(uninstr_w1, "--print-nometrics-size")
-    w1_fl_size_delta = w1_fl_size_real - w1_fl_size_uninstr
-
-    w1_bm_size_real = measure_size(real_w1, "--print-bitmap-nometrics-size")
-    w1_bm_size_uninstr = measure_size(uninstr_w1, "--print-bitmap-nometrics-size")
-    w1_bm_size_delta = w1_bm_size_real - w1_bm_size_uninstr
-
-    w1_hyb_size_real = measure_size(real_w1, "--print-hybrid-nometrics-size")
-    w1_hyb_size_uninstr = measure_size(uninstr_w1, "--print-hybrid-nometrics-size")
-    w1_hyb_size_delta = w1_hyb_size_real - w1_hyb_size_uninstr
-
-    w3_size_real = measure_size(real_w3)
-    w3_size_uninstr = measure_size(uninstr_w3)
-    w3_size_delta = w3_size_real - w3_size_uninstr
-
-    w4_size_real = measure_size(real_w4)
-    w4_size_uninstr = measure_size(uninstr_w4)
-    w4_size_delta = w4_size_real - w4_size_uninstr
-
-    w6_size_real = measure_size(real_w6)
-    w6_size_uninstr = measure_size(uninstr_w6)
-    w6_size_delta = w6_size_real - w6_size_uninstr
-
-    w1_fl_ir_nm = run_callgrind(
-        real_w1, "rarena_w1_freelist_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w1fl.nm.out"
-    )
-    w1_fl_ir_un = run_callgrind(
-        uninstr_w1, "rarena_w1_freelist_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w1fl.un.out"
-    )
-    w1_fl_ir_det = run_callgrind(
-        real_w1, "rarena_w1_freelist_hot_detailed", "--callgrind-detailed", work_dir / "cg.w1fl.det.out"
-    )
-    w1_fl_ir_delta = w1_fl_ir_nm - w1_fl_ir_un
-
-    w1_bm_ir_nm = run_callgrind(
-        real_w1, "rarena_w1_bitmap_hot_nometrics", "--callgrind-bitmap-nometrics", work_dir / "cg.w1bm.nm.out"
-    )
-    w1_bm_ir_un = run_callgrind(
-        uninstr_w1, "rarena_w1_bitmap_hot_nometrics", "--callgrind-bitmap-nometrics", work_dir / "cg.w1bm.un.out"
-    )
-    w1_bm_ir_det = run_callgrind(
-        real_w1, "rarena_w1_bitmap_hot_detailed", "--callgrind-bitmap-detailed", work_dir / "cg.w1bm.det.out"
-    )
-    w1_bm_ir_delta = w1_bm_ir_nm - w1_bm_ir_un
-
-    w1_hyb_ir_nm = run_callgrind(
-        real_w1, "rarena_w1_hybrid_hot_nometrics", "--callgrind-hybrid-nometrics", work_dir / "cg.w1hyb.nm.out"
-    )
-    w1_hyb_ir_un = run_callgrind(
-        uninstr_w1, "rarena_w1_hybrid_hot_nometrics", "--callgrind-hybrid-nometrics", work_dir / "cg.w1hyb.un.out"
-    )
-    w1_hyb_ir_det = run_callgrind(
-        real_w1, "rarena_w1_hybrid_hot_detailed", "--callgrind-hybrid-detailed", work_dir / "cg.w1hyb.det.out"
-    )
-    w1_hyb_ir_delta = w1_hyb_ir_nm - w1_hyb_ir_un
-
-    # The same trace through a thread-local handle: 1,000 pairs, so 2,000 slot lookups.
-    w1_tls_ir_nm = run_callgrind(
-        real_w1, "rarena_w1_tls_hybrid_hot_nometrics", "--callgrind-tls-nometrics", work_dir / "cg.w1tls.nm.out"
-    )
-    w1_tls_ir_per_op = (w1_tls_ir_nm - w1_hyb_ir_nm) / 2000
-
-    w2_fl_ir_nm = run_callgrind(
-        real_w2, "rarena_w2_freelist_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w2fl.nm.out"
-    )
-    w2_fl_ir_un = run_callgrind(
-        uninstr_w2, "rarena_w2_freelist_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w2fl.un.out"
-    )
-    w2_fl_ir_det = run_callgrind(
-        real_w2, "rarena_w2_freelist_hot_detailed", "--callgrind-detailed", work_dir / "cg.w2fl.det.out"
-    )
-    w2_fl_ir_delta = w2_fl_ir_nm - w2_fl_ir_un
-
-    w2_bm_ir_nm = run_callgrind(
-        real_w2, "rarena_w2_bitmap_hot_nometrics", "--callgrind-bitmap-nometrics", work_dir / "cg.w2bm.nm.out"
-    )
-    w2_bm_ir_un = run_callgrind(
-        uninstr_w2, "rarena_w2_bitmap_hot_nometrics", "--callgrind-bitmap-nometrics", work_dir / "cg.w2bm.un.out"
-    )
-    w2_bm_ir_det = run_callgrind(
-        real_w2, "rarena_w2_bitmap_hot_detailed", "--callgrind-bitmap-detailed", work_dir / "cg.w2bm.det.out"
-    )
-    w2_bm_ir_delta = w2_bm_ir_nm - w2_bm_ir_un
-
-    w2_hyb_ir_nm = run_callgrind(
-        real_w2, "rarena_w2_hybrid_hot_nometrics", "--callgrind-hybrid-nometrics", work_dir / "cg.w2hyb.nm.out"
-    )
-    w2_hyb_ir_un = run_callgrind(
-        uninstr_w2, "rarena_w2_hybrid_hot_nometrics", "--callgrind-hybrid-nometrics", work_dir / "cg.w2hyb.un.out"
-    )
-    w2_hyb_ir_det = run_callgrind(
-        real_w2, "rarena_w2_hybrid_hot_detailed", "--callgrind-hybrid-detailed", work_dir / "cg.w2hyb.det.out"
-    )
-    w2_hyb_ir_delta = w2_hyb_ir_nm - w2_hyb_ir_un
-
-    w3_ir_nm = run_callgrind(
-        real_w3, "rarena_w3_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w3.nm.out"
-    )
-    w3_ir_un = run_callgrind(
-        uninstr_w3, "rarena_w3_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w3.un.out"
-    )
-    w3_ir_det = run_callgrind(
-        real_w3, "rarena_w3_hot_detailed", "--callgrind-detailed", work_dir / "cg.w3.det.out"
-    )
-    w3_ir_delta = w3_ir_nm - w3_ir_un
-
-    w3_hyb_ir_nm = run_callgrind(
-        real_w3, "rarena_w3_hybrid_hot_nometrics", "--callgrind-hybrid-nometrics", work_dir / "cg.w3hyb.nm.out"
-    )
-    w3_hyb_ir_un = run_callgrind(
-        uninstr_w3, "rarena_w3_hybrid_hot_nometrics", "--callgrind-hybrid-nometrics", work_dir / "cg.w3hyb.un.out"
-    )
-    w3_hyb_ir_det = run_callgrind(
-        real_w3, "rarena_w3_hybrid_hot_detailed", "--callgrind-hybrid-detailed", work_dir / "cg.w3hyb.det.out"
-    )
-    w3_hyb_ir_delta = w3_hyb_ir_nm - w3_hyb_ir_un
-
-    w4_ir_nm = run_callgrind(
-        real_w4, "rarena_w4_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w4.nm.out"
-    )
-    w4_ir_un = run_callgrind(
-        uninstr_w4, "rarena_w4_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w4.un.out"
-    )
-    w4_ir_det = run_callgrind(
-        real_w4, "rarena_w4_hot_detailed", "--callgrind-detailed", work_dir / "cg.w4.det.out"
-    )
-    w4_ir_delta = w4_ir_nm - w4_ir_un
-
-    w4_hyb_ir_nm = run_callgrind(
-        real_w4, "rarena_w4_hybrid_hot_nometrics", "--callgrind-hybrid-nometrics", work_dir / "cg.w4hyb.nm.out"
-    )
-    w4_hyb_ir_un = run_callgrind(
-        uninstr_w4, "rarena_w4_hybrid_hot_nometrics", "--callgrind-hybrid-nometrics", work_dir / "cg.w4hyb.un.out"
-    )
-    w4_hyb_ir_det = run_callgrind(
-        real_w4, "rarena_w4_hybrid_hot_detailed", "--callgrind-hybrid-detailed", work_dir / "cg.w4hyb.det.out"
-    )
-    w4_hyb_ir_delta = w4_hyb_ir_nm - w4_hyb_ir_un
-
-    w5_ir_nm = run_callgrind(
-        real_w5, "rarena_w5_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w5.nm.out"
-    )
-    w5_ir_un = run_callgrind(
-        uninstr_w5, "rarena_w5_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w5.un.out"
-    )
-    w5_ir_det = run_callgrind(
-        real_w5, "rarena_w5_hot_detailed", "--callgrind-detailed", work_dir / "cg.w5.det.out"
-    )
-    w5_ir_delta = w5_ir_nm - w5_ir_un
-
-    w5_hyb_ir_nm = run_callgrind(
-        real_w5, "rarena_w5_hybrid_hot_nometrics", "--callgrind-hybrid-nometrics", work_dir / "cg.w5hyb.nm.out"
-    )
-    w5_hyb_ir_un = run_callgrind(
-        uninstr_w5, "rarena_w5_hybrid_hot_nometrics", "--callgrind-hybrid-nometrics", work_dir / "cg.w5hyb.un.out"
-    )
-    w5_hyb_ir_det = run_callgrind(
-        real_w5, "rarena_w5_hybrid_hot_detailed", "--callgrind-hybrid-detailed", work_dir / "cg.w5hyb.det.out"
-    )
-    w5_hyb_ir_delta = w5_hyb_ir_nm - w5_hyb_ir_un
-
-    w6_sync_ir_nm = run_callgrind(
-        real_w6, "rarena_w6_sync_hybrid_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w6sync.nm.out"
-    )
-    w6_sync_ir_un = run_callgrind(
-        uninstr_w6, "rarena_w6_sync_hybrid_hot_nometrics", "--callgrind-nometrics", work_dir / "cg.w6sync.un.out"
-    )
-    w6_sync_ir_det = run_callgrind(
-        real_w6, "rarena_w6_sync_hybrid_hot_detailed", "--callgrind-detailed", work_dir / "cg.w6sync.det.out"
-    )
-    w6_sync_ir_delta = w6_sync_ir_nm - w6_sync_ir_un
-
-    rows = [
-        "## NoMetrics Callgrind `Ir` & `size_of` Parity",
-        "",
-        "| Metric | `NoMetrics` | Uninstrumented | `DetailedMetrics` | Delta (`NoMetrics - Uninstr`) |",
-        "| :--- | ---: | ---: | ---: | ---: |",
-        f"| `size_of::<LocalSlabArena[Freelist]>()` (bytes) | {w1_fl_size_real} | {w1_fl_size_uninstr} | — | {w1_fl_size_delta} |",
-        f"| `size_of::<LocalSlabArena[Bitmap]>()` (bytes) | {w1_bm_size_real} | {w1_bm_size_uninstr} | — | {w1_bm_size_delta} |",
-        f"| `size_of::<LocalHybridArena>()` (bytes) | {w1_hyb_size_real} | {w1_hyb_size_uninstr} | — | {w1_hyb_size_delta} |",
-        f"| `size_of::<LocalEpochArena>()` (bytes) | {w3_size_real} | {w3_size_uninstr} | — | {w3_size_delta} |",
-        f"| `size_of::<LocalTlsfArena>()` (bytes) | {w4_size_real} | {w4_size_uninstr} | — | {w4_size_delta} |",
-        f"| `size_of::<SyncHybridArena>()` (bytes) | {w6_size_real} | {w6_size_uninstr} | — | {w6_size_delta} |",
-        f"| Callgrind `Ir` (W1 Slab Freelist 1k LIFO) | {w1_fl_ir_nm} | {w1_fl_ir_un} | {w1_fl_ir_det} | {w1_fl_ir_delta} |",
-        f"| Callgrind `Ir` (W1 Slab Bitmap 1k LIFO) | {w1_bm_ir_nm} | {w1_bm_ir_un} | {w1_bm_ir_det} | {w1_bm_ir_delta} |",
-        f"| Callgrind `Ir` (W1 Hybrid 1k LIFO) | {w1_hyb_ir_nm} | {w1_hyb_ir_un} | {w1_hyb_ir_det} | {w1_hyb_ir_delta} |",
-        f"| Callgrind `Ir` (W1 Hybrid 1k LIFO, TLS handle) | {w1_tls_ir_nm} | — | — | {w1_tls_ir_per_op:+.1f} per operation against a direct owner |",
-        f"| Callgrind `Ir` (W2 Slab Freelist 2k churn) | {w2_fl_ir_nm} | {w2_fl_ir_un} | {w2_fl_ir_det} | {w2_fl_ir_delta} |",
-        f"| Callgrind `Ir` (W2 Slab Bitmap 2k churn) | {w2_bm_ir_nm} | {w2_bm_ir_un} | {w2_bm_ir_det} | {w2_bm_ir_delta} |",
-        f"| Callgrind `Ir` (W2 Hybrid 2k churn) | {w2_hyb_ir_nm} | {w2_hyb_ir_un} | {w2_hyb_ir_det} | {w2_hyb_ir_delta} |",
-        f"| Callgrind `Ir` (W3 Epoch 64 frames) | {w3_ir_nm} | {w3_ir_un} | {w3_ir_det} | {w3_ir_delta} |",
-        f"| Callgrind `Ir` (W3 Hybrid::epoch 64 frames) | {w3_hyb_ir_nm} | {w3_hyb_ir_un} | {w3_hyb_ir_det} | {w3_hyb_ir_delta} |",
-        f"| Callgrind `Ir` (W4 TLSF 2 cycles) | {w4_ir_nm} | {w4_ir_un} | {w4_ir_det} | {w4_ir_delta} |",
-        f"| Callgrind `Ir` (W4 Hybrid 2 cycles) | {w4_hyb_ir_nm} | {w4_hyb_ir_un} | {w4_hyb_ir_det} | {w4_hyb_ir_delta} |",
-        f"| Callgrind `Ir` (W5 TLSF 1024 ops) | {w5_ir_nm} | {w5_ir_un} | {w5_ir_det} | {w5_ir_delta} |",
-        f"| Callgrind `Ir` (W5 Hybrid 1024 ops) | {w5_hyb_ir_nm} | {w5_hyb_ir_un} | {w5_hyb_ir_det} | {w5_hyb_ir_delta} |",
-        f"| Callgrind `Ir` (W6 SyncHybrid 1T 1k ops) | {w6_sync_ir_nm} | {w6_sync_ir_un} | {w6_sync_ir_det} | {w6_sync_ir_delta} |",
-    ]
-
-    errors = []
-    for label, delta in [
-        ("LocalSlabArena[Freelist]", w1_fl_size_delta),
-        ("LocalSlabArena[Bitmap]", w1_bm_size_delta),
-        ("LocalHybridArena", w1_hyb_size_delta),
-        ("LocalEpochArena", w3_size_delta),
-        ("LocalTlsfArena", w4_size_delta),
-        ("SyncHybridArena", w6_size_delta),
-    ]:
-        if delta != 0:
-            errors.append(f"{label} NoMetrics size_of delta is non-zero: {delta} bytes")
-    for name, tag, nm, un, det, delta in [
-        ("W1[Freelist]", "w1fl", w1_fl_ir_nm, w1_fl_ir_un, w1_fl_ir_det, w1_fl_ir_delta),
-        ("W1[Bitmap]", "w1bm", w1_bm_ir_nm, w1_bm_ir_un, w1_bm_ir_det, w1_bm_ir_delta),
-        ("W1[Hybrid]", "w1hyb", w1_hyb_ir_nm, w1_hyb_ir_un, w1_hyb_ir_det, w1_hyb_ir_delta),
-        ("W2[Freelist]", "w2fl", w2_fl_ir_nm, w2_fl_ir_un, w2_fl_ir_det, w2_fl_ir_delta),
-        ("W2[Bitmap]", "w2bm", w2_bm_ir_nm, w2_bm_ir_un, w2_bm_ir_det, w2_bm_ir_delta),
-        ("W2[Hybrid]", "w2hyb", w2_hyb_ir_nm, w2_hyb_ir_un, w2_hyb_ir_det, w2_hyb_ir_delta),
-        ("W3", "w3", w3_ir_nm, w3_ir_un, w3_ir_det, w3_ir_delta),
-        ("W3[Hybrid::epoch]", "w3hyb", w3_hyb_ir_nm, w3_hyb_ir_un, w3_hyb_ir_det, w3_hyb_ir_delta),
-        ("W4", "w4", w4_ir_nm, w4_ir_un, w4_ir_det, w4_ir_delta),
-        ("W4[Hybrid]", "w4hyb", w4_hyb_ir_nm, w4_hyb_ir_un, w4_hyb_ir_det, w4_hyb_ir_delta),
-        ("W5", "w5", w5_ir_nm, w5_ir_un, w5_ir_det, w5_ir_delta),
-        ("W5[Hybrid]", "w5hyb", w5_hyb_ir_nm, w5_hyb_ir_un, w5_hyb_ir_det, w5_hyb_ir_delta),
-        ("W6[SyncHybrid 1T]", "w6sync", w6_sync_ir_nm, w6_sync_ir_un, w6_sync_ir_det, w6_sync_ir_delta),
-    ]:
-        if delta != 0:
-            errors.append(f"{name} NoMetrics Callgrind Ir delta is non-zero: {delta} ({nm} vs {un})")
-            print_callgrind_fn_diff(
-                name, work_dir / f"cg.{tag}.nm.out", work_dir / f"cg.{tag}.un.out"
-            )
-        if nm <= 0 or det <= nm:
-            errors.append(f"{name} expected 0 < Ir(NoMetrics) < Ir(DetailedMetrics), got {nm} vs {det}")
-
-    if w1_tls_ir_nm <= 0:
-        errors.append(f"W1[Hybrid, TLS handle] expected Ir above 0, got {w1_tls_ir_nm}")
-
+    trees = {"head": repo_root, "stripped": uninstr_dir}
     if args.base_dir:
-        base_root = pathlib.Path(args.base_dir).resolve()
-        base_bins: dict[str, pathlib.Path] = {}
-        for label, bench_name, toggle_fn, flag, head_ir, out_tag in [
-            ("W1[Freelist]", "w1_slab", "rarena_w1_freelist_hot_nometrics", "--callgrind-nometrics", w1_fl_ir_nm, "w1fl"),
-            ("W1[Bitmap]", "w1_slab", "rarena_w1_bitmap_hot_nometrics", "--callgrind-bitmap-nometrics", w1_bm_ir_nm, "w1bm"),
-            ("W2[Freelist]", "w2_churn", "rarena_w2_freelist_hot_nometrics", "--callgrind-nometrics", w2_fl_ir_nm, "w2fl"),
-            ("W2[Bitmap]", "w2_churn", "rarena_w2_bitmap_hot_nometrics", "--callgrind-bitmap-nometrics", w2_bm_ir_nm, "w2bm"),
-            ("W3", "w3_epoch", "rarena_w3_hot_nometrics", "--callgrind-nometrics", w3_ir_nm, "w3"),
-            ("W4", "w4_tlsf", "rarena_w4_hot_nometrics", "--callgrind-nometrics", w4_ir_nm, "w4"),
-            ("W5", "w5_overaligned", "rarena_w5_hot_nometrics", "--callgrind-nometrics", w5_ir_nm, "w5"),
-        ]:
-            if (base_root / "rarena-allocator" / "benches" / f"{bench_name}.rs").exists():
-                if bench_name not in base_bins:
-                    base_bins[bench_name] = build_bench(base_root, bench_name)
-                base_ir = run_callgrind(
-                    base_bins[bench_name], toggle_fn, flag, work_dir / f"cg.{out_tag}.base.out"
-                )
-                ratio = head_ir / base_ir
-                rows.append(
-                    f"| {label} Regression `Ir` (`head / merge-base`, gate `<= 1.02`) | {head_ir} | {base_ir} (base) | — | {ratio:.6f}x |"
-                )
-                if ratio > 1.02:
-                    errors.append(
-                        f"{label} Callgrind Ir regression ratio {ratio:.6f} exceeds 1.02 ({head_ir} vs base {base_ir})"
-                    )
+        trees["base"] = pathlib.Path(args.base_dir).resolve()
 
-    rows.append("")
-    table = "\n".join(rows)
+    # Each tree builds into its own `target`: see `check_distinct`.
+    binaries: dict[tuple[str, str], pathlib.Path] = {}
+    for bench in dict.fromkeys(row.bench for row in ROWS):
+        for tree, root in trees.items():
+            if (root / "rarena-allocator" / "benches" / f"{bench}.rs").exists():
+                binaries[tree, bench] = build_bench(root, bench)
+        check_distinct(bench, [path for (_, name), path in binaries.items() if name == bench])
+
+    sizes = {
+        label: (measure_size(binaries["head", bench], flag), measure_size(binaries["stripped", bench], flag))
+        for label, bench, flag in SIZES
+    }
+    code = {
+        bench: (code_size(path), code_size(binaries["base", bench]) if ("base", bench) in binaries else None)
+        for (tree, bench), path in binaries.items() if tree == "head"
+    }
+
+    def out_file(tree: str, row: Row, variant: str) -> pathlib.Path:
+        return work_dir / f"cg.{row.symbol}.{variant}.{tree}.out"
+
+    counts: dict[str, dict[tuple[str, str], int]] = {"head": {}, "stripped": {}, "base": {}}
+    for row in ROWS:
+        for variant in row.ceilings():
+            measured = ["head"]
+            if variant == "nometrics" and row.ceiling_detailed is not None:
+                measured.append("stripped")
+            if "base" in trees and knows(trees["base"], row, variant):
+                measured.append("base")
+            for tree in measured:
+                counts[tree][row.label, variant] = run_callgrind(
+                    binaries[tree, row.bench],
+                    f"{row.symbol}_{variant}",
+                    f"{row.flag}-{variant}",
+                    out_file(tree, row, variant),
+                )
+
+    table = markdown(counts["head"], counts["stripped"], counts["base"], sizes, code)
     print(table)
     if args.summary_out:
         with open(args.summary_out, "a", encoding="utf-8") as f:
-            f.write(table + "\n")
+            f.write(table)
 
+    errors = [
+        f"{label}: metrics that are off change its size by {ours - theirs} bytes"
+        for label, (ours, theirs) in sizes.items() if ours != theirs
+    ]
+    rows = {row.label: row for row in ROWS}
+    for failure in judge(ROWS, counts["head"], counts["stripped"], counts["base"]):
+        errors.append(failure.text)
+        if failure.other:
+            row = rows[failure.label]
+            print_callgrind_fn_diff(
+                f"{failure.label} {failure.variant}",
+                out_file("head", row, failure.variant),
+                out_file(failure.other, row, failure.variant),
+                failure.other,
+            )
+    for error in errors:
+        print(f"ERROR: {error}", file=sys.stderr)
     if errors:
-        for err in errors:
-            print(f"ERROR: {err}", file=sys.stderr)
         return 1
-
-    print("check_nometrics_parity.py: PASS (0 bytes / 0 instructions delta)")
+    print("check_nometrics_parity.py: PASS")
     return 0
 
 
