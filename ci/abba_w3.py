@@ -15,10 +15,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import pathlib
 import statistics
 import subprocess
 import sys
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Mapping, Sequence, Tuple
 
 
 BOOTSTRAP_SEED = 0xB007_5747_0000_0001
@@ -160,6 +161,38 @@ def resolve_rerun_verdicts(initial: str, reruns: Sequence[str]) -> str:
     return "INCONCLUSIVE"
 
 
+def format_run(run: Mapping[str, object]) -> Tuple[str, str]:
+    """The geometric mean of a run and its confidence interval."""
+    if run["geom_mean"] is None:
+        return "n/a", "n/a"
+    return f"{run['geom_mean']:.4f}", f"[{run['ci_lo']:.4f}, {run['ci_hi']:.4f}]"
+
+
+def annotation(label: str, contender: str, report: Mapping[str, object]) -> str | None:
+    """The workflow command that makes GitHub show a gate that has decided nothing.
+
+    Such a gate does not fail: on shared runners it would fail most of the time, and nobody reads a
+    gate that is red by noise.
+    """
+    if report["threshold"] is None or report["final_verdict"] != "INCONCLUSIVE":
+        return None
+    title = f"{label} vs {contender} is inconclusive"
+    # A colon would end the title, and labels can have some.
+    for char, code in ("%", "%25"), (":", "%3A"), (",", "%2C"):
+        title = title.replace(char, code)
+    mean, interval = format_run(report["runs"][-1])
+    return f"::warning title={title}::{mean} {interval}, the threshold is {report['threshold']:.2f}"
+
+
+def tally(reports: Sequence[Mapping[str, object]]) -> str:
+    """How the gates of a job have ended. A row without a threshold is no gate."""
+    verdicts = [report["final_verdict"] for report in reports if report["threshold"] is not None]
+    return (
+        f"Rows with a threshold: {verdicts.count('PASS')} passed, {verdicts.count('FAIL')} failed, "
+        f"{verdicts.count('INCONCLUSIVE')} inconclusive."
+    )
+
+
 def run_selftest() -> int:
     # 1. Clean PASS
     good_blocks = [
@@ -197,6 +230,25 @@ def run_selftest() -> int:
     assert resolve_rerun_verdicts("INCONCLUSIVE", ["PASS", "PASS"]) == "PASS"
     assert resolve_rerun_verdicts("INCONCLUSIVE", ["PASS", "INCONCLUSIVE"]) == "INCONCLUSIVE"
     assert resolve_rerun_verdicts("INCONCLUSIVE", ["INCONCLUSIVE", "PASS"]) == "INCONCLUSIVE"
+
+    # 6. A gate that has decided nothing is shown, and counted
+    def report(verdict: str, threshold: float | None, mean: float | None = 1.2) -> Dict[str, object]:
+        run = {"geom_mean": mean, "ci_lo": 1.1, "ci_hi": 1.4}
+        return {"final_verdict": verdict, "threshold": threshold, "runs": [run]}
+
+    undecided = report("INCONCLUSIVE", 1.35)
+    assert annotation("W3[Hybrid::epoch]", "bumpalo", undecided) == (
+        "::warning title=W3[Hybrid%3A%3Aepoch] vs bumpalo is inconclusive::"
+        "1.2000 [1.1000, 1.4000], the threshold is 1.35"
+    )
+    assert annotation("W1", "rlsf", report("INCONCLUSIVE", 1.35, None)).endswith("::n/a n/a, the threshold is 1.35")
+    decided = [report("PASS", 1.35), report("FAIL", 1.35)]
+    noisy_row_without_gate = report("INCONCLUSIVE", None)
+    for quiet in (*decided, noisy_row_without_gate, report("INFORMATIONAL", None)):
+        assert annotation("W1", "rlsf", quiet) is None
+    assert tally([undecided, *decided, noisy_row_without_gate, report("PASS", 1.0)]) == (
+        "Rows with a threshold: 2 passed, 1 failed, 1 inconclusive."
+    )
 
     print("abba_w3.py selftest: OK")
     return 0
@@ -238,10 +290,15 @@ def main(argv: Sequence[str]) -> int:
     ap.add_argument("--samples", type=int, default=100, help="Samples per half-block (default: 100)")
     ap.add_argument("--json-out", help="Optional path to write JSON evaluation report")
     ap.add_argument("--enforce", action="store_true", help="Exit non-zero if final verdict is FAIL")
+    ap.add_argument("--tally", metavar="DIR", help="Only count the verdicts in the JSON reports of a directory")
     args = ap.parse_args(argv)
 
     if args.selftest:
         return run_selftest()
+    if args.tally:
+        reports = [json.loads(path.read_text(encoding="utf-8")) for path in pathlib.Path(args.tally).glob("*.json")]
+        print(f"\n{tally(reports)}")
+        return 0
 
     if not args.bench_bin or not args.contender:
         ap.error("--bench-bin and --contender are required unless --selftest is set")
@@ -277,15 +334,13 @@ def main(argv: Sequence[str]) -> int:
         with open(args.json_out, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=2)
 
-    last = runs[-1]
-    gm = f"{last['geom_mean']:.4f}" if last["geom_mean"] is not None else "n/a"
-    ci = (
-        f"[{last['ci_lo']:.4f}, {last['ci_hi']:.4f}]"
-        if last["ci_lo"] is not None and last["ci_hi"] is not None
-        else "n/a"
-    )
+    gm, ci = format_run(runs[-1])
     thr = f"<= {args.threshold:.2f}" if args.threshold is not None else "Informational"
     print(f"| {args.label} vs {args.contender} | {gm} | {ci} | {thr} | {final_verdict} |")
+    warning = annotation(args.label, args.contender, report)
+    if warning:
+        # Standard output is the Markdown summary. GitHub reads commands from standard error as well.
+        print(warning, file=sys.stderr)
 
     if args.enforce and final_verdict == "FAIL":
         return 1
