@@ -9,15 +9,16 @@ use std::alloc::Global;
 
 #[cfg(any(feature = "std", feature = "alloc"))]
 use super::options::BackingKind;
-#[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
-use super::options::{HugePageFallback, HugePagePolicy, is_valid_explicit_shift};
 use super::{
   error::InitError,
-  math::{abs_align_pad, align_down, bounded_prefault_end, checked_align_up},
-  options::{MemoryOptions, PreFault},
+  math::{abs_align_pad, align_down, checked_align_up},
+  options::MemoryOptions,
 };
 #[cfg(any(feature = "std", test))]
 use super::{math::granule_range_bytes, stats::PurgeReport};
+#[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
+use crate::page_policy::{HugePageFallback, HugePagePolicy, is_valid_explicit_shift};
+use crate::page_policy::{PreFault, bounded_prefault_end};
 
 enum RegionBacking {
   ExternalSlice,

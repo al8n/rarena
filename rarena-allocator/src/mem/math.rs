@@ -1,7 +1,5 @@
 //! MSRV 1.100.0 checked arithmetic and alignment helpers for the `mem` allocator surface.
 
-use super::options::PreFault;
-
 /// Maximum number of granules representable in the 28-bit `PageMapEntry` payload (`2^28 - 1`).
 pub(crate) const MAX_GRANULES: u32 = (1u32 << 28) - 1;
 
@@ -106,23 +104,6 @@ pub(crate) fn abs_align_pad(root_addr: usize, cand_off: usize, align: usize) -> 
   let cand_addr = root_addr.checked_add(cand_off)?;
   let rem = cand_addr & (align - 1);
   Some(if rem == 0 { 0 } else { align - rem })
-}
-
-/// Computes the overflow-proof exclusive end offset for prefaulting and locking `[meta .. end)`.
-#[inline]
-pub(crate) const fn bounded_prefault_end(
-  meta: usize,
-  policy: PreFault,
-  usable_len: usize,
-) -> usize {
-  match policy {
-    PreFault::None => 0,
-    PreFault::All => usable_len,
-    PreFault::Bytes(n) => {
-      let sum = meta.saturating_add(n);
-      if sum < usable_len { sum } else { usable_len }
-    }
-  }
 }
 
 /// Returns the number of `InternalMeta` granules needed to hold `desc_count` 64-byte descriptors.

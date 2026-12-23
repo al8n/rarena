@@ -31,6 +31,7 @@ pub(crate) mod sealed {
   pub trait Sealed {}
 }
 
+pub use crate::page_policy::{HugePageFallback, HugePagePolicy, PreFault};
 #[cfg(target_pointer_width = "32")]
 pub use config::GeometricClasses32;
 pub use config::{
@@ -62,9 +63,8 @@ pub use local::{
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub use options::FallbackGlobal;
 pub use options::{
-  BackingKind, DetailedMetrics, EpochOptions, HugePageFallback, HugePagePolicy, MemoryOptions,
-  MetricsPolicy, NoMetrics, OomPolicy, Options, PreFault, PurgeMode, ReturnError, SlabOptions,
-  SyncOptions, TlsfOptions,
+  BackingKind, DetailedMetrics, EpochOptions, MemoryOptions, MetricsPolicy, NoMetrics, OomPolicy,
+  Options, PurgeMode, ReturnError, SlabOptions, SyncOptions, TlsfOptions,
 };
 pub use stats::{
   ArenaStats, DiagnosticsSnapshot, EpochStats, MetricsSnapshot, PoolStats, PurgeReport, SlabStats,
