@@ -1,9 +1,9 @@
 <div align="center">
-<h1>ARENA</h1>
+<h1>Rarena</h1>
 </div>
 <div align="center">
 
-基于ARENA的无锁数据结构
+作为分配器使用的内存 arena，以及可以持久化到文件的无锁 arena
 
 [<img alt="github" src="https://img.shields.io/badge/github-al8n/rarena-8da0cb?style=for-the-badge&logo=Github" height="22">][Github-url]
 <img alt="LoC" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fgist.githubusercontent.com%2Fal8n%2F327b2a8aef9003246e45c6e47fe63937%2Fraw%2Frarena" height="22">
@@ -19,12 +19,76 @@
 
 </div>
 
-## Installation
+## 概述
+
+`rarena` 提供两类 arena，各由一个 feature 开启：
+
+- **`mem`**（默认开启）：实现 `core::alloc::Allocator` 的内存 arena。`Box`、`Vec` 以及所有接受分配器的集合都可以放进 arena。有单线程的版本，也有多线程共享的版本。
+- **`offset`**：无锁 arena，内存块以偏移量而不是地址标识。底层内存可以是映射的文件，进程重启后能够重新打开。
+
+两者都在 CI 中经过 Miri、Loom 与各种 sanitizer 的检查。
+
+## Crates
+
+| Crate | 说明 |
+|-------|------|
+| [`rarena`](rarena/) | 重新导出 `rarena-allocator` |
+| [`rarena-allocator`](rarena-allocator/) | 全部 arena 的实现 |
+
+## 快速开始
+
+```rust
+use std::sync::Arc;
+use rarena::mem::{LocalHybridArena, Options, SyncHybridArena};
+
+// 64 MiB 的地址空间，只有真正用到的部分才占用物理内存。
+let arena = LocalHybridArena::try_new(Options::new()).unwrap();
+let mut names = Vec::new_in(&arena);
+names.push("in the arena");
+
+// arena 的 `Arc` 同样是分配器，因此内存块可以交给其他线程。
+let shared = Arc::new(SyncHybridArena::try_new(Options::new()).unwrap());
+let page = Box::new_in([0u8; 4096], shared.clone());
+std::thread::spawn(move || drop(page)).join().unwrap();
+```
+
+开启 `offset` 之后：
+
+```rust
+use rarena::offset::{Allocator, Options, sync::Arena};
+
+let arena = Options::new()
+    .with_capacity(1024 * 1024)
+    .alloc::<Arena>()
+    .unwrap();
+
+let mut record = arena.alloc_uninit(5).unwrap();
+record.put_slice(b"hello").unwrap();
+// 无论 arena 映射到哪里，该内存块的偏移量都不变。
+let offset = record.commit().offset();
+```
+
+## 安装
 
 ```toml
 [dependencies]
-rarena = "0.4"
+rarena = "0.7"
 ```
+
+### Features
+
+| Feature          | 默认 | 说明                                                      |
+|------------------|------|-----------------------------------------------------------|
+| `std`            | 是   | 标准库，与 `alloc` 相互独立                               |
+| `alloc`          | 否   | `no_std`，使用 `alloc` crate                              |
+| `mem`            | 是   | 实现 `core::alloc::Allocator` 的内存 arena                |
+| `offset`         | 否   | 以偏移量寻址的无锁 arena                                  |
+| `memmap`         | 否   | 基于文件映射或匿名映射的 `offset` arena，需要 `std`       |
+| `allocator_api2` | 否   | 为 `offset` arena 实现 `allocator-api2` 的 trait          |
+| `serde`          | 否   | 序列化 `mem` 的选项、统计与诊断数据                       |
+| `tracing`        | 否   | 提供把统计数据输出为 `tracing` 事件的函数，由调用者触发   |
+
+`mem` 的各个引擎，以及 `offset` 的文件格式和空闲链表，见 [`rarena-allocator` 的 README](rarena-allocator/README.md)。
 
 #### License
 
@@ -36,7 +100,7 @@ See [LICENSE-APACHE](LICENSE-APACHE), [LICENSE-MIT](LICENSE-MIT) for details.
 Copyright (c) 2024 Al Liu.
 
 [Github-url]: https://github.com/al8n/rarena/
-[CI-url]: https://github.com/al8n/template/actions/workflows/template.yml
+[CI-url]: https://github.com/al8n/rarena/actions/workflows/ci.yml
 [doc-url]: https://docs.rs/rarena
 [crates-url]: https://crates.io/crates/rarena
 [codecov-url]: https://app.codecov.io/gh/al8n/rarena/

@@ -1,7 +1,23 @@
-# UNRELEASED
+# 0.7.0 (UNRELEASED)
+
+The last releases are 0.6.0 of `rarena-allocator` and 0.4.0 of `rarena`. All that they had is in the module
+`offset` now.
 
 `offset`, BREAKING CHANGES
 
+- The module stands behind the feature `offset`, which is not on by default. `sync::Arena` is
+  `offset::sync::Arena`, and so on. `memmap` needs `offset` and `std`, and turns neither of them on.
+- The oldest compiler is Rust 1.100.
+- A new file has format v1. Its header has 48 bytes instead of 24, so its data begins 24 bytes later. A
+  file of 0.4 to 0.6 still opens, but only for reading, unless
+  `with_legacy_v0_policy(LegacyV0Policy::ReadWriteCompat)` is set. It keeps its format, and
+  `with_format_version(FormatVersion::V0)` makes a new file in it.
+- `alloc_bytes` and `alloc_aligned_bytes` do not fill their bytes with zeros any more. `alloc_bytes_zeroed`
+  does, and so do all of them with `Options::with_zeroed(true)`.
+- `memory`, `data`, `allocated_memory`, `checksum` and all `get_*` of an `Allocator` are `unsafe`, because
+  somebody else can write to the same bytes meanwhile. The view that `as_read_only` gives of a read-only
+  arena has them as safe functions.
+- `checksum` takes a `core::hash::BuildHasher`. The re-export of `dbutils::checksum` is gone.
 - The default free list policy is `Freelist::Pessimistic` (best fit). It was `Freelist::Optimistic`.
 - `Allocator::dealloc` returns `true` for bytes that it has counted as discarded.
 - `Buffer` is sealed.
@@ -24,6 +40,11 @@
 
 `offset`, FEATURES
 
+- `alloc_uninit` reserves memory that nobody has written to, and `commit` hands it out. `alloc_contiguous`
+  reserves room for several values at once.
+- `SubBump` takes a chunk of an arena for one thread, which then allocates from it without an atomic
+  operation.
+- With format v1, the free spans are in lists by size, so finding one is `O(1)`.
 - `Options::with_huge_pages(HugePagePolicy::Transparent)`: on Linux, an anonymous arena begins at a
   huge page and gets them wherever the system has one, without any setup. `Allocator::huge_pages`
   tells what an arena got.
@@ -52,50 +73,31 @@
   of a new arena is on disk when the constructor returns. With `with_create(true)` and a capacity, a
   file that has nothing but zeros where the arena goes is treated as a new one.
 
-`mem`, BREAKING CHANGES
+`mem`, NEW
 
-- `SyncStats::stalled_queues_observed` and the field `sync_stalled_queues_observed` of the tracing
-  event are gone. A free from another thread can be recycled as soon as it has returned, whatever
-  other threads are in the middle of.
-- `EpochOptions::initial_chunks` is no reserve any more. An arena gives an empty chunk back if it can
-  serve a request only with that memory.
-- `ArenaStats::retained_region_frees` and `retained_fallback_frees`,
-  `DiagnosticsSnapshot::reentry_rejected_events`, their fields in the tracing events, and `InFlight` in
-  all errors but `DestroyError`. Nothing is retained or rejected any more, see below. `ControlError` has
-  no value: the control methods of a local arena always succeed.
+Arenas in memory that implement `core::alloc::Allocator`: a `Box`, a `Vec` and every other collection that
+takes an allocator can live in one. The feature `mem` is on by default.
 
-`mem`, FEATURES
-
-- `try_destroy` for the local arenas. It returns an arena that still has a live block. Dropping such an
-  arena loses its memory.
-- `losses()`: the regions that this process has lost in that way, their bytes, and the frees through a
-  thread-local handle that had no arena.
-- `ArenaStats::fallback_live_bytes`, `TlsfStats::short_spans`, `EpochStats::short_chunks` and
-  `DiagnosticsSnapshot::ignored_frees`, which counts the frees of pointers that the arena does not know.
-
-`mem`, FIXES
-
-- An arena with a pool refused sizes from 8 KiB to 1 MiB once it had no free run of 4 MiB, although it
-  could be almost empty. With the default options, a shared arena refused the 16th thread. Now a TLSF
-  span or an epoch chunk is only as long as it has to be if the pool has no longer run, and a block that
-  fits into no span gets granules of its own.
-- A local arena empties its caches before it refuses a request. An arena without a live block could
-  refuse half of its capacity.
-- With `FallbackGlobal`, a global allocator may itself use the local arena that calls it, at any time. A
-  free that came at such a moment was dropped, and its block was lost. Only a request that the arena
-  would have to pass on to the global allocator again is refused.
-- A shared arena could refuse a block although the same thread had just freed enough, if another thread
-  was looking for free memory at that moment.
-- A thread that finds every shard of a shared arena taken no longer looks for one at each allocation.
-- A shared arena with `FallbackGlobal` that is full no longer looks through all its shards at each
-  allocation.
-- `allocate_zeroed` of a huge block kept all other threads out of the pool while it wrote the zeros.
-- Each engine takes the memory for its descriptors when the arena is made: 64 bytes for each granule. An
-  engine that was used late took it from the middle of the free memory, and split it for ever.
-- On Linux, an arena with `HugePagePolicy::Transparent` begins at a huge page if it is long enough for
-  one. It could begin anywhere, and got one huge page less by that.
-- `with_mlock(true)` no longer fails for explicit huge pages beyond the limit for locked memory. They
-  stay in RAM without a lock, and no limit counts them.
+- `LocalArena` is for one thread, and threads share a `SyncArena`. Either takes one region of memory from the
+  system, from the global allocator or from you, and hands out blocks from nothing else. Without `std` and
+  `alloc`, a `LocalArena` works on a slice.
+- There are three engines: `Slab` for small objects of a few sizes, `Tlsf` for blocks of any size, and `Epoch`
+  for blocks that go at about the same time. An arena has one, two or all three of them over the same memory,
+  and each of the seven combinations has a name, `LocalHybridArena` for example.
+- A type of yours that implements `Config` fixes the rest at compile time: size classes, the length of a
+  granule, metrics, and whether a full arena asks the global allocator.
+- `Options` say how an arena is made: capacity, huge pages, pages that are in RAM beforehand, `mlock`, memory
+  that is overwritten when it is freed, and the limits of each engine. `Options::strict` is for an arena whose
+  memory is there and locked before the constructor returns. From then on, it asks neither the system nor the
+  global allocator for memory.
+- `footprint` tells how much memory an arena takes, before there is one. It finds every mistake in the options
+  that the constructor finds.
+- `&`, `Rc` and `Arc` of an arena are allocators too. `thread_local_arena!` and `static_arena!` make types
+  without a size that stand for an arena. `EpochView` leads to the epoch engine alone.
+- `reset` empties an arena with every block that was forgotten. `try_destroy` returns an arena that still has a
+  live block. Dropping such an arena loses its memory, and `losses` counts it.
+- `stats`, `take_diagnostics` and `purge` tell what an arena holds and give memory back. With the features
+  `tracing` and `serde`, the numbers are events or can be serialized.
 
 # 0.1.2 (January 6th, 2022)
 
