@@ -251,7 +251,7 @@ fn descriptors_never_split_the_pool<A: Arena>() {
     arena.purge();
 
     let pool = arena.pool();
-    assert_eq!(pool.largest_free_span_granules(), pool.free_granules());
+    assert_eq!(pool.longest_free_run(), pool.free_granules());
     let engines = [
       arena.stats().slab().is_some(),
       arena.stats().tlsf().is_some(),
@@ -259,7 +259,7 @@ fn descriptors_never_split_the_pool<A: Arena>() {
     ];
     let engines = engines.into_iter().filter(|&there| there).count();
     assert_eq!(
-      pool.internal_meta_active_bytes(),
+      pool.descriptor_bytes(),
       engines * capacity.div_ceil(64 * MIB) * GRANULE
     );
 
@@ -284,8 +284,8 @@ fn composite_serves_beside_survivors<A: Arena>() {
     let survivors = arena.free_all_but_each(span / filler, arena.fill(filler));
     arena.purge();
     let pool = arena.pool();
-    assert!(pool.free_granules() * 10 > pool.total_data_granules() * 6);
-    assert!((pool.largest_free_span_granules() as usize) < span / GRANULE);
+    assert!(pool.free_granules() * 10 > pool.granules() * 6);
+    assert!((pool.longest_free_run() as usize) < span / GRANULE);
 
     let count = CAPACITY / GRANULE;
     let buffers: Vec<Block> = (0..count)
@@ -305,7 +305,7 @@ fn composite_serves_beside_survivors<A: Arena>() {
     assert_eq!(arena.stats().tlsf().unwrap().short_spans(), 0);
     arena.purge();
     let pool = arena.pool();
-    assert_eq!(pool.largest_free_span_granules(), pool.free_granules());
+    assert_eq!(pool.longest_free_run(), pool.free_granules());
   }
 }
 
@@ -321,7 +321,7 @@ fn epoch_view_serves_from_single_granules<A: EpochArena>() {
     let opts = options(CAPACITY / 4).with_tlsf(tlsf).with_epoch(epoch);
     let arena = A::try_new(opts).unwrap();
     let kept = arena.free_all_but_each(2, arena.fill(GRANULE));
-    assert_eq!(arena.pool().largest_free_span_granules(), 1);
+    assert_eq!(arena.pool().longest_free_run(), 1);
 
     let count = CAPACITY / 6_400;
     let blocks: Vec<Block> = (0..count)
