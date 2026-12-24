@@ -7,10 +7,14 @@ use core::{
 use std::{alloc::Global, time::Instant};
 
 use rarena_allocator::mem::{
-  BackingKind, DefaultSlabClasses, DefaultTlsfProfile, DetailedMetrics, EpochOptions,
-  IntrusiveFreelist, LocalHybridArena, LocalTlsfArena, MemoryOptions, MetricsPolicy,
-  MetricsSnapshot, NoMetrics, Options, ReturnError, TlsfOptions,
+  BackingKind, Config, EpochOptions, Hybrid, LocalArena, LocalHybridArena, LocalTlsfArena,
+  MemoryOptions, MetricsSnapshot, Options, Tlsf, TlsfOptions,
 };
+
+#[path = "../tests/support/mod.rs"]
+mod support;
+
+use support::config::Detailed;
 
 const W4_SEED: u64 = 0x5241_5245_4E41_0004;
 const W4_ACC_INIT: u64 = 0xCAFE_BABE_DEAD_BEEF;
@@ -95,7 +99,7 @@ trait W4Target {
   unsafe fn dealloc(&mut self, ptr: NonNull<u8>, layout: Layout);
 }
 
-impl<M: MetricsPolicy> W4Target for LocalTlsfArena<'_, DefaultTlsfProfile, ReturnError, M> {
+impl<C: Config> W4Target for LocalArena<'_, C> {
   #[inline(always)]
   fn alloc(&mut self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
     Allocator::allocate(self, layout).map(NonNull::cast)
@@ -103,33 +107,7 @@ impl<M: MetricsPolicy> W4Target for LocalTlsfArena<'_, DefaultTlsfProfile, Retur
 
   #[inline(always)]
   unsafe fn dealloc(&mut self, ptr: NonNull<u8>, layout: Layout) {
-    // SAFETY: forwarded unchanged to LocalTlsfArena::deallocate.
-    unsafe { Allocator::deallocate(self, ptr, layout) };
-  }
-}
-
-impl<M: MetricsPolicy> W4Target
-  for LocalHybridArena<
-    '_,
-    DefaultSlabClasses,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    16,
-    13,
-    true,
-    true,
-    ReturnError,
-    M,
-  >
-{
-  #[inline(always)]
-  fn alloc(&mut self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
-    Allocator::allocate(self, layout).map(NonNull::cast)
-  }
-
-  #[inline(always)]
-  unsafe fn dealloc(&mut self, ptr: NonNull<u8>, layout: Layout) {
-    // SAFETY: forwarded unchanged to LocalHybridArena::deallocate.
+    // SAFETY: forwarded unchanged to LocalArena::deallocate.
     unsafe { Allocator::deallocate(self, ptr, layout) };
   }
 }
@@ -322,9 +300,7 @@ fn make_rarena_opts() -> Options {
 fn run_verify() {
   let mut small_live = Vec::with_capacity(W4_SMALL_PER_CYCLE);
 
-  let mut rarena =
-    LocalTlsfArena::<DefaultTlsfProfile, ReturnError, NoMetrics>::try_new(make_rarena_opts())
-      .expect("rarena TLSF init");
+  let mut rarena = LocalTlsfArena::try_new(make_rarena_opts()).expect("rarena TLSF init");
   let cks_rarena = run_w4_cycles(
     &mut rarena,
     &mut small_live,
@@ -336,25 +312,14 @@ fn run_verify() {
   )
   .expect("rarena W4 run");
   assert_eq!(cks_rarena, W4_REF_CHECKSUM, "rarena W4 checksum mismatch");
-  let st = rarena.stats().expect("stats");
+  let st = rarena.stats();
   assert_eq!(st.region_live_allocs(), 0);
   assert_eq!(st.fallback_live_allocs(), 0);
-  let diag = rarena.take_diagnostics().expect("diag");
+  let diag = rarena.take_diagnostics();
   assert_eq!(diag.oom_events(), 0);
   assert_eq!(diag.fallback_events(), 0);
 
-  let mut hybrid = LocalHybridArena::<
-    DefaultSlabClasses,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    16,
-    13,
-    true,
-    true,
-    ReturnError,
-    NoMetrics,
-  >::try_new(make_rarena_opts())
-  .expect("rarena hybrid init");
+  let mut hybrid = LocalHybridArena::try_new(make_rarena_opts()).expect("rarena hybrid init");
   let cks_hybrid = run_w4_cycles(
     &mut hybrid,
     &mut small_live,
@@ -369,10 +334,10 @@ fn run_verify() {
     cks_hybrid, W4_REF_CHECKSUM,
     "rarena hybrid W4 checksum mismatch"
   );
-  let h_st = hybrid.stats().expect("hybrid stats");
+  let h_st = hybrid.stats();
   assert_eq!(h_st.region_live_allocs(), 0);
   assert_eq!(h_st.fallback_live_allocs(), 0);
-  let h_diag = hybrid.take_diagnostics().expect("hybrid diag");
+  let h_diag = hybrid.take_diagnostics();
   assert_eq!(h_diag.oom_events(), 0);
   assert_eq!(h_diag.fallback_events(), 0);
 
@@ -389,13 +354,7 @@ fn run_verify() {
     neg_hybrid.is_err(),
     "corrupted hybrid W4 trace MUST be rejected before deallocation"
   );
-  assert_eq!(
-    hybrid
-      .stats()
-      .expect("hybrid stats after neg")
-      .region_live_allocs(),
-    0
-  );
+  assert_eq!(hybrid.stats().region_live_allocs(), 0);
 
   #[cfg(all(not(miri), not(target_family = "wasm"), any(unix, windows)))]
   {
@@ -480,13 +439,7 @@ fn run_verify() {
     neg.is_err(),
     "corrupted W4 trace MUST be rejected before deallocation"
   );
-  assert_eq!(
-    rarena
-      .stats()
-      .expect("stats after neg")
-      .region_live_allocs(),
-    0
-  );
+  assert_eq!(rarena.stats().region_live_allocs(), 0);
 
   // Separate op-counter harness measuring O(1) TLSF ops vs O(n) map-tag writes.
   let mut expected_tlsf_ops = None;
@@ -497,9 +450,8 @@ fn run_verify() {
     assert_eq!(map_writes, 2 * granules as usize);
   }
 
-  let sz_no = size_of::<LocalTlsfArena<'static, DefaultTlsfProfile, ReturnError, NoMetrics>>();
-  let sz_det =
-    size_of::<LocalTlsfArena<'static, DefaultTlsfProfile, ReturnError, DetailedMetrics>>();
+  let sz_no = size_of::<LocalTlsfArena<'static>>();
+  let sz_det = size_of::<LocalArena<'static, Detailed<Tlsf>>>();
   assert_eq!(
     sz_det - sz_no,
     size_of::<MetricsSnapshot>(),
@@ -720,16 +672,14 @@ fn run_abba_target<A: W4Target>(
 fn run_abba_json(variant: &str, contender: &str, max_blocks: usize, samples: usize) {
   match variant {
     "tlsf" => {
-      let mut rarena =
-        LocalTlsfArena::<DefaultTlsfProfile, ReturnError, NoMetrics>::try_new(make_rarena_opts())
-          .expect("rarena TLSF init");
+      let mut rarena = LocalTlsfArena::try_new(make_rarena_opts()).expect("rarena TLSF init");
       run_abba_target(
         &mut rarena,
         |a| {
-          let st = a.stats().expect("stats");
+          let st = a.stats();
           assert_eq!(st.region_live_allocs(), 0);
           assert_eq!(st.fallback_live_allocs(), 0);
-          let diag = a.take_diagnostics().expect("diag");
+          let diag = a.take_diagnostics();
           assert_eq!(diag.oom_events(), 0);
           assert_eq!(diag.fallback_events(), 0);
         },
@@ -739,25 +689,14 @@ fn run_abba_json(variant: &str, contender: &str, max_blocks: usize, samples: usi
       );
     }
     "hybrid" => {
-      let mut rarena = LocalHybridArena::<
-        DefaultSlabClasses,
-        IntrusiveFreelist,
-        DefaultTlsfProfile,
-        16,
-        13,
-        true,
-        true,
-        ReturnError,
-        NoMetrics,
-      >::try_new(make_rarena_opts())
-      .expect("rarena hybrid init");
+      let mut rarena = LocalHybridArena::try_new(make_rarena_opts()).expect("rarena hybrid init");
       run_abba_target(
         &mut rarena,
         |a| {
-          let st = a.stats().expect("stats");
+          let st = a.stats();
           assert_eq!(st.region_live_allocs(), 0);
           assert_eq!(st.fallback_live_allocs(), 0);
-          let diag = a.take_diagnostics().expect("diag");
+          let diag = a.take_diagnostics();
           assert_eq!(diag.oom_events(), 0);
           assert_eq!(diag.fallback_events(), 0);
         },
@@ -784,7 +723,7 @@ fn push_f64_array(out: &mut String, vals: &[f64]) {
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn rarena_w4_hot_nometrics(
-  arena: &mut LocalTlsfArena<'_, DefaultTlsfProfile, ReturnError, NoMetrics>,
+  arena: &mut LocalTlsfArena<'_>,
   small_live: &mut Vec<SmallEntry>,
 ) -> u64 {
   run_w4_cycles(arena, small_live, 2, 256, 256 * 1024, 64, false).expect("callgrind nometrics W4")
@@ -793,7 +732,7 @@ pub fn rarena_w4_hot_nometrics(
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn rarena_w4_hot_detailed(
-  arena: &mut LocalTlsfArena<'_, DefaultTlsfProfile, ReturnError, DetailedMetrics>,
+  arena: &mut LocalArena<'_, Detailed<Tlsf>>,
   small_live: &mut Vec<SmallEntry>,
 ) -> u64 {
   run_w4_cycles(arena, small_live, 2, 256, 256 * 1024, 64, false).expect("callgrind detailed W4")
@@ -801,11 +740,7 @@ pub fn rarena_w4_hot_detailed(
 
 fn run_callgrind_nometrics() {
   let mut storage = vec![MaybeUninit::<u8>::uninit(); 4 * 1024 * 1024];
-  let mut arena = LocalTlsfArena::<DefaultTlsfProfile, ReturnError, NoMetrics>::try_from_slice(
-    &mut storage,
-    Options::new(),
-  )
-  .expect("arena");
+  let mut arena = LocalTlsfArena::try_from_slice(&mut storage, Options::new()).expect("arena");
   let mut small_live = Vec::with_capacity(256);
   let cks = black_box(rarena_w4_hot_nometrics(&mut arena, &mut small_live));
   assert_ne!(cks, 0);
@@ -814,35 +749,20 @@ fn run_callgrind_nometrics() {
 fn run_callgrind_detailed() {
   let mut storage = vec![MaybeUninit::<u8>::uninit(); 4 * 1024 * 1024];
   let mut arena =
-    LocalTlsfArena::<DefaultTlsfProfile, ReturnError, DetailedMetrics>::try_from_slice(
-      &mut storage,
-      Options::new(),
-    )
-    .expect("arena");
+    LocalArena::<Detailed<Tlsf>>::try_from_slice(&mut storage, Options::new()).expect("arena");
   let mut small_live = Vec::with_capacity(256);
   let cks = black_box(rarena_w4_hot_detailed(&mut arena, &mut small_live));
   assert_ne!(cks, 0);
   println!(
     "counted {} allocations",
-    arena.stats().unwrap().metrics().unwrap().alloc_count()
+    arena.stats().metrics().unwrap().alloc_count()
   );
 }
 
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn rarena_w4_hybrid_hot_nometrics(
-  arena: &mut LocalHybridArena<
-    '_,
-    DefaultSlabClasses,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    16,
-    13,
-    true,
-    true,
-    ReturnError,
-    NoMetrics,
-  >,
+  arena: &mut LocalHybridArena<'_>,
   small_live: &mut Vec<SmallEntry>,
 ) -> u64 {
   run_w4_cycles(arena, small_live, 2, 256, 256 * 1024, 64, false)
@@ -852,18 +772,7 @@ pub fn rarena_w4_hybrid_hot_nometrics(
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn rarena_w4_hybrid_hot_detailed(
-  arena: &mut LocalHybridArena<
-    '_,
-    DefaultSlabClasses,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    16,
-    13,
-    true,
-    true,
-    ReturnError,
-    DetailedMetrics,
-  >,
+  arena: &mut LocalArena<'_, Detailed<Hybrid>>,
   small_live: &mut Vec<SmallEntry>,
 ) -> u64 {
   run_w4_cycles(arena, small_live, 2, 256, 256 * 1024, 64, false)
@@ -885,37 +794,16 @@ fn run_callgrind_hybrid(detailed: bool) {
     );
   let mut small_live = Vec::with_capacity(256);
   if detailed {
-    let mut arena = LocalHybridArena::<
-      DefaultSlabClasses,
-      IntrusiveFreelist,
-      DefaultTlsfProfile,
-      16,
-      13,
-      true,
-      true,
-      ReturnError,
-      DetailedMetrics,
-    >::try_from_slice(&mut storage, opts)
-    .expect("hybrid arena");
+    let mut arena =
+      LocalArena::<Detailed<Hybrid>>::try_from_slice(&mut storage, opts).expect("hybrid arena");
     let cks = black_box(rarena_w4_hybrid_hot_detailed(&mut arena, &mut small_live));
     assert_ne!(cks, 0);
     println!(
       "counted {} allocations",
-      arena.stats().unwrap().metrics().unwrap().alloc_count()
+      arena.stats().metrics().unwrap().alloc_count()
     );
   } else {
-    let mut arena = LocalHybridArena::<
-      DefaultSlabClasses,
-      IntrusiveFreelist,
-      DefaultTlsfProfile,
-      16,
-      13,
-      true,
-      true,
-      ReturnError,
-      NoMetrics,
-    >::try_from_slice(&mut storage, opts)
-    .expect("hybrid arena");
+    let mut arena = LocalHybridArena::try_from_slice(&mut storage, opts).expect("hybrid arena");
     let cks = black_box(rarena_w4_hybrid_hot_nometrics(&mut arena, &mut small_live));
     assert_ne!(cks, 0);
   }
@@ -924,10 +812,7 @@ fn run_callgrind_hybrid(detailed: bool) {
 fn main() {
   let args: Vec<String> = std::env::args().skip(1).collect();
   if args.iter().any(|a| a == "--print-nometrics-size") {
-    println!(
-      "{}",
-      size_of::<LocalTlsfArena<'static, DefaultTlsfProfile, ReturnError, NoMetrics>>()
-    );
+    println!("{}", size_of::<LocalTlsfArena<'static>>());
     return;
   }
   if args.iter().any(|a| a == "--callgrind-nometrics") {

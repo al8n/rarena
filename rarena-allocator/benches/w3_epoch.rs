@@ -9,10 +9,14 @@ use std::{alloc::Global, time::Instant};
 use allocator_api2_02::alloc::Allocator as Allocator2;
 use bumpalo::Bump;
 use rarena_allocator::mem::{
-  BackingKind, DefaultSlabClasses, DefaultTlsfProfile, DetailedMetrics, EpochOptions,
-  IntrusiveFreelist, LocalEpochArena, LocalHybridArena, LocalHybridRef, MemoryOptions,
-  MetricsPolicy, MetricsSnapshot, NoMetrics, Options, ReturnError, TlsfOptions,
+  BackingKind, Epoch, EpochOptions, EpochView, Hybrid, LocalArena, LocalEpochArena,
+  LocalHybridArena, MemoryOptions, MetricsSnapshot, Options, TlsfOptions,
 };
+
+#[path = "../tests/support/mod.rs"]
+mod support;
+
+use support::config::Detailed;
 
 const W3_SEED: u64 = 0x5241_5245_4E41_0003;
 const W3_ACC_INIT: u64 = 0xCAFE_BABE_DEAD_BEEF;
@@ -141,64 +145,47 @@ trait W3Target {
   fn epoch_boundary(&mut self);
 }
 
-impl<M: MetricsPolicy> W3Target for LocalEpochArena<'_, 16, true, true, ReturnError, M> {
-  type Alloc<'a>
-    = &'a Self
-  where
-    Self: 'a;
+macro_rules! w3_target {
+  (the arena: $($config:ty),*) => {$(
+    impl W3Target for LocalArena<'_, $config> {
+      type Alloc<'a>
+        = &'a Self
+      where
+        Self: 'a;
 
-  #[inline(always)]
-  fn alloc(&self) -> Self::Alloc<'_> {
-    self
-  }
+      #[inline(always)]
+      fn alloc(&self) -> Self::Alloc<'_> {
+        self
+      }
 
-  #[inline(always)]
-  fn epoch_boundary(&mut self) {
-    let _ = self.advance_epoch();
-  }
+      #[inline(always)]
+      fn epoch_boundary(&mut self) {
+        let _ = self.advance_epoch();
+      }
+    }
+  )*};
+  (its epoch view: $($config:ty),*) => {$(
+    impl W3Target for LocalArena<'_, $config> {
+      type Alloc<'a>
+        = EpochView<&'a Self>
+      where
+        Self: 'a;
+
+      #[inline(always)]
+      fn alloc(&self) -> Self::Alloc<'_> {
+        self.epoch()
+      }
+
+      #[inline(always)]
+      fn epoch_boundary(&mut self) {
+        let _ = self.advance_epoch();
+      }
+    }
+  )*};
 }
 
-impl<'b, M: MetricsPolicy> W3Target
-  for LocalHybridArena<
-    'b,
-    DefaultSlabClasses,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    16,
-    13,
-    true,
-    true,
-    ReturnError,
-    M,
-  >
-{
-  type Alloc<'a>
-    = LocalHybridRef<
-    'a,
-    'b,
-    DefaultSlabClasses,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    16,
-    13,
-    true,
-    true,
-    ReturnError,
-    M,
-  >
-  where
-    Self: 'a;
-
-  #[inline(always)]
-  fn alloc(&self) -> Self::Alloc<'_> {
-    self.epoch()
-  }
-
-  #[inline(always)]
-  fn epoch_boundary(&mut self) {
-    let _ = self.advance_epoch();
-  }
-}
+w3_target!(the arena: Epoch, Detailed<Epoch>);
+w3_target!(its epoch view: Hybrid, Detailed<Hybrid>);
 
 #[cfg(all(not(miri), not(target_family = "wasm"), any(unix, windows)))]
 #[derive(Clone, Copy)]
@@ -581,41 +568,28 @@ fn make_rarena_opts() -> Options {
 fn run_verify() {
   let mut bufs = Vec::with_capacity(14);
 
-  let mut rarena =
-    LocalEpochArena::<16, true, true, ReturnError, NoMetrics>::try_new(make_rarena_opts())
-      .expect("rarena init");
+  let mut rarena = LocalEpochArena::try_new(make_rarena_opts()).expect("rarena init");
   let cks_rarena =
     run_w3_frames(&mut rarena, &mut bufs, W3_FRAMES_PER_ITER, false).expect("rarena W3 run");
   assert_eq!(cks_rarena, W3_REF_CHECKSUM, "rarena W3 checksum mismatch");
-  let stats = rarena.stats().expect("stats");
+  let stats = rarena.stats();
   assert_eq!(stats.region_live_allocs(), 0);
   assert_eq!(stats.fallback_live_allocs(), 0);
-  let diag = rarena.take_diagnostics().expect("diag");
+  let diag = rarena.take_diagnostics();
   assert_eq!(diag.oom_events(), 0);
   assert_eq!(diag.fallback_events(), 0);
 
-  let mut hybrid = LocalHybridArena::<
-    DefaultSlabClasses,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    16,
-    13,
-    true,
-    true,
-    ReturnError,
-    NoMetrics,
-  >::try_new(make_rarena_opts())
-  .expect("rarena hybrid init");
+  let mut hybrid = LocalHybridArena::try_new(make_rarena_opts()).expect("rarena hybrid init");
   let cks_hybrid =
     run_w3_frames(&mut hybrid, &mut bufs, W3_FRAMES_PER_ITER, false).expect("rarena hybrid W3 run");
   assert_eq!(
     cks_hybrid, W3_REF_CHECKSUM,
     "rarena hybrid::epoch W3 checksum mismatch"
   );
-  let h_stats = hybrid.stats().expect("hybrid stats");
+  let h_stats = hybrid.stats();
   assert_eq!(h_stats.region_live_allocs(), 0);
   assert_eq!(h_stats.fallback_live_allocs(), 0);
-  let h_diag = hybrid.take_diagnostics().expect("hybrid diag");
+  let h_diag = hybrid.take_diagnostics();
   assert_eq!(h_diag.oom_events(), 0);
   assert_eq!(h_diag.fallback_events(), 0);
 
@@ -656,7 +630,7 @@ fn run_verify() {
     neg.is_err(),
     "frame-0 first fixed buffer head corruption MUST be rejected before deallocation"
   );
-  let stats_after_neg = rarena.stats().expect("stats after neg");
+  let stats_after_neg = rarena.stats();
   assert_eq!(stats_after_neg.region_live_allocs(), 0);
 
   let neg_hybrid = run_w3_frames(&mut hybrid, &mut bufs, 1, true);
@@ -664,17 +638,11 @@ fn run_verify() {
     neg_hybrid.is_err(),
     "hybrid frame-0 first fixed buffer head corruption MUST be rejected before deallocation"
   );
-  assert_eq!(
-    hybrid
-      .stats()
-      .expect("hybrid stats after neg")
-      .region_live_allocs(),
-    0
-  );
+  assert_eq!(hybrid.stats().region_live_allocs(), 0);
 
   // Verify 0-byte overhead for NoMetrics relative to DetailedMetrics.
-  let sz_no = size_of::<LocalEpochArena<'static, 16, true, true, ReturnError, NoMetrics>>();
-  let sz_det = size_of::<LocalEpochArena<'static, 16, true, true, ReturnError, DetailedMetrics>>();
+  let sz_no = size_of::<LocalEpochArena<'static>>();
+  let sz_det = size_of::<LocalArena<'static, Detailed<Epoch>>>();
   assert_eq!(
     sz_det - sz_no,
     size_of::<MetricsSnapshot>(),
@@ -833,16 +801,14 @@ fn run_abba_target<A: W3Target>(
 fn run_abba_json(variant: &str, contender: &str, max_blocks: usize, samples: usize) {
   match variant {
     "epoch" => {
-      let mut rarena =
-        LocalEpochArena::<16, true, true, ReturnError, NoMetrics>::try_new(make_rarena_opts())
-          .expect("rarena init");
+      let mut rarena = LocalEpochArena::try_new(make_rarena_opts()).expect("rarena init");
       run_abba_target(
         &mut rarena,
         |a| {
-          let stats = a.stats().expect("stats");
+          let stats = a.stats();
           assert_eq!(stats.region_live_allocs(), 0);
           assert_eq!(stats.fallback_live_allocs(), 0);
-          let diag = a.take_diagnostics().expect("diag");
+          let diag = a.take_diagnostics();
           assert_eq!(diag.oom_events(), 0);
           assert_eq!(diag.fallback_events(), 0);
         },
@@ -852,25 +818,14 @@ fn run_abba_json(variant: &str, contender: &str, max_blocks: usize, samples: usi
       );
     }
     "hybrid" => {
-      let mut rarena = LocalHybridArena::<
-        DefaultSlabClasses,
-        IntrusiveFreelist,
-        DefaultTlsfProfile,
-        16,
-        13,
-        true,
-        true,
-        ReturnError,
-        NoMetrics,
-      >::try_new(make_rarena_opts())
-      .expect("rarena hybrid init");
+      let mut rarena = LocalHybridArena::try_new(make_rarena_opts()).expect("rarena hybrid init");
       run_abba_target(
         &mut rarena,
         |a| {
-          let stats = a.stats().expect("stats");
+          let stats = a.stats();
           assert_eq!(stats.region_live_allocs(), 0);
           assert_eq!(stats.fallback_live_allocs(), 0);
-          let diag = a.take_diagnostics().expect("diag");
+          let diag = a.take_diagnostics();
           assert_eq!(diag.oom_events(), 0);
           assert_eq!(diag.fallback_events(), 0);
         },
@@ -896,17 +851,14 @@ fn push_f64_array(out: &mut String, vals: &[f64]) {
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub fn rarena_w3_hot_nometrics(
-  arena: &mut LocalEpochArena<'_, 16, true, true, ReturnError, NoMetrics>,
-  bufs: &mut Vec<FrameBuf>,
-) -> u64 {
+pub fn rarena_w3_hot_nometrics(arena: &mut LocalEpochArena<'_>, bufs: &mut Vec<FrameBuf>) -> u64 {
   run_w3_frames(arena, bufs, 64, false).expect("callgrind nometrics W3")
 }
 
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn rarena_w3_hot_detailed(
-  arena: &mut LocalEpochArena<'_, 16, true, true, ReturnError, DetailedMetrics>,
+  arena: &mut LocalArena<'_, Detailed<Epoch>>,
   bufs: &mut Vec<FrameBuf>,
 ) -> u64 {
   run_w3_frames(arena, bufs, 64, false).expect("callgrind detailed W3")
@@ -919,9 +871,7 @@ fn run_callgrind_nometrics() {
       .with_chunk_size(512 * 1024)
       .with_initial_chunks(4),
   );
-  let mut arena =
-    LocalEpochArena::<16, true, true, ReturnError, NoMetrics>::try_from_slice(&mut storage, opts)
-      .expect("arena");
+  let mut arena = LocalEpochArena::try_from_slice(&mut storage, opts).expect("arena");
   let mut bufs = Vec::with_capacity(14);
   let cks = black_box(rarena_w3_hot_nometrics(&mut arena, &mut bufs));
   assert_ne!(cks, 0);
@@ -934,35 +884,20 @@ fn run_callgrind_detailed() {
       .with_chunk_size(512 * 1024)
       .with_initial_chunks(4),
   );
-  let mut arena = LocalEpochArena::<16, true, true, ReturnError, DetailedMetrics>::try_from_slice(
-    &mut storage,
-    opts,
-  )
-  .expect("arena");
+  let mut arena = LocalArena::<Detailed<Epoch>>::try_from_slice(&mut storage, opts).expect("arena");
   let mut bufs = Vec::with_capacity(14);
   let cks = black_box(rarena_w3_hot_detailed(&mut arena, &mut bufs));
   assert_ne!(cks, 0);
   println!(
     "counted {} allocations",
-    arena.stats().unwrap().metrics().unwrap().alloc_count()
+    arena.stats().metrics().unwrap().alloc_count()
   );
 }
 
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn rarena_w3_hybrid_hot_nometrics(
-  arena: &mut LocalHybridArena<
-    '_,
-    DefaultSlabClasses,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    16,
-    13,
-    true,
-    true,
-    ReturnError,
-    NoMetrics,
-  >,
+  arena: &mut LocalHybridArena<'_>,
   bufs: &mut Vec<FrameBuf>,
 ) -> u64 {
   run_w3_frames(arena, bufs, 64, false).expect("callgrind nometrics W3 hybrid")
@@ -971,18 +906,7 @@ pub fn rarena_w3_hybrid_hot_nometrics(
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn rarena_w3_hybrid_hot_detailed(
-  arena: &mut LocalHybridArena<
-    '_,
-    DefaultSlabClasses,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    16,
-    13,
-    true,
-    true,
-    ReturnError,
-    DetailedMetrics,
-  >,
+  arena: &mut LocalArena<'_, Detailed<Hybrid>>,
   bufs: &mut Vec<FrameBuf>,
 ) -> u64 {
   run_w3_frames(arena, bufs, 64, false).expect("callgrind detailed W3 hybrid")
@@ -999,37 +923,16 @@ fn run_callgrind_hybrid(detailed: bool) {
     .with_tlsf(TlsfOptions::new().with_span_size(256 * 1024));
   let mut bufs = Vec::with_capacity(14);
   if detailed {
-    let mut arena = LocalHybridArena::<
-      DefaultSlabClasses,
-      IntrusiveFreelist,
-      DefaultTlsfProfile,
-      16,
-      13,
-      true,
-      true,
-      ReturnError,
-      DetailedMetrics,
-    >::try_from_slice(&mut storage, opts)
-    .expect("hybrid arena");
+    let mut arena =
+      LocalArena::<Detailed<Hybrid>>::try_from_slice(&mut storage, opts).expect("hybrid arena");
     let cks = black_box(rarena_w3_hybrid_hot_detailed(&mut arena, &mut bufs));
     assert_ne!(cks, 0);
     println!(
       "counted {} allocations",
-      arena.stats().unwrap().metrics().unwrap().alloc_count()
+      arena.stats().metrics().unwrap().alloc_count()
     );
   } else {
-    let mut arena = LocalHybridArena::<
-      DefaultSlabClasses,
-      IntrusiveFreelist,
-      DefaultTlsfProfile,
-      16,
-      13,
-      true,
-      true,
-      ReturnError,
-      NoMetrics,
-    >::try_from_slice(&mut storage, opts)
-    .expect("hybrid arena");
+    let mut arena = LocalHybridArena::try_from_slice(&mut storage, opts).expect("hybrid arena");
     let cks = black_box(rarena_w3_hybrid_hot_nometrics(&mut arena, &mut bufs));
     assert_ne!(cks, 0);
   }
@@ -1038,10 +941,7 @@ fn run_callgrind_hybrid(detailed: bool) {
 fn main() {
   let args: Vec<String> = std::env::args().skip(1).collect();
   if args.iter().any(|a| a == "--print-nometrics-size") {
-    println!(
-      "{}",
-      size_of::<LocalEpochArena<'static, 16, true, true, ReturnError, NoMetrics>>()
-    );
+    println!("{}", size_of::<LocalEpochArena<'static>>());
     return;
   }
   if args.iter().any(|a| a == "--callgrind-nometrics") {
