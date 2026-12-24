@@ -239,6 +239,10 @@ def strip_metrics_from_inner_rs(source: str) -> str:
     if source.count(snapshot) != 2:
         raise ValueError("Expected exactly two metrics snapshots")
     out = source.replace(snapshot, "      metrics: None,\n")
+    reset = "    self.counts.metrics.record_reset();\n"
+    if out.count(reset) != 2:
+        raise ValueError("Expected exactly two resets of the metrics")
+    out = out.replace(reset, "")
     if re.search(r"\.\s*metrics\b|\bMETRICS_ENABLED\b|\brecord_(?!hugepage_fallback\b|purge\b|scavenge\b)", out):
         raise ValueError("Residual metrics instrumentation remained after stripping local/inner.rs")
     check_phys_len_items(out, 2)
@@ -262,7 +266,7 @@ def strip_metrics_from_sync_rs(source: str) -> str:
             1,
         ),
         (
-            "  const METRICS_ENABLED: bool = <C::Metrics as MetricsPolicy>::ENABLED;\n",
+            "  const METRICS_ENABLED: bool = <C::Metrics as Metrics>::ENABLED;\n",
             "",
             1,
         ),
@@ -329,6 +333,7 @@ def strip_metrics_from_sync_rs(source: str) -> str:
             "    let metrics = None;\n",
             1,
         ),
+        ("    self.global_metrics.record_reset();\n", "", 1),
     ]
     for old, new, expected_count in replacements:
         if out.count(old) != expected_count:
