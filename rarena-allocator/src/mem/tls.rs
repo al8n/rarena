@@ -37,24 +37,18 @@
 ))]
 // END_TLS_TARGET_CFG
 
-use core::{
-  alloc::{AllocError, Allocator, Layout},
-  cell::Cell,
-  marker::PhantomData,
-  ptr::NonNull,
-};
-use std::{alloc::Global, thread::LocalKey};
+use core::{cell::Cell, ptr::NonNull};
+use std::{boxed::Box, thread::LocalKey};
 
 use super::{
-  error::{DestroyError, InitError, ResetError, TlsControlError, TlsResetError},
-  local::{
-    Access, Entry, LocalArenaBackend, LocalCell, LocalEpochBackend, LocalSlabBackend,
-    LocalTlsfCompositeBackend,
-  },
-  losses,
-  options::{Options, PurgeMode},
-  stats::{ArenaStats, DiagnosticsSnapshot, PurgeReport},
+  config::Config,
+  error::{Busy, DestroyError, InitError},
+  handle::{ArenaSlot, try_box},
+  local::LocalArena,
+  options::Options,
 };
+
+pub use std::thread_local;
 
 // Set when the first slot that has held an arena is dropped at the end of its
 // thread. From then on `init` refuses: nothing promises that the destructor of a
@@ -75,55 +69,26 @@ fn mark_terminated() {
   let _ = TEARDOWN_TERMINATED.try_with(|flag| flag.set(true));
 }
 
-/// Native thread-local owner used by the generated handle.
+/// The slot behind a thread-local handle.
 ///
 /// It changes only between two complete states: with an arena, and without one. Making an arena and
 /// dropping it can run code of a user, in a global allocator, and that code may use the handle.
 #[doc(hidden)]
-pub struct TlsSlot<A: LocalArenaBackend + 'static> {
-  arena: Cell<Option<NonNull<LocalCell<A>>>>,
+pub struct ThreadSlot<C: Config> {
+  arena: Cell<Option<NonNull<LocalArena<'static, C>>>>,
   /// Whether the slot has ever held an arena.
   used: Cell<bool>,
 }
 
 #[allow(
   clippy::new_without_default,
-  reason = "This constructor is a low-level helper for native TLS initialization"
+  reason = "a part of the macro, which needs a constant"
 )]
-impl<A: LocalArenaBackend + 'static> TlsSlot<A> {
-  /// Create an uninitialized slot without allocating or registering callbacks.
-  ///
-  /// This low-level macro helper is only for initializing a native TLS key.
-  /// Dropping a slot that never held an arena has no effect on the thread. After
-  /// one that did is dropped, no key can initialize a new arena on that thread.
-  /// Arenas in other slots stay usable. Use the generated handle's
-  /// `try_destroy()` to release an arena and allow subsequent reinitialization.
+impl<C: Config> ThreadSlot<C> {
   pub const fn new() -> Self {
     Self {
       arena: Cell::new(None),
       used: Cell::new(false),
-    }
-  }
-
-  /// The arena, for one operation.
-  #[inline]
-  fn cell(&self) -> Result<&LocalCell<A>, TlsControlError> {
-    match self.arena.get() {
-      // SAFETY: `init` has written the cell. Only `release` frees it, after `try_destroy` has seen that
-      // no operation waits for `Global`, or when the thread ends. An operation that does not wait lets
-      // no other code run, so none can release the cell under it.
-      Some(cell) => Ok(unsafe { cell.as_ref() }),
-      None => Err(Self::without_arena()),
-    }
-  }
-
-  /// Why a slot without an arena refuses: the thread is ending, or `init` was not called.
-  #[cold]
-  fn without_arena() -> TlsControlError {
-    if is_terminated() {
-      TlsControlError::ThreadTeardown
-    } else {
-      TlsControlError::NotInitialized
     }
   }
 
@@ -138,40 +103,14 @@ impl<A: LocalArenaBackend + 'static> TlsSlot<A> {
     Ok(())
   }
 
-  fn init(&self, opts: Options) -> Result<(), InitError> {
-    self.accepts()?;
-    let arena = LocalCell::new(A::try_owned(opts, super::local::OwnerToken(()))?);
-    // Fallible, where a `Box` would abort.
-    let layout = Layout::new::<LocalCell<A>>();
-    let storage = Global
-      .allocate(layout)
-      .map_err(|_| InitError::AllocationFailed)?
-      .cast::<LocalCell<A>>();
-    // `Global` can have called code that has initialized the slot.
-    if let Err(err) = self.accepts() {
-      // SAFETY: `Global` returned the storage for this layout, and nobody else knows it.
-      unsafe { Global.deallocate(storage.cast(), layout) };
-      return Err(err);
+  pub fn try_destroy(&self) -> Result<(), DestroyError> {
+    let arena = self.get().ok_or(DestroyError::NoArena)?;
+    if arena.is_in_use() {
+      return Err(DestroyError::InUse);
     }
-    // SAFETY: The storage is unique, with precisely this size and alignment.
-    unsafe { storage.as_ptr().write(arena) };
-    self.arena.set(Some(storage));
-    self.used.set(true);
-    Ok(())
-  }
-
-  fn try_destroy(&self) -> Result<(), DestroyError> {
-    let cell = self.cell().map_err(|err| match err {
-      TlsControlError::NotInitialized => DestroyError::NotInitialized,
-      TlsControlError::ThreadTeardown => DestroyError::ThreadTeardown,
-    })?;
-    if cell.global_calls.get() != 0 {
-      return Err(DestroyError::InFlight);
-    }
-    // SAFETY: No operation is under way, and no other code runs until this line is done.
-    let live_allocs = unsafe { &*cell.inner.get() }.total_live_allocs();
+    let live_allocs = arena.live_allocs();
     if live_allocs != 0 {
-      return Err(DestroyError::Busy { live_allocs });
+      return Err(DestroyError::Busy(Busy::new(live_allocs, ())));
     }
     self.release();
     Ok(())
@@ -180,33 +119,57 @@ impl<A: LocalArenaBackend + 'static> TlsSlot<A> {
   /// Takes the arena out of the slot, and drops it only then. If one of its blocks is still live, its
   /// memory is lost.
   fn release(&self) {
-    if let Some(cell) = self.arena.take() {
-      // SAFETY: `init` wrote the cell into storage that `Global` returned for precisely this type, and
-      // nobody uses it any more.
-      drop(unsafe { Box::from_raw(cell.as_ptr()) });
+    if let Some(arena) = self.arena.take() {
+      // SAFETY: `try_box` wrote the arena into storage that `Global` returned for precisely this type,
+      // and nobody uses it any more.
+      drop(unsafe { Box::from_raw(arena.as_ptr()) });
     }
   }
 }
 
-impl<A: LocalArenaBackend + 'static> Drop for TlsSlot<A> {
+impl<C: Config> ArenaSlot for ThreadSlot<C> {
+  type Arena = LocalArena<'static, C>;
+
+  fn init(&self, opts: Options) -> Result<(), InitError> {
+    self.accepts()?;
+    let arena = try_box(LocalArena::try_new(opts)?)?;
+    // `Global` can have called code that has initialized the slot.
+    if let Err(err) = self.accepts() {
+      // SAFETY: `try_box` has just returned the storage, and nobody else knows it.
+      drop(unsafe { Box::from_raw(arena.as_ptr()) });
+      return Err(err);
+    }
+    self.arena.set(Some(arena));
+    self.used.set(true);
+    Ok(())
+  }
+
+  #[inline]
+  fn get(&self) -> Option<&Self::Arena> {
+    // SAFETY: `init` has written the arena. Only `release` frees it: after `try_destroy` has seen that
+    // nobody uses it, or when the thread ends. An operation of its allocator lets other code run only
+    // while it waits for `Global`, and that counts as a use.
+    self.arena.get().map(|arena| unsafe { arena.as_ref() })
+  }
+
+  #[inline]
+  fn with<R>(&self, f: impl FnOnce(&Self::Arena) -> R) -> Option<R> {
+    let arena = self.get()?;
+    Some(arena.while_in_use(|| f(arena)))
+  }
+}
+
+impl<C: Config> Drop for ThreadSlot<C> {
   /// The slots of a thread are dropped one after the other when it ends, and each
   /// releases its own arena. Like dropping any `Box` in a thread-local, that may call
   /// the global allocator.
   fn drop(&mut self) {
-    // A standalone slot, or a handle that was asked but never initialized, says nothing about the
-    // thread.
+    // A handle that was asked but never initialized says nothing about the thread.
     if self.used.get() {
       mark_terminated();
       self.release();
     }
   }
-}
-
-/// Implementation detail of the macro. The macro owns one static key per tag.
-#[doc(hidden)]
-pub struct TlsKey<A: LocalArenaBackend + 'static> {
-  slot: &'static LocalKey<TlsSlot<A>>,
-  _marker: PhantomData<*mut A>,
 }
 
 // Even a const-initialized slot with Drop can call std's opaque TLS destructor
@@ -215,38 +178,33 @@ pub struct TlsKey<A: LocalArenaBackend + 'static> {
 // an address, so arena operations and Box destruction remain outside this
 // boundary and visible to the no-panic checks.
 //
-// The caller must pass a pointer derived from a &'static LocalKey<TlsSlot<A>>
-// with the same A as this invocation.
+// The caller must pass a pointer derived from a &'static LocalKey<ThreadSlot<C>>
+// with the same C as this invocation.
 #[inline]
-unsafe extern "C" fn lookup_slot<A: LocalArenaBackend + 'static>(
+unsafe extern "C" fn lookup_slot<C: Config>(
   key: *const core::ffi::c_void,
 ) -> *const core::ffi::c_void {
   // SAFETY: The caller guarantees the original key type and static lifetime.
-  let key = unsafe { &*key.cast::<LocalKey<TlsSlot<A>>>() };
+  let key = unsafe { &*key.cast::<LocalKey<ThreadSlot<C>>>() };
   key
     .try_with(core::ptr::from_ref)
     .unwrap_or(core::ptr::null())
     .cast()
 }
 
-/// Counts the call if it was a free, which has found no arena.
-#[cold]
+/// Runs `f` on the slot of this thread. `None` if the slot is gone, because the thread is ending.
+///
+/// # Safety
+/// The key belongs to one handle alone, and it is initialized with a constant.
+#[doc(hidden)]
 #[inline]
-fn refused(err: TlsControlError, free: Option<NonNull<u8>>) -> TlsControlError {
-  if free.is_some() {
-    losses::record_late_free();
-  }
-  err
-}
-
-#[inline]
-fn with_tls_slot<A: LocalArenaBackend + 'static, U>(
-  key: &'static LocalKey<TlsSlot<A>>,
-  f: impl FnOnce(&TlsSlot<A>) -> U,
-) -> Result<U, TlsControlError> {
-  // SAFETY: `key` is a static reference to the slot for this exact `A`.
+pub unsafe fn with_slot<C: Config, R>(
+  key: &'static LocalKey<ThreadSlot<C>>,
+  f: impl FnOnce(&ThreadSlot<C>) -> R,
+) -> Option<R> {
+  // SAFETY: `key` is a static reference to the slot for this exact `C`.
   // The pointer casts preserve the provenance of the key and returned slot.
-  let ptr = unsafe { lookup_slot::<A>(core::ptr::from_ref(key).cast()) }.cast::<TlsSlot<A>>();
+  let ptr = unsafe { lookup_slot::<C>(core::ptr::from_ref(key).cast()) }.cast::<ThreadSlot<C>>();
   // SAFETY: On the supported native TLS targets, a successful lookup of our
   // private const slot points to stable storage on this thread until its TLS
   // destructor runs. That destructor cannot interleave with this synchronous
@@ -254,771 +212,158 @@ fn with_tls_slot<A: LocalArenaBackend + 'static, U>(
   // never the slot. Nested calls share the slot via Cells. The pointer is
   // neither cached nor sent across threads, and `f`'s result cannot borrow
   // its short-lived argument.
-  let slot = unsafe { ptr.as_ref() }.ok_or(TlsControlError::ThreadTeardown)?;
-  Ok(f(slot))
+  unsafe { ptr.as_ref() }.map(f)
 }
 
-impl<A: LocalArenaBackend + 'static> TlsKey<A> {
-  /// Bind a generated handle to its private native TLS key.
-  ///
-  /// # Safety
-  /// The key must be the private, const-initialized slot of a unique handle
-  /// definition. Initialization must neither call arbitrary code nor unwind.
-  pub const unsafe fn new(slot: &'static LocalKey<TlsSlot<A>>) -> Self {
-    Self {
-      slot,
-      _marker: PhantomData,
-    }
-  }
-
-  #[inline]
-  fn slot<U>(&self, f: impl FnOnce(&TlsSlot<A>) -> U) -> Result<U, TlsControlError> {
-    with_tls_slot(self.slot, f)
-  }
-
-  /// Initialize this thread's slot with a new owned arena.
-  #[inline]
-  pub fn init(&self, opts: Options) -> Result<(), InitError> {
-    self
-      .slot(|slot| slot.init(opts))
-      .map_err(|_| InitError::ThreadTeardown)?
-  }
-
-  /// Release the arena if no live allocations remain, permitting reinitialization.
-  #[inline]
-  pub fn try_destroy(&self) -> Result<(), DestroyError> {
-    self
-      .slot(TlsSlot::try_destroy)
-      .map_err(|_| DestroyError::ThreadTeardown)?
-  }
-
-  /// Snapshot the calling thread's capacity, ownership gauges and optional metrics.
-  #[inline]
-  pub fn stats(&self) -> Result<ArenaStats, TlsControlError> {
-    self.with_access(None, |access| access.backend().stats())
-  }
-
-  /// Drain diagnostic events while preserving ownership gauges and cumulative metrics.
-  #[inline]
-  pub fn take_diagnostics(&self) -> Result<DiagnosticsSnapshot, TlsControlError> {
-    self.with_access(None, |access| access.take_diagnostics())
-  }
-
-  /// Return cached chunks to the pool and optionally release free physical pages.
-  #[inline]
-  pub fn purge(&self, mode: PurgeMode) -> Result<PurgeReport, TlsControlError> {
-    self.with_access(None, |access| access.backend().purge(mode))
-  }
-}
-
-impl<A: LocalEpochBackend + 'static> TlsKey<A> {
-  /// Return the epoch-view key bound to this same native TLS slot.
-  #[inline]
-  pub const fn epoch_key(&self) -> TlsEpochKey<A> {
-    TlsEpochKey {
-      slot: self.slot,
-      _marker: PhantomData,
-    }
-  }
-
-  /// Seal the active epoch while preserving all live blocks.
-  #[inline]
-  pub fn advance_epoch(&self) -> Result<(), TlsControlError> {
-    self.with_access(None, |access| access.backend().advance_epoch())
-  }
-
-  /// Recycle epoch chunks that have no live allocations.
-  #[inline]
-  pub fn reset_idle(&self) -> Result<(), TlsControlError> {
-    self.with_access(None, |access| access.backend().reset_idle())
-  }
-
-  /// Reset every epoch chunk, failing without mutation if any epoch block remains live.
-  #[inline]
-  pub fn try_reset_all(&self) -> Result<(), TlsResetError> {
-    self
-      .with_access(None, |access| access.backend().try_reset_all())
-      .map_err(|err| match err {
-        TlsControlError::NotInitialized => TlsResetError::NotInitialized,
-        TlsControlError::ThreadTeardown => TlsResetError::ThreadTeardown,
-      })?
-      .map_err(|ResetError::Busy { live_allocs }| TlsResetError::Busy { live_allocs })
-  }
-}
-
-impl<A: LocalSlabBackend + 'static> TlsKey<A> {
-  /// Update the per-class cached empty-page limit and immediately retire any excess cached pages.
-  #[inline]
-  pub fn set_slab_empty_page_cache_limit(&self, limit: usize) -> Result<(), TlsControlError> {
-    self.with_access(None, |access| {
-      access.backend().set_slab_empty_page_cache_limit(limit)
-    })
-  }
-}
-
-impl<A: LocalTlsfCompositeBackend + 'static> TlsKey<A> {
-  /// Update the composite TLSF cached empty-span limit and immediately retire any excess cached
-  /// spans back to `GranulePool`.
-  #[inline]
-  pub fn set_tlsf_empty_span_cache_limit(&self, limit: usize) -> Result<(), TlsControlError> {
-    self.with_access(None, |access| {
-      access.backend().set_tlsf_empty_span_cache_limit(limit)
-    })
-  }
-}
-
-impl<A: LocalArenaBackend + 'static> Entry for TlsKey<A> {
-  const EPOCH_VIEW: bool = false;
-  type Arena = A;
-  type Error = TlsControlError;
-
-  #[inline]
-  fn with_access<U>(
-    &self,
-    free: Option<NonNull<u8>>,
-    f: impl FnOnce(&mut Access<'_, Self>) -> U,
-  ) -> Result<U, TlsControlError> {
-    self
-      .slot(|slot| Ok(f(&mut Access::new(slot.cell()?))))
-      .flatten()
-      .map_err(|err| refused(err, free))
-  }
-}
-
-// SAFETY: each key is thread-confined. Destruction refuses live allocations, and
-// thread exit keeps their storage.
-unsafe impl<A: LocalArenaBackend + 'static> Allocator for TlsKey<A> {
-  super::local::allocator_methods!();
-}
-
-/// Epoch-view key sharing the exact same native `TlsSlot` as its primary `TlsKey`.
-#[doc(hidden)]
-pub struct TlsEpochKey<A: LocalEpochBackend + 'static> {
-  slot: &'static LocalKey<TlsSlot<A>>,
-  _marker: PhantomData<*mut A>,
-}
-
-impl<A: LocalEpochBackend + 'static> Entry for TlsEpochKey<A> {
-  const EPOCH_VIEW: bool = true;
-  type Arena = A;
-  type Error = TlsControlError;
-
-  #[inline]
-  fn with_access<U>(
-    &self,
-    free: Option<NonNull<u8>>,
-    f: impl FnOnce(&mut Access<'_, Self>) -> U,
-  ) -> Result<U, TlsControlError> {
-    with_tls_slot(self.slot, |slot| Ok(f(&mut Access::new(slot.cell()?))))
-      .flatten()
-      .map_err(|err| refused(err, free))
-  }
-}
-
-// SAFETY: `TlsEpochKey` is thread-confined and shares the exact same `TlsSlot` as its primary `TlsKey`.
-unsafe impl<A: LocalEpochBackend + 'static> Allocator for TlsEpochKey<A> {
-  super::local::allocator_methods!();
-}
-
-/// Private capability token gating [`TlsSlotOwner::__rarena_tls_key`] to this module.
-#[doc(hidden)]
-pub struct TlsKeyToken(());
-
-/// Macro implementation detail binding a generated TLS handle type to its private `TlsKey`.
+/// Defines a type that stands for an arena of the calling thread.
 ///
-/// # Safety
-/// Implementations must deterministically return the unique static [`TlsKey`] bound to `Self`'s
-/// own private thread-local slot without side effects, callbacks, or unwinding.
-#[doc(hidden)]
-pub unsafe trait TlsSlotOwner: Copy + 'static {
-  /// Concrete arena backend owned by this thread-local slot.
-  type Backend: LocalArenaBackend + 'static;
-
-  /// Returns the private [`TlsKey`] bound to `Self`'s thread-local slot.
-  fn __rarena_tls_key(token: TlsKeyToken) -> TlsKey<Self::Backend>;
-}
-
-/// Thread-confined, zero-sized epoch view sharing its primary TLS handle's native slot.
+/// It takes the name of the type and its [`Config`](crate::mem::Config). The type has no size, is
+/// `Copy`, and is an allocator. It stays on its thread, like the
+/// [`LocalArena`](crate::mem::LocalArena) behind it, and each thread has to make its own.
 ///
-/// Allocations and cross-view relocations performed through this handle target the arena's epoch
-/// engine, while deallocations dispatch uniformly across every engine in the shared arena.
-/// `TlsEpochHandle` is `Copy`, `!Send`, `!Sync`, and invariant in the owning handle tag `H`.
-pub struct TlsEpochHandle<H> {
-  _tag: PhantomData<*mut H>,
-}
-
-impl<H> Copy for TlsEpochHandle<H> {}
-
-impl<H> Clone for TlsEpochHandle<H> {
-  #[inline]
-  fn clone(&self) -> Self {
-    *self
-  }
-}
-
-impl<H> TlsEpochHandle<H> {
-  /// Constructs a zero-sized epoch view for macro-generated `.epoch()` methods.
-  ///
-  /// # Safety
-  /// Only the macro-generated `define_tls_arena!` handle type `H` may construct its epoch view,
-  /// and `H::Backend` must implement [`LocalEpochBackend`].
-  #[doc(hidden)]
-  #[inline]
-  pub const unsafe fn __new() -> Self {
-    Self { _tag: PhantomData }
-  }
-}
-
-impl<H: TlsSlotOwner> TlsEpochHandle<H>
-where
-  H::Backend: LocalEpochBackend,
-{
-  /// Snapshot the calling thread's arena.
-  #[inline]
-  pub fn stats(&self) -> Result<ArenaStats, TlsControlError> {
-    H::__rarena_tls_key(TlsKeyToken(())).stats()
-  }
-
-  /// Drain diagnostic events without changing ownership or lifetime metrics.
-  #[inline]
-  pub fn take_diagnostics(&self) -> Result<DiagnosticsSnapshot, TlsControlError> {
-    H::__rarena_tls_key(TlsKeyToken(())).take_diagnostics()
-  }
-
-  /// Drain caches across all engines and optionally release free physical pages.
-  #[inline]
-  pub fn purge(&self, mode: PurgeMode) -> Result<PurgeReport, TlsControlError> {
-    H::__rarena_tls_key(TlsKeyToken(())).purge(mode)
-  }
-
-  /// Seal the current epoch without invalidating live blocks.
-  #[inline]
-  pub fn advance_epoch(&self) -> Result<(), TlsControlError> {
-    H::__rarena_tls_key(TlsKeyToken(())).advance_epoch()
-  }
-
-  /// Recycle idle chunks in this thread's epoch engine.
-  #[inline]
-  pub fn reset_idle(&self) -> Result<(), TlsControlError> {
-    H::__rarena_tls_key(TlsKeyToken(())).reset_idle()
-  }
-
-  /// Reset all epoch chunks if no epoch allocations remain live.
-  #[inline]
-  pub fn try_reset_all(&self) -> Result<(), TlsResetError> {
-    H::__rarena_tls_key(TlsKeyToken(())).try_reset_all()
-  }
-}
-
-// SAFETY: `TlsSlotOwner`'s safety contract guarantees `H::__rarena_tls_key` deterministically
-// returns the unique thread-confined `TlsKey` for `H`'s single `TlsSlot` without side effects or
-// unwinding, and shares its destruction protocol.
-unsafe impl<H: TlsSlotOwner> Allocator for TlsEpochHandle<H>
-where
-  H::Backend: LocalEpochBackend,
-{
-  #[inline]
-  fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-    Allocator::allocate(&H::__rarena_tls_key(TlsKeyToken(())).epoch_key(), layout)
-  }
-
-  #[inline]
-  fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-    Allocator::allocate_zeroed(&H::__rarena_tls_key(TlsKeyToken(())).epoch_key(), layout)
-  }
-
-  #[inline]
-  unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-    // SAFETY: forwarded unchanged to the shared slot's epoch view.
-    unsafe {
-      Allocator::deallocate(
-        &H::__rarena_tls_key(TlsKeyToken(())).epoch_key(),
-        ptr,
-        layout,
-      )
-    }
-  }
-
-  #[inline]
-  unsafe fn grow(
-    &self,
-    ptr: NonNull<u8>,
-    old: Layout,
-    new: Layout,
-  ) -> Result<NonNull<[u8]>, AllocError> {
-    // SAFETY: the caller guarantees the grow contract.
-    unsafe {
-      Allocator::grow(
-        &H::__rarena_tls_key(TlsKeyToken(())).epoch_key(),
-        ptr,
-        old,
-        new,
-      )
-    }
-  }
-
-  #[inline]
-  unsafe fn grow_zeroed(
-    &self,
-    ptr: NonNull<u8>,
-    old: Layout,
-    new: Layout,
-  ) -> Result<NonNull<[u8]>, AllocError> {
-    // SAFETY: the caller guarantees the grow_zeroed contract.
-    unsafe {
-      Allocator::grow_zeroed(
-        &H::__rarena_tls_key(TlsKeyToken(())).epoch_key(),
-        ptr,
-        old,
-        new,
-      )
-    }
-  }
-
-  #[inline]
-  unsafe fn shrink(
-    &self,
-    ptr: NonNull<u8>,
-    old: Layout,
-    new: Layout,
-  ) -> Result<NonNull<[u8]>, AllocError> {
-    // SAFETY: the caller guarantees the shrink contract.
-    unsafe {
-      Allocator::shrink(
-        &H::__rarena_tls_key(TlsKeyToken(())).epoch_key(),
-        ptr,
-        old,
-        new,
-      )
-    }
-  }
-}
-
-#[doc(hidden)]
-pub use std::thread_local as __thread_local;
-
-/// Define a thread-confined, zero-sized allocator handle with its own native TLS slot.
+/// ```
+/// use rarena_allocator::{mem::{DestroyError, Hybrid, Options}, thread_local_arena};
+/// # use rarena_allocator::mem::InitError;
 ///
-/// Call the handle type's `init` before allocating on each thread. Clones share
-/// the same allocator on that thread. A successful explicit destruction permits
-/// reinitialization.
+/// thread_local_arena! {
+///   /// Memory for what one request needs.
+///   pub struct Scratch: Hybrid;
+/// }
+///
+/// Scratch.init(Options::new())?;
+/// let mut words = Vec::new_in(Scratch);
+/// words.push("as small as an ordinary `Vec`");
+/// assert!(matches!(Scratch.try_destroy(), Err(DestroyError::Busy(_))));
+/// drop(words);
+/// assert_eq!(Scratch.try_destroy(), Ok(()));
+/// # Ok::<(), InitError>(())
+/// ```
+///
+/// Everything else goes through the arena: `Scratch.with(|arena| arena.stats())`.
 ///
 /// # When the thread ends
 ///
-/// Each handle's arena is released with its thread, if none of its blocks is alive.
-/// **An arena with a live block is leaked,** because somebody may still read the
-/// block. Thread-locals are dropped in the reverse order of their first use, so a
-/// `thread_local!` that keeps such a block must be used for the first time after the
-/// handle's `init`. Once the first arena of a thread is gone, `init` returns
-/// `ThreadTeardown`, and handles whose slot is gone refuse to allocate.
+/// The arena goes with its thread, if none of its blocks is alive. **With a live block, its memory
+/// stays for ever,** because somebody may still read the block. Thread-locals are dropped in the
+/// reverse order of their first use, so a `thread_local!` that keeps such a block must be used for the
+/// first time after `init`. Once the first arena of a thread is gone, `init` returns
+/// `ThreadTeardown`, and handles whose slot is gone refuse every request.
 ///
-/// The declaration accepts only doc comments or `#[doc = ...]` on the handle and
-/// `#[cfg(...)]`, `#[allow(...)]`, and `#[expect(...)]` on the handle and all its
-/// implementations. Each of the latter attributes takes one meta item.
-///
-/// ```
-/// use core::alloc::{Allocator, Layout};
-/// use rarena_allocator::mem::{
-///   BackingKind, EpochOptions, LocalEpochInner, MemoryOptions, Options,
-///   tls::define_tls_arena,
-/// };
-///
-/// define_tls_arena!(struct Scratch: LocalEpochInner<'static>;);
-/// let opts = Options::new()
-///   .with_memory(
-///     MemoryOptions::new()
-///       .with_backing(BackingKind::AlignedHeap)
-///       .with_virtual_capacity(256 * 1024),
-///   )
-///   .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024));
-/// Scratch::init(opts)?;
-/// let arena = Scratch::new();
-/// let layout = Layout::new::<u64>();
-/// let block = arena.allocate(layout)?;
-/// // SAFETY: block is still live and layout is the one used to allocate it.
-/// unsafe { arena.deallocate(block.cast(), layout) };
-/// Scratch::try_destroy()?;
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
+/// A configuration has to be as visible as the type. The macro takes doc comments, and the attributes
+/// `cfg`, `allow` and `expect`.
 #[macro_export]
-macro_rules! define_tls_arena {
-  ($(#[$($attr:tt)*])* $vis:vis struct $name:ident : $backend:ty;) => {
-    $crate::define_tls_arena! {
-      @parse [] [] [] [] $(#[$($attr)*])* $vis struct $name: $backend;
-    }
-  };
-
-  // Callers can invoke these arms directly. Collect only typed arguments and
-  // reconstruct each attribute so a cfg can never gate just the handle.
-  (@parse
-    [$($docs:expr,)*] [$($cfgs:meta,)*] [$($allows:meta,)*] [$($expects:meta,)*]
-    #[doc = $doc:expr] $($rest:tt)*
-  ) => {
-    $crate::define_tls_arena! {
-      @parse [$($docs,)* $doc,] [$($cfgs,)*] [$($allows,)*] [$($expects,)*] $($rest)*
-    }
-  };
-  (@parse
-    [$($docs:expr,)*] [$($cfgs:meta,)*] [$($allows:meta,)*] [$($expects:meta,)*]
-    #[cfg($cfg:meta)] $($rest:tt)*
-  ) => {
-    $crate::define_tls_arena! {
-      @parse [$($docs,)*] [$($cfgs,)* $cfg,] [$($allows,)*] [$($expects,)*] $($rest)*
-    }
-  };
-  (@parse
-    [$($docs:expr,)*] [$($cfgs:meta,)*] [$($allows:meta,)*] [$($expects:meta,)*]
-    #[allow($allow:meta)] $($rest:tt)*
-  ) => {
-    $crate::define_tls_arena! {
-      @parse [$($docs,)*] [$($cfgs,)*] [$($allows,)* $allow,] [$($expects,)*] $($rest)*
-    }
-  };
-  (@parse
-    [$($docs:expr,)*] [$($cfgs:meta,)*] [$($allows:meta,)*] [$($expects:meta,)*]
-    #[expect($expect:meta)] $($rest:tt)*
-  ) => {
-    $crate::define_tls_arena! {
-      @parse [$($docs,)*] [$($cfgs,)*] [$($allows,)*] [$($expects,)* $expect,] $($rest)*
-    }
-  };
-  (@parse
-    [$($docs:expr,)*] [$($cfgs:meta,)*] [$($allows:meta,)*] [$($expects:meta,)*]
-    #[$($unsupported:tt)*] $($rest:tt)*
-  ) => {
-    ::core::compile_error!("define_tls_arena! accepts only #[doc = ...], #[cfg(...)], #[allow(...)], and #[expect(...)]");
-  };
-  (@parse
-    [$($doc:expr,)*] [$($cfg:meta,)*] [$($allow:meta,)*] [$($expect:meta,)*]
-    $vis:vis struct $name:ident : $backend:ty;
-  ) => {
-    $(#[cfg($cfg)])*
-    $(#[allow($allow)])*
-    $(#[expect($expect)])*
-    /// A handle to this thread's arena slot.
-    $(#[doc = $doc])*
-    $vis struct $name {
-      // The handle type itself is the unique invariant tag of its slot.
-      _tag: ::core::marker::PhantomData<*mut Self>,
-    }
-
-    $(#[cfg($cfg)])*
-    $(#[allow($allow)])*
-    $(#[expect($expect)])*
-    impl ::core::clone::Clone for $name {
-      #[inline]
-      fn clone(&self) -> Self {
-        *self
-      }
-    }
-
-    $(#[cfg($cfg)])*
-    $(#[allow($allow)])*
-    $(#[expect($expect)])*
-    impl ::core::marker::Copy for $name {}
-
-    $(#[cfg($cfg)])*
-    $(#[allow($allow)])*
-    $(#[expect($expect)])*
-    impl ::core::default::Default for $name {
-      #[inline]
-      fn default() -> Self {
-        Self::new()
-      }
-    }
-
-    $(#[cfg($cfg)])*
-    $(#[allow($allow)])*
-    $(#[expect($expect)])*
-    // SAFETY: Each expansion binds `$name` deterministically to its own private static slot
-    // without side effects, callbacks, or unwinding.
-    unsafe impl $crate::mem::tls::TlsSlotOwner for $name {
-      type Backend = $backend;
-
-      #[inline]
-      fn __rarena_tls_key(
-        _: $crate::mem::tls::TlsKeyToken,
-      ) -> $crate::mem::tls::TlsKey<$backend> {
-        Self::__rarena_key()
-      }
-    }
-
-    $(#[cfg($cfg)])*
-    $(#[allow($allow)])*
-    $(#[expect($expect)])*
-    impl $name {
-      /// Construct a handle without touching TLS or initializing any backing.
-      pub const fn new() -> Self {
-        Self { _tag: ::core::marker::PhantomData }
-      }
-
-      /// Return the thread-confined epoch view sharing this handle's TLS slot (epoch backends only).
-      #[inline]
-      pub const fn epoch<__RarenaEpoch>(&self) -> $crate::mem::tls::TlsEpochHandle<Self>
-      where
-        __RarenaEpoch: $crate::mem::LocalEpochBackend + 'static,
-        $crate::mem::tls::TlsKey<$backend>: ::core::borrow::Borrow<$crate::mem::tls::TlsKey<__RarenaEpoch>>,
-      {
-        let _ = self;
-        // SAFETY: `Self` is this macro-generated handle and the `Borrow` bound enforces an epoch backend.
-        unsafe { $crate::mem::tls::TlsEpochHandle::__new() }
-      }
-
-      #[inline]
-      fn __rarena_key() -> $crate::mem::tls::TlsKey<$backend> {
-        $crate::mem::tls::__thread_local! {
-          static SLOT: $crate::mem::tls::TlsSlot<$backend> =
-            const { $crate::mem::tls::TlsSlot::new() };
-        }
-        // SAFETY: each expansion defines its own private, const-initialized slot.
-        unsafe { $crate::mem::tls::TlsKey::new(&SLOT) }
-      }
-
-      /// Initialize the calling thread's slot with an owned backing.
-      pub fn init(opts: $crate::mem::Options) -> ::core::result::Result<(), $crate::mem::InitError> {
-        Self::__rarena_key().init(opts)
-      }
-
-      /// Destroy this thread's arena only if no live allocations remain.
-      pub fn try_destroy() -> ::core::result::Result<(), $crate::mem::DestroyError> {
-        Self::__rarena_key().try_destroy()
-      }
-
-      /// Snapshot this thread's arena.
-      pub fn stats() -> ::core::result::Result<$crate::mem::ArenaStats, $crate::mem::TlsControlError> {
-        Self::__rarena_key().stats()
-      }
-
-      /// Drain diagnostic events without changing ownership or lifetime metrics.
-      pub fn take_diagnostics() -> ::core::result::Result<$crate::mem::DiagnosticsSnapshot, $crate::mem::TlsControlError> {
-        Self::__rarena_key().take_diagnostics()
-      }
-
-      /// Drain caches and optionally release pages. Standalone TLSF returns an empty report.
-      pub fn purge(mode: $crate::mem::PurgeMode) -> ::core::result::Result<$crate::mem::PurgeReport, $crate::mem::TlsControlError> {
-        Self::__rarena_key().purge(mode)
-      }
-
-      // A concrete `$backend: LocalEpochBackend` would reject a TLSF handle
-      // at declaration time. The identity Borrow<T> for T infers the backend
-      // at each call and defers the capability check until then. Downstream
-      // crates cannot implement Borrow between two of our TlsKey types.
-      /// Seal the current epoch without invalidating live blocks (epoch backends only).
-      pub fn advance_epoch<__RarenaEpoch>() -> ::core::result::Result<(), $crate::mem::TlsControlError>
-      where
-        __RarenaEpoch: $crate::mem::LocalEpochBackend + 'static,
-        $crate::mem::tls::TlsKey<$backend>: ::core::borrow::Borrow<$crate::mem::tls::TlsKey<__RarenaEpoch>>,
-      {
-        ::core::borrow::Borrow::<$crate::mem::tls::TlsKey<__RarenaEpoch>>::borrow(&Self::__rarena_key()).advance_epoch()
-      }
-
-      /// Recycle idle chunks in this thread's epoch engine (epoch backends only).
-      pub fn reset_idle<__RarenaEpoch>() -> ::core::result::Result<(), $crate::mem::TlsControlError>
-      where
-        __RarenaEpoch: $crate::mem::LocalEpochBackend + 'static,
-        $crate::mem::tls::TlsKey<$backend>: ::core::borrow::Borrow<$crate::mem::tls::TlsKey<__RarenaEpoch>>,
-      {
-        ::core::borrow::Borrow::<$crate::mem::tls::TlsKey<__RarenaEpoch>>::borrow(&Self::__rarena_key()).reset_idle()
-      }
-
-      /// Reset all epoch chunks if none are live (epoch backends only).
-      pub fn try_reset_all<__RarenaEpoch>() -> ::core::result::Result<(), $crate::mem::TlsResetError>
-      where
-        __RarenaEpoch: $crate::mem::LocalEpochBackend + 'static,
-        $crate::mem::tls::TlsKey<$backend>: ::core::borrow::Borrow<$crate::mem::tls::TlsKey<__RarenaEpoch>>,
-      {
-        ::core::borrow::Borrow::<$crate::mem::tls::TlsKey<__RarenaEpoch>>::borrow(&Self::__rarena_key()).try_reset_all()
-      }
-
-      /// Update the per-class slab empty-page cache limit and trim excess pages (slab backends only).
-      pub fn set_slab_empty_page_cache_limit<__RarenaSlab>(limit: usize) -> ::core::result::Result<(), $crate::mem::TlsControlError>
-      where
-        __RarenaSlab: $crate::mem::LocalSlabBackend + 'static,
-        $crate::mem::tls::TlsKey<$backend>: ::core::borrow::Borrow<$crate::mem::tls::TlsKey<__RarenaSlab>>,
-      {
-        ::core::borrow::Borrow::<$crate::mem::tls::TlsKey<__RarenaSlab>>::borrow(&Self::__rarena_key()).set_slab_empty_page_cache_limit(limit)
-      }
-
-      /// Update the composite TLSF empty-span cache limit and trim excess spans (composite TLSF backends only).
-      pub fn set_tlsf_empty_span_cache_limit<__RarenaTlsf>(limit: usize) -> ::core::result::Result<(), $crate::mem::TlsControlError>
-      where
-        __RarenaTlsf: $crate::mem::LocalTlsfCompositeBackend + 'static,
-        $crate::mem::tls::TlsKey<$backend>: ::core::borrow::Borrow<$crate::mem::tls::TlsKey<__RarenaTlsf>>,
-      {
-        ::core::borrow::Borrow::<$crate::mem::tls::TlsKey<__RarenaTlsf>>::borrow(&Self::__rarena_key()).set_tlsf_empty_span_cache_limit(limit)
-      }
-    }
-
-    // SAFETY: each handle is bound to the same unique thread-local allocator
-    // and shares its destruction protocol.
-    $(#[cfg($cfg)])*
-    $(#[allow($allow)])*
-    $(#[expect($expect)])*
-    unsafe impl ::core::alloc::Allocator for $name {
-      #[inline]
-      fn allocate(&self, layout: ::core::alloc::Layout) -> ::core::result::Result<::core::ptr::NonNull<[u8]>, ::core::alloc::AllocError> {
-        ::core::alloc::Allocator::allocate(&Self::__rarena_key(), layout)
-      }
-
-      #[inline]
-      fn allocate_zeroed(&self, layout: ::core::alloc::Layout) -> ::core::result::Result<::core::ptr::NonNull<[u8]>, ::core::alloc::AllocError> {
-        ::core::alloc::Allocator::allocate_zeroed(&Self::__rarena_key(), layout)
-      }
-
-      #[inline]
-      unsafe fn deallocate(&self, ptr: ::core::ptr::NonNull<u8>, layout: ::core::alloc::Layout) {
-        // SAFETY: forwarded unchanged to the handle's own slot.
-        unsafe { ::core::alloc::Allocator::deallocate(&Self::__rarena_key(), ptr, layout) }
-      }
-
-      #[inline]
-      unsafe fn grow(&self, ptr: ::core::ptr::NonNull<u8>, old: ::core::alloc::Layout, new: ::core::alloc::Layout) -> ::core::result::Result<::core::ptr::NonNull<[u8]>, ::core::alloc::AllocError> {
-        // SAFETY: the caller guarantees the grow contract.
-        unsafe { ::core::alloc::Allocator::grow(&Self::__rarena_key(), ptr, old, new) }
-      }
-
-      #[inline]
-      unsafe fn grow_zeroed(&self, ptr: ::core::ptr::NonNull<u8>, old: ::core::alloc::Layout, new: ::core::alloc::Layout) -> ::core::result::Result<::core::ptr::NonNull<[u8]>, ::core::alloc::AllocError> {
-        // SAFETY: the caller guarantees the grow_zeroed contract.
-        unsafe { ::core::alloc::Allocator::grow_zeroed(&Self::__rarena_key(), ptr, old, new) }
-      }
-
-      #[inline]
-      unsafe fn shrink(&self, ptr: ::core::ptr::NonNull<u8>, old: ::core::alloc::Layout, new: ::core::alloc::Layout) -> ::core::result::Result<::core::ptr::NonNull<[u8]>, ::core::alloc::AllocError> {
-        // SAFETY: the caller guarantees the shrink contract.
-        unsafe { ::core::alloc::Allocator::shrink(&Self::__rarena_key(), ptr, old, new) }
-      }
-    }
+macro_rules! thread_local_arena {
+  ($($input:tt)*) => {
+    $crate::__arena_handle! { @parse thread [] [] $($input)* }
   };
 }
 
-pub use crate::define_tls_arena;
-
 #[cfg(test)]
 #[test]
-fn tlsf_slot_keeps_live_blocks_and_epoch_methods_infer_their_backend() {
+fn handles_of_every_kind_reach_their_arena() {
+  use core::alloc::{Allocator, Layout};
+
   use super::{
-    BackingKind, EpochOptions, LocalEpochInner, LocalSlabInner, LocalTlsfInner, MemoryOptions,
+    Epoch, EpochOptions, Hybrid, MemoryOptions, PurgeMode, PurgeReport, Slab, Tlsf, TlsfOptions,
+    options::BackingKind,
   };
 
-  define_tls_arena!(
-    #[allow(dead_code)]
-    struct TlsfSlot: LocalTlsfInner<'static>;
-  );
-  define_tls_arena!(
-    #[allow(dead_code)]
-    struct EpochSlot: LocalEpochInner<'static, 12>;
-  );
-  define_tls_arena!(
-    #[allow(dead_code)]
-    struct SlabSlot: LocalSlabInner<'static>;
-  );
-  let opts = Options::new()
-    .with_memory(
-      MemoryOptions::new()
-        .with_backing(BackingKind::AlignedHeap)
-        .with_virtual_capacity(16 * 1024),
-    )
-    .with_epoch(EpochOptions::new().with_chunk_size(4096));
-  TlsfSlot::init(opts).unwrap();
-  let handle = TlsfSlot::new();
+  thread_local_arena! { struct TlsfSlot: Tlsf; }
+  thread_local_arena! { struct EpochSlot: Epoch; }
+  thread_local_arena! { struct SlabSlot: Slab; }
+  thread_local_arena! { struct HybridSlot: Hybrid; }
+
+  let heap = |capacity| {
+    MemoryOptions::new()
+      .with_backing(BackingKind::AlignedHeap)
+      .with_virtual_capacity(capacity)
+  };
+  let busy = |live| Err(DestroyError::Busy(Busy::new(live, ())));
+
+  TlsfSlot
+    .init(Options::new().with_memory(heap(16 << 10)))
+    .unwrap();
   let layout = Layout::new::<u8>();
-  let block = handle.allocate_zeroed(layout).unwrap();
-  assert_eq!(
-    TlsfSlot::try_destroy(),
-    Err(DestroyError::Busy { live_allocs: 1 })
-  );
-  let stats = TlsfSlot::stats().unwrap();
-  assert_eq!(stats.region_live_allocs, 1);
-  assert!(stats.tlsf.is_some() && stats.epoch.is_none());
-  assert_eq!(
-    TlsfSlot::purge(PurgeMode::ToPool),
-    Ok(PurgeReport::default())
-  );
-  assert_eq!(TlsfSlot::take_diagnostics().unwrap().purge_calls, 1);
-  // SAFETY: the refused destruction and no-op purge preserve this whole
-  // zeroed block, which is still live with its original layout.
+  let block = TlsfSlot.allocate_zeroed(layout).unwrap();
+  assert_eq!(TlsfSlot.try_destroy(), busy(1));
+  TlsfSlot
+    .with(|arena| {
+      let stats = arena.stats();
+      assert_eq!(stats.region_live_allocs(), 1);
+      assert!(stats.tlsf().is_some() && stats.epoch().is_none());
+      assert_eq!(arena.purge(PurgeMode::ToPool), PurgeReport::default());
+      assert_eq!(arena.take_diagnostics().purge_calls(), 1);
+      // Nobody can drop the arena while this closure has it.
+      assert_eq!(TlsfSlot.try_destroy(), Err(DestroyError::InUse));
+    })
+    .unwrap();
+  // SAFETY: The refused destruction and the purge preserve this whole zeroed block, which is still
+  // live with its original layout.
   unsafe {
     let last = block.cast::<u8>().byte_add(block.len() - 1);
     assert_eq!(last.as_ptr().read(), 0);
-    handle.deallocate(block.cast(), layout);
+    TlsfSlot.deallocate(block.cast(), layout);
   }
-  TlsfSlot::try_destroy().unwrap();
+  assert_eq!(TlsfSlot.try_destroy(), Ok(()));
+  assert_eq!(TlsfSlot.try_destroy(), Err(DestroyError::NoArena));
+  assert_eq!(TlsfSlot.with(|_| ()), None);
 
-  EpochSlot::init(opts).unwrap();
-  EpochSlot::advance_epoch().unwrap();
-  EpochSlot::reset_idle().unwrap();
-  EpochSlot::try_reset_all().unwrap();
-  EpochSlot::try_destroy().unwrap();
-
-  let slab_opts = Options::new().with_memory(
-    MemoryOptions::new()
-      .with_backing(BackingKind::AlignedHeap)
-      .with_virtual_capacity(256 * 1024),
-  );
-  SlabSlot::init(slab_opts).unwrap();
-  let slab = SlabSlot::new();
-  let l64 = Layout::from_size_align(64, 8).unwrap();
-  let p = slab.allocate(l64).unwrap();
-  assert_eq!(
-    SlabSlot::try_destroy(),
-    Err(DestroyError::Busy { live_allocs: 1 })
-  );
-  assert!(SlabSlot::stats().unwrap().slab().is_some());
-  // SAFETY: `p` is live with `l64`.
-  unsafe { slab.deallocate(p.cast(), l64) };
-  SlabSlot::set_slab_empty_page_cache_limit(0).unwrap();
-  assert_eq!(
-    SlabSlot::stats()
-      .unwrap()
-      .slab()
-      .unwrap()
-      .empty_cached_pages(),
-    0
-  );
-  SlabSlot::try_destroy().unwrap();
-
-  use super::{LocalHybridInner, TlsfOptions};
-  define_tls_arena!(
-    #[allow(dead_code)]
-    struct HybridSlot: LocalHybridInner<'static>;
-  );
-  let hybrid_opts = Options::new()
-    .with_memory(
-      MemoryOptions::new()
-        .with_backing(BackingKind::AlignedHeap)
-        .with_virtual_capacity(2 * 1024 * 1024),
+  EpochSlot
+    .init(
+      Options::new()
+        .with_memory(heap(512 << 10))
+        .with_epoch(EpochOptions::new().with_chunk_size(64 << 10)),
     )
-    .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024))
-    .with_tlsf(
-      TlsfOptions::new()
-        .with_span_size(256 * 1024)
-        .with_huge_direct_threshold(512 * 1024),
-    );
-  HybridSlot::init(hybrid_opts).unwrap();
-  let primary = HybridSlot::new();
-  let epoch_view = primary.epoch();
-  assert_eq!(core::mem::size_of_val(&epoch_view), 0);
-  let p_slab = primary.allocate(l64).unwrap();
-  let p_epoch = epoch_view.allocate(l64).unwrap();
-  assert_eq!(
-    HybridSlot::stats()
-      .unwrap()
-      .epoch()
-      .unwrap()
-      .epoch_region_live_allocs(),
-    1
-  );
-  assert_eq!(HybridSlot::stats().unwrap().region_live_allocs(), 2);
-  // SAFETY: Both allocations are live with `l64` and share the same arena domain.
+    .unwrap();
+  EpochSlot
+    .with(|arena| {
+      arena.advance_epoch();
+      arena.reset_idle();
+      arena.try_reset_all().unwrap();
+    })
+    .unwrap();
+  assert_eq!(EpochSlot.try_destroy(), Ok(()));
+
+  SlabSlot
+    .init(Options::new().with_memory(heap(256 << 10)))
+    .unwrap();
+  let layout = Layout::from_size_align(64, 8).unwrap();
+  let block = SlabSlot.allocate(layout).unwrap();
+  assert_eq!(SlabSlot.try_destroy(), busy(1));
+  // SAFETY: The block is live with `layout`.
+  unsafe { SlabSlot.deallocate(block.cast(), layout) };
+  SlabSlot
+    .with(|arena| {
+      assert_eq!(arena.set_slab_empty_page_cache_limit(0), 2);
+      assert_eq!(arena.set_slab_empty_page_cache_limit(0), 0);
+      assert_eq!(arena.stats().slab().unwrap().empty_cached_pages(), 0);
+    })
+    .unwrap();
+  assert_eq!(SlabSlot.try_destroy(), Ok(()));
+
+  HybridSlot
+    .init(
+      Options::new()
+        .with_memory(heap(2 << 20))
+        .with_epoch(EpochOptions::new().with_chunk_size(64 << 10))
+        .with_tlsf(
+          TlsfOptions::new()
+            .with_span_size(256 << 10)
+            .with_huge_direct_threshold(512 << 10),
+        ),
+    )
+    .unwrap();
+  let view = HybridSlot.epoch();
+  assert_eq!(size_of_val(&view), 0);
+  let in_slab = HybridSlot.allocate(layout).unwrap();
+  let in_epoch = view.allocate(layout).unwrap();
+  let stats = HybridSlot.with(|arena| arena.stats()).unwrap();
+  assert_eq!(stats.epoch().unwrap().epoch_region_live_allocs(), 1);
+  assert_eq!(stats.region_live_allocs(), 2);
+  // SAFETY: Both blocks are live with `layout`, and each way into the arena frees any of its blocks.
   unsafe {
-    epoch_view.deallocate(p_slab.cast(), l64);
-    primary.deallocate(p_epoch.cast(), l64);
+    view.deallocate(in_slab.cast(), layout);
+    HybridSlot.deallocate(in_epoch.cast(), layout);
   }
-  HybridSlot::set_slab_empty_page_cache_limit(0).unwrap();
-  HybridSlot::set_tlsf_empty_span_cache_limit(0).unwrap();
-  epoch_view.advance_epoch().unwrap();
-  epoch_view.reset_idle().unwrap();
-  epoch_view.try_reset_all().unwrap();
-  HybridSlot::try_destroy().unwrap();
+  assert_eq!(HybridSlot.try_destroy(), Ok(()));
 }
