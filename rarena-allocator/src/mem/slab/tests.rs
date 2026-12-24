@@ -54,10 +54,7 @@ fn make_slab<C: Config>(
   let mut region = Region::try_from_slice(buf, granule_size(C::GRANULE_SHIFT)).expect("region");
   let layout = SlabEngine::<C>::layout(region.usable_len).expect("slab layout");
   region
-    .initialize(
-      layout.metadata_reserved_bytes,
-      super::super::MemoryOptions::new(),
-    )
+    .initialize(layout.metadata_bytes, super::super::MemoryOptions::new())
     .expect("init");
   // SAFETY: region's prefix is zeroed and aligned to granule_size(C::GRANULE_SHIFT).
   let mut pool = unsafe {

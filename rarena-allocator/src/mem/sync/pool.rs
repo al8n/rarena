@@ -243,7 +243,7 @@ pub struct SyncMetadataLayout {
   directories: usize,
   links_off: usize,
   pub(crate) pagemap_off: usize,
-  pub(crate) metadata_reserved_bytes: usize,
+  pub(crate) metadata_bytes: usize,
   num_data_granules: u32,
   /// The data granules that hold the descriptors of each engine.
   descriptor_granules: u32,
@@ -311,7 +311,7 @@ impl SyncMetadataLayout {
       directories,
       links_off,
       pagemap_off,
-      metadata_reserved_bytes: granules_to_bytes(reserved, page_shift).ok_or(overflow)?,
+      metadata_bytes: granules_to_bytes(reserved, page_shift).ok_or(overflow)?,
       num_data_granules,
       descriptor_granules,
     })
@@ -345,7 +345,7 @@ impl SyncMetadataLayout {
       self.dir_bytes_each,
       self.links_off,
       self.pagemap_off,
-      self.metadata_reserved_bytes,
+      self.metadata_bytes,
     )
   }
 }
@@ -402,7 +402,7 @@ unsafe impl<C> Send for SyncGranulePool<C> {}
 impl<C: Config> SyncGranulePool<C> {
   /// # Safety
   /// `root` must point to a granule-aligned, non-wrapping region matching `layout` and the granules
-  /// of `C` whose metadata prefix `[0..metadata_reserved_bytes)` was just zeroed.
+  /// of `C` whose metadata prefix `[0..metadata_bytes)` was just zeroed.
   pub(crate) unsafe fn new(
     root: NonNull<u8>,
     layout: SyncMetadataLayout,
@@ -494,8 +494,8 @@ impl<C: Config> SyncGranulePool<C> {
   }
 
   #[inline]
-  pub(crate) fn metadata_reserved_bytes(&self) -> usize {
-    self.layout.metadata_reserved_bytes
+  pub(crate) fn metadata_bytes(&self) -> usize {
+    self.layout.metadata_bytes
   }
 
   #[inline]
@@ -527,9 +527,7 @@ impl<C: Config> SyncGranulePool<C> {
       start,
       count,
       C::GRANULE_SHIFT,
-      self
-        .root_addr()
-        .checked_add(self.metadata_reserved_bytes())?,
+      self.root_addr().checked_add(self.metadata_bytes())?,
       granules_to_bytes(self.num_data_granules(), C::GRANULE_SHIFT)?,
     )
   }
@@ -540,7 +538,7 @@ impl<C: Config> SyncGranulePool<C> {
     Some(Span {
       start,
       count,
-      offset: self.metadata_reserved_bytes().checked_add(begin)?,
+      offset: self.metadata_bytes().checked_add(begin)?,
       bytes: end - begin,
     })
   }
@@ -706,9 +704,7 @@ impl<C: Config> SyncGranulePool<C> {
     granules_to_bytes(req, C::GRANULE_SHIFT)?;
     let (start, found) = self.find_span(total)?;
     let (rel_start, _) = self.data_range(start, found)?;
-    let base = self
-      .root_addr()
-      .checked_add(self.metadata_reserved_bytes())?;
+    let base = self.root_addr().checked_add(self.metadata_bytes())?;
     let pad = abs_align_pad(base, rel_start, align)?;
     let prefix = u32::try_from(pad >> C::GRANULE_SHIFT).ok()?;
     let aligned = start.checked_add(prefix)?;
@@ -957,7 +953,7 @@ impl<C: Config> SyncGranulePool<C> {
       .flat_map(|&head| self.runs_from(head))
   }
 
-  pub(crate) fn largest_free_span_granules(&self) -> u32 {
+  pub(crate) fn longest_free_run(&self) -> u32 {
     if self.bins.fl_bitmap == 0 {
       return u16::BITS - self.bins.small_bitmap.leading_zeros();
     }

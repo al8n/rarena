@@ -26,7 +26,8 @@ pub struct PurgeReport {
 
 /// The memory of an arena, and how much of it no engine has.
 ///
-/// An arena that is one TLSF span has no granules. [`TlsfStats`] tells what is free there.
+/// The numbers that a [`Footprint`](super::Footprint) has too have the same names there. An arena that is
+/// one TLSF span has no granules. [`TlsfStats`] tells what is free there.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(get(by = copy, const, attrs(inline)), view = none)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
@@ -34,25 +35,25 @@ pub struct PoolStats {
   /// The capacity that the options asked for, or the length of the caller's memory.
   pub(crate) requested_capacity: usize,
   /// What the arena has from the system, from the global allocator or from the caller.
-  pub(crate) raw_reserved_bytes: usize,
-  /// How much of `raw_reserved_bytes` the arena may write to.
+  pub(crate) reserved_bytes: usize,
+  /// How much of `reserved_bytes` the arena may write to.
   pub(crate) committed_bytes: usize,
-  /// The memory that the arena works with. The rest of `raw_reserved_bytes` is lost to alignment.
-  pub(crate) usable_window_bytes: usize,
+  /// The memory that the arena works with. The rest of `reserved_bytes` is lost to alignment.
+  pub(crate) usable_bytes: usize,
   /// The page map and the lists of the free granules, at the start of the usable memory.
-  pub(crate) metadata_reserved_bytes: usize,
-  /// The usable memory behind the page map and the lists of the free granules.
-  pub(crate) user_data_bytes: usize,
-  /// The part of `user_data_bytes` that holds the descriptors of pages, spans and chunks.
-  pub(crate) internal_meta_active_bytes: usize,
-  /// The number of granules in `user_data_bytes`.
-  pub(crate) total_data_granules: u32,
+  pub(crate) metadata_bytes: usize,
+  /// The descriptors that the engines keep of their pages, spans and chunks.
+  pub(crate) descriptor_bytes: usize,
+  /// What is left for blocks. A TLSF engine keeps a header of a word for each of its blocks in there.
+  pub(crate) data_bytes: usize,
+  /// How much of the arena's memory is locked in RAM.
+  pub(crate) locked_bytes: usize,
+  /// How many granules `data_bytes` has.
+  pub(crate) granules: u32,
   /// How many granules no engine has.
   pub(crate) free_granules: u32,
   /// How many granules the longest free run has.
-  pub(crate) largest_free_span_granules: u32,
-  /// How much of the arena's memory is locked in RAM.
-  pub(crate) locked_bytes: usize,
+  pub(crate) longest_free_run: u32,
 }
 
 /// The chunks of the epoch engine. For a shared arena, these are the sums over its shards.
