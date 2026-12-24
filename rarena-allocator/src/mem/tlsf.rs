@@ -1600,7 +1600,7 @@ impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
       return Err(InitError::CapacityTooSmall);
     }
     let usable_len = granules_to_bytes(pool.num_data_granules(), C::GRANULE_SHIFT)
-      .and_then(|bytes| bytes.checked_add(pool.metadata_reserved_bytes()))
+      .and_then(|bytes| bytes.checked_add(pool.metadata_bytes()))
       .ok_or(InitError::ExceedsMaxGranules)?;
     Ok(Self {
       core: TlsfCore::new(
@@ -1631,7 +1631,7 @@ impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
   }
 
   #[inline]
-  pub(crate) fn internal_meta_active_bytes(&self) -> usize {
+  pub(crate) fn descriptor_bytes(&self) -> usize {
     granules_to_bytes(self.descriptors.meta_granules(), C::GRANULE_SHIFT).unwrap_or(0)
   }
 
@@ -1699,7 +1699,7 @@ impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
     let window = SpanWindow {
       root,
       usable_len: self.usable_len,
-      first: pool.metadata_reserved_bytes(),
+      first: pool.metadata_bytes(),
       page_shift: C::GRANULE_SHIFT,
     };
     let count = window
@@ -2008,9 +2008,7 @@ pub fn measure_tlsf_vs_pagemap_ops(granules: u32) -> (usize, usize) {
       .with_virtual_capacity(granules_to_bytes(total, SHIFT)?);
     let mut region = Region::try_new(opts, granule_size(SHIFT)).ok()?;
     let prefix = MetadataLayout::for_granules(SHIFT, region.usable_len, 1).ok()?;
-    region
-      .initialize(prefix.metadata_reserved_bytes, opts)
-      .ok()?;
+    region.initialize(prefix.metadata_bytes, opts).ok()?;
     let root = region.usable_base;
     // SAFETY: The scratch region is private to this call, aligned, checked
     // against this layout and initialized before installing the pool.

@@ -63,7 +63,7 @@ fn exercise_local_external_no_metrics(
   arena.reset_idle();
   let _ = arena.try_reset_all();
   let s = arena.stats();
-  acc = acc.wrapping_add(s.pool().usable_window_bytes());
+  acc = acc.wrapping_add(s.pool().usable_bytes());
   let d = arena.take_diagnostics();
   acc = acc.wrapping_add(d.oom_events() as usize);
   let r = arena.purge(PurgeMode::ToPool);
@@ -233,7 +233,7 @@ fn exercise_tlsf_external_no_metrics(
     unsafe { arena.deallocate(p.cast(), l1) };
   }
   let s = arena.stats();
-  acc = acc.wrapping_add(s.pool().usable_window_bytes());
+  acc = acc.wrapping_add(s.pool().usable_bytes());
   let d = arena.take_diagnostics();
   acc = acc.wrapping_add(d.oom_events() as usize);
   let r = arena.purge(PurgeMode::ToPool);
@@ -1367,7 +1367,7 @@ fn exercise_sync_external_control_stats_purge(buf: &mut [MaybeUninit<u8>]) -> us
   if let Ok(arena) = SyncHybridShim::try_from_slice(buf, sync_external_opts()) {
     acc = acc.wrapping_add(arena.set_slab_empty_page_cache_limit(1));
     acc = acc.wrapping_add(arena.set_tlsf_empty_span_cache_limit(1));
-    acc = acc.wrapping_add(arena.stats().pool().usable_window_bytes());
+    acc = acc.wrapping_add(arena.stats().pool().usable_bytes());
     acc = acc.wrapping_add(arena.take_diagnostics().scavenge_calls() as usize);
     acc = acc.wrapping_add(arena.purge(PurgeMode::ToPool).returned_to_pool_bytes());
     let _ = arena.try_destroy();

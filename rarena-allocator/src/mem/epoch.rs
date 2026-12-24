@@ -274,7 +274,7 @@ impl<C: Config> EpochEngine<C> {
   }
 
   #[inline]
-  pub(crate) fn internal_meta_active_bytes(&self) -> usize {
+  pub(crate) fn descriptor_bytes(&self) -> usize {
     // These granules form a subset of the checked, live data window.
     granules_to_bytes(self.descriptors.meta_granules(), C::GRANULE_SHIFT).unwrap_or(0)
   }
@@ -876,7 +876,7 @@ impl<C: Config> EpochEngine<C> {
     let (mut ordinary, mut oversize, mut short, mut counted) = (0, 0, 0, 0);
     let mut g = 0;
     while g < pool.num_data_granules() {
-      let off = pool.metadata_reserved_bytes() + ((g as usize) << C::GRANULE_SHIFT);
+      let off = pool.metadata_bytes() + ((g as usize) << C::GRANULE_SHIFT);
       let Some(id) = pool.epoch_id(off) else {
         g += 1;
         continue;

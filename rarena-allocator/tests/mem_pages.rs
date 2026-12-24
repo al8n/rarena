@@ -124,7 +124,7 @@ fn explicit_pages_need_no_lock<A: Allocator>(
   let arena = try_new(Options::new().with_memory(memory)).unwrap();
 
   assert_eq!(before - free_huge_pages(), 5);
-  assert_eq!(stats(&arena).pool().usable_window_bytes(), capacity);
+  assert_eq!(stats(&arena).pool().usable_bytes(), capacity);
   assert_eq!(stats(&arena).pool().locked_bytes(), capacity);
   with_blocks(&arena, |block| {
     assert_eq!(of_its_map(block, "KernelPageSize:"), 2 * MIB)

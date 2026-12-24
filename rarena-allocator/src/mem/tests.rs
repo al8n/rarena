@@ -60,7 +60,7 @@ fn init_pool<const PAGE_SHIFT: u32>(
     Region::try_from_slice(backing, granule_size(PAGE_SHIFT)).expect("region from slice");
   let layout = MetadataLayout::new::<PAGE_SHIFT>(region.usable_len, directories).expect("layout");
   region
-    .initialize(layout.metadata_reserved_bytes, MemoryOptions::new())
+    .initialize(layout.metadata_bytes, MemoryOptions::new())
     .expect("initialize");
   // SAFETY: backing is exclusively borrowed by region, aligned to granule_size(PAGE_SHIFT),
   // and metadata prefix was just zeroed by region.initialize.
@@ -147,8 +147,8 @@ fn c1_coalescing_forward_backward_two_sided_and_purge() {
     .expect("guard");
   pool.verify_invariants();
 
-  let data_base = region.usable_base.addr().get() + pool.metadata_reserved_bytes();
-  let data_len = region.usable_len - pool.metadata_reserved_bytes();
+  let data_base = region.usable_base.addr().get() + pool.metadata_bytes();
+  let data_len = region.usable_len - pool.metadata_bytes();
   let check_purge = |p: &GranulePool<Granules<Hybrid, 12>>| {
     let report = run_physical_purge_with_advisor(
       p.free_runs(),
@@ -206,7 +206,7 @@ fn c1_coalescing_forward_backward_two_sided_and_purge() {
   pool.release_span(guard.start, guard.count);
   pool.verify_invariants();
   assert_eq!(pool.free_granule_count(), total_data);
-  assert_eq!(pool.largest_free_span_granules(), total_data);
+  assert_eq!(pool.longest_free_run(), total_data);
 }
 
 #[test]
@@ -467,7 +467,7 @@ fn c2_r61_r73_metadata_layout_boundaries_and_zero_padding() {
     );
     let ok = EpochEngine::<Granules<Hybrid, 12>>::layout(339 * 4096, epoch_331)
       .expect("339 accepts on 64-bit");
-    assert_eq!(ok.metadata_reserved_bytes, 2 * 4096);
+    assert_eq!(ok.metadata_bytes, 2 * 4096);
     assert_eq!(ok.num_data_granules(), 337);
   }
   #[cfg(target_pointer_width = "32")]
@@ -478,7 +478,7 @@ fn c2_r61_r73_metadata_layout_boundaries_and_zero_padding() {
     );
     let ok = EpochEngine::<Granules<Hybrid, 12>>::layout(338 * 4096, epoch_331)
       .expect("338 accepts on 32-bit");
-    assert_eq!(ok.metadata_reserved_bytes, 4096);
+    assert_eq!(ok.metadata_bytes, 4096);
     assert_eq!(ok.num_data_granules(), 337);
   }
 
@@ -500,17 +500,17 @@ fn c2_r61_r73_metadata_layout_boundaries_and_zero_padding() {
   {
     // E = 3, T = 992: dir_len = 16, dir = 384, links = 7936, pagemap = 3968, end = 12288 == 3 * 4096.
     let exact = MetadataLayout::new::<12>(992 * 4096, 3).unwrap();
-    assert_eq!(exact.metadata_reserved_bytes, 3 * 4096);
+    assert_eq!(exact.metadata_bytes, 3 * 4096);
     let over = MetadataLayout::new::<12>(993 * 4096, 3).unwrap();
-    assert_eq!(over.metadata_reserved_bytes, 4 * 4096);
+    assert_eq!(over.metadata_bytes, 4 * 4096);
   }
   #[cfg(target_pointer_width = "32")]
   {
     // E = 3, T = 1008: dir_len = 16, dir = 192, links = 8064, pagemap = 4032, end = 12288 == 3 * 4096.
     let exact = MetadataLayout::new::<12>(1008 * 4096, 3).unwrap();
-    assert_eq!(exact.metadata_reserved_bytes, 3 * 4096);
+    assert_eq!(exact.metadata_bytes, 3 * 4096);
     let over = MetadataLayout::new::<12>(1009 * 4096, 3).unwrap();
-    assert_eq!(over.metadata_reserved_bytes, 4 * 4096);
+    assert_eq!(over.metadata_bytes, 4 * 4096);
   }
 
   // 4. 63, 64, and 65 initial 1-granule Epoch chunks at 4 KiB (M = 64).

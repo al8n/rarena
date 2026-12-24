@@ -527,7 +527,7 @@ impl<C: Config> Engine<C> for SlabEngine<C> {
   }
 
   fn meta_bytes(&self) -> usize {
-    self.internal_meta_active_bytes()
+    self.descriptor_bytes()
   }
 
   fn add_stats(&self, _pool: &GranulePool<C>, stats: &mut ArenaStats) {
@@ -717,7 +717,7 @@ impl<P: TlsfProfile, C: Config> Engine<C> for Spans<P, C> {
   }
 
   fn meta_bytes(&self) -> usize {
-    self.tlsf.internal_meta_active_bytes()
+    self.tlsf.descriptor_bytes()
   }
 
   fn add_stats(&self, _pool: &GranulePool<C>, stats: &mut ArenaStats) {
@@ -841,7 +841,7 @@ impl<C: Config> Engine<C> for EpochEngine<C> {
   }
 
   fn meta_bytes(&self) -> usize {
-    self.internal_meta_active_bytes()
+    self.descriptor_bytes()
   }
 
   fn add_stats(&self, pool: &GranulePool<C>, stats: &mut ArenaStats) {

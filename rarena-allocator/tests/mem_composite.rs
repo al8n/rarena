@@ -776,17 +776,13 @@ fn cross_engine_phase_shift_anti_hoarding_and_rss_soak() {
       assert_eq!(st.tlsf().unwrap().empty_cached_spans(), 0);
       assert_eq!(st.tlsf().unwrap().active_spans(), 0);
       assert_eq!(st.metrics().unwrap().live_returned_bytes(), 0);
-      let meta_g = (st.pool().internal_meta_active_bytes() / 4096) as u32;
       let epoch_g = st.epoch().unwrap().owned_ordinary_chunks() as u32;
-      assert_eq!(
-        st.pool().free_granules(),
-        st.pool().total_data_granules() - meta_g - epoch_g
-      );
-      assert!(st.pool().largest_free_span_granules() >= (total_granules as u32) / 2);
+      assert_eq!(st.pool().free_granules(), st.pool().granules() - epoch_g);
+      assert!(st.pool().longest_free_run() >= (total_granules as u32) / 2);
     }
 
     // Near-full-capacity HugeSpan proves coalesced pool recovery without hoarding.
-    let cap_g = arena.stats().pool().largest_free_span_granules();
+    let cap_g = arena.stats().pool().longest_free_run();
     let near_full = Layout::from_size_align((cap_g as usize) * 4096, 4096).unwrap();
     let full_blk = arena.allocate(near_full).unwrap();
     // SAFETY: full_blk is live with near_full.
@@ -818,7 +814,7 @@ fn cross_engine_phase_shift_anti_hoarding_and_rss_soak() {
       );
     let arena = LocalHybridArena::try_new(opts).unwrap();
 
-    let va_before = arena.stats().pool().usable_window_bytes();
+    let va_before = arena.stats().pool().usable_bytes();
     let l32 = Layout::from_size_align(32, 8).unwrap();
     let l4k = Layout::from_size_align(4096, 8).unwrap();
     let l64k = Layout::from_size_align(64 * 1024, 64).unwrap();
@@ -902,7 +898,7 @@ fn cross_engine_phase_shift_anti_hoarding_and_rss_soak() {
       r2.scanned_free_bytes(),
       r2.advised_attempted_bytes() + r2.skipped_bytes()
     );
-    assert_eq!(arena.stats().pool().usable_window_bytes(), va_before);
+    assert_eq!(arena.stats().pool().usable_bytes(), va_before);
 
     // Full-capacity zeroed reuse after physical purge.
     let spike2 = arena.allocate_zeroed(l8m).unwrap();

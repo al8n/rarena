@@ -107,15 +107,17 @@ fn a_footprint_is_what_the_arena_takes() {
       };
       let footprint = A::footprint(&opts).unwrap();
       let pool = arena.stats().pool();
-      assert_eq!(footprint.reserved_bytes(), pool.raw_reserved_bytes());
-      assert_eq!(footprint.usable_bytes(), pool.usable_window_bytes());
+      assert_eq!(footprint.reserved_bytes(), pool.reserved_bytes());
+      assert_eq!(footprint.usable_bytes(), pool.usable_bytes());
       assert_eq!(footprint.usable_bytes(), arena.len());
-      assert_eq!(footprint.metadata_bytes(), pool.metadata_reserved_bytes());
-      assert_eq!(
-        footprint.descriptor_bytes(),
-        pool.internal_meta_active_bytes()
-      );
-      assert_eq!(footprint.locked_bytes(), 0);
+      assert_eq!(footprint.metadata_bytes(), pool.metadata_bytes());
+      assert_eq!(footprint.descriptor_bytes(), pool.descriptor_bytes());
+      assert_eq!(footprint.data_bytes(), pool.data_bytes());
+      // The arena that is one TLSF span has no granules.
+      if pool.granules() != 0 {
+        assert_eq!(footprint.data_bytes(), pool.granules() as usize * 4096);
+      }
+      assert_eq!((footprint.locked_bytes(), pool.locked_bytes()), (0, 0));
       assert_eq!(footprint.control_bytes(), size_of::<A>());
       assert_eq!(footprint.heap_bytes() != 0, A::SHARED);
       assert_eq!(

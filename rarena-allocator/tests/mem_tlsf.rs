@@ -684,7 +684,7 @@ fn c5_tlsf_mmap_prefault_and_hugepage_fallback() {
   );
   let hp_arena = LocalTlsfArena::try_new(hp_opts).expect("hugepage fallback regular");
   let diag = hp_arena.take_diagnostics();
-  if hp_arena.stats().pool().usable_window_bytes() < (1 << 30) {
+  if hp_arena.stats().pool().usable_bytes() < (1 << 30) {
     assert_eq!(diag.hugepage_fallback_events(), 1);
   }
 }
@@ -709,10 +709,10 @@ fn external_slice_tlsf_base_residues_16_32_48_mod_64() {
     let st = arena.stats();
     let pool = st.pool();
     assert_eq!(pool.requested_capacity(), req_cap);
-    assert_eq!(pool.raw_reserved_bytes(), req_cap);
-    assert_eq!(pool.committed_bytes(), pool.usable_window_bytes());
-    assert_eq!(pool.metadata_reserved_bytes(), 0);
-    assert_eq!(pool.user_data_bytes(), pool.usable_window_bytes());
+    assert_eq!(pool.reserved_bytes(), req_cap);
+    assert_eq!(pool.committed_bytes(), pool.usable_bytes());
+    assert_eq!(pool.metadata_bytes(), 0);
+    assert_eq!(pool.data_bytes(), pool.usable_bytes());
 
     let first = arena.allocate(Layout::new::<u8>()).unwrap();
     let effective_usable_base = first.cast::<u8>().addr().get() - FullTlsf::MIN_ALIGN;
