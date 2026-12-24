@@ -7,24 +7,23 @@ use core::{
 };
 
 use super::{
-  Accounting, Backend, EpochBackend, LocalArenaBackend, LocalEpochBackend, LocalSlabBackend,
-  LocalTlsfCompositeBackend, OwnerToken, Resize, SlabBackend, SliceBackend, TlsfCompositeBackend,
-  build_pool_stats, finish_pool_purge,
+  Accounting, Backend, OwnerToken, Resize, SliceBackend, build_pool_stats, finish_pool_purge,
 };
+#[cfg(any(feature = "std", feature = "alloc"))]
+use crate::mem::footprint::Footprint;
 use crate::mem::{
-  config::{Config, Params, TlsfProfile},
-  engine::{Engine, EpochOf, HasEpoch, HasSlab, HasTlsf, Hybrid, SlabOf, SpansOf},
-  error::{InitError, ResetError},
+  config::{Config, TlsfProfile},
+  engine::{Engine, EpochOf, Hybrid, SlabOf, SpansOf},
+  error::{Busy, InitError},
   granule::{GranulePool, MetadataLayout, PageMapEntry, PageOwner, has_exact_bin},
   math::{granule_size, granules_to_bytes},
-  options::{MetricsPolicy, Options, PurgeMode},
+  options::{Metrics, Options, PurgeMode},
   region::Region,
-  sealed,
   stats::{ArenaStats, MetricsTracker, PoolStats, PurgeReport},
   tlsf::{SpanBounds, TlsfCore},
 };
 
-type CountsOf<C> = Accounting<<<C as Config>::Metrics as MetricsPolicy>::Storage>;
+type CountsOf<C> = Accounting<<<C as Config>::Metrics as Metrics>::Storage>;
 type AllEngines<C> = (SlabOf<C>, SpansOf<C>, EpochOf<C>);
 
 /// The engines of a configuration over one shared granule pool.
@@ -43,12 +42,14 @@ pub struct LocalInner<'a, C: Config> {
   pool: GranulePool<C>,
   slab: SlabOf<C>,
   spans: SpansOf<C>,
+  /// What the engines are made of, with the limits of the caches as they are now.
+  opts: Options,
 }
 
 // The cursor of the epoch engine and the counts stay close together, before the large index of
 // free runs in the pool.
 const _: () = {
-  type Inner = LocalInner<'static, Params<Hybrid>>;
+  type Inner = LocalInner<'static, Hybrid>;
   assert!(offset_of!(Inner, epoch) == 0);
   assert!(offset_of!(Inner, counts) < offset_of!(Inner, pool));
 };
@@ -76,13 +77,18 @@ impl<'a, C: Config> LocalInner<'a, C> {
     Ok(())
   }
 
-  fn build(mut region: Region<'a>, opts: Options) -> Result<Self, InitError> {
-    let minimum = Self::min_granules(&opts)?;
+  /// How a window of this length is divided, if it is long enough.
+  fn layout(usable_len: usize, opts: &Options) -> Result<MetadataLayout, InitError> {
     let directories = Self::SLAB as usize + Self::SPANS as usize + Self::EPOCH as usize;
-    let layout = MetadataLayout::for_granules(C::GRANULE_SHIFT, region.usable_len, directories)?;
-    if (layout.num_span_granules() as usize) < minimum {
+    let layout = MetadataLayout::for_granules(C::GRANULE_SHIFT, usable_len, directories)?;
+    if (layout.num_span_granules() as usize) < Self::min_granules(opts)? {
       return Err(InitError::CapacityTooSmall);
     }
+    Ok(layout)
+  }
+
+  fn build(mut region: Region<'a>, opts: Options) -> Result<Self, InitError> {
+    let layout = Self::layout(region.usable_len, &opts)?;
     region.initialize(layout.metadata_reserved_bytes, opts.memory())?;
     // SAFETY: Capacity was validated against this exact window and its prefix was just zeroed. The
     // pool is used only together with its owning region.
@@ -112,6 +118,7 @@ impl<'a, C: Config> LocalInner<'a, C> {
       pool,
       slab,
       spans,
+      opts,
     })
   }
 
@@ -347,9 +354,6 @@ impl<C: Config> Drop for LocalInner<'_, C> {
   }
 }
 
-impl<C: Config> sealed::Sealed for LocalInner<'_, C> {}
-impl<C: Config> LocalArenaBackend for LocalInner<'_, C> {}
-
 impl<'a, C: Config> SliceBackend<'a> for LocalInner<'a, C> {
   fn try_borrowed(
     buf: &'a mut [MaybeUninit<u8>],
@@ -363,7 +367,7 @@ impl<'a, C: Config> SliceBackend<'a> for LocalInner<'a, C> {
 }
 
 impl<C: Config> Backend for LocalInner<'_, C> {
-  type Tracker = <C::Metrics as MetricsPolicy>::Storage;
+  type Tracker = <C::Metrics as Metrics>::Storage;
 
   const FALLBACK_GLOBAL: bool = C::ON_EXHAUSTED.falls_back();
 
@@ -375,6 +379,17 @@ impl<C: Config> Backend for LocalInner<'_, C> {
     Self::validate(&opts, true)?;
     let region = Region::try_new(opts.memory(), granule_size(C::GRANULE_SHIFT))?;
     Self::build(region, opts)
+  }
+
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  fn footprint(opts: &Options, control: usize) -> Result<Footprint, InitError> {
+    Self::validate(opts, true)?;
+    let region = Region::plan(opts.memory(), granule_size(C::GRANULE_SHIFT))?;
+    let layout = Self::layout(region.usable_len, opts)?;
+    let data = granules_to_bytes(layout.num_span_granules(), C::GRANULE_SHIFT)
+      .ok_or(InitError::ExceedsMaxGranules)?;
+    let metadata = layout.metadata_reserved_bytes;
+    Ok(Footprint::new(region, opts, metadata, data, control, 0))
   }
 
   #[cfg(any(feature = "std", feature = "alloc"))]
@@ -608,42 +623,39 @@ impl<C: Config> Backend for LocalInner<'_, C> {
     unsafe { self.resize_epoch_cold(addr, old, new, kind) }
   }
 
-  #[cfg(test)]
-  fn verify_invariants(&self) {
-    self.slab.verify_invariants(&self.pool);
-    self.spans.verify_invariants(&self.pool);
-    self.epoch.verify_invariants(&self.pool);
-    if !Self::SPANS {
-      assert_eq!(self.pool.huge_span_count(), 0);
-    }
+  fn set_slab_empty_page_cache_limit(&mut self, limit: usize) -> usize {
+    let slab = self.opts.slab().with_empty_page_cache_limit(limit);
+    self.opts.set_slab(slab);
+    self.slab.set_cache_limit(&mut self.pool, limit)
   }
-}
 
-impl<C: Config> LocalSlabBackend for LocalInner<'_, C> where C::Engines: HasSlab {}
-impl<C: Config> SlabBackend for LocalInner<'_, C>
-where
-  C::Engines: HasSlab,
-{
-  fn set_slab_empty_page_cache_limit(&mut self, limit: usize) {
-    self.slab.set_cache_limit(&mut self.pool, limit);
+  fn set_tlsf_empty_span_cache_limit(&mut self, limit: usize) -> usize {
+    let tlsf = self.opts.tlsf().with_empty_span_cache_limit(limit);
+    self.opts.set_tlsf(tlsf);
+    self.spans.set_cache_limit(&mut self.pool, limit)
   }
-}
 
-impl<C: Config> LocalTlsfCompositeBackend for LocalInner<'_, C> where C::Engines: HasTlsf {}
-impl<C: Config> TlsfCompositeBackend for LocalInner<'_, C>
-where
-  C::Engines: HasTlsf,
-{
-  fn set_tlsf_empty_span_cache_limit(&mut self, limit: usize) {
-    self.spans.set_cache_limit(&mut self.pool, limit);
+  unsafe fn reset(&mut self) {
+    let layout = self.pool.layout();
+    // SAFETY: The caller has the whole region for itself. The pool and the engines, which are the last
+    // to refer to it, are replaced below.
+    let mut pool = unsafe {
+      self.region.clear(layout.metadata_reserved_bytes);
+      GranulePool::new(
+        self.region.usable_base,
+        layout,
+        #[cfg(rarena_asan_poison)]
+        self.region.is_owned(),
+      )
+    };
+    let Ok((slab, spans, epoch)) = Self::engines(&mut pool, &self.opts) else {
+      unreachable!("the same steps have succeeded when the arena was made")
+    };
+    pool.ignored_frees = self.pool.ignored_frees;
+    (self.pool, self.slab, self.spans, self.epoch) = (pool, slab, spans, epoch);
+    self.counts.metrics.record_reset();
   }
-}
 
-impl<C: Config> LocalEpochBackend for LocalInner<'_, C> where C::Engines: HasEpoch {}
-impl<C: Config> EpochBackend for LocalInner<'_, C>
-where
-  C::Engines: HasEpoch,
-{
   fn advance_epoch(&mut self) {
     self.epoch.advance_epoch(&mut self.pool);
   }
@@ -652,8 +664,18 @@ where
     self.epoch.reset_idle(&mut self.pool);
   }
 
-  fn try_reset_all(&mut self) -> Result<(), ResetError> {
+  fn try_reset_all(&mut self) -> Result<(), Busy> {
     self.epoch.try_reset_all(&mut self.pool)
+  }
+
+  #[cfg(test)]
+  fn verify_invariants(&self) {
+    self.slab.verify_invariants(&self.pool);
+    self.spans.verify_invariants(&self.pool);
+    self.epoch.verify_invariants(&self.pool);
+    if !Self::SPANS {
+      assert_eq!(self.pool.huge_span_count(), 0);
+    }
   }
 }
 
@@ -668,6 +690,8 @@ pub struct LocalTlsf<'a, P: TlsfProfile, C: Config> {
   in_place_grow: bool,
   zero_on_free: bool,
   region: Region<'a>,
+  /// The span over the whole region.
+  bounds: SpanBounds,
   core: TlsfCore<P>,
   counts: CountsOf<C>,
 }
@@ -697,6 +721,7 @@ impl<'a, P: TlsfProfile, C: Config> LocalTlsf<'a, P, C> {
       in_place_grow: opts.tlsf().in_place_grow(),
       zero_on_free: opts.memory().zero_on_free(),
       region,
+      bounds,
       core,
       counts,
     })
@@ -714,23 +739,20 @@ impl<P: TlsfProfile, C: Config> Drop for LocalTlsf<'_, P, C> {
   }
 }
 
-impl<P: TlsfProfile, C: Config> sealed::Sealed for LocalTlsf<'_, P, C> {}
-impl<P: TlsfProfile, C: Config> LocalArenaBackend for LocalTlsf<'_, P, C> {}
-
 impl<'a, P: TlsfProfile, C: Config> SliceBackend<'a> for LocalTlsf<'a, P, C> {
   fn try_borrowed(
     buf: &'a mut [MaybeUninit<u8>],
     opts: Options,
     _token: OwnerToken,
   ) -> Result<Self, InitError> {
-    opts.validate_tlsf_standalone_external_slice()?;
+    opts.validate_tlsf_standalone::<P>(false)?;
     let region = Region::try_from_slice(buf, P::MIN_ALIGN)?;
     Self::build(region, opts)
   }
 }
 
 impl<P: TlsfProfile, C: Config> Backend for LocalTlsf<'_, P, C> {
-  type Tracker = <C::Metrics as MetricsPolicy>::Storage;
+  type Tracker = <C::Metrics as Metrics>::Storage;
 
   const FALLBACK_GLOBAL: bool = C::ON_EXHAUSTED.falls_back();
 
@@ -739,9 +761,27 @@ impl<P: TlsfProfile, C: Config> Backend for LocalTlsf<'_, P, C> {
   where
     Self: 'static,
   {
-    opts.validate_tlsf_standalone::<P>()?;
+    opts.validate_tlsf_standalone::<P>(true)?;
     let region = Region::try_new(opts.memory(), P::MIN_ALIGN)?;
     Self::build(region, opts)
+  }
+
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  fn footprint(opts: &Options, control: usize) -> Result<Footprint, InitError> {
+    opts.validate_tlsf_standalone::<P>(true)?;
+    let region = Region::plan(opts.memory(), P::MIN_ALIGN)?;
+    // The bounds depend on the alignment of the window alone, not on where it is.
+    let start = NonNull::new(core::ptr::without_provenance_mut(P::MIN_ALIGN))
+      .ok_or(InitError::CapacityTooSmall)?;
+    SpanBounds::new::<P>(start, region.usable_len, 0, region.usable_len)?;
+    Ok(Footprint::new(
+      region,
+      opts,
+      0,
+      region.usable_len,
+      control,
+      0,
+    ))
   }
 
   #[cfg(any(feature = "std", feature = "alloc"))]
@@ -792,6 +832,22 @@ impl<P: TlsfProfile, C: Config> Backend for LocalTlsf<'_, P, C> {
       metrics: self.counts.metrics.snapshot(),
       ..ArenaStats::default()
     }
+  }
+
+  unsafe fn reset(&mut self) {
+    // SAFETY: The caller has the whole region for itself. The old core, which is the last to refer to
+    // it, is replaced here, and `bounds` describes this same window.
+    unsafe {
+      self.region.clear(0);
+      self.core = TlsfCore::standalone(
+        self.region.usable_base,
+        self.bounds,
+        #[cfg(rarena_asan_poison)]
+        self.region.is_owned(),
+      );
+    }
+    self.region_live_allocs = 0;
+    self.counts.metrics.record_reset();
   }
 
   fn purge(&mut self, _mode: PurgeMode) -> PurgeReport {

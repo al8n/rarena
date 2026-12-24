@@ -1,16 +1,17 @@
 //! What an arena asks of the system for its pages. `mem` and `offset` take the same types.
 
-/// Which pages of an arena are brought into RAM when it is created.
+/// Which pages of an arena are brought into RAM when it is made.
 ///
 /// Every other page is brought in by its first use, which waits for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum PreFault {
-  /// Do not prefault data pages at initialization.
+  /// None but those that the arena writes its tables to.
   None,
-  /// Prefault up to the specified number of bytes past the metadata prefix.
+  /// The tables of the arena, and so many bytes behind them.
   Bytes(usize),
-  /// Prefault the entire usable window.
+  /// All of them.
   All,
 }
 
@@ -101,7 +102,7 @@ pub(crate) mod transparent {
   }
 }
 
-/// OS huge-page / large-page policy of an arena in an anonymous memory map.
+/// How large the pages of an arena are, if it is an anonymous memory map.
 ///
 /// The processor keeps the addresses of a few thousand pages at hand. With pages of 2 MiB instead
 /// of 4 KiB, these cover a large arena, and random reads and writes in it get faster.
@@ -168,12 +169,13 @@ impl HugePagePolicy {
   }
 }
 
-/// Fallback behavior when explicit huge pages / large pages cannot be reserved.
+/// What happens if the system does not give an arena the explicit huge pages that it asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum HugePageFallback {
-  /// Fall back to regular OS pages. The arena can be asked whether that has happened.
+  /// The arena gets ordinary pages. It can be asked whether that has happened.
   Regular,
-  /// Fail to create the arena.
+  /// There is no arena, but an error.
   Error,
 }

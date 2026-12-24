@@ -14,11 +14,11 @@ use core::{
 };
 
 #[cfg(test)]
-use super::{config::Params, engine::Hybrid, granule::MetadataLayout};
+use super::granule::MetadataLayout;
 use super::{
   config::{
     BitmapTier, ClassGeom, ClassTable, Config, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN,
-    assert_slab_config, bitmap_words,
+    assert_config, bitmap_words,
   },
   error::InitError,
   granule::{DESC_NONE, DescriptorPool, GranulePool, Span, TagMode},
@@ -529,7 +529,7 @@ impl<C: Config> SlabEngine<C> {
     #[cfg(rarena_asan_poison)] poison: bool,
   ) -> Result<Self, InitError> {
     const {
-      assert_slab_config::<C>();
+      assert_config::<C>();
     }
     // SAFETY: The caller exclusively claims `directory` in `pool`.
     let descriptors = unsafe { DescriptorPool::new(pool, directory, 1 << 30)? };
@@ -892,7 +892,7 @@ impl<C: Config> SlabEngine<C> {
   /// Whether a slot of some class can fit `layout`.
   #[inline(always)]
   pub(crate) fn may_fit(layout: Layout) -> bool {
-    layout.size().max(layout.align()) <= (1usize << C::SMALL_MAX_SHIFT)
+    layout.size().max(layout.align()) <= ClassTable::<C>::LARGEST
   }
 
   /// Allocates a slot fitting `layout` in a page that the engine has: a `Partial` one, or an empty one
@@ -1209,9 +1209,14 @@ impl<C: Config> SlabEngine<C> {
   }
 
   /// Updates the per-class cached empty-page limit and immediately retires any excess cached pages.
-  pub(crate) fn set_empty_page_cache_limit(&mut self, pool: &mut GranulePool<C>, limit: usize) {
-    self.empty_page_cache_limit = limit;
-    let _ = self.trim_empty_cache(pool, limit);
+  pub(crate) fn set_empty_page_cache_limit(
+    &mut self,
+    pool: &mut GranulePool<C>,
+    limit: usize,
+  ) -> usize {
+    let old = core::mem::replace(&mut self.empty_page_cache_limit, limit);
+    self.trim_empty_cache(pool, limit);
+    old
   }
 
   /// Collects slow-path occupancy statistics across all slab page lists.
@@ -1266,11 +1271,6 @@ impl<C: Config> SlabEngine<C> {
     }
   }
 }
-
-/// The engine with its parameters spelled out, for the unit tests.
-#[cfg(test)]
-pub(crate) type SlabCore<C, T, const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32> =
-  SlabEngine<Params<Hybrid, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>>;
 
 #[cfg(test)]
 impl<C: Config> SlabEngine<C> {

@@ -1,4 +1,4 @@
-//! Compile-time profile configurations for `mem` allocator engines.
+//! What is fixed about an arena at compile time.
 
 use core::{
   marker::PhantomData,
@@ -6,9 +6,9 @@ use core::{
 };
 
 use super::{
-  engine::{Engines, Slab},
+  engine::{Engine, Engines, SlabOf},
   math::{checked_align_up, granule_size, is_valid_page_shift},
-  options::{MetricsPolicy, NoMetrics, OomPolicy, ReturnError},
+  options::Metrics,
   sealed,
 };
 
@@ -24,16 +24,6 @@ pub enum OnExhausted {
 }
 
 impl OnExhausted {
-  const fn of(fallback_global: bool) -> Self {
-    #[cfg(any(feature = "std", feature = "alloc"))]
-    if fallback_global {
-      return Self::FallbackGlobal;
-    }
-    #[cfg(not(any(feature = "std", feature = "alloc")))]
-    let _ = fallback_global;
-    Self::ReturnError
-  }
-
   /// Whether the global allocator is asked.
   pub(crate) const fn falls_back(self) -> bool {
     match self {
@@ -62,25 +52,61 @@ impl SlotTracker {
 
 /// Everything about an arena that is fixed at compile time.
 ///
+/// Each of the seven combinations of engines is a configuration of its own, with the default of every
+/// constant and without metrics: [`Slab`](super::Slab), [`Tlsf`](super::Tlsf),
+/// [`Epoch`](super::Epoch), [`SlabTlsf`](super::SlabTlsf), [`TlsfEpoch`](super::TlsfEpoch),
+/// [`SlabEpoch`](super::SlabEpoch) and [`Hybrid`](super::Hybrid). A type of yours changes what it
+/// needs:
+///
+/// ```
+/// # use rarena_allocator::mem::InitError;
+/// # #[cfg(any(feature = "std", feature = "alloc"))] {
+/// use rarena_allocator::mem::{Config, LocalArena, NoMetrics, Options, SlabTlsf};
+///
+/// /// Records of a few sizes, and now and then something larger.
+/// struct Records;
+///
+/// impl Config for Records {
+///   type Engines = SlabTlsf;
+///   type Metrics = NoMetrics;
+///   const SIZE_CLASSES: &'static [usize] = &[48, 112, 256, 1024, 4096];
+/// }
+///
+/// // An error in the configuration appears here, and not only where an arena is made.
+/// const _: () = rarena_allocator::mem::assert_config::<Records>();
+///
+/// let arena = LocalArena::<Records>::try_new(Options::new())?;
+/// # let _ = arena;
+/// # }
+/// # Ok::<(), InitError>(())
+/// ```
+///
 /// The engines and the metrics are types, because the layout of an arena depends on them. The rest
 /// are constants, and all of them have a default.
+#[diagnostic::on_unimplemented(
+  message = "`{Self}` is not an arena configuration",
+  label = "expected `Slab`, `Tlsf`, `Epoch`, `SlabTlsf`, `TlsfEpoch`, `SlabEpoch`, `Hybrid`, or a type of yours that implements `Config`"
+)]
 pub trait Config: Sized + 'static {
   /// The engines of the arena.
   type Engines: Engines;
   /// What the arena counts.
-  type Metrics: MetricsPolicy;
+  type Metrics: Metrics;
   /// What happens to a request that the region cannot serve.
   const ON_EXHAUSTED: OnExhausted = OnExhausted::ReturnError;
   /// The size of a granule as a power of two, from 12 to 20.
   ///
-  /// Each engine of an arena takes 64 bytes for each granule when the arena is made. With granules of
-  /// 64 KiB, that is 0.1% of the capacity, and with granules of 4 KiB 1.6%.
+  /// The arena hands its memory to its engines in granules: a page of slots is one, and a TLSF span or
+  /// an epoch chunk is a run of them. Each engine of an arena takes 64 bytes for each granule when the
+  /// arena is made. With granules of 64 KiB, that is 0.1% of the capacity, and with granules of 4 KiB
+  /// 1.6%. The local arena with a TLSF engine alone has no granules.
   const GRANULE_SHIFT: u32 = 16;
-  /// The sizes of the slots, each larger than the one before: 1 to 64 multiples of
-  /// [`MIN_GUARANTEED_ALIGN`], the last one a power of two and smaller than a granule.
-  const SIZE_CLASSES: &'static [usize] = DefaultSlabClasses::SLOTS;
-  /// The largest slot as a power of two.
-  const SMALL_MAX_SHIFT: u32 = largest_class_shift(Self::SIZE_CLASSES);
+  /// The sizes of the slots of the slab engine, each larger than the one before.
+  ///
+  /// There can be 1 to 64 of them, each a multiple of `size_of::<usize>()`. The last one is a power of
+  /// two, and at least two of each size fit into a granule. A larger block is one for the TLSF engine,
+  /// if the arena has one.
+  const SIZE_CLASSES: &'static [usize] = DEFAULT_SIZE_CLASSES;
   /// How a slab page knows which of its slots are free.
   const SLOT_TRACKER: SlotTracker = SlotTracker::Freelist;
   /// Whether the epoch engine takes back the memory of a block that is freed at the end of the
@@ -90,174 +116,35 @@ pub trait Config: Sized + 'static {
   const EPOCH_AUTO_RESET: bool = true;
 }
 
-const fn largest_class_shift(classes: &[usize]) -> u32 {
-  match classes.last() {
-    Some(largest) => largest.trailing_zeros(),
-    None => 0,
-  }
-}
+/// The sizes of the slots of an arena that does not choose its own: from 8 bytes to 8 KiB in 36 steps.
+///
+/// A slot has the size of the smallest class that is large enough. From 65 bytes on, at most 20% of it
+/// stay unused; below, the classes are multiples of 8 bytes up to 64.
+#[cfg(target_pointer_width = "64")]
+pub const DEFAULT_SIZE_CLASSES: &[usize] = &[
+  8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640,
+  768, 896, 1024, 1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192,
+];
 
-/// The configuration that a list of parameters spells out.
-pub struct Params<
-  E,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
->(PhantomData<(E, C, T, O, M)>);
+/// The sizes of the slots of an arena that does not choose its own: from 4 bytes to 8 KiB in 40 steps.
+///
+/// A slot has the size of the smallest class that is large enough. From 65 bytes on, at most 20% of it
+/// stay unused; below, the classes are multiples of 4 bytes up to 32, and of 8 bytes up to 64.
+#[cfg(target_pointer_width = "32")]
+pub const DEFAULT_SIZE_CLASSES: &[usize] = &[
+  4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384,
+  448, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168,
+  8192,
+];
 
-impl<
-  E: Engines,
-  C: SizeClassTable,
-  T: FreeTracker,
-  const PAGE_SHIFT: u32,
-  const SMALL_MAX_SHIFT: u32,
-  const TAIL_LIFO: bool,
-  const AUTO_RESET: bool,
-  O: OomPolicy,
-  M: MetricsPolicy,
-> Config for Params<E, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>
-{
-  type Engines = E;
-  type Metrics = M;
-  const ON_EXHAUSTED: OnExhausted = OnExhausted::of(O::FALLBACK_GLOBAL);
-  const GRANULE_SHIFT: u32 = PAGE_SHIFT;
-  const SIZE_CLASSES: &'static [usize] = C::SLOTS;
-  const SMALL_MAX_SHIFT: u32 = SMALL_MAX_SHIFT;
-  const SLOT_TRACKER: SlotTracker = if T::IS_BITMAP {
-    SlotTracker::Bitmap
-  } else {
-    SlotTracker::Freelist
-  };
-  const EPOCH_TAIL_REUSE: bool = TAIL_LIFO;
-  const EPOCH_AUTO_RESET: bool = AUTO_RESET;
-}
+/// The largest number of size classes.
+pub(crate) const MAX_SLAB_CLASSES: usize = 64;
 
-/// Maximum number of size classes supported by a [`SizeClassTable`].
-pub const MAX_SLAB_CLASSES: usize = 64;
-
-/// Minimum guaranteed payload alignment in bytes for slab allocations (`align_of::<usize>()`).
-pub const MIN_GUARANTEED_ALIGN: usize = align_of::<usize>();
+/// The alignment that every slot has at least.
+pub(crate) const MIN_GUARANTEED_ALIGN: usize = align_of::<usize>();
 
 /// Sentinel stored in `LUT_SMALL` when a request size has no fitting class in the table.
 pub(crate) const LUT_NONE: u8 = u8::MAX;
-
-/// Minimum supported `SMALL_MAX_SHIFT` (`16` B maximum small slot).
-pub(crate) const MIN_SMALL_MAX_SHIFT: u32 = 4;
-
-/// Returns `true` if `small_max_shift` lies in `4..page_shift` with a valid `page_shift`.
-#[inline]
-pub(crate) const fn is_valid_small_max_shift(small_max_shift: u32, page_shift: u32) -> bool {
-  is_valid_page_shift(page_shift)
-    && small_max_shift >= MIN_SMALL_MAX_SHIFT
-    && small_max_shift < page_shift
-}
-
-/// Declarative size-class table for [`LocalSlabArena`](super::LocalSlabArena).
-///
-/// This is the only user-implementable slab configuration trait. It exposes only a compile-time
-/// slice of slot sizes — zero methods and zero runtime callbacks — and is validated at compile
-/// time against `PAGE_SHIFT`, `SMALL_MAX_SHIFT`, and the selected [`FreeTracker`].
-///
-/// Invalid tables fail to compile during monomorphization:
-///
-/// ```compile_fail
-/// use core::mem::MaybeUninit;
-/// use rarena_allocator::mem::{IntrusiveFreelist, LocalSlabArena, Options, SizeClassTable};
-///
-/// struct BadClasses;
-/// impl SizeClassTable for BadClasses {
-///   const SLOTS: &'static [usize] = &[64, 1024];
-/// }
-///
-/// let mut buf = [MaybeUninit::<u8>::uninit(); 16 * 1024];
-/// let _ = LocalSlabArena::<BadClasses, IntrusiveFreelist, 12, 11>::try_from_slice(
-///   &mut buf,
-///   Options::new(),
-/// );
-/// ```
-pub trait SizeClassTable: 'static {
-  /// Strictly increasing slot sizes in bytes (`1..=64` classes), each `>= size_of::<usize>()`,
-  /// a multiple of [`MIN_GUARANTEED_ALIGN`], with `SLOTS[last] == (1 << SMALL_MAX_SHIFT)`.
-  const SLOTS: &'static [usize];
-}
-
-/// Sealed compile-time slot-tracking strategy for [`LocalSlabArena`](super::LocalSlabArena).
-pub trait FreeTracker: sealed::Sealed + 'static {
-  /// Whether this tracker uses the hierarchical 1/2/3-level bitmap layout (`true`)
-  /// or the intrusive page-relative freelist (`false`).
-  #[doc(hidden)]
-  const IS_BITMAP: bool;
-}
-
-/// Zero-overhead intrusive freelist tracker with lazy bump allocation and LIFO slot reuse.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct IntrusiveFreelist;
-
-impl sealed::Sealed for IntrusiveFreelist {}
-
-impl FreeTracker for IntrusiveFreelist {
-  const IS_BITMAP: bool = false;
-}
-
-/// Hierarchical 1/2/3-level bitmap tracker keeping cold slots untouched during allocation and
-/// deallocation.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct BitmapTracker;
-
-impl sealed::Sealed for BitmapTracker {}
-
-impl FreeTracker for BitmapTracker {
-  const IS_BITMAP: bool = true;
-}
-
-/// Standard 36-class geometric size-class table (`8 B` to `8,192 B`, `SMALL_MAX_SHIFT = 13`).
-///
-/// Domain-scoped internal waste bounds (size-only):
-/// - `1..=8 B`: at most `700%` over request (`87.5%` over slot) at `1 -> 8`.
-/// - `9..=64 B`: at most `77.78%` over request (`43.75%` over slot) at `9 -> 16`.
-/// - `65..=8,192 B`: at most `24.97%` over request (`19.98%` over slot) at `4,097 -> 5,120`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct GeometricClasses;
-
-impl SizeClassTable for GeometricClasses {
-  const SLOTS: &'static [usize] = &[
-    8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640,
-    768, 896, 1024, 1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192,
-  ];
-}
-
-/// 32-bit 40-class geometric size-class table (`4 B` to `8,192 B`, `SMALL_MAX_SHIFT = 13`).
-///
-/// Extends [`GeometricClasses`] with `4`-byte granularity classes below `32 B` on 32-bit targets
-/// while preserving the `24.97%` maximum waste bound across `65..=8,192 B`.
-#[cfg(target_pointer_width = "32")]
-#[cfg_attr(docsrs, doc(cfg(target_pointer_width = "32")))]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct GeometricClasses32;
-
-#[cfg(target_pointer_width = "32")]
-impl SizeClassTable for GeometricClasses32 {
-  const SLOTS: &'static [usize] = &[
-    4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384,
-    448, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144,
-    7168, 8192,
-  ];
-}
-
-/// Platform-selected default [`SizeClassTable`] (`GeometricClasses` on 64-bit targets,
-/// `GeometricClasses32` on 32-bit targets).
-#[cfg(target_pointer_width = "64")]
-pub type DefaultSlabClasses = GeometricClasses;
-
-/// Platform-selected default [`SizeClassTable`] (`GeometricClasses` on 64-bit targets,
-/// `GeometricClasses32` on 32-bit targets).
-#[cfg(target_pointer_width = "32")]
-pub type DefaultSlabClasses = GeometricClasses32;
 
 /// Hierarchical bitmap tier selected at compile time from a class's slot capacity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,7 +193,7 @@ pub(crate) const fn bitmap_tier(cap: usize) -> BitmapTier {
   }
 }
 
-/// Computes the aligned page-relative data origin for a `BitmapTracker` page holding `cap` slots.
+/// Computes the aligned page-relative data origin for a page with a bitmap for `cap` slots.
 #[inline]
 pub(crate) const fn bitmap_data_origin(cap: usize, align: usize) -> Option<usize> {
   if cap <= 64 {
@@ -360,7 +247,7 @@ pub(crate) const fn max_bitmap_slots(page_size: usize, slot_size: usize, align: 
 }
 
 /// Computes the 40-bit fixed-point reciprocal multiplier `ceil(2^40 / slot_size)` used by
-/// `BitmapTracker` deallocation to convert a page-relative slot offset to its slot index.
+/// a free in a page with a bitmap to convert a page-relative slot offset to its slot index.
 #[inline]
 pub(crate) const fn slot_magic_mul(slot_size: usize) -> u64 {
   let s = slot_size as u64;
@@ -412,46 +299,59 @@ const fn lut_mid_floor(slots: &[usize]) -> [u8; 33] {
   lut
 }
 
-/// Failure reason reported by compile-time slab configuration validation.
+/// What is wrong with a configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SlabConfigError {
-  InvalidPageShift,
-  InvalidSmallMaxShift,
-  InvalidClassCount,
-  SlotBelowWordSize,
-  SlotNotAlignedMultiple,
-  SlotsNotStrictlyIncreasing,
-  LastSlotMismatch,
-  SlotCapBelowTwo,
-  DataOriginOverflow,
+pub(crate) enum ConfigError {
+  GranuleShift,
+  ClassCount,
+  ClassBelowWord,
+  ClassNotAligned,
+  ClassesNotIncreasing,
+  LastClassNotPowerOfTwo,
+  ClassAboveHalfGranule,
 }
 
-/// Checks at compile time what the slab engine needs from a configuration.
-const fn check_slab_config<C: Config>() -> Result<(), SlabConfigError> {
-  let bitmap = C::SLOT_TRACKER.is_bitmap();
+impl ConfigError {
+  const fn message(self) -> &'static str {
+    match self {
+      Self::GranuleShift => "Config::GRANULE_SHIFT must be in 12..=20",
+      Self::ClassCount => "Config::SIZE_CLASSES must have 1 to 64 entries",
+      Self::ClassBelowWord => "Config::SIZE_CLASSES must not be smaller than a usize",
+      Self::ClassNotAligned => "Config::SIZE_CLASSES must be multiples of the size of a usize",
+      Self::ClassesNotIncreasing => "Config::SIZE_CLASSES must increase strictly",
+      Self::LastClassNotPowerOfTwo => "the last of Config::SIZE_CLASSES must be a power of two",
+      Self::ClassAboveHalfGranule => {
+        "two slots of each of Config::SIZE_CLASSES must fit into a granule"
+      }
+    }
+  }
+}
+
+/// What the arenas need from a configuration. The size classes matter only to a slab engine.
+pub(crate) const fn check_config<C: Config>() -> Result<(), ConfigError> {
   if !is_valid_page_shift(C::GRANULE_SHIFT) {
-    return Err(SlabConfigError::InvalidPageShift);
+    return Err(ConfigError::GranuleShift);
   }
-  if !is_valid_small_max_shift(C::SMALL_MAX_SHIFT, C::GRANULE_SHIFT) {
-    return Err(SlabConfigError::InvalidSmallMaxShift);
+  if !<SlabOf<C> as Engine<C>>::PRESENT {
+    return Ok(());
   }
+  let bitmap = C::SLOT_TRACKER.is_bitmap();
   let slots = C::SIZE_CLASSES;
   if slots.is_empty() || slots.len() > MAX_SLAB_CLASSES {
-    return Err(SlabConfigError::InvalidClassCount);
+    return Err(ConfigError::ClassCount);
   }
   let page_size = granule_size(C::GRANULE_SHIFT);
-  let max_small = 1usize << C::SMALL_MAX_SHIFT;
   let mut i = 0usize;
   while i < slots.len() {
     let s = slots[i];
     if s < size_of::<usize>() {
-      return Err(SlabConfigError::SlotBelowWordSize);
+      return Err(ConfigError::ClassBelowWord);
     }
     if s & (MIN_GUARANTEED_ALIGN - 1) != 0 {
-      return Err(SlabConfigError::SlotNotAlignedMultiple);
+      return Err(ConfigError::ClassNotAligned);
     }
     if i > 0 && s <= slots[i - 1] {
-      return Err(SlabConfigError::SlotsNotStrictlyIncreasing);
+      return Err(ConfigError::ClassesNotIncreasing);
     }
     let align = slot_align(s, page_size);
     let cap = if bitmap {
@@ -460,48 +360,37 @@ const fn check_slab_config<C: Config>() -> Result<(), SlabConfigError> {
       page_size / s
     };
     if cap < 2 {
-      return Err(SlabConfigError::SlotCapBelowTwo);
-    }
-    if bitmap && bitmap_data_origin(cap, align).is_none() {
-      return Err(SlabConfigError::DataOriginOverflow);
+      return Err(ConfigError::ClassAboveHalfGranule);
     }
     i += 1;
   }
-  if slots[slots.len() - 1] != max_small {
-    return Err(SlabConfigError::LastSlotMismatch);
+  if !slots[slots.len() - 1].is_power_of_two() {
+    return Err(ConfigError::LastClassNotPowerOfTwo);
   }
   Ok(())
 }
 
-/// Compile-time assertion enforcing all slab configuration invariants.
-pub(crate) const fn assert_slab_config<C: Config>() {
-  match check_slab_config::<C>() {
-    Ok(()) => {}
-    Err(SlabConfigError::InvalidPageShift) => panic!("slab PAGE_SHIFT must be in 12..=20"),
-    Err(SlabConfigError::InvalidSmallMaxShift) => {
-      panic!("slab SMALL_MAX_SHIFT must be in 4..PAGE_SHIFT")
-    }
-    Err(SlabConfigError::InvalidClassCount) => {
-      panic!("SizeClassTable::SLOTS length must be in 1..=64")
-    }
-    Err(SlabConfigError::SlotBelowWordSize) => {
-      panic!("SizeClassTable::SLOTS entries must be >= size_of::<usize>()")
-    }
-    Err(SlabConfigError::SlotNotAlignedMultiple) => {
-      panic!("SizeClassTable::SLOTS entries must be multiples of MIN_GUARANTEED_ALIGN")
-    }
-    Err(SlabConfigError::SlotsNotStrictlyIncreasing) => {
-      panic!("SizeClassTable::SLOTS entries must be strictly increasing")
-    }
-    Err(SlabConfigError::LastSlotMismatch) => {
-      panic!("SizeClassTable::SLOTS last entry must equal 1 << SMALL_MAX_SHIFT")
-    }
-    Err(SlabConfigError::SlotCapBelowTwo) => {
-      panic!("every slab size class must fit at least 2 slots per page")
-    }
-    Err(SlabConfigError::DataOriginOverflow) => {
-      panic!("bitmap data origin overflowed usize")
-    }
+/// Checks a configuration at compile time.
+///
+/// The constructors of an arena check its configuration too, so this program does not compile. But the
+/// error stands at the constructor. With `const _: () = assert_config::<Unsorted>();` it stands beside
+/// the configuration, and `cargo check` finds it as well.
+///
+/// ```compile_fail
+/// use rarena_allocator::mem::{Config, LocalArena, NoMetrics, Options, Slab};
+///
+/// struct Unsorted;
+/// impl Config for Unsorted {
+///   type Engines = Slab;
+///   type Metrics = NoMetrics;
+///   const SIZE_CLASSES: &'static [usize] = &[64, 32, 128];
+/// }
+///
+/// let _ = LocalArena::<Unsorted>::try_new(Options::new());
+/// ```
+pub const fn assert_config<C: Config>() {
+  if let Err(err) = check_config::<C>() {
+    panic!("{}", err.message());
   }
 }
 
@@ -535,7 +424,7 @@ impl ClassGeom {
 
 /// Builds the compile-time per-class geometry array for a validated slab configuration.
 const fn build_class_geom<C: Config>() -> [ClassGeom; MAX_SLAB_CLASSES] {
-  assert_slab_config::<C>();
+  assert_config::<C>();
   let bitmap = C::SLOT_TRACKER.is_bitmap();
   let slots = C::SIZE_CLASSES;
   let lut = lut_small(slots);
@@ -595,8 +484,17 @@ impl<C: Config> ClassTable<C> {
   /// Whether free slots are tracked by bits instead of a list.
   pub(crate) const BITMAP: bool = C::SLOT_TRACKER.is_bitmap();
 
+  /// The size of the largest slot, a power of two.
+  pub(crate) const LARGEST: usize = {
+    assert_config::<C>();
+    match C::SIZE_CLASSES.last() {
+      Some(&largest) => largest,
+      None => 0,
+    }
+  };
+
   pub(crate) const LUT_SMALL: [u8; 257] = {
-    assert_slab_config::<C>();
+    assert_config::<C>();
     lut_small(C::SIZE_CLASSES)
   };
 
@@ -621,7 +519,7 @@ impl<C: Config> ClassTable<C> {
   #[inline(always)]
   pub(crate) fn class_for_general(size: usize, align: usize) -> Option<usize> {
     let req = size.max(align);
-    if size == 0 || req > (1usize << C::SMALL_MAX_SHIFT) {
+    if size == 0 || req > Self::LARGEST {
       return None;
     }
     let len = C::SIZE_CLASSES.len();
@@ -691,85 +589,45 @@ impl<C: Config> ClassTable<C> {
   }
 }
 
-const _: () = {
-  assert_slab_config::<Params<Slab, GeometricClasses, IntrusiveFreelist, 14>>();
-  assert_slab_config::<Params<Slab, GeometricClasses, BitmapTracker, 14>>();
-  assert_slab_config::<Params<Slab, GeometricClasses, IntrusiveFreelist, 16>>();
-  assert_slab_config::<Params<Slab, GeometricClasses, BitmapTracker, 16>>();
-  assert_slab_config::<Params<Slab, GeometricClasses, IntrusiveFreelist, 20>>();
-  assert_slab_config::<Params<Slab, GeometricClasses, BitmapTracker, 20>>();
-};
-
-#[cfg(target_pointer_width = "32")]
-const _: () = {
-  assert_slab_config::<Params<Slab, GeometricClasses32, IntrusiveFreelist, 14>>();
-  assert_slab_config::<Params<Slab, GeometricClasses32, BitmapTracker, 14>>();
-  assert_slab_config::<Params<Slab, GeometricClasses32, IntrusiveFreelist, 16>>();
-  assert_slab_config::<Params<Slab, GeometricClasses32, BitmapTracker, 16>>();
-  assert_slab_config::<Params<Slab, GeometricClasses32, IntrusiveFreelist, 20>>();
-  assert_slab_config::<Params<Slab, GeometricClasses32, BitmapTracker, 20>>();
-};
-
-/// The same functions and tables with their parameters spelled out, for the unit tests.
-#[cfg(test)]
-mod spelled_out {
-  use super::*;
-
-  pub(crate) type SlabTable<C, T, const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32> =
-    ClassTable<Params<Slab, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>>;
-
-  pub(crate) const fn build_lut_small<C: SizeClassTable>() -> [u8; 257] {
-    lut_small(C::SLOTS)
-  }
-
-  pub(crate) const fn validate_slab_config<
-    C: SizeClassTable,
-    T: FreeTracker,
-    const PAGE_SHIFT: u32,
-    const SMALL_MAX_SHIFT: u32,
-  >() -> Result<(), SlabConfigError> {
-    check_slab_config::<Params<Slab, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>>()
-  }
-}
-
-#[cfg(test)]
-pub(crate) use spelled_out::{SlabTable, build_lut_small, validate_slab_config};
-
 /// Sentinel offset indicating an empty TLSF free list or absent neighbor link.
 pub(crate) const TLSF_NONE_OFF: usize = usize::MAX;
 
 /// Word size in bytes (`size_of::<usize>()`).
 pub(crate) const TLSF_WORD_SIZE: usize = size_of::<usize>();
 
-/// Sealed compile-time profile parameterizing `TlsfCore` and `LocalTlsfArena` geometry on stable
-/// Rust 1.100.0 without unstable generic constant expressions.
+/// How finely a TLSF engine sorts its free blocks, and how large a block can be: [`FullTlsf`] or
+/// [`CompactTlsf`].
+///
+/// The profile is a type and not a constant, because the size of the engine depends on it.
+#[diagnostic::on_unimplemented(
+  message = "`{Self}` is not a TLSF profile",
+  label = "expected `FullTlsf` or `CompactTlsf`"
+)]
 pub trait TlsfProfile: sealed::Sealed + 'static {
-  /// Number of second-level subdivision bits (`4` or `5`).
+  /// The second-level classes of each power of two, as a power of two themselves.
+  #[doc(hidden)]
   const SL_BITS: usize;
-  /// Number of second-level bins per first-level class (`1 << SL_BITS`).
+  #[doc(hidden)]
   const SL_LEN: usize;
-  /// Minimum guaranteed payload alignment in bytes (power of two, `>= max(8, 2 * size_of::<usize>())`).
+  /// The alignment that every block has at least.
+  #[doc(hidden)]
   const MIN_ALIGN: usize;
-  /// Maximum first-level power-of-two exponent (`FL_SHIFT <= FL_MAX <= usize::BITS - 2`).
+  /// The largest first-level class, as a power of two.
+  #[doc(hidden)]
   const FL_MAX: usize;
-  /// Number of first-level classes (`FL_MAX - FL_SHIFT + 1 <= 64`).
+  #[doc(hidden)]
   const FL_COUNT: usize;
 
-  /// Fixed-size array of per-first-level second-level occupancy bitmaps.
   #[doc(hidden)]
   type SlBitmap: AsRef<[u32]> + AsMut<[u32]>;
-  /// Fixed-size array of second-level freelist head offsets within one first-level class.
   #[doc(hidden)]
   type BlockRow: AsRef<[usize]> + AsMut<[usize]>;
-  /// Fixed-size 2D table of segregated freelist head offsets.
   #[doc(hidden)]
   type BlockRows: AsRef<[Self::BlockRow]> + AsMut<[Self::BlockRow]>;
 
-  /// Constructs an all-zero second-level occupancy bitmap array.
   #[doc(hidden)]
   fn zero_sl_bitmap() -> Self::SlBitmap;
-
-  /// Constructs a freelist head table filled with `usize::MAX`.
+  /// The heads of the free lists, all empty.
   #[doc(hidden)]
   fn empty_blocks() -> Self::BlockRows;
 }
@@ -804,7 +662,7 @@ pub(crate) const fn tlsf_max_span_bytes<P: TlsfProfile>() -> usize {
   1usize << (P::FL_MAX + 1)
 }
 
-/// Compile-time invariant check executed for every sealed concrete [`TlsfProfile`].
+/// What the engine relies on in a profile.
 const fn assert_tlsf_profile<P: TlsfProfile>() {
   let w = TLSF_WORD_SIZE;
   let a = P::MIN_ALIGN;
@@ -826,214 +684,75 @@ const fn assert_tlsf_profile<P: TlsfProfile>() {
   assert!(size_of::<P::BlockRows>() == P::FL_COUNT * size_of::<P::BlockRow>());
 }
 
-/// 64-bit compact TLSF profile (`SL_BITS = 4`, `MIN_ALIGN = 16`, `FL_MAX = 28`, up to ~512 MiB
-/// blocks, `3,176`-byte `TlsfCore` control table).
-#[cfg(target_pointer_width = "64")]
-#[cfg_attr(docsrs, doc(cfg(target_pointer_width = "64")))]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct TlsfSl4Align16Fl28;
+macro_rules! tlsf_profile {
+  ($(#[$attr:meta])* $vis:vis $name:ident: $sl_bits:literal, $sl_len:literal, $min_align:literal, $fl_max:literal, $fl_count:literal;) => {
+    $(#[$attr])*
+    #[derive(Debug, Clone, Copy)]
+    $vis struct $name;
 
-#[cfg(target_pointer_width = "64")]
-impl sealed::Sealed for TlsfSl4Align16Fl28 {}
+    impl sealed::Sealed for $name {}
+    impl TlsfProfile for $name {
+      const SL_BITS: usize = $sl_bits;
+      const SL_LEN: usize = $sl_len;
+      const MIN_ALIGN: usize = $min_align;
+      const FL_MAX: usize = $fl_max;
+      const FL_COUNT: usize = $fl_count;
 
-#[cfg(target_pointer_width = "64")]
-impl TlsfProfile for TlsfSl4Align16Fl28 {
-  const SL_BITS: usize = 4;
-  const SL_LEN: usize = 16;
-  const MIN_ALIGN: usize = 16;
-  const FL_MAX: usize = 28;
-  const FL_COUNT: usize = 24;
+      type SlBitmap = [u32; $fl_count];
+      type BlockRow = [usize; $sl_len];
+      type BlockRows = [[usize; $sl_len]; $fl_count];
 
-  type SlBitmap = [u32; 24];
-  type BlockRow = [usize; 16];
-  type BlockRows = [[usize; 16]; 24];
+      #[inline]
+      fn zero_sl_bitmap() -> Self::SlBitmap {
+        [0; $fl_count]
+      }
 
-  #[inline]
-  fn zero_sl_bitmap() -> Self::SlBitmap {
-    [0; 24]
-  }
+      #[inline]
+      fn empty_blocks() -> Self::BlockRows {
+        [[TLSF_NONE_OFF; $sl_len]; $fl_count]
+      }
+    }
 
-  #[inline]
-  fn empty_blocks() -> Self::BlockRows {
-    [[TLSF_NONE_OFF; 16]; 24]
-  }
+    const _: () = assert_tlsf_profile::<$name>();
+  };
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert_tlsf_profile::<TlsfSl4Align16Fl28>();
-
-/// 64-bit default TLSF profile (`SL_BITS = 5`, `MIN_ALIGN = 16`, `FL_MAX = 32`, up to ~8 GiB
-/// blocks, `7,288`-byte `TlsfCore` control table).
-#[cfg(target_pointer_width = "64")]
-#[cfg_attr(docsrs, doc(cfg(target_pointer_width = "64")))]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct TlsfSl5Align16Fl32;
-
-#[cfg(target_pointer_width = "64")]
-impl sealed::Sealed for TlsfSl5Align16Fl32 {}
-
-#[cfg(target_pointer_width = "64")]
-impl TlsfProfile for TlsfSl5Align16Fl32 {
-  const SL_BITS: usize = 5;
-  const SL_LEN: usize = 32;
-  const MIN_ALIGN: usize = 16;
-  const FL_MAX: usize = 32;
-  const FL_COUNT: usize = 28;
-
-  type SlBitmap = [u32; 28];
-  type BlockRow = [usize; 32];
-  type BlockRows = [[usize; 32]; 28];
-
-  #[inline]
-  fn zero_sl_bitmap() -> Self::SlBitmap {
-    [0; 28]
-  }
-
-  #[inline]
-  fn empty_blocks() -> Self::BlockRows {
-    [[TLSF_NONE_OFF; 32]; 28]
-  }
-}
-
-#[cfg(target_pointer_width = "64")]
-const _: () = assert_tlsf_profile::<TlsfSl5Align16Fl32>();
-
-/// 32-bit compact TLSF profile (`SL_BITS = 4`, `MIN_ALIGN = 8`, `FL_MAX = 28`, up to ~512 MiB
-/// blocks).
-#[cfg(target_pointer_width = "32")]
-#[cfg_attr(docsrs, doc(cfg(target_pointer_width = "32")))]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct TlsfSl4Align8Fl28;
-
-#[cfg(target_pointer_width = "32")]
-impl sealed::Sealed for TlsfSl4Align8Fl28 {}
-
-#[cfg(target_pointer_width = "32")]
-impl TlsfProfile for TlsfSl4Align8Fl28 {
-  const SL_BITS: usize = 4;
-  const SL_LEN: usize = 16;
-  const MIN_ALIGN: usize = 8;
-  const FL_MAX: usize = 28;
-  const FL_COUNT: usize = 25;
-
-  type SlBitmap = [u32; 25];
-  type BlockRow = [usize; 16];
-  type BlockRows = [[usize; 16]; 25];
-
-  #[inline]
-  fn zero_sl_bitmap() -> Self::SlBitmap {
-    [0; 25]
-  }
-
-  #[inline]
-  fn empty_blocks() -> Self::BlockRows {
-    [[TLSF_NONE_OFF; 16]; 25]
-  }
+tlsf_profile! {
+  /// Blocks of almost 8 GiB, 32 classes for each power of two, and 7,288 bytes for the engine. The
+  /// alignment of a block is at least 16 bytes.
+  pub FullTlsf: 5, 32, 16, 32, 28;
 }
 
 #[cfg(target_pointer_width = "32")]
-const _: () = assert_tlsf_profile::<TlsfSl4Align8Fl28>();
+tlsf_profile! {
+  /// Blocks of almost 512 MiB, 32 classes for each power of two. The alignment of a block is at least
+  /// 8 bytes.
+  pub FullTlsf: 5, 32, 8, 28, 25;
+}
 
-/// 32-bit default TLSF profile (`SL_BITS = 5`, `MIN_ALIGN = 8`, `FL_MAX = 28`, up to ~512 MiB
-/// blocks).
-#[cfg(target_pointer_width = "32")]
-#[cfg_attr(docsrs, doc(cfg(target_pointer_width = "32")))]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct TlsfSl5Align8Fl28;
-
-#[cfg(target_pointer_width = "32")]
-impl sealed::Sealed for TlsfSl5Align8Fl28 {}
-
-#[cfg(target_pointer_width = "32")]
-impl TlsfProfile for TlsfSl5Align8Fl28 {
-  const SL_BITS: usize = 5;
-  const SL_LEN: usize = 32;
-  const MIN_ALIGN: usize = 8;
-  const FL_MAX: usize = 28;
-  const FL_COUNT: usize = 25;
-
-  type SlBitmap = [u32; 25];
-  type BlockRow = [usize; 32];
-  type BlockRows = [[usize; 32]; 25];
-
-  #[inline]
-  fn zero_sl_bitmap() -> Self::SlBitmap {
-    [0; 25]
-  }
-
-  #[inline]
-  fn empty_blocks() -> Self::BlockRows {
-    [[TLSF_NONE_OFF; 32]; 25]
-  }
+#[cfg(target_pointer_width = "64")]
+tlsf_profile! {
+  /// Blocks of almost 512 MiB, 16 classes for each power of two, and 3,176 bytes for the engine. The
+  /// alignment of a block is at least 16 bytes.
+  pub CompactTlsf: 4, 16, 16, 28, 24;
 }
 
 #[cfg(target_pointer_width = "32")]
-const _: () = assert_tlsf_profile::<TlsfSl5Align8Fl28>();
-
-/// Platform-selected default [`TlsfProfile`] (`TlsfSl5Align16Fl32` on 64-bit targets,
-/// `TlsfSl5Align8Fl28` on 32-bit targets).
-#[cfg(target_pointer_width = "64")]
-pub type DefaultTlsfProfile = TlsfSl5Align16Fl32;
-
-/// Platform-selected default [`TlsfProfile`] (`TlsfSl5Align16Fl32` on 64-bit targets,
-/// `TlsfSl5Align8Fl28` on 32-bit targets).
-#[cfg(target_pointer_width = "32")]
-pub type DefaultTlsfProfile = TlsfSl5Align8Fl28;
-
-/// Crate-internal test profile (`FL_MAX = 14`, `MAX_BLOCK_SIZE = 32,752` B) used to falsify
-/// post-rounding composite span validation across 32-bit and 64-bit targets.
-#[cfg(test)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TestTlsfFl14;
-
-#[cfg(test)]
-impl sealed::Sealed for TestTlsfFl14 {}
+tlsf_profile! {
+  /// Blocks of almost 512 MiB, 16 classes for each power of two. The alignment of a block is at least
+  /// 8 bytes.
+  pub CompactTlsf: 4, 16, 8, 28, 25;
+}
 
 #[cfg(all(test, target_pointer_width = "64"))]
-impl TlsfProfile for TestTlsfFl14 {
-  const SL_BITS: usize = 4;
-  const SL_LEN: usize = 16;
-  const MIN_ALIGN: usize = 16;
-  const FL_MAX: usize = 14;
-  const FL_COUNT: usize = 10;
-
-  type SlBitmap = [u32; 10];
-  type BlockRow = [usize; 16];
-  type BlockRows = [[usize; 16]; 10];
-
-  #[inline]
-  fn zero_sl_bitmap() -> Self::SlBitmap {
-    [0; 10]
-  }
-
-  #[inline]
-  fn empty_blocks() -> Self::BlockRows {
-    [[TLSF_NONE_OFF; 16]; 10]
-  }
+tlsf_profile! {
+  /// Blocks of at most 32,752 bytes, to reach the limit of a profile with a small arena.
+  pub(crate) TestTlsfFl14: 4, 16, 16, 14, 10;
 }
 
 #[cfg(all(test, target_pointer_width = "32"))]
-impl TlsfProfile for TestTlsfFl14 {
-  const SL_BITS: usize = 4;
-  const SL_LEN: usize = 16;
-  const MIN_ALIGN: usize = 16;
-  const FL_MAX: usize = 14;
-  const FL_COUNT: usize = 11;
-
-  type SlBitmap = [u32; 11];
-  type BlockRow = [usize; 16];
-  type BlockRows = [[usize; 16]; 11];
-
-  #[inline]
-  fn zero_sl_bitmap() -> Self::SlBitmap {
-    [0; 11]
-  }
-
-  #[inline]
-  fn empty_blocks() -> Self::BlockRows {
-    [[TLSF_NONE_OFF; 16]; 11]
-  }
+tlsf_profile! {
+  /// Blocks of at most 32,752 bytes, to reach the limit of a profile with a small arena.
+  pub(crate) TestTlsfFl14: 4, 16, 16, 14, 11;
 }
-
-#[cfg(test)]
-const _: () = assert_tlsf_profile::<TestTlsfFl14>();
