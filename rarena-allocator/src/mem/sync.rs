@@ -1,5 +1,4 @@
-//! Sharded concurrent (`Send + Sync`) virtual-memory arenas, lock-free remote-free stacks,
-//! borrowed views, and `Arc`-backed shared handles.
+//! The arena that threads share: its interface, its shards, and the passes over them.
 
 mod engine;
 mod lock;
@@ -10,33 +9,31 @@ use core::{
   alloc::{AllocError, Allocator, Layout},
   marker::PhantomData,
   mem::{MaybeUninit, align_of, size_of},
+  ops::Range,
   panic::{RefUnwindSafe, UnwindSafe},
   ptr::{self, NonNull},
 };
 use std::alloc::Global;
 
-#[cfg(all(loom, test))]
-use loom::sync::Arc;
-#[cfg(not(all(loom, test)))]
-use std::sync::Arc;
-
 use super::{
-  config::{Config, DefaultSlabClasses, DefaultTlsfProfile, IntrusiveFreelist, Params},
+  config::{Config, assert_config},
   engine::{
     Engine, Epoch, EpochOf, HasEpoch, HasSlab, HasTlsf, Hybrid, Slab, SlabEpoch, SlabOf, SlabTlsf,
     SpansOf, Tlsf, TlsfEpoch,
   },
-  error::{DestroyError, InitError, ResetError},
+  error::{Busy, InitError, OsError},
+  footprint::Footprint,
   granule::has_exact_bin,
   local::Resize,
   math::{bytes_to_granules_ceil, checked_align_up, granule_size, granules_to_bytes, run_for},
-  options::{MetricsPolicy, NoMetrics, Options, PurgeMode, ReturnError},
+  options::{Metrics, Options, PurgeMode},
   region::Region,
   sealed,
   stats::{
     ArenaStats, DiagnosticsSnapshot, EpochStats, MetricsSnapshot, MetricsTracker, PoolStats,
     PurgeReport, SlabStats, SyncStats, TlsfStats,
   },
+  view::{EpochAccess, EpochView, allocator_methods},
 };
 use engine::Shard;
 use lock::{CachePad128, SyncLock};
@@ -132,7 +129,7 @@ fn alloc_arena_id_from(counter: &AtomicU64) -> Result<u64, InitError> {
   let mut cur = counter.load(Ordering::Relaxed);
   loop {
     if cur == u64::MAX {
-      return Err(InitError::AllocationFailed);
+      return Err(InitError::AllocationFailed(OsError::UNKNOWN));
     }
     match counter.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
       Ok(id) => return Ok(id),
@@ -182,15 +179,19 @@ unsafe impl Send for PresenceRef {}
 unsafe impl Sync for PresenceRef {}
 
 impl PresenceRef {
+  /// One line of the header, and one for the state of each shard.
+  fn layout(max_shards: u16) -> Result<Layout, InitError> {
+    (usize::from(max_shards) + 1)
+      .checked_mul(128)
+      .and_then(|size| Layout::from_size_align(size, 128).ok())
+      .ok_or(InitError::AllocationFailed(OsError::UNKNOWN))
+  }
+
   fn try_new(max_shards: u16) -> Result<Self, InitError> {
     let count = max_shards as usize;
-    let states_bytes = count.checked_mul(128).ok_or(InitError::AllocationFailed)?;
-    let total_size = 128usize
-      .checked_add(states_bytes)
-      .ok_or(InitError::AllocationFailed)?;
-    let layout =
-      Layout::from_size_align(total_size, 128).map_err(|_| InitError::AllocationFailed)?;
-    let raw = alloc_raw(layout).ok_or(InitError::AllocationFailed)?;
+    let layout = Self::layout(max_shards)?;
+    let total_size = layout.size();
+    let raw = alloc_raw(layout).ok_or(InitError::AllocationFailed(OsError::UNKNOWN))?;
     let header_ptr = raw.cast::<ShardPresenceHeader>();
     // SAFETY: `raw` is freshly allocated with 128-byte alignment and `total_size` bytes.
     unsafe {
@@ -851,8 +852,8 @@ struct ShardInner<S, M> {
 /// A shard, and the stack of blocks that other threads have freed.
 ///
 /// The threads that free contend for the head of the stack, so it does not share a cache line with the
-/// lock. After construction, only read-modify-write operations change it: whoever takes the stack has
-/// synchronized with every push in it.
+/// lock. Only read-modify-write operations change it, and `reset`, which is alone in the arena. So
+/// whoever takes the stack has synchronized with every push in it.
 #[repr(C, align(128))]
 struct ShardSlot<S, M> {
   freed: CachePad128<AtomicUsize>,
@@ -885,6 +886,10 @@ unsafe impl<S: Send, M: Send> Send for OwnedShards<S, M> {}
 unsafe impl<S: Send, M: Send> Sync for OwnedShards<S, M> {}
 
 impl<S, M: Default> OwnedShards<S, M> {
+  fn layout(len: usize) -> Result<Layout, InitError> {
+    Layout::array::<ShardSlot<S, M>>(len).map_err(|_| InitError::AllocationFailed(OsError::UNKNOWN))
+  }
+
   /// Not inlined: a shard with a TLSF engine has more than 7 KiB, and each step that passes it on can keep
   /// a copy on the stack. This way the caller does not have them for as long as it runs.
   #[inline(never)]
@@ -892,8 +897,8 @@ impl<S, M: Default> OwnedShards<S, M> {
     len: usize,
     mut make_engine: impl FnMut() -> Result<S, InitError>,
   ) -> Result<Self, InitError> {
-    let layout = Layout::array::<ShardSlot<S, M>>(len).map_err(|_| InitError::AllocationFailed)?;
-    let raw = alloc_raw(layout).ok_or(InitError::AllocationFailed)?;
+    let layout = Self::layout(len)?;
+    let raw = alloc_raw(layout).ok_or(InitError::AllocationFailed(OsError::UNKNOWN))?;
     let base = raw.cast::<ShardSlot<S, M>>();
     let mut initialized = 0usize;
     for i in 0..len {
@@ -1183,6 +1188,8 @@ pub trait SyncMetricsTracker: Sized + Send + Sync {
   fn record_foreign_to_region_realloc_queued(&self, new_requested: usize, new_returned: usize);
   fn record_foreign_to_global_realloc_queued(&self, new_requested: usize);
   fn record_global_failed_alloc(&self);
+  /// All blocks of the region are gone.
+  fn record_reset(&self) {}
   fn finalize_snapshot(&self, shard_sum: Option<MetricsSnapshot>) -> Option<MetricsSnapshot>;
 }
 
@@ -1261,6 +1268,10 @@ impl SyncMetricsTracker for DetailedSyncMetricsStorage {
       bytes_requested_total: AtomicU64::new(0),
       in_place_grow_hits: AtomicU64::new(0),
     }
+  }
+
+  fn record_reset(&self) {
+    self.global_live_returned_bytes.store(0, Ordering::Relaxed);
   }
 
   #[inline]
@@ -1413,19 +1424,6 @@ impl SyncMetricsTracker for DetailedSyncMetricsStorage {
   }
 }
 
-/// Sealed concurrent arena implementation shared by owned arenas, borrowed views, and `Arc`
-/// handles.
-pub trait SyncArenaBackend: sealed::Sealed {}
-
-/// Sealed concurrent arena implementation supporting slab empty-page cache-limit tuning.
-pub trait SyncSlabBackend: SyncArenaBackend {}
-
-/// Sealed concurrent arena implementation supporting TLSF empty-span cache-limit tuning.
-pub trait SyncTlsfBackend: SyncArenaBackend {}
-
-/// Sealed concurrent arena implementation supporting epoch control operations.
-pub trait SyncEpochBackend: SyncArenaBackend {}
-
 /// After a pass that did not help, so many misses go to `Global` without one.
 const MISSES_AFTER_A_VAIN_PASS: u32 = 63;
 
@@ -1480,7 +1478,7 @@ struct FallbackLive {
   bytes: AtomicUsize,
 }
 
-type StorageOf<C> = <<C as Config>::Metrics as MetricsPolicy>::Storage;
+type StorageOf<C> = <<C as Config>::Metrics as Metrics>::Storage;
 type SlotOf<C> = ShardSlot<Shard<C>, StorageOf<C>>;
 type InnerOf<C> = ShardInner<Shard<C>, StorageOf<C>>;
 
@@ -1515,6 +1513,8 @@ pub struct SyncCell<'a, C: Config> {
   fallback_live: CachePad128<FallbackLive>,
   global_metrics: <StorageOf<C> as MetricsTracker>::GlobalSync,
   diagnostics: SyncDiagnostics,
+  /// What the shards are made of. The limits of the caches stand in two fields of their own.
+  opts: Options,
   region: Region<'a>,
   _invariant: PhantomData<fn(&'a ()) -> &'a ()>,
 }
@@ -1528,12 +1528,6 @@ unsafe impl<C: Config> Sync for SyncCell<'_, C> {}
 // All operations on `SyncCell` are non-unwinding and never hold locks across external calls.
 impl<C: Config> UnwindSafe for SyncCell<'_, C> {}
 impl<C: Config> RefUnwindSafe for SyncCell<'_, C> {}
-
-impl<C: Config> sealed::Sealed for SyncCell<'_, C> {}
-impl<C: Config> SyncArenaBackend for SyncCell<'_, C> {}
-impl<C: Config> SyncSlabBackend for SyncCell<'_, C> where C::Engines: HasSlab {}
-impl<C: Config> SyncTlsfBackend for SyncCell<'_, C> where C::Engines: HasTlsf {}
-impl<C: Config> SyncEpochBackend for SyncCell<'_, C> where C::Engines: HasEpoch {}
 
 impl<C: Config> Drop for SyncCell<'_, C> {
   fn drop(&mut self) {
@@ -1574,7 +1568,7 @@ fn unpoison_owned_on_sync_init_err(region: &Region<'_>) {
 }
 
 impl<'a, C: Config> SyncCell<'a, C> {
-  const METRICS_ENABLED: bool = <C::Metrics as MetricsPolicy>::ENABLED;
+  const METRICS_ENABLED: bool = <C::Metrics as Metrics>::ENABLED;
   const FALLBACK_GLOBAL: bool = C::ON_EXHAUSTED.falls_back();
   const SLAB: bool = <SlabOf<C> as Engine<C>>::PRESENT;
   const SPANS: bool = <SpansOf<C> as Engine<C>>::PRESENT;
@@ -1588,14 +1582,90 @@ impl<'a, C: Config> SyncCell<'a, C> {
     Ok(())
   }
 
-  /// `opts` has passed [`Self::validate`].
-  fn build(mut region: Region<'a>, opts: Options) -> Result<Self, InitError> {
-    let minimum = Shard::<C>::min_granules(&opts)?;
+  /// How a window of this length is divided, if it is long enough.
+  fn layout(usable_len: usize, opts: &Options) -> Result<SyncMetadataLayout, InitError> {
     let directories = Self::SLAB as usize + Self::SPANS as usize + Self::EPOCH as usize;
-    let layout = SyncMetadataLayout::new(C::GRANULE_SHIFT, region.usable_len, directories)?;
-    if (layout.num_span_granules() as usize) < minimum {
+    let layout = SyncMetadataLayout::new(C::GRANULE_SHIFT, usable_len, directories)?;
+    if (layout.num_span_granules() as usize) < Shard::<C>::min_granules(opts)? {
       return Err(InitError::CapacityTooSmall);
     }
+    Ok(layout)
+  }
+
+  fn footprint(opts: &Options, control: usize) -> Result<Footprint, InitError> {
+    Self::validate(opts, true)?;
+    let region = Region::plan(opts.memory(), granule_size(C::GRANULE_SHIFT))?;
+    let layout = Self::layout(region.usable_len, opts)?;
+    let data = granules_to_bytes(layout.num_span_granules(), C::GRANULE_SHIFT)
+      .ok_or(InitError::ExceedsMaxGranules)?;
+    let max_shards = opts.sync().max_shards();
+    let shards = OwnedShards::<Shard<C>, StorageOf<C>>::layout(usize::from(max_shards) + 1)?;
+    let heap = shards.size() + PresenceRef::layout(max_shards)?.size();
+    let metadata = layout.metadata_reserved_bytes;
+    Ok(Footprint::new(region, opts, metadata, data, control, heap))
+  }
+
+  /// What every shard knows about the region.
+  fn place(region: &Region<'_>, layout: &SyncMetadataLayout, pool: &PoolState<C>) -> Place {
+    Place {
+      root: region.usable_base,
+      usable_len: region.usable_len,
+      metadata_reserved_bytes: layout.metadata_reserved_bytes,
+      num_data_granules: layout.num_data_granules(),
+      pagemap: pool.granules.pagemap_ptr(),
+      #[cfg(rarena_asan_poison)]
+      poison: region.is_owned(),
+    }
+  }
+
+  /// Begins again with an empty region. The threads keep their shards, and the counts of events, the
+  /// limits of the caches and the blocks from `Global` stay.
+  ///
+  /// # Safety
+  /// Nobody uses a block of the region any more.
+  unsafe fn reset(&mut self) {
+    let layout = self.pool.0.with(|pool| pool.granules.layout());
+    #[cfg(all(loom, test))]
+    // SAFETY: Nobody uses the page map, and it is written anew below.
+    unsafe {
+      self.pool.0.get_mut().granules.drop_loom_atomics();
+    }
+    // SAFETY: The caller has the whole region for itself. The pool and the engines, which are the last
+    // to refer to it, are replaced below.
+    let pool = unsafe {
+      self.region.clear(layout.metadata_reserved_bytes);
+      PoolState::new(
+        self.region.usable_base,
+        layout,
+        #[cfg(rarena_asan_poison)]
+        self.region.is_owned(),
+      )
+    };
+    let Ok(pool) = pool else {
+      unreachable!("the same steps have succeeded when the arena was made")
+    };
+    let place = Self::place(&self.region, &layout, &pool);
+    for slot in self.shards.as_slice() {
+      let Ok(engine) = Shard::new(&pool, place, &self.opts) else {
+        unreachable!("the same steps have succeeded when the arena was made")
+      };
+      // `&mut self` has synchronized with every thread that has pushed here.
+      slot.freed.0.store(REMOTE_NONE, Ordering::Relaxed);
+      slot.lock.with(|inner| {
+        inner.taken = REMOTE_NONE;
+        inner.drain_countdown = 0;
+        inner.engine = engine;
+      });
+    }
+    self.pool.0.with(|old| *old = pool);
+    self.huge_live_allocs.0.store(0, Ordering::Relaxed);
+    self.passes.0.vain.store(0, Ordering::Relaxed);
+    self.global_metrics.record_reset();
+  }
+
+  /// `opts` has passed [`Self::validate`].
+  fn build(mut region: Region<'a>, opts: Options) -> Result<Self, InitError> {
+    let layout = Self::layout(region.usable_len, &opts)?;
     region.initialize(layout.metadata_reserved_bytes, opts.memory())?;
 
     // SAFETY: Capacity was validated and `[0..metadata_reserved_bytes)` was just zeroed.
@@ -1615,16 +1685,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
         return Err(err);
       }
     };
-    let place = Place {
-      root: region.usable_base,
-      usable_len: region.usable_len,
-      metadata_reserved_bytes: layout.metadata_reserved_bytes,
-      num_data_granules: layout.num_data_granules(),
-      pagemap: pool.granules.pagemap_ptr(),
-      #[cfg(rarena_asan_poison)]
-      poison: region.is_owned(),
-    };
-
+    let place = Self::place(&region, &layout, &pool);
     let max_shards = opts.sync().max_shards();
     let parts = || -> Result<_, InitError> {
       Ok((
@@ -1681,6 +1742,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
       }),
       global_metrics: <StorageOf<C> as MetricsTracker>::GlobalSync::new(),
       diagnostics: SyncDiagnostics::new(region.hugepage_fallback),
+      opts,
       region,
       _invariant: PhantomData,
     })
@@ -3096,7 +3158,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
     }
   }
 
-  pub(crate) fn try_reset_all(&self) -> Result<(), ResetError> {
+  pub(crate) fn try_reset_all(&self) -> Result<(), Busy> {
     let shards = self.shards.as_slice();
     LockedShards::with(shards, |locked| {
       // Phase 1: Verify zero live epoch allocations across all shards BEFORE any mutation.
@@ -3107,9 +3169,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
         }
       }
       if total_live != 0 {
-        return Err(ResetError::Busy {
-          live_allocs: total_live,
-        });
+        return Err(Busy::new(total_live, ()));
       }
 
       // Phase 2: Commit reset on all shards.
@@ -3127,808 +3187,240 @@ impl<'a, C: Config> SyncCell<'a, C> {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Shared Macros for Owned Arenas, Views, and Handles
-// ---------------------------------------------------------------------------
-
-macro_rules! sync_allocator_impl {
-  ($epoch_view:expr) => {
-    #[inline(always)]
-    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-      self.cell.allocate_impl::<$epoch_view>(layout, false)
-    }
-
-    #[inline(always)]
-    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-      self.cell.allocate_impl::<$epoch_view>(layout, true)
-    }
-
-    #[inline(always)]
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, old: Layout) {
-      // SAFETY: Forwarded unchanged under the `Allocator` contract.
-      unsafe { self.cell.deallocate_impl(ptr, old) };
-    }
-
-    #[inline(always)]
-    unsafe fn grow(
-      &self,
-      ptr: NonNull<u8>,
-      old: Layout,
-      new: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
-      // SAFETY: Forwarded unchanged under the `Allocator::grow` contract.
-      unsafe {
-        self
-          .cell
-          .resize_impl::<$epoch_view>(ptr, old, new, Resize::Grow)
-      }
-    }
-
-    #[inline(always)]
-    unsafe fn grow_zeroed(
-      &self,
-      ptr: NonNull<u8>,
-      old: Layout,
-      new: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
-      // SAFETY: Forwarded unchanged under the `Allocator::grow_zeroed` contract.
-      unsafe {
-        self
-          .cell
-          .resize_impl::<$epoch_view>(ptr, old, new, Resize::GrowZeroed)
-      }
-    }
-
-    #[inline(always)]
-    unsafe fn shrink(
-      &self,
-      ptr: NonNull<u8>,
-      old: Layout,
-      new: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
-      // SAFETY: Forwarded unchanged under the `Allocator::shrink` contract.
-      unsafe {
-        self
-          .cell
-          .resize_impl::<$epoch_view>(ptr, old, new, Resize::Shrink)
-      }
-    }
-  };
-}
-
-macro_rules! sync_control_methods {
-  () => {
-    /// Captures a point-in-time arena occupancy and sharding snapshot across all shards.
-    pub fn stats(&self) -> ArenaStats {
-      self.cell.stats()
-    }
-
-    /// Drains and resets diagnostic event counters without modifying ownership gauges or metrics.
-    pub fn take_diagnostics(&self) -> DiagnosticsSnapshot {
-      self.cell.take_diagnostics()
-    }
-
-    /// Recycles what other threads have freed, flushes empty caches, reaps quiescent abandoned
-    /// shards, and optionally advises the OS to reclaim unlocked free physical pages.
-    pub fn purge(&self, mode: PurgeMode) -> PurgeReport {
-      self.cell.purge(mode)
-    }
-  };
-}
-
-macro_rules! sync_slab_methods {
-  () => {
-    /// Atomically updates the per-class cached empty slab-page limit across all shards, returning
-    /// the previous limit.
-    pub fn set_slab_empty_page_cache_limit(&self, limit: usize) -> usize {
-      self.cell.set_slab_empty_page_cache_limit(limit)
-    }
-  };
-}
-
-macro_rules! sync_tlsf_methods {
-  () => {
-    /// Atomically updates the per-shard cached empty TLSF-span limit across all shards, returning
-    /// the previous limit.
-    pub fn set_tlsf_empty_span_cache_limit(&self, limit: usize) -> usize {
-      self.cell.set_tlsf_empty_span_cache_limit(limit)
-    }
-  };
-}
-
-macro_rules! sync_epoch_methods {
-  () => {
-    /// Seals active epoch chunks across all shards while preserving all live allocations.
-    pub fn advance_epoch(&self) {
-      self.cell.advance_epoch();
-    }
-
-    /// Recycles empty active and sealed epoch chunks across all shards.
-    pub fn reset_idle(&self) {
-      self.cell.reset_idle();
-    }
-
-    /// Resets all epoch chunks across all shards, failing without mutation if any epoch
-    /// allocation remains live.
-    pub fn try_reset_all(&self) -> Result<(), ResetError> {
-      self.cell.try_reset_all()
-    }
-  };
-}
-
-macro_rules! sync_owned_try_destroy {
-  () => {
-    /// Explicitly destroys this arena if zero live allocations remain, returning
-    /// `Err((self, DestroyError::Busy { live_allocs }))` otherwise.
-    #[allow(
-      clippy::result_large_err,
-      reason = "try_destroy returns ownership of Self on DestroyError::Busy by public API contract"
-    )]
-    pub fn try_destroy(mut self) -> Result<(), (Self, DestroyError)> {
-      let live_allocs = self.cell.drain_and_count_live();
-      if live_allocs == 0 {
-        drop(self);
-        Ok(())
-      } else {
-        Err((self, DestroyError::Busy { live_allocs }))
-      }
-    }
-  };
-}
-
-/// Sharded concurrent (`Send + Sync`) arena with the engines that its configuration names.
+/// An arena for many threads, with the engines and the other choices of its [`Config`].
 ///
-/// It is strictly invariant in `'a`.
-pub struct SyncArena<'a, C: Config> {
+/// `&SyncArena` is an [`Allocator`], and so is `Arc<SyncArena>`: that one can go into collections that
+/// live as long as it does. The aliases [`SyncSlabArena`], [`SyncTlsfArena`], [`SyncEpochArena`],
+/// [`SyncSlabTlsfArena`], [`SyncTlsfEpochArena`], [`SyncSlabEpochArena`] and [`SyncHybridArena`] name
+/// the seven combinations of engines with the default of everything else.
+///
+/// ```
+/// use std::sync::Arc;
+/// use rarena_allocator::mem::{Options, SyncHybridArena};
+/// # use rarena_allocator::mem::InitError;
+///
+/// let arena = Arc::new(SyncHybridArena::try_new(Options::new())?);
+/// let mut squares = Vec::new_in(arena.clone());
+/// squares.extend((0..100_u64).map(|n| n * n));
+/// // Another thread can free the block. It goes back to the shard that it came from.
+/// std::thread::spawn(move || assert_eq!(squares[9], 81)).join().unwrap();
+/// # Ok::<(), InitError>(())
+/// ```
+///
+/// Every thread allocates in a shard of its own, as long as there is one, so threads do not wait for
+/// each other. [`SyncOptions`](super::SyncOptions) says how many there are.
+///
+/// Its blocks stay where they are if the arena moves. Dropping an arena with a live block keeps the
+/// memory of the arena for ever, and [`losses`](super::losses) counts it.
+pub struct SyncArena<'a, C: Config = Hybrid> {
   cell: SyncCell<'a, C>,
 }
 
+/// A [`SyncArena`] for small objects of fixed sizes.
+pub type SyncSlabArena<'a> = SyncArena<'a, Slab>;
+/// A [`SyncArena`] for blocks of any size.
+pub type SyncTlsfArena<'a> = SyncArena<'a, Tlsf>;
+/// A [`SyncArena`] that hands out one block after the other, and reuses whole chunks.
+pub type SyncEpochArena<'a> = SyncArena<'a, Epoch>;
+/// A [`SyncArena`] for small objects and for larger ones.
+pub type SyncSlabTlsfArena<'a> = SyncArena<'a, SlabTlsf>;
+/// A [`SyncArena`] for blocks of any size, with an [epoch view](SyncArena::epoch).
+pub type SyncTlsfEpochArena<'a> = SyncArena<'a, TlsfEpoch>;
+/// A [`SyncArena`] for small objects, with an [epoch view](SyncArena::epoch).
+pub type SyncSlabEpochArena<'a> = SyncArena<'a, SlabEpoch>;
+/// A [`SyncArena`] with all three engines.
+pub type SyncHybridArena<'a> = SyncArena<'a, Hybrid>;
+
 impl<C: Config> SyncArena<'static, C> {
-  /// Reserves owned backing storage and initializes the shards.
+  /// Makes an arena with memory of its own.
   pub fn try_new(opts: Options) -> Result<Self, InitError> {
+    const { assert_config::<C>() };
     SyncCell::<C>::validate(&opts, true)?;
     let region = Region::try_new(opts.memory(), granule_size(C::GRANULE_SHIFT))?;
     let cell = SyncCell::build(region, opts)?;
     Ok(Self { cell })
   }
+
+  /// Checks what [`try_new`](Self::try_new) checks, and says how much memory the arena would take. It
+  /// asks nobody for any.
+  ///
+  /// If explicit huge pages are missing then, and the options allow ordinary ones, the arena can be
+  /// smaller.
+  pub fn footprint(opts: &Options) -> Result<Footprint, InitError> {
+    const { assert_config::<C>() };
+    SyncCell::<C>::footprint(opts, size_of::<Self>())
+  }
 }
 
 impl<'a, C: Config> SyncArena<'a, C> {
-  /// Exclusively borrows an uninitialized byte slice for the arena's full lifetime.
+  /// Makes an arena in the memory of `buf`, which it borrows for as long as it lives.
+  ///
+  /// The slice decides about the capacity. The arena begins and ends at a multiple of a granule inside
+  /// it. Locked memory and huge pages are for arenas with memory of their own.
   pub fn try_from_slice(buf: &'a mut [MaybeUninit<u8>], opts: Options) -> Result<Self, InitError> {
+    const { assert_config::<C>() };
     SyncCell::<C>::validate(&opts, false)?;
     let region = Region::try_from_slice(buf, granule_size(C::GRANULE_SHIFT))?;
     let cell = SyncCell::build(region, opts)?;
     Ok(Self { cell })
   }
 
-  /// Moves the arena into an `Arc`-backed shared handle without moving its backing region.
-  pub fn into_handle(self) -> SyncHandle<SyncCell<'a, C>> {
-    SyncHandle {
-      cell: Arc::new(self.cell),
+  /// The addresses of the arena's memory.
+  #[inline]
+  pub fn bounds(&self) -> Range<usize> {
+    let start = self.cell.usable_base.addr().get();
+    start..start + self.cell.region_usable_len
+  }
+
+  /// The start of the arena's memory. The pointer may be used for all of it, so it is the way from an
+  /// offset to a pointer and back.
+  ///
+  /// The memory behind it belongs to the blocks that the arena has given out, and to the arena.
+  #[inline]
+  pub fn base(&self) -> NonNull<u8> {
+    self.cell.usable_base
+  }
+
+  /// Whether `ptr` points into the arena's memory. A block that came from the global allocator does
+  /// not.
+  #[inline]
+  pub fn contains(&self, ptr: *const u8) -> bool {
+    self.cell.in_region(ptr.addr())
+  }
+
+  /// What the arena holds at the moment, and the metrics if it has any. Other threads can change it
+  /// while this one counts.
+  pub fn stats(&self) -> ArenaStats {
+    self.cell.stats()
+  }
+
+  /// The rare events since the last call. This call sets their counts back to zero.
+  pub fn take_diagnostics(&self) -> DiagnosticsSnapshot {
+    self.cell.take_diagnostics()
+  }
+
+  /// Gives cached memory that no block needs back to the pool of the arena, and on demand to the
+  /// system.
+  pub fn purge(&self, mode: PurgeMode) -> PurgeReport {
+    self.cell.purge(mode)
+  }
+
+  /// Destroys the arena if none of its blocks is live. Otherwise it comes back with their number.
+  ///
+  /// Dropping an arena with a live block keeps its memory for ever: the arena cannot tell anybody.
+  #[allow(
+    clippy::result_large_err,
+    reason = "the arena comes back by value, as it went in"
+  )]
+  pub fn try_destroy(mut self) -> Result<(), Busy<Self>> {
+    let live_allocs = self.cell.drain_and_count_live();
+    if live_allocs != 0 {
+      return Err(Busy::new(live_allocs, self));
     }
+    Ok(())
   }
 
-  sync_control_methods!();
-  sync_owned_try_destroy!();
-}
-
-impl<C: Config> SyncArena<'_, C>
-where
-  C::Engines: HasSlab,
-{
-  sync_slab_methods!();
-}
-
-impl<C: Config> SyncArena<'_, C>
-where
-  C::Engines: HasTlsf,
-{
-  sync_tlsf_methods!();
-}
-
-impl<'a, C: Config> SyncArena<'a, C>
-where
-  C::Engines: HasEpoch,
-{
-  /// Borrows a copyable `Send + Sync` epoch view sharing this arena.
-  pub fn epoch(&self) -> SyncEpochRef<'_, SyncCell<'a, C>> {
-    SyncEpochRef { cell: &self.cell }
+  /// Empties the whole arena, whatever its blocks were. A block that was forgotten goes with the rest.
+  ///
+  /// A `Box` or a collection cannot lose its block here: it borrows the arena, owns it, or keeps the count
+  /// of the `Arc` above one. **A block that you have as a bare pointer ends here.** Do not use it any more,
+  /// and do not free it. Blocks that came from the global allocator are not the arena's, and stay.
+  pub fn reset(&mut self) {
+    // SAFETY: The contract of `Allocator` (`core::alloc`, "Invalidating memory blocks") ends every block
+    // of an allocator that is mutated through a public function with `&mut`. Another allocator that is
+    // equivalent to this one would be a borrow, or a second `Arc`, and then nobody has this `&mut`.
+    unsafe { self.cell.reset() };
   }
 
-  sync_epoch_methods!();
+  /// Changes how many empty pages each shard keeps for each size class, and returns the old number.
+  /// What is above the new one goes back at once.
+  pub fn set_slab_empty_page_cache_limit(&self, pages: usize) -> usize
+  where
+    C::Engines: HasSlab,
+  {
+    self.cell.set_slab_empty_page_cache_limit(pages)
+  }
+
+  /// Changes how many empty spans each shard keeps, and returns the old number. What is above the new
+  /// one goes back at once.
+  pub fn set_tlsf_empty_span_cache_limit(&self, spans: usize) -> usize
+  where
+    C::Engines: HasTlsf,
+  {
+    self.cell.set_tlsf_empty_span_cache_limit(spans)
+  }
+
+  /// The epoch engine of the arena, as an allocator of its own.
+  // The bound stands on the method, or the compiler does not print the text of `HasEpoch`.
+  #[inline]
+  pub fn epoch(&self) -> EpochView<&Self>
+  where
+    C::Engines: HasEpoch,
+  {
+    EpochView::new(self)
+  }
+
+  /// Ends the epoch in every shard. The next block of each epoch engine begins a chunk, and the blocks
+  /// before it stay valid.
+  pub fn advance_epoch(&self)
+  where
+    C::Engines: HasEpoch,
+  {
+    self.cell.advance_epoch();
+  }
+
+  /// Makes the chunks of past epochs that have no live block ready for new ones.
+  pub fn reset_idle(&self)
+  where
+    C::Engines: HasEpoch,
+  {
+    self.cell.reset_idle();
+  }
+
+  /// Empties the epoch engines of all shards, if none of their blocks is live. Otherwise they stay as
+  /// they are.
+  pub fn try_reset_all(&self) -> Result<(), Busy>
+  where
+    C::Engines: HasEpoch,
+  {
+    self.cell.try_reset_all()
+  }
 }
 
-// SAFETY: `SyncCell` synchronizes every shard and pool mutation across threads; moving the arena
+// SAFETY: `SyncCell` synchronizes every shard and pool mutation across threads. Moving the arena
 // preserves all live allocation addresses.
 unsafe impl<C: Config> Allocator for SyncArena<'_, C> {
-  sync_allocator_impl!(false);
+  allocator_methods!(.cell: allocate_impl, deallocate_impl, resize_impl; false);
 }
 
-// ---------------------------------------------------------------------------
-// The seven combinations of engines, with their parameters spelled out
-// ---------------------------------------------------------------------------
-
-type SlabParams<const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32, C, T, O, M> =
-  Params<Slab, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT, true, true, O, M>;
-
-/// Core of a concurrent slab arena, for [`SyncHandle`].
-pub type SyncSlabInner<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncCell<'a, SlabParams<PAGE_SHIFT, SMALL_MAX_SHIFT, C, T, O, M>>;
-
-/// Sharded concurrent (`Send + Sync`) small-object slab arena.
-pub type SyncSlabArena<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncArena<'a, SlabParams<PAGE_SHIFT, SMALL_MAX_SHIFT, C, T, O, M>>;
-
-type TlsfParams<const PAGE_SHIFT: u32, P, O, M> =
-  Params<Tlsf<P>, DefaultSlabClasses, IntrusiveFreelist, PAGE_SHIFT, 13, true, true, O, M>;
-
-/// Core of a concurrent TLSF arena, for [`SyncHandle`].
-pub type SyncTlsfInner<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  P = DefaultTlsfProfile,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncCell<'a, TlsfParams<PAGE_SHIFT, P, O, M>>;
-
-/// Sharded concurrent (`Send + Sync`) TLSF + direct `HugeSpan` arena.
-pub type SyncTlsfArena<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  P = DefaultTlsfProfile,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncArena<'a, TlsfParams<PAGE_SHIFT, P, O, M>>;
-
-type EpochParams<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool, O, M> =
-  Params<Epoch, DefaultSlabClasses, IntrusiveFreelist, PAGE_SHIFT, 13, TAIL_LIFO, AUTO_RESET, O, M>;
-
-/// Core of a concurrent epoch arena, for [`SyncHandle`] or [`SyncEpochRef`].
-pub type SyncEpochInner<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncCell<'a, EpochParams<PAGE_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-/// Sharded concurrent (`Send + Sync`) bump-epoch arena with counter-only remote frees.
-pub type SyncEpochArena<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncArena<'a, EpochParams<PAGE_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-type SlabTlsfParams<const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32, C, T, P, O, M> =
-  Params<SlabTlsf<P>, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT, true, true, O, M>;
-
-/// Core of a concurrent composite slab and TLSF arena, for [`SyncHandle`].
-pub type SyncSlabTlsfInner<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  P = DefaultTlsfProfile,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncCell<'a, SlabTlsfParams<PAGE_SHIFT, SMALL_MAX_SHIFT, C, T, P, O, M>>;
-
-/// Sharded concurrent (`Send + Sync`) composite Slab + direct `HugeSpan` + TLSF arena.
-pub type SyncSlabTlsfArena<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  P = DefaultTlsfProfile,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncArena<'a, SlabTlsfParams<PAGE_SHIFT, SMALL_MAX_SHIFT, C, T, P, O, M>>;
-
-type TlsfEpochParams<
-  const PAGE_SHIFT: u32,
-  P,
-  const TAIL_LIFO: bool,
-  const AUTO_RESET: bool,
-  O,
-  M,
-> = Params<
-  TlsfEpoch<P>,
-  DefaultSlabClasses,
-  IntrusiveFreelist,
-  PAGE_SHIFT,
-  13,
-  TAIL_LIFO,
-  AUTO_RESET,
-  O,
-  M,
->;
-
-/// Core of a concurrent dual-view TLSF and epoch arena, for [`SyncHandle`] or [`SyncEpochRef`].
-pub type SyncTlsfEpochInner<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  P = DefaultTlsfProfile,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncCell<'a, TlsfEpochParams<PAGE_SHIFT, P, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-/// Sharded concurrent (`Send + Sync`) dual-view TLSF + `HugeSpan` and Epoch arena.
-pub type SyncTlsfEpochArena<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  P = DefaultTlsfProfile,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncArena<'a, TlsfEpochParams<PAGE_SHIFT, P, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-type SlabEpochParams<
-  const PAGE_SHIFT: u32,
-  const SMALL_MAX_SHIFT: u32,
-  C,
-  T,
-  const TAIL_LIFO: bool,
-  const AUTO_RESET: bool,
-  O,
-  M,
-> = Params<SlabEpoch, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>;
-
-/// Core of a concurrent dual-view slab and epoch arena, for [`SyncHandle`] or [`SyncEpochRef`].
-pub type SyncSlabEpochInner<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncCell<'a, SlabEpochParams<PAGE_SHIFT, SMALL_MAX_SHIFT, C, T, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-/// Sharded concurrent (`Send + Sync`) dual-view Slab and Epoch arena.
-pub type SyncSlabEpochArena<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncArena<'a, SlabEpochParams<PAGE_SHIFT, SMALL_MAX_SHIFT, C, T, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-type HybridParams<
-  const PAGE_SHIFT: u32,
-  const SMALL_MAX_SHIFT: u32,
-  C,
-  T,
-  P,
-  const TAIL_LIFO: bool,
-  const AUTO_RESET: bool,
-  O,
-  M,
-> = Params<Hybrid<P>, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>;
-
-/// Core of a concurrent hybrid arena, for [`SyncHandle`] or [`SyncEpochRef`].
-pub type SyncHybridInner<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  P = DefaultTlsfProfile,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncCell<'a, HybridParams<PAGE_SHIFT, SMALL_MAX_SHIFT, C, T, P, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-/// Sharded concurrent (`Send + Sync`) full hybrid dual-view arena combining Slab, direct
-/// `HugeSpan`, TLSF, and Epoch engines over one shared granule pool.
-pub type SyncHybridArena<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  P = DefaultTlsfProfile,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncArena<'a, HybridParams<PAGE_SHIFT, SMALL_MAX_SHIFT, C, T, P, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-// ---------------------------------------------------------------------------
-// Borrowed Views (`SyncEpochRef`) and Shared `Arc` Handles (`SyncHandle`, `SyncEpochHandle`)
-// ---------------------------------------------------------------------------
-
-/// Copyable, `Send + Sync` borrowed epoch view sharing its parent concurrent arena.
-pub struct SyncEpochRef<'b, A: SyncEpochBackend> {
-  cell: &'b A,
-}
-
-impl<A: SyncEpochBackend> Copy for SyncEpochRef<'_, A> {}
-
-impl<A: SyncEpochBackend> Clone for SyncEpochRef<'_, A> {
-  #[inline]
-  fn clone(&self) -> Self {
-    *self
-  }
-}
-
-impl<C: Config> SyncEpochRef<'_, SyncCell<'_, C>>
+impl<C: Config> sealed::Sealed for SyncArena<'_, C> {}
+impl<C: Config> EpochAccess for SyncArena<'_, C>
 where
   C::Engines: HasEpoch,
 {
-  sync_control_methods!();
-  sync_epoch_methods!();
-}
-
-impl<C: Config> SyncEpochRef<'_, SyncCell<'_, C>>
-where
-  C::Engines: HasEpoch + HasSlab,
-{
-  sync_slab_methods!();
-}
-
-impl<C: Config> SyncEpochRef<'_, SyncCell<'_, C>>
-where
-  C::Engines: HasEpoch + HasTlsf,
-{
-  sync_tlsf_methods!();
-}
-
-// SAFETY: `SyncEpochRef` borrows a `SyncCell`, whose operations are thread-safe.
-unsafe impl<C: Config> Allocator for SyncEpochRef<'_, SyncCell<'_, C>>
-where
-  C::Engines: HasEpoch,
-{
-  sync_allocator_impl!(true);
-}
-
-/// Cloneable `Arc`-backed primary handle for a concurrent sharded arena.
-pub struct SyncHandle<A: SyncArenaBackend> {
-  cell: Arc<A>,
-}
-
-impl<A: SyncArenaBackend> Clone for SyncHandle<A> {
-  #[inline]
-  fn clone(&self) -> Self {
-    Self {
-      cell: Arc::clone(&self.cell),
-    }
-  }
-}
-
-impl<C: Config> SyncHandle<SyncCell<'_, C>> {
-  sync_control_methods!();
-
-  /// Destroys the underlying arena if this is the sole remaining handle and zero live allocations
-  /// exist.
-  ///
-  /// Returns `DestroyError::SharedHandles { strong_count }` (with `strong_count >= 2`) if sibling
-  /// handles remain live, or `DestroyError::Busy { live_allocs }` if allocations remain live.
-  pub fn try_destroy(mut self) -> Result<(), (Self, DestroyError)> {
-    loop {
-      if let Some(cell) = Arc::get_mut(&mut self.cell) {
-        let live_allocs = cell.drain_and_count_live();
-        if live_allocs == 0 {
-          drop(self);
-          return Ok(());
-        }
-        return Err((self, DestroyError::Busy { live_allocs }));
-      }
-      let strong_count = Arc::strong_count(&self.cell);
-      if strong_count > 1 {
-        return Err((self, DestroyError::SharedHandles { strong_count }));
-      }
-      // Sibling handle dropped between `Arc::get_mut` and `Arc::strong_count`; retry.
-    }
-  }
-}
-
-impl<C: Config> SyncHandle<SyncCell<'_, C>>
-where
-  C::Engines: HasSlab,
-{
-  sync_slab_methods!();
-}
-
-impl<C: Config> SyncHandle<SyncCell<'_, C>>
-where
-  C::Engines: HasTlsf,
-{
-  sync_tlsf_methods!();
-}
-
-impl<'a, C: Config> SyncHandle<SyncCell<'a, C>>
-where
-  C::Engines: HasEpoch,
-{
-  /// Clones the shared handle into an epoch-view handle.
-  #[inline]
-  pub fn epoch(&self) -> SyncEpochHandle<SyncCell<'a, C>> {
-    SyncEpochHandle {
-      cell: Arc::clone(&self.cell),
-    }
+  #[inline(always)]
+  fn allocate_epoch(&self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
+    self.cell.allocate_impl::<true>(layout, zeroed)
   }
 
-  sync_epoch_methods!();
-}
+  #[inline(always)]
+  unsafe fn deallocate_epoch(&self, ptr: NonNull<u8>, old: Layout) {
+    // SAFETY: Forwarded unchanged.
+    unsafe { self.cell.deallocate_impl(ptr, old) }
+  }
 
-// SAFETY: Every clone shares the same thread-safe `SyncCell`.
-unsafe impl<C: Config> Allocator for SyncHandle<SyncCell<'_, C>> {
-  sync_allocator_impl!(false);
-}
-
-/// Cloneable `Arc`-backed epoch-view handle sharing the exact same concurrent arena as its
-/// primary [`SyncHandle`].
-pub struct SyncEpochHandle<A: SyncEpochBackend> {
-  cell: Arc<A>,
-}
-
-impl<A: SyncEpochBackend> Clone for SyncEpochHandle<A> {
-  #[inline]
-  fn clone(&self) -> Self {
-    Self {
-      cell: Arc::clone(&self.cell),
-    }
+  #[inline(always)]
+  unsafe fn resize_epoch(
+    &self,
+    ptr: NonNull<u8>,
+    old: Layout,
+    new: Layout,
+    kind: Resize,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    // SAFETY: Forwarded unchanged.
+    unsafe { self.cell.resize_impl::<true>(ptr, old, new, kind) }
   }
 }
-
-impl<C: Config> SyncEpochHandle<SyncCell<'_, C>>
-where
-  C::Engines: HasEpoch,
-{
-  sync_control_methods!();
-  sync_epoch_methods!();
-}
-
-impl<C: Config> SyncEpochHandle<SyncCell<'_, C>>
-where
-  C::Engines: HasEpoch + HasSlab,
-{
-  sync_slab_methods!();
-}
-
-impl<C: Config> SyncEpochHandle<SyncCell<'_, C>>
-where
-  C::Engines: HasEpoch + HasTlsf,
-{
-  sync_tlsf_methods!();
-}
-
-// SAFETY: Every clone shares the same thread-safe `SyncCell`.
-unsafe impl<C: Config> Allocator for SyncEpochHandle<SyncCell<'_, C>>
-where
-  C::Engines: HasEpoch,
-{
-  sync_allocator_impl!(true);
-}
-
-// ---------------------------------------------------------------------------
-// Public Type Aliases for Borrowed Epoch Views & Shared Handles
-// ---------------------------------------------------------------------------
-
-/// Borrowed epoch view of a [`SyncEpochArena`].
-pub type SyncEpochArenaRef<
-  'b,
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncEpochRef<'b, SyncEpochInner<'a, PAGE_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-/// Borrowed epoch view of a [`SyncTlsfEpochArena`].
-pub type SyncTlsfEpochArenaRef<
-  'b,
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  P = DefaultTlsfProfile,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncEpochRef<'b, SyncTlsfEpochInner<'a, PAGE_SHIFT, P, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-/// Borrowed epoch view of a [`SyncSlabEpochArena`].
-pub type SyncSlabEpochArenaRef<
-  'b,
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncEpochRef<
-  'b,
-  SyncSlabEpochInner<'a, PAGE_SHIFT, SMALL_MAX_SHIFT, C, T, TAIL_LIFO, AUTO_RESET, O, M>,
->;
-
-/// Borrowed epoch view of a [`SyncHybridArena`].
-pub type SyncHybridArenaRef<
-  'b,
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  P = DefaultTlsfProfile,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncEpochRef<
-  'b,
-  SyncHybridInner<'a, PAGE_SHIFT, SMALL_MAX_SHIFT, C, T, P, TAIL_LIFO, AUTO_RESET, O, M>,
->;
-
-/// `Arc`-backed shared primary handle for a [`SyncSlabArena`].
-pub type SyncSlabArenaHandle<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncHandle<SyncSlabInner<'a, PAGE_SHIFT, SMALL_MAX_SHIFT, C, T, O, M>>;
-
-/// `Arc`-backed shared primary handle for a [`SyncTlsfArena`].
-pub type SyncTlsfArenaHandle<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  P = DefaultTlsfProfile,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncHandle<SyncTlsfInner<'a, PAGE_SHIFT, P, O, M>>;
-
-/// `Arc`-backed shared primary handle for a [`SyncEpochArena`].
-pub type SyncEpochArenaHandle<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncHandle<SyncEpochInner<'a, PAGE_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-/// `Arc`-backed shared epoch handle for a [`SyncEpochArena`].
-pub type SyncEpochArenaEpochHandle<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncEpochHandle<SyncEpochInner<'a, PAGE_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-/// `Arc`-backed shared primary handle for a [`SyncSlabTlsfArena`].
-pub type SyncSlabTlsfArenaHandle<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  P = DefaultTlsfProfile,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncHandle<SyncSlabTlsfInner<'a, PAGE_SHIFT, SMALL_MAX_SHIFT, C, T, P, O, M>>;
-
-/// `Arc`-backed shared primary handle for a [`SyncTlsfEpochArena`].
-pub type SyncTlsfEpochArenaHandle<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  P = DefaultTlsfProfile,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncHandle<SyncTlsfEpochInner<'a, PAGE_SHIFT, P, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-/// `Arc`-backed shared epoch handle for a [`SyncTlsfEpochArena`].
-pub type SyncTlsfEpochArenaEpochHandle<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  P = DefaultTlsfProfile,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncEpochHandle<SyncTlsfEpochInner<'a, PAGE_SHIFT, P, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-/// `Arc`-backed shared primary handle for a [`SyncSlabEpochArena`].
-pub type SyncSlabEpochArenaHandle<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncHandle<
-  SyncSlabEpochInner<'a, PAGE_SHIFT, SMALL_MAX_SHIFT, C, T, TAIL_LIFO, AUTO_RESET, O, M>,
->;
-
-/// `Arc`-backed shared epoch handle for a [`SyncSlabEpochArena`].
-pub type SyncSlabEpochArenaEpochHandle<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncEpochHandle<
-  SyncSlabEpochInner<'a, PAGE_SHIFT, SMALL_MAX_SHIFT, C, T, TAIL_LIFO, AUTO_RESET, O, M>,
->;
-
-/// `Arc`-backed shared primary handle for a [`SyncHybridArena`].
-pub type SyncHybridArenaHandle<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  P = DefaultTlsfProfile,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncHandle<
-  SyncHybridInner<'a, PAGE_SHIFT, SMALL_MAX_SHIFT, C, T, P, TAIL_LIFO, AUTO_RESET, O, M>,
->;
-
-/// `Arc`-backed shared epoch handle for a [`SyncHybridArena`].
-pub type SyncHybridArenaEpochHandle<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  P = DefaultTlsfProfile,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = SyncEpochHandle<
-  SyncHybridInner<'a, PAGE_SHIFT, SMALL_MAX_SHIFT, C, T, P, TAIL_LIFO, AUTO_RESET, O, M>,
->;
 
 const _: () = {
   const fn assert_traits<T: Send + Sync + UnwindSafe + RefUnwindSafe>() {}
@@ -3939,9 +3431,7 @@ const _: () = {
   assert_traits::<SyncTlsfEpochArena<'static>>();
   assert_traits::<SyncSlabEpochArena<'static>>();
   assert_traits::<SyncHybridArena<'static>>();
-  assert_traits::<SyncHybridArenaRef<'static, 'static>>();
-  assert_traits::<SyncHybridArenaHandle<'static>>();
-  assert_traits::<SyncHybridArenaEpochHandle<'static>>();
+  assert_traits::<EpochView<&SyncHybridArena<'static>>>();
 };
 
 #[cfg(test)]
