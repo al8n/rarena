@@ -11,14 +11,23 @@ use core::{
 };
 use std::{
   alloc::System,
-  sync::atomic::{AtomicUsize, Ordering},
+  sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+  },
 };
 
-use rarena_allocator::mem::{
-  BackingKind, BitmapTracker, DefaultSlabClasses, DefaultTlsfProfile, DetailedMetrics,
-  EpochOptions, IntrusiveFreelist, LocalEpochArena, LocalHybridArena, LocalSlabArena,
-  LocalTlsfArena, MemoryOptions, Options, ReturnError, TlsfOptions,
+use rarena_allocator::{
+  mem::{
+    BackingKind, Epoch, EpochOptions, Hybrid, InitError, LocalArena, MemoryOptions, Options, Slab,
+    SyncArena, SyncOptions, Tlsf, TlsfOptions,
+  },
+  thread_local_arena,
 };
+
+mod support;
+
+use support::config::{Bits, Detailed, Pages4K};
 
 /// The size of the arenas whose backing the thread-exit tests count. No other test uses it.
 const COUNTED_BACKING_BYTES: usize = 512 * 1024;
@@ -61,8 +70,7 @@ fn c3_forgotten_owned_heap_allocation_leaks_backing_safely() {
         .with_virtual_capacity(4 * 4096),
     )
     .with_epoch(EpochOptions::new().with_chunk_size(4096));
-  let arena = LocalEpochArena::<12, true, true, ReturnError, DetailedMetrics>::try_new(opts)
-    .expect("try_new");
+  let arena = LocalArena::<Detailed<Pages4K<Epoch>>>::try_new(opts).expect("try_new");
   let l64 = Layout::from_size_align(64, 8).unwrap();
   let p = arena.allocate(l64).expect("alloc");
   // SAFETY: p is live with 64 bytes.
@@ -85,8 +93,7 @@ fn c3_tlsf_forgotten_owned_heap_allocation_leaks_backing_safely() {
       .with_backing(BackingKind::AlignedHeap)
       .with_virtual_capacity(4 * 4096),
   );
-  let arena = LocalTlsfArena::<DefaultTlsfProfile, ReturnError, DetailedMetrics>::try_new(opts)
-    .expect("try_new");
+  let arena = LocalArena::<Detailed<Tlsf>>::try_new(opts).expect("try_new");
   let l64 = Layout::from_size_align(64, 16).unwrap();
   let p = arena.allocate(l64).expect("alloc");
   // SAFETY: p is live with 64 bytes.
@@ -109,15 +116,7 @@ fn slab_forgotten_owned_heap_allocation_leaks_backing_safely() {
   );
   let l64 = Layout::from_size_align(64, 8).unwrap();
 
-  let fl = LocalSlabArena::<
-    DefaultSlabClasses,
-    IntrusiveFreelist,
-    16,
-    13,
-    ReturnError,
-    DetailedMetrics,
-  >::try_new(opts)
-  .expect("freelist try_new");
+  let fl = LocalArena::<Detailed<Slab>>::try_new(opts).expect("freelist try_new");
   let pf = fl.allocate(l64).expect("alloc");
   // SAFETY: pf is live over 0..64.
   unsafe { pf.cast::<u8>().as_ptr().write_bytes(0xE9, 64) };
@@ -131,15 +130,7 @@ fn slab_forgotten_owned_heap_allocation_leaks_backing_safely() {
     );
   }
 
-  let bm = LocalSlabArena::<
-    DefaultSlabClasses,
-    BitmapTracker,
-    16,
-    13,
-    ReturnError,
-    DetailedMetrics,
-  >::try_new(opts)
-  .expect("bitmap try_new");
+  let bm = LocalArena::<Detailed<Bits<Slab>>>::try_new(opts).expect("bitmap try_new");
   let pb = bm.allocate(l64).expect("alloc");
   // SAFETY: pb is live over 0..64.
   unsafe { pb.cast::<u8>().as_ptr().write_bytes(0xEA, 64) };
@@ -191,9 +182,7 @@ fn slab_forgotten_owned_heap_allocation_leaks_backing_safely() {
 ))]
 #[test]
 fn c8_tls_retained_on_thread_teardown_with_live_alloc_and_late_free() {
-  use rarena_allocator::mem::{LocalEpochInner, NoMetrics, tls::define_tls_arena};
-
-  define_tls_arena!(struct TlsRetain: LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>;);
+  thread_local_arena! { struct TlsRetain: Epoch; }
 
   struct LateFree {
     ptr: NonNull<u8>,
@@ -202,13 +191,13 @@ fn c8_tls_retained_on_thread_teardown_with_live_alloc_and_late_free() {
 
   impl Drop for LateFree {
     fn drop(&mut self) {
-      // Even after TlsSlot::drop() moved the slot to Retained, reading the leaked block is
-      // still valid and calling deallocate() is a safe no-op!
-      // SAFETY: TlsSlot::drop() leaked Box<A> and its backing when !can_destroy().
+      // The slot has dropped its arena, and the memory stays because of this block. So it can still be
+      // read, and the free finds no arena and does nothing.
+      // SAFETY: The memory of an arena with a live block is never given back.
       unsafe {
         let bytes = core::slice::from_raw_parts(self.ptr.as_ptr(), self.layout.size());
         assert!(bytes.iter().all(|&b| b == 0xB4));
-        TlsRetain::new().deallocate(self.ptr, self.layout);
+        TlsRetain.deallocate(self.ptr, self.layout);
       }
     }
   }
@@ -225,9 +214,9 @@ fn c8_tls_retained_on_thread_teardown_with_live_alloc_and_late_free() {
       )
       .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024));
     LATE.with(|_| {}); // touch before TlsRetain so LateFree drops AFTER TlsRetain in LIFO order
-    TlsRetain::init(opts).expect("init");
+    TlsRetain.init(opts).expect("init");
     let layout = Layout::from_size_align(128, 8).unwrap();
-    let blk = TlsRetain::new().allocate(layout).expect("alloc");
+    let blk = TlsRetain.allocate(layout).expect("alloc");
     // SAFETY: blk is live with 128 bytes.
     unsafe { blk.cast::<u8>().as_ptr().write_bytes(0xB4, 128) };
     LATE.with(|cell| {
@@ -278,9 +267,6 @@ fn c8_tls_retained_on_thread_teardown_with_live_alloc_and_late_free() {
 ))]
 mod tls_exit {
   use super::*;
-  use rarena_allocator::mem::{
-    InitError, LocalEpochInner, NoMetrics, TlsControlError, tls::define_tls_arena,
-  };
 
   fn counted_opts() -> Options {
     Options::new()
@@ -306,58 +292,70 @@ mod tls_exit {
 
   #[test]
   fn c8_every_empty_arena_of_a_thread_is_released() {
-    define_tls_arena!(struct First: LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>;);
-    define_tls_arena!(struct Second: LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>;);
+    thread_local_arena! { struct First: Epoch; }
+    thread_local_arena! { struct Second: Epoch; }
     static FREES: AtomicUsize = AtomicUsize::new(0);
 
     let freed = freed_at_exit(&FREES, || {
       let layout = Layout::from_size_align(64, 8).unwrap();
-      First::init(counted_opts()).expect("init first");
-      Second::init(counted_opts()).expect("init second");
-      let block = First::new().allocate(layout).expect("alloc first");
+      First.init(counted_opts()).expect("init first");
+      Second.init(counted_opts()).expect("init second");
+      let block = First.allocate(layout).expect("alloc first");
       // SAFETY: block is live with layout.
-      unsafe { First::new().deallocate(block.cast(), layout) };
-      let block = Second::new().allocate(layout).expect("alloc second");
+      unsafe { First.deallocate(block.cast(), layout) };
+      let block = Second.allocate(layout).expect("alloc second");
       // SAFETY: block is live with layout.
-      unsafe { Second::new().deallocate(block.cast(), layout) };
+      unsafe { Second.deallocate(block.cast(), layout) };
     });
     assert_eq!(freed, 2);
   }
 
   #[test]
   fn c8_asking_another_handle_does_not_leak_an_arena() {
-    define_tls_arena!(struct Held: LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>;);
-    define_tls_arena!(struct Asked: LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>;);
+    thread_local_arena! { struct Held: Epoch; }
+    thread_local_arena! { struct Asked: Epoch; }
     static FREES: AtomicUsize = AtomicUsize::new(0);
 
     let freed = freed_at_exit(&FREES, || {
-      Held::init(counted_opts()).expect("init");
+      Held.init(counted_opts()).expect("init");
       // This slot is used last, so it is dropped first. It never held an arena.
-      assert_eq!(Asked::stats(), Err(TlsControlError::NotInitialized));
-      assert!(Asked::new().allocate(Layout::new::<u64>()).is_err());
+      assert_eq!(Asked.with(|_| ()), None);
+      assert!(Asked.allocate(Layout::new::<u64>()).is_err());
     });
     assert_eq!(freed, 1);
   }
 
   #[test]
   fn c8_a_late_free_reaches_an_arena_that_is_still_alive() {
-    define_tls_arena!(struct Early: LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>;);
-    define_tls_arena!(struct Late: LocalEpochInner<'static, 16, true, true, ReturnError, NoMetrics>;);
+    thread_local_arena! { struct Early: Epoch; }
+    thread_local_arena! { struct Late: Epoch; }
     static FREES: AtomicUsize = AtomicUsize::new(0);
 
     struct Kept(NonNull<u8>, Layout);
 
     impl Drop for Kept {
       fn drop(&mut self) {
-        assert_eq!(Early::stats().unwrap().region_live_allocs(), 1);
         assert_eq!(
-          Early::init(counted_opts()),
+          Early
+            .with(|arena| arena.stats())
+            .unwrap()
+            .region_live_allocs(),
+          1
+        );
+        assert_eq!(
+          Early.init(counted_opts()),
           Err(InitError::AlreadyInitialized)
         );
         // SAFETY: the block is live with this layout, and its arena has not been dropped yet.
-        unsafe { Early::new().deallocate(self.0, self.1) };
-        assert_eq!(Early::stats().unwrap().region_live_allocs(), 0);
-        assert_eq!(Late::stats(), Err(TlsControlError::ThreadTeardown));
+        unsafe { Early.deallocate(self.0, self.1) };
+        assert_eq!(
+          Early
+            .with(|arena| arena.stats())
+            .unwrap()
+            .region_live_allocs(),
+          0
+        );
+        assert_eq!(Late.with(|_| ()), None);
       }
     }
 
@@ -368,10 +366,10 @@ mod tls_exit {
     // Dropped in reverse: the late arena, then the kept block, then the early arena.
     let freed = freed_at_exit(&FREES, || {
       let layout = Layout::from_size_align(64, 8).unwrap();
-      Early::init(counted_opts()).expect("init early");
-      let block = Early::new().allocate(layout).expect("alloc");
+      Early.init(counted_opts()).expect("init early");
+      let block = Early.allocate(layout).expect("alloc");
       KEPT.with(|kept| *kept.borrow_mut() = Some(Kept(block.cast(), layout)));
-      Late::init(counted_opts()).expect("init late");
+      Late.init(counted_opts()).expect("init late");
     });
     assert_eq!(freed, 2);
   }
@@ -379,13 +377,6 @@ mod tls_exit {
 
 #[test]
 fn hybrid_forgotten_allocs_leak_backing_safely() {
-  use rarena_allocator::mem::SizeClassTable;
-
-  struct Small4K;
-  impl SizeClassTable for Small4K {
-    const SLOTS: &'static [usize] = &[16, 32, 64, 128, 256, 512, 1024, 2048];
-  }
-
   let opts = Options::new()
     .with_memory(
       MemoryOptions::new()
@@ -404,18 +395,7 @@ fn hybrid_forgotten_allocs_leak_backing_safely() {
     );
 
   // Forgotten allocations across Slab, TLSF, HugeSpan, and Epoch safely leak owned backing.
-  let arena = LocalHybridArena::<
-    Small4K,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    12,
-    11,
-    true,
-    true,
-    ReturnError,
-    DetailedMetrics,
-  >::try_new(opts)
-  .unwrap();
+  let arena = LocalArena::<Detailed<Pages4K<Hybrid>>>::try_new(opts).unwrap();
   let l64 = Layout::from_size_align(64, 8).unwrap();
   let l3000 = Layout::from_size_align(3000, 16).unwrap();
   let l8192 = Layout::from_size_align(8192, 4096).unwrap();
@@ -459,13 +439,6 @@ fn hybrid_forgotten_allocs_leak_backing_safely() {
 #[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
 #[test]
 fn sync_hybrid_box_leak_escaping_worker_thread_keeps_backing_valid() {
-  use rarena_allocator::mem::{SizeClassTable, SyncHybridArena, SyncOptions};
-
-  struct Small4K;
-  impl SizeClassTable for Small4K {
-    const SLOTS: &'static [usize] = &[8, 16, 32, 64, 128, 256, 512, 1024, 2048];
-  }
-
   let opts = Options::new()
     .with_memory(
       MemoryOptions::new()
@@ -480,21 +453,9 @@ fn sync_hybrid_box_leak_escaping_worker_thread_keeps_backing_valid() {
     )
     .with_sync(SyncOptions::new().with_max_shards(4));
 
-  let handle = SyncHybridArena::<
-    12,
-    11,
-    Small4K,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    true,
-    true,
-    ReturnError,
-    DetailedMetrics,
-  >::try_new(opts)
-  .unwrap()
-  .into_handle();
+  let handle = Arc::new(SyncArena::<Detailed<Pages4K<Hybrid>>>::try_new(opts).unwrap());
 
-  let worker_handle = handle.clone();
+  let worker_handle = Arc::clone(&handle);
   let leaked: &'static mut [u64; 8] = std::thread::spawn(move || {
     let boxed = Box::new_in([0xCAFE_BABE_1234_5678u64; 8], worker_handle);
     Box::leak(boxed)
@@ -514,12 +475,6 @@ fn sync_hybrid_box_leak_escaping_worker_thread_keeps_backing_valid() {
 #[test]
 fn sync_external_slice_forgotten_box_leaves_backing_accessible() {
   use core::mem::MaybeUninit;
-  use rarena_allocator::mem::{SizeClassTable, SyncHybridArena, SyncOptions};
-
-  struct Small4K;
-  impl SizeClassTable for Small4K {
-    const SLOTS: &'static [usize] = &[8, 16, 32, 64, 128, 256, 512, 1024, 2048];
-  }
 
   #[derive(Clone, Copy)]
   #[repr(C, align(4096))]
@@ -541,7 +496,7 @@ fn sync_external_slice_forgotten_box_leaves_backing_accessible() {
       )
       .with_sync(SyncOptions::new().with_max_shards(2));
 
-    let arena = SyncHybridArena::<12, 11, Small4K>::try_from_slice(slice, opts).unwrap();
+    let arena = SyncArena::<Pages4K<Hybrid>>::try_from_slice(slice, opts).unwrap();
     let boxed = Box::new_in([0x5Au8; 64], &arena);
     core::mem::forget(boxed);
     drop(arena);

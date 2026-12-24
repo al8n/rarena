@@ -90,20 +90,8 @@ fn allocate_from(allocator: &impl Allocator, size: usize) -> Option<Block> {
   Some(Block { ptr: block, layout })
 }
 
-macro_rules! fallible {
-  ($call:expr) => {
-    $call.unwrap()
-  };
-}
-
-macro_rules! infallible {
-  ($call:expr) => {
-    $call
-  };
-}
-
 macro_rules! impl_arena {
-  ($unwrap:ident, $passes:literal: $($name:ident),+ $(,)?) => {$(
+  ($passes:literal: $($name:ident),+ $(,)?) => {$(
     impl Arena for $name<'static> {
       const PASSES_IN_VAIN: u64 = $passes;
 
@@ -112,15 +100,15 @@ macro_rules! impl_arena {
       }
 
       fn stats(&self) -> ArenaStats {
-        $unwrap!($name::stats(self))
+        $name::stats(self)
       }
 
       fn take_diagnostics(&self) -> DiagnosticsSnapshot {
-        $unwrap!($name::take_diagnostics(self))
+        $name::take_diagnostics(self)
       }
 
       fn purge(&self) {
-        $unwrap!($name::purge(self, PurgeMode::ToPool));
+        $name::purge(self, PurgeMode::ToPool);
       }
     }
   )+};
@@ -137,7 +125,7 @@ macro_rules! impl_epoch_arena {
 }
 
 impl_arena!(
-  fallible, 0:
+  0:
   LocalSlabArena,
   LocalEpochArena,
   LocalSlabEpochArena,
@@ -147,7 +135,7 @@ impl_arena!(
 );
 
 impl_arena!(
-  infallible, 1:
+  1:
   SyncSlabArena,
   SyncTlsfArena,
   SyncSlabEpochArena,

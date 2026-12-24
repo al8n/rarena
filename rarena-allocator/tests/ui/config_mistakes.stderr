@@ -1,0 +1,83 @@
+error[E0438]: const `SIZE_CLASS` is not a member of trait `Config`
+  --> tests/ui/config_mistakes.rs:22:3
+   |
+22 |   const SIZE_CLASS: &'static [usize] = &[64];
+   |   ^^^^^^----------^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |   |     |
+   |   |     help: there is an associated constant with a similar name: `SIZE_CLASSES`
+   |   not a member of trait `Config`
+
+error[E0046]: not all trait items implemented, missing: `Metrics`
+ --> tests/ui/config_mistakes.rs:8:1
+  |
+8 | impl Config for NoMetricsNamed {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `Metrics` in implementation
+  |
+  = help: implement the missing item: `type Metrics = /* Type */;`
+
+error[E0277]: `(Slab, Epoch)` is not one of the seven engine combinations
+  --> tests/ui/config_mistakes.rs:14:18
+   |
+14 |   type Engines = (Slab, Epoch);
+   |                  ^^^^^^^^^^^^^ expected `Slab`, `Tlsf`, `Epoch`, `SlabTlsf`, `TlsfEpoch`, `SlabEpoch` or `Hybrid`
+   |
+   = help: the trait `Engines` is not implemented for `(Slab, Epoch)`
+   = help: the following other types implement trait `Engines`:
+             Epoch
+             Hybrid<P>
+             Slab
+             SlabEpoch
+             SlabTlsf<P>
+             Tlsf<P>
+             TlsfEpoch<P>
+note: required by a bound in `rarena_allocator::mem::Config::Engines`
+  --> src/mem/config.rs
+   |
+   | pub trait Config: Sized + 'static {
+   |   /// The engines of the arena.
+   |   type Engines: Engines;
+   |                 ^^^^^^^ required by this bound in `Config::Engines`
+
+error[E0277]: `NoConfig` is not an arena configuration
+  --> tests/ui/config_mistakes.rs:28:3
+   |
+28 |   LocalArena::<NoConfig>::try_new(Options::new());
+   |   ^^^^^^^^^^^^^^^^^^^^^^ expected `Slab`, `Tlsf`, `Epoch`, `SlabTlsf`, `TlsfEpoch`, `SlabEpoch`, `Hybrid`, or a type of yours that implements `Config`
+   |
+help: the trait `Config` is not implemented for `NoConfig`
+  --> tests/ui/config_mistakes.rs:25:1
+   |
+25 | struct NoConfig;
+   | ^^^^^^^^^^^^^^^
+   = help: the following other types implement trait `Config`:
+             Epoch
+             Hybrid<P>
+             Misspelled
+             NoMetricsNamed
+             Slab
+             SlabEpoch
+             SlabTlsf<P>
+             Tlsf<P>
+           and $N others
+note: required by a bound in `LocalArena`
+  --> src/mem/local.rs
+   |
+   | pub struct LocalArena<'a, C: Config = Hybrid> {
+   |                              ^^^^^^ required by this bound in `LocalArena`
+
+error[E0599]: the associated function or constant `try_new` exists for struct `LocalArena<'_, NoConfig>`, but its trait bounds were not satisfied
+  --> tests/ui/config_mistakes.rs:28:27
+   |
+25 | struct NoConfig;
+   | --------------- doesn't satisfy `NoConfig: Config`
+...
+28 |   LocalArena::<NoConfig>::try_new(Options::new());
+   |                           ^^^^^^^ associated function or constant cannot be called on `LocalArena<'_, NoConfig>` due to unsatisfied trait bounds
+   |
+   = note: the following trait bounds were not satisfied:
+           `NoConfig: Config`
+note: the trait `Config` must be implemented
+  --> src/mem/config.rs
+   |
+   | pub trait Config: Sized + 'static {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

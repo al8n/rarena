@@ -1,7 +1,0 @@
-error[E0515]: cannot return value referencing local variable `buf`
- --> tests/ui/local_handle_escape.rs:8:3
-  |
-7 |   let arena = LocalEpochArena::<12>::try_from_slice(&mut buf, opts).unwrap();
-  |                                                     -------- `buf` is borrowed here
-8 |   arena.into_handle().clone()
-  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^ returns a value referencing data owned by the current function
