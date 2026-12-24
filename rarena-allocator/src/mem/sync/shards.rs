@@ -21,7 +21,7 @@ use super::super::stats::PurgeReport;
 use super::super::{
   config::{
     ClassTable, Config, LUT_NONE, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN, TlsfProfile,
-    assert_slab_config,
+    assert_config,
   },
   engine::{Engine, EpochOf, SlabOf, SpansOf},
   epoch::ChunkRules,
@@ -195,7 +195,7 @@ unsafe impl<C> Send for SyncSlabShard<C> {}
 impl<C: Config> SyncSlabShard<C> {
   pub(crate) fn new(at: Place, slab_dir: NonNull<AtomicPtr<u8>>, zero_on_free: bool) -> Self {
     const {
-      assert_slab_config::<C>();
+      assert_config::<C>();
     }
     Self {
       direct_meta: [None; 257],
@@ -1492,7 +1492,7 @@ impl<C: Config> SyncEpochShard<C> {
     opts: EpochOptions,
     zero_on_free: bool,
   ) -> Result<Self, InitError> {
-    let rules = ChunkRules::new(opts, C::GRANULE_SHIFT).ok_or(InitError::InvalidOptions)?;
+    let rules = ChunkRules::new(opts, C::GRANULE_SHIFT).ok_or(EpochOptions::BAD_CHUNK_SIZE)?;
     let chunk_cap =
       granules_to_bytes(rules.chunk, C::GRANULE_SHIFT).ok_or(InitError::CapacityTooSmall)?;
     let sentinel = Self::empty_ptr();

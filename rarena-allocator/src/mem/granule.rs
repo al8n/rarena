@@ -20,11 +20,6 @@ use super::{
     meta_granules_for_descriptors, metas_per_granule,
   },
 };
-#[cfg(test)]
-use super::{
-  config::{DefaultSlabClasses, IntrusiveFreelist, Params},
-  engine::Hybrid,
-};
 
 pub(crate) const DESC_NONE: u32 = u32::MAX;
 pub(crate) const LINK_NONE: u32 = u32::MAX;
@@ -182,8 +177,9 @@ impl MetadataLayout {
     usable_len: usize,
     directories: usize,
   ) -> Result<Self, InitError> {
+    // Every configuration has a valid shift and one to three engines.
     if !is_valid_page_shift(page_shift) || !(1..=3).contains(&directories) {
-      return Err(InitError::InvalidOptions);
+      return Err(InitError::CapacityTooSmall);
     }
     let total = usable_len >> page_shift;
     if total > MAX_GRANULES as usize {
@@ -459,6 +455,11 @@ impl<C: Config> GranulePool<C> {
   #[inline]
   pub(crate) fn num_data_granules(&self) -> u32 {
     self.layout.num_data_granules
+  }
+
+  /// How the region is divided.
+  pub(crate) fn layout(&self) -> MetadataLayout {
+    self.layout
   }
 
   /// The data granules that are left when every engine has its descriptors.
@@ -1099,13 +1100,11 @@ impl<T: Copy> DescriptorPool<T> {
     const {
       assert!(size_of::<T>() == SLOT_BYTES && align_of::<T>() == SLOT_BYTES);
     }
-    if !matches!(tag_max_ids, 0x2000_0000 | 0x4000_0000) {
-      return Err(InitError::InvalidOptions);
-    }
+    debug_assert!(matches!(tag_max_ids, 0x2000_0000 | 0x4000_0000));
     let offset = pool
       .layout
       .directory_offset(directory)
-      .ok_or(InitError::InvalidOptions)?;
+      .ok_or(InitError::CapacityTooSmall)?;
     // SAFETY: The checked pointer-aligned directory range lies in the prefix.
     let directory: NonNull<*mut u8> = unsafe { pool.root.byte_add(offset).cast() };
     let meta_granules = pool.layout.descriptor_granules;
@@ -1323,15 +1322,6 @@ impl<T: Copy> DescriptorPool<T> {
     )
   }
 }
-
-/// The pool with its parameters spelled out, for the unit tests.
-#[cfg(test)]
-pub(crate) type GranuleSpanPool<
-  const PAGE_SHIFT: u32,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  const SMALL_MAX_SHIFT: u32 = 13,
-> = GranulePool<Params<Hybrid, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT>>;
 
 #[cfg(test)]
 #[allow(
