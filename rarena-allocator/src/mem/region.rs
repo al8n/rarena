@@ -3,24 +3,33 @@
 use core::{marker::PhantomData, mem::MaybeUninit, ptr::NonNull};
 
 #[cfg(any(feature = "std", feature = "alloc"))]
-use core::alloc::{Allocator, Layout};
+use core::alloc::{AllocError, Allocator, Layout};
 #[cfg(any(feature = "std", feature = "alloc"))]
 use std::alloc::Global;
 
-#[cfg(any(feature = "std", feature = "alloc"))]
-use super::options::BackingKind;
+#[cfg(any(feature = "std", feature = "alloc", test))]
+use super::math::checked_align_up;
 use super::{
   error::InitError,
-  math::{abs_align_pad, align_down, checked_align_up},
+  math::{abs_align_pad, align_down},
   options::MemoryOptions,
 };
+#[cfg(any(feature = "std", feature = "alloc"))]
+use super::{error::OsError, options::BackingKind};
 #[cfg(any(feature = "std", test))]
 use super::{math::granule_range_bytes, stats::PurgeReport};
+use crate::page_policy::bounded_prefault_end;
 #[cfg(all(feature = "std", target_os = "linux"))]
 use crate::page_policy::transparent;
 #[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
 use crate::page_policy::{HugePageFallback, HugePagePolicy, is_valid_explicit_shift};
-use crate::page_policy::{PreFault, bounded_prefault_end};
+
+/// A capacity that no allocation can have.
+#[cfg(any(feature = "std", feature = "alloc"))]
+const TOO_LONG: InitError = InitError::AllocationFailed(OsError::UNKNOWN);
+
+#[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
+const NO_SUCH_HUGE_PAGE: InitError = InitError::HugePageUnsupported(OsError::UNKNOWN);
 
 enum RegionBacking {
   ExternalSlice,
@@ -70,7 +79,92 @@ pub(crate) fn os_page_size() -> usize {
 fn aligned_len(requested: usize, align: usize) -> Result<usize, InitError> {
   checked_align_up(requested, align)
     .filter(|&len| len != 0 && len <= isize::MAX as usize)
-    .ok_or(InitError::AllocationFailed)
+    .ok_or(TOO_LONG)
+}
+
+/// The lengths of a region that does not exist yet.
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[derive(Clone, Copy)]
+pub(crate) struct RegionPlan {
+  /// The window that the arena works with.
+  pub(crate) usable_len: usize,
+  /// What the system, or the global allocator, gives for it.
+  pub(crate) raw_len: usize,
+}
+
+#[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
+fn wants_explicit_pages(opts: MemoryOptions) -> bool {
+  matches!(
+    opts.huge_pages(),
+    HugePagePolicy::Explicit2MiB | HugePagePolicy::Explicit1GiB | HugePagePolicy::ExplicitShift(_)
+  )
+}
+
+/// The numbers of a mapping that does not exist yet.
+#[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
+#[derive(Clone, Copy)]
+struct MapPlan {
+  usable_len: usize,
+  release_granularity: usize,
+  /// The alignment that every mapping has.
+  base_align: usize,
+  /// The alignment that the window needs.
+  align: usize,
+}
+
+#[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
+impl MapPlan {
+  fn new(opts: MemoryOptions, align: usize, explicit: bool) -> Result<Self, InitError> {
+    let page = os_page_size();
+    // Reject a failed system query (including sysconf's -1 cast to usize)
+    // before it can enter the reservation, trimming or advice calculations.
+    if !page.is_power_of_two() {
+      return Err(MemoryOptions::BAD_BACKING);
+    }
+    let (release_granularity, base_align) = if explicit {
+      let huge = vm::huge_page_size(opts.huge_pages())?;
+      if !huge.is_power_of_two() || huge < align {
+        return Err(NO_SUCH_HUGE_PAGE);
+      }
+      (huge, huge)
+    } else {
+      (page, vm::allocation_granularity(page))
+    };
+    if !base_align.is_power_of_two() || base_align < page {
+      return Err(MemoryOptions::BAD_BACKING);
+    }
+    Ok(Self {
+      usable_len: aligned_len(opts.virtual_capacity(), release_granularity.max(align))?,
+      release_granularity,
+      base_align,
+      align,
+    })
+  }
+
+  /// The length of a reservation with room for the window at this alignment.
+  fn raw_len(self, align: usize) -> Result<usize, InitError> {
+    self
+      .usable_len
+      .checked_add(align.saturating_sub(self.base_align))
+      .filter(|&len| len <= isize::MAX as usize)
+      .ok_or(TOO_LONG)
+  }
+
+  /// The alignment for the start of the window, if there is room for it.
+  ///
+  /// The system puts a transparent huge page only where the window covers a whole one.
+  fn preferred_align(self, opts: MemoryOptions) -> usize {
+    #[cfg(target_os = "linux")]
+    if opts.huge_pages() == HugePagePolicy::Transparent {
+      let huge = transparent::page_size();
+      if self.usable_len >= huge {
+        return self.align.max(huge);
+      }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = opts;
+    self.align
+  }
 }
 
 #[cfg(any(feature = "std", feature = "alloc"))]
@@ -80,11 +174,10 @@ impl Region<'static> {
       BackingKind::AlignedHeap => {
         let align = align.max(align_of::<usize>());
         let len = aligned_len(opts.virtual_capacity(), align)?;
-        let layout =
-          Layout::from_size_align(len, align).map_err(|_| InitError::AllocationFailed)?;
+        let layout = Layout::from_size_align(len, align).map_err(|_| TOO_LONG)?;
         let base = Global
           .allocate(layout)
-          .map_err(|_| InitError::AllocationFailed)?
+          .map_err(|AllocError| InitError::AllocationFailed(OsError::UNKNOWN))?
           .cast();
         Ok(Self {
           raw_base: base,
@@ -103,17 +196,15 @@ impl Region<'static> {
       }
       #[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
       BackingKind::AnonymousMmap => {
-        let explicit = matches!(
-          opts.huge_pages(),
-          HugePagePolicy::Explicit2MiB
-            | HugePagePolicy::Explicit1GiB
-            | HugePagePolicy::ExplicitShift(_)
-        );
+        let explicit = wants_explicit_pages(opts);
         if explicit {
           match Self::map(opts, align, true) {
             Ok(region) => return Ok(region),
-            Err(_) if opts.huge_page_fallback() == HugePageFallback::Error => {
-              return Err(InitError::HugePageUnsupported);
+            Err(err) if opts.huge_page_fallback() == HugePageFallback::Error => {
+              return Err(match err {
+                InitError::AllocationFailed(reason) => InitError::HugePageUnsupported(reason),
+                err => err,
+              });
             }
             Err(_) => {}
           }
@@ -123,40 +214,57 @@ impl Region<'static> {
         Ok(region)
       }
       #[cfg(not(all(feature = "std", not(target_family = "wasm"), any(unix, windows))))]
-      BackingKind::AnonymousMmap => Err(InitError::UnsupportedOption),
+      BackingKind::AnonymousMmap => Err(MemoryOptions::BAD_BACKING),
+    }
+  }
+
+  /// What `try_new` would do with these options, without doing it.
+  pub(crate) fn plan(opts: MemoryOptions, align: usize) -> Result<RegionPlan, InitError> {
+    match opts.backing() {
+      BackingKind::AlignedHeap => {
+        let len = aligned_len(opts.virtual_capacity(), align.max(align_of::<usize>()))?;
+        Ok(RegionPlan {
+          usable_len: len,
+          raw_len: len,
+        })
+      }
+      #[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
+      BackingKind::AnonymousMmap => {
+        let map = match MapPlan::new(opts, align, wants_explicit_pages(opts)) {
+          Err(_) if opts.huge_page_fallback() == HugePageFallback::Regular => {
+            MapPlan::new(opts, align, false)?
+          }
+          map => map?,
+        };
+        Ok(RegionPlan {
+          usable_len: map.usable_len,
+          // Unix takes back what lies around the window.
+          raw_len: if cfg!(all(unix, not(miri))) {
+            map.usable_len
+          } else {
+            map.raw_len(map.preferred_align(opts))?
+          },
+        })
+      }
+      #[cfg(not(all(feature = "std", not(target_family = "wasm"), any(unix, windows))))]
+      BackingKind::AnonymousMmap => Err(MemoryOptions::BAD_BACKING),
     }
   }
 
   #[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
   fn map(opts: MemoryOptions, align: usize, explicit: bool) -> Result<Self, InitError> {
-    let page = os_page_size();
-    // Reject a failed system query (including sysconf's -1 cast to usize)
-    // before it can enter the reservation, trimming or advice calculations.
-    if !page.is_power_of_two() {
-      return Err(InitError::UnsupportedOption);
-    }
-    let (release_granularity, base_align) = if explicit {
-      let huge = vm::huge_page_size(opts.huge_pages())?;
-      if !huge.is_power_of_two() || huge < align {
-        return Err(InitError::HugePageUnsupported);
-      }
-      (huge, huge)
-    } else {
-      (page, vm::allocation_granularity(page))
-    };
-    if !base_align.is_power_of_two() || base_align < page {
-      return Err(InitError::UnsupportedOption);
-    }
-    let usable_len = aligned_len(opts.virtual_capacity(), release_granularity.max(align))?;
+    let plan = MapPlan::new(opts, align, explicit)?;
+    let MapPlan {
+      usable_len,
+      release_granularity,
+      ..
+    } = plan;
     let reserve = |align: usize| -> Result<_, InitError> {
-      let raw_len = usable_len
-        .checked_add(align.saturating_sub(base_align))
-        .filter(|&len| len <= isize::MAX as usize)
-        .ok_or(InitError::AllocationFailed)?;
+      let raw_len = plan.raw_len(align)?;
       let raw_base = vm::reserve(raw_len, explicit, opts.huge_pages())?;
       Ok((raw_base, raw_len, align))
     };
-    let preferred = Self::preferred_align(opts, usable_len, align);
+    let preferred = plan.preferred_align(opts);
     let (raw_base, raw_len, align) = match reserve(preferred) {
       Err(_) if preferred != align => reserve(align),
       reservation => reservation,
@@ -177,19 +285,17 @@ impl Region<'static> {
       _marker: PhantomData,
     };
     let addr = raw_base.addr().get();
-    let prefix = abs_align_pad(addr, 0, align).ok_or(InitError::AllocationFailed)?;
-    let end = prefix
-      .checked_add(usable_len)
-      .ok_or(InitError::AllocationFailed)?;
+    let prefix = abs_align_pad(addr, 0, align).ok_or(TOO_LONG)?;
+    let end = prefix.checked_add(usable_len).ok_or(TOO_LONG)?;
     if end > raw_len
       || addr.checked_add(raw_len).is_none()
       || (explicit && addr & (release_granularity - 1) != 0)
     {
-      return Err(InitError::AllocationFailed);
+      return Err(TOO_LONG);
     }
     // SAFETY: [prefix, end) is a nonempty subrange of this live reservation.
     region.usable_base = unsafe { raw_base.byte_add(prefix) };
-    #[cfg(unix)]
+    #[cfg(all(unix, not(miri)))]
     if !explicit {
       region.trim(prefix, raw_len - end);
     }
@@ -207,24 +313,8 @@ impl Region<'static> {
     Ok(region)
   }
 
-  /// The alignment for the start of a mapped window of `len` bytes, if there is room for it.
-  ///
-  /// The system puts a transparent huge page only where the window covers a whole one.
-  #[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
-  fn preferred_align(opts: MemoryOptions, len: usize, align: usize) -> usize {
-    #[cfg(target_os = "linux")]
-    if opts.huge_pages() == HugePagePolicy::Transparent {
-      let huge = transparent::page_size();
-      if len >= huge {
-        return align.max(huge);
-      }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (opts, len);
-    align
-  }
-
-  #[cfg(all(feature = "std", unix, not(target_family = "wasm")))]
+  /// Gives back what lies around the window. Miri can only unmap a whole mapping, so there it stays.
+  #[cfg(all(feature = "std", unix, not(target_family = "wasm"), not(miri)))]
   fn trim(&mut self, prefix: usize, suffix: usize) {
     if prefix != 0
       // SAFETY: the regular mapping owns this page-aligned prefix outside the usable window.
@@ -254,7 +344,8 @@ impl<'a> Region<'a> {
     let raw_len = buf.len();
     let raw_base =
       NonNull::new(buf.as_mut_ptr().cast::<u8>()).ok_or(InitError::CapacityTooSmall)?;
-    let prefix = abs_align_pad(raw_base.addr().get(), 0, align).ok_or(InitError::InvalidOptions)?;
+    let prefix =
+      abs_align_pad(raw_base.addr().get(), 0, align).ok_or(InitError::CapacityTooSmall)?;
     let remaining = raw_len
       .checked_sub(prefix)
       .ok_or(InitError::CapacityTooSmall)?;
@@ -298,19 +389,14 @@ impl<'a> Region<'a> {
     }
     // SAFETY: this exclusive window contains the checked metadata prefix, with no live users.
     unsafe { self.usable_base.as_ptr().write_bytes(0, meta) };
-    let mut end = bounded_prefault_end(meta, opts.prefault(), self.usable_len);
-    let locked = opts.mlock().then(|| match opts.prefault() {
-      PreFault::None | PreFault::All => self.usable_len,
-      PreFault::Bytes(_) => checked_align_up(end, self.release_granularity)
-        .unwrap_or(self.usable_len)
-        .min(self.usable_len),
-    });
     // Explicit huge pages stay in RAM once they are there, and no limit counts them. The system would
-    // only compare the size of a lock with the limit.
+    // only compare the size of a lock with the limit. So touching them is all that a lock takes.
     let explicit = self.has_explicit_pages();
-    if explicit && let Some(len) = locked {
-      end = len;
-    }
+    let end = if explicit && opts.mlock() {
+      self.usable_len
+    } else {
+      bounded_prefault_end(meta, opts.prefault(), self.usable_len)
+    };
     if end > meta {
       let page = if explicit {
         self.release_granularity
@@ -318,7 +404,7 @@ impl<'a> Region<'a> {
         os_page_size()
       };
       if !page.is_power_of_two() {
-        return Err(InitError::UnsupportedOption);
+        return Err(MemoryOptions::BAD_BACKING);
       }
       let mut off = meta;
       while off < end {
@@ -329,12 +415,28 @@ impl<'a> Region<'a> {
         off = off.saturating_add(page - (ptr.addr().get() & (page - 1)));
       }
     }
-    match locked {
-      Some(len) if explicit => self.locked_len = len,
-      Some(len) => self.lock(len)?,
-      None => {}
+    if opts.mlock() {
+      if !explicit {
+        self.lock()?;
+      }
+      self.locked_len = self.usable_len;
     }
     Ok(())
+  }
+
+  /// Makes the first `meta` bytes zero again, and all others accessible.
+  ///
+  /// # Safety
+  /// Nobody uses the region or a block in it.
+  pub(crate) unsafe fn clear(&mut self, meta: usize) {
+    #[cfg(rarena_asan_poison)]
+    if self.is_owned() {
+      // SAFETY: The caller has the whole window for itself.
+      unsafe { super::granule::restore(self.usable_base, self.usable_len) };
+    }
+    debug_assert!(meta <= self.usable_len);
+    // SAFETY: As above, and the arena has checked that the prefix fits into the window.
+    unsafe { self.usable_base.as_ptr().write_bytes(0, meta) };
   }
 
   /// Whether the window consists of explicit huge pages.
@@ -346,18 +448,15 @@ impl<'a> Region<'a> {
     false
   }
 
-  fn lock(&mut self, len: usize) -> Result<(), InitError> {
+  /// Brings the whole window into RAM and locks it there.
+  fn lock(&self) -> Result<(), InitError> {
     #[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
     if matches!(self.backing, RegionBacking::Mapped { .. }) {
-      // SAFETY: the requested aligned prefix is wholly inside our committed mapping.
-      if len != 0 && !unsafe { vm::lock(self.usable_base, len) } {
-        return Err(InitError::MlockFailed);
-      }
-      self.locked_len = len;
-      return Ok(());
+      // SAFETY: The window lies in our mapping and is committed.
+      return unsafe { vm::lock(self.usable_base, self.usable_len) }
+        .map_err(InitError::MlockFailed);
     }
-    let _ = len;
-    Err(InitError::UnsupportedOption)
+    Err(MemoryOptions::NO_MLOCK)
   }
 
   pub(crate) fn leak_backing(&mut self) {
@@ -509,9 +608,26 @@ where
   report
 }
 
+/// Counts what the arenas of this thread ask of the system, for the test of the promise that a strict
+/// arena asks for nothing.
+#[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
+#[inline(always)]
+fn count_system_call() {
+  #[cfg(test)]
+  SYSTEM_CALLS.with(|calls| calls.set(calls.get() + 1));
+}
+
+#[cfg(all(test, feature = "std", not(target_family = "wasm"), any(unix, windows)))]
+std::thread_local! {
+  pub(crate) static SYSTEM_CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 #[cfg(all(feature = "std", unix, not(target_family = "wasm")))]
 mod vm {
-  use super::{HugePagePolicy, InitError, NonNull, is_valid_explicit_shift};
+  use super::{
+    HugePagePolicy, InitError, NO_SUCH_HUGE_PAGE, NonNull, OsError, count_system_call,
+    is_valid_explicit_shift,
+  };
   use rustix::mm::{self, MapFlags, ProtFlags};
 
   #[cfg(target_os = "linux")]
@@ -536,7 +652,7 @@ mod vm {
       {
         Ok(1usize << shift)
       }
-      _ => Err(InitError::HugePageUnsupported),
+      _ => Err(NO_SUCH_HUGE_PAGE),
     }
   }
 
@@ -554,7 +670,7 @@ mod vm {
         HugePagePolicy::ExplicitShift(shift) if is_valid_explicit_shift(shift) => {
           MapFlags::from_bits_retain(u32::from(shift) << MAP_HUGE_SHIFT)
         }
-        _ => return Err(InitError::HugePageUnsupported),
+        _ => return Err(NO_SUCH_HUGE_PAGE),
       };
       flags | MapFlags::HUGETLB | huge
     } else {
@@ -562,6 +678,7 @@ mod vm {
     };
     #[cfg(not(target_os = "linux"))]
     let _ = (explicit, policy);
+    count_system_call();
     // SAFETY: the kernel chooses an unused address for this private, anonymous mapping.
     let raw = unsafe {
       mm::mmap_anonymous(
@@ -571,27 +688,34 @@ mod vm {
         flags,
       )
     }
-    .map_err(|_| InitError::AllocationFailed)?;
+    .map_err(|err| InitError::AllocationFailed(reason(err)))?;
     let Some(base) = NonNull::new(raw.cast()) else {
       // SAFETY: a successful mapping at address zero cannot serve as a Rust allocation.
       let _ = unsafe { mm::munmap(raw, len) };
-      return Err(InitError::AllocationFailed);
+      return Err(InitError::AllocationFailed(OsError::UNKNOWN));
     };
     Ok(base)
   }
 
-  pub(super) unsafe fn lock(ptr: NonNull<u8>, len: usize) -> bool {
+  fn reason(err: rustix::io::Errno) -> OsError {
+    OsError::from_raw(err.raw_os_error())
+  }
+
+  pub(super) unsafe fn lock(ptr: NonNull<u8>, len: usize) -> Result<(), OsError> {
+    count_system_call();
     // SAFETY: the caller supplies an owned range of complete pages.
-    unsafe { mm::mlock(ptr.as_ptr().cast(), len) }.is_ok()
+    unsafe { mm::mlock(ptr.as_ptr().cast(), len) }.map_err(reason)
   }
 
   #[cfg(target_os = "linux")]
   pub(super) unsafe fn release(ptr: NonNull<u8>, len: usize) -> Result<(), ()> {
+    count_system_call();
     // SAFETY: the caller selected only free, unlocked, aligned anonymous pages.
     unsafe { mm::madvise(ptr.as_ptr().cast(), len, mm::Advice::LinuxDontNeed) }.map_err(|_| ())
   }
 
   pub(super) unsafe fn unmap(ptr: NonNull<u8>, len: usize) {
+    count_system_call();
     // SAFETY: the caller owns precisely this remaining contiguous mapping.
     let _ = unsafe { mm::munmap(ptr.as_ptr().cast(), len) };
   }
@@ -599,7 +723,11 @@ mod vm {
 
 #[cfg(all(feature = "std", windows))]
 mod vm {
-  use super::{HugePagePolicy, InitError, NonNull, is_valid_explicit_shift};
+  use super::{
+    HugePagePolicy, InitError, NO_SUCH_HUGE_PAGE, NonNull, OsError, count_system_call,
+    is_valid_explicit_shift,
+  };
+  use windows_sys::Win32::Foundation::GetLastError;
   use windows_sys::Win32::System::{
     Memory::{
       GetLargePageMinimum, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RELEASE, MEM_RESERVE, MEM_RESET,
@@ -623,7 +751,7 @@ mod vm {
     // SAFETY: this capability query takes no arguments.
     let min = unsafe { GetLargePageMinimum() };
     if !min.is_power_of_two() {
-      return Err(InitError::HugePageUnsupported);
+      return Err(NO_SUCH_HUGE_PAGE);
     }
     match policy {
       HugePagePolicy::Explicit2MiB | HugePagePolicy::Explicit1GiB => Ok(min),
@@ -632,7 +760,7 @@ mod vm {
       {
         Ok(min)
       }
-      _ => Err(InitError::HugePageUnsupported),
+      _ => Err(NO_SUCH_HUGE_PAGE),
     }
   }
 
@@ -642,23 +770,37 @@ mod vm {
     _policy: HugePagePolicy,
   ) -> Result<NonNull<u8>, InitError> {
     let flags = MEM_RESERVE | MEM_COMMIT | if explicit { MEM_LARGE_PAGES } else { 0 };
+    count_system_call();
     // SAFETY: Windows selects an unused address and commits the entire reservation.
     let base = unsafe { VirtualAlloc(core::ptr::null(), len, flags, PAGE_READWRITE) };
-    NonNull::new(base.cast()).ok_or(InitError::AllocationFailed)
+    NonNull::new(base.cast()).ok_or_else(|| InitError::AllocationFailed(reason()))
   }
 
-  pub(super) unsafe fn lock(ptr: NonNull<u8>, len: usize) -> bool {
-    // SAFETY: the caller supplies a committed prefix of complete pages.
-    unsafe { VirtualLock(ptr.as_ptr().cast(), len) != 0 }
+  /// Why the last call of this thread has failed.
+  fn reason() -> OsError {
+    // SAFETY: the call takes no arguments and changes nothing.
+    OsError::from_raw(unsafe { GetLastError() } as i32)
+  }
+
+  pub(super) unsafe fn lock(ptr: NonNull<u8>, len: usize) -> Result<(), OsError> {
+    count_system_call();
+    // SAFETY: the caller supplies a committed range of complete pages.
+    if unsafe { VirtualLock(ptr.as_ptr().cast(), len) } != 0 {
+      Ok(())
+    } else {
+      Err(reason())
+    }
   }
 
   pub(super) unsafe fn release(ptr: NonNull<u8>, len: usize) -> Result<(), ()> {
+    count_system_call();
     // SAFETY: these regular committed pages are free and unlocked.
     let result = unsafe { VirtualAlloc(ptr.as_ptr().cast(), len, MEM_RESET, PAGE_READWRITE) };
     NonNull::new(result).map(|_| ()).ok_or(())
   }
 
   pub(super) unsafe fn unmap(ptr: NonNull<u8>, _len: usize) {
+    count_system_call();
     // SAFETY: MEM_RELEASE uses the original reservation address and a zero size.
     unsafe { VirtualFree(ptr.as_ptr().cast(), 0, MEM_RELEASE) };
   }
