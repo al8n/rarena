@@ -1,0 +1,31 @@
+error[E0080]: evaluation panicked: Config::SIZE_CLASSES must increase strictly
+  --> tests/ui/config_values.rs:12:15
+   |
+12 | const _: () = assert_config::<Unsorted>();
+   |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed inside this call
+   |
+note: inside `assert_config::<Unsorted>`
+  --> $RUST/core/src/panic.rs
+   |
+   = note: the failure occurred here
+   |
+  ::: src/mem/config.rs
+   |
+   |     panic!("{}", err.message());
+   |     --------------------------- in this macro invocation
+
+error[E0080]: evaluation panicked: two slots of each of Config::SIZE_CLASSES must fit into a granule
+  --> tests/ui/config_values.rs:21:15
+   |
+21 | const _: () = assert_config::<TooLarge>();
+   |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed inside this call
+   |
+note: inside `assert_config::<TooLarge>`
+  --> $RUST/core/src/panic.rs
+   |
+   = note: the failure occurred here
+   |
+  ::: src/mem/config.rs
+   |
+   |     panic!("{}", err.message());
+   |     --------------------------- in this macro invocation

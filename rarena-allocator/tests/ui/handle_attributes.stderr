@@ -1,0 +1,18 @@
+error: this macro takes doc comments and the attributes `cfg`, `allow` and `expect`
+ --> tests/ui/handle_attributes.rs:5:1
+  |
+5 | / thread_local_arena! {
+6 | |   #[derive(Default)]
+7 | |   struct Derived: Hybrid;
+8 | | }
+  | |_^
+  |
+  = note: this error originates in the macro `$crate::__arena_handle` which comes from the expansion of the macro `thread_local_arena` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+warning: unused import: `mem::Hybrid`
+ --> tests/ui/handle_attributes.rs:3:24
+  |
+3 | use rarena_allocator::{mem::Hybrid, thread_local_arena};
+  |                        ^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

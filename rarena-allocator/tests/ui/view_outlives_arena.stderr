@@ -1,0 +1,8 @@
+error[E0515]: cannot return value referencing local variable `arena`
+ --> tests/ui/view_outlives_arena.rs:7:3
+  |
+7 |   arena.epoch()
+  |   -----^^^^^^^^
+  |   |
+  |   returns a value referencing data owned by the current function
+  |   `arena` is borrowed here
