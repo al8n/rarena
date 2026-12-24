@@ -3,7 +3,7 @@
 </div>
 <div align="center">
 
-Lock-free ARENA allocator and data structures for Rust.
+Arenas in memory that are allocators, and lock-free arenas that can live in a file.
 
 [<img alt="github" src="https://img.shields.io/badge/github-al8n/rarena-8da0cb?style=for-the-badge&logo=Github" height="22">][Github-url]
 <img alt="LoC" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fgist.githubusercontent.com%2Fal8n%2F327b2a8aef9003246e45c6e47fe63937%2Fraw%2Frarena" height="22">
@@ -21,24 +21,53 @@ English | [简体中文][zh-cn-url]
 
 ## Overview
 
-`rarena` is an umbrella crate that re-exports [`rarena-allocator`](../rarena-allocator/) (`rarena::mem` and `rarena::offset`).
+This crate re-exports [`rarena-allocator`](https://docs.rs/rarena-allocator), which has arenas for two purposes:
+
+- **`mem`**, on by default, has arenas in memory that implement `core::alloc::Allocator`. A `Box`, a `Vec` and every other collection that takes an allocator can live in one. There is an arena for one thread, and one that threads share.
+- **`offset`** has lock-free arenas whose blocks have an offset instead of an address. The memory can be a mapped file, which can be opened again after a restart.
 
 ## Quick Start
 
 ```rust
+# #[cfg(all(
+#   feature = "mem",
+#   feature = "std",
+#   target_has_atomic = "64",
+#   target_has_atomic = "ptr"
+# ))]
+# {
+use std::sync::Arc;
+use rarena::mem::{LocalHybridArena, Options, SyncHybridArena};
+
+// 64 MiB of address space. The system gives RAM only for what is used.
+let arena = LocalHybridArena::try_new(Options::new()).unwrap();
+let mut names = Vec::new_in(&arena);
+names.push("in the arena");
+
+// An `Arc` of an arena is an allocator too, so its blocks can go to other threads.
+let shared = Arc::new(SyncHybridArena::try_new(Options::new()).unwrap());
+let page = Box::new_in([0u8; 4096], shared.clone());
+std::thread::spawn(move || drop(page)).join().unwrap();
+# }
+```
+
+With the feature `offset`:
+
+```rust
 # #[cfg(all(feature = "offset", feature = "std"))]
 # {
-use rarena::offset::{Allocator, Options};
+use rarena::offset::{Allocator, Options, sync::Arena};
 
-// Thread-safe offset arena with 1MB capacity
 let arena = Options::new()
     .with_capacity(1024 * 1024)
-    .alloc::<rarena::offset::sync::Arena>()
+    .alloc::<Arena>()
     .unwrap();
 
-// Allocate bytes
-let bytes = arena.alloc_bytes(256).unwrap();
-# let _ = bytes;
+let mut record = arena.alloc_uninit(5).unwrap();
+record.put_slice(b"hello").unwrap();
+// Wherever the arena is mapped, the block has this offset.
+let offset = record.commit().offset();
+# let _ = offset;
 # }
 ```
 
@@ -51,18 +80,18 @@ rarena = "0.8"
 
 ### Feature Flags
 
-| Feature          | Default | Description                                                                   |
-|------------------|---------|-------------------------------------------------------------------------------|
-| `std`            | Yes     | Standard library support (independent capability tier)                        |
-| `alloc`          | No      | `no_std` with `alloc` crate (independent capability tier)                     |
-| `mem`            | Yes     | Virtual-memory and local/TLS `core::alloc::Allocator` arenas (`v0.8` surface) |
-| `offset`         | No      | Legacy offset-addressed lock-free arena allocator (`v0.7` surface)            |
-| `memmap`         | No      | File-backed and anonymous memory-mapped arenas                                |
-| `allocator_api2` | No      | Optional `allocator-api2` trait integration on `offset` arenas                |
-| `serde`          | No      | Serialization for `mem` options, statistics, and diagnostics snapshots        |
-| `tracing`        | No      | Caller-driven `tracing` snapshot export (`rarena::tracing::emit_*`)           |
+| Feature          | Default | Description                                                                |
+|------------------|---------|----------------------------------------------------------------------------|
+| `std`            | Yes     | The standard library. It is independent of `alloc`                         |
+| `alloc`          | No      | `no_std` with the `alloc` crate                                            |
+| `mem`            | Yes     | Arenas in memory that implement `core::alloc::Allocator`                   |
+| `offset`         | No      | Lock-free arenas whose blocks have an offset                               |
+| `memmap`         | No      | `offset` arenas in files and in anonymous memory maps. It needs `std`      |
+| `allocator_api2` | No      | The traits of `allocator-api2` for `offset` arenas                         |
+| `serde`          | No      | Options, statistics and diagnostics of `mem` can be serialized             |
+| `tracing`        | No      | Functions that emit the statistics as `tracing` events, when you call them |
 
-See the [`rarena-allocator` README](../rarena-allocator/README.md) for detailed documentation.
+The [README of `rarena-allocator`](https://github.com/al8n/rarena/blob/main/rarena-allocator/README.md) has the engines of the `mem` arenas, and the file format and the free lists of the `offset` arenas.
 
 #### License
 
