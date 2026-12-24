@@ -170,7 +170,7 @@ jobs:
           exit "$rc"
       - name: Upload W1 and W2 ABBA artifacts
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: w1-w2-abba-${{ matrix.label }}
           path: ${{ runner.temp }}/w1-w2/
@@ -243,7 +243,7 @@ jobs:
           exit "$rc"
       - name: Upload W3 ABBA artifacts
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: w3-abba-${{ matrix.label }}
           path: ${{ runner.temp }}/w3/
@@ -324,7 +324,7 @@ jobs:
           exit "$rc"
       - name: Upload W4 and W5 ABBA artifacts
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: w4-w5-abba-${{ matrix.label }}
           path: ${{ runner.temp }}/w4-w5/
@@ -401,7 +401,7 @@ jobs:
           exit "$rc"
       - name: Upload W6 ABBA & telemetry artifacts
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: w6-abba-${{ matrix.label }}
           path: ${{ runner.temp }}/w6/
@@ -514,7 +514,7 @@ jobs:
           exit "$rc"
       - name: Upload Offset ABBA artifacts
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: offset-abba-${{ matrix.label }}
           path: ${{ runner.temp }}/offset-abba/
@@ -548,7 +548,7 @@ jobs:
           python3 ci/check_offset_callgrind.py --repo-root . --work-dir "$RUNNER_TEMP/offset-callgrind" --summary-out "$GITHUB_STEP_SUMMARY"
       - name: Upload Offset Callgrind artifacts
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: offset-callgrind
           path: ${{ runner.temp }}/offset-callgrind/
