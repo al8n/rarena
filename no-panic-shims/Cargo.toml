@@ -6,7 +6,10 @@ rust-version.workspace = true
 publish = false
 
 [features]
-default = []
+default = ["std"]
+# Read by the configurations that this crate shares with the tests.
+alloc = []
+std = []
 tracing = ["rarena-allocator/tracing"]
 
 [dependencies]
