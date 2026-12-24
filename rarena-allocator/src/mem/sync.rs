@@ -243,6 +243,15 @@ impl PresenceRef {
     Some(&slot.0)
   }
 
+  /// Whether no thread has this shard, and none has left anything in it. The shard for all other threads
+  /// is never free.
+  #[inline]
+  fn is_free(&self, shard: usize) -> bool {
+    self
+      .state(shard as u16)
+      .is_some_and(|word| unpack_presence_state(word.load(Ordering::Relaxed)) == SHARD_STATE_FREE)
+  }
+
   #[inline]
   fn next_free_or_exhausted(&self, pagemap_gen: u32, wrap_epoch: u64) -> u64 {
     #[cfg(test)]
@@ -1857,6 +1866,9 @@ impl<'a, C: Config> SyncCell<'a, C> {
 
   /// Gives everything back that no block needs, in every shard. The caller holds no lock.
   ///
+  /// A shard that is free holds nothing: `reap_shard` has emptied it, or no thread has ever had it. So
+  /// the pass does not take its lock.
+  ///
   /// The pass of another thread does as well, if its number is greater than the one that this call
   /// reads in `started`. Such a pass has found every free that happened before this call:
   ///
@@ -1866,6 +1878,8 @@ impl<'a, C: Config> SyncCell<'a, C> {
   ///   of a chunk. If a load of the pass had missed that, fence (2) would come before fence (1) in the
   ///   order of all `SeqCst` fences, and again this call would have read its number. This holds for a
   ///   relaxed load as well.
+  /// - A free in a shard that was free when the pass came to it. If the load of its state had missed the
+  ///   thread that has taken it, the same would follow.
   #[cold]
   #[inline(never)]
   fn pass_after_miss(&self) {
@@ -1883,7 +1897,9 @@ impl<'a, C: Config> SyncCell<'a, C> {
       fence(Ordering::SeqCst);
       self.diagnostics.record_scavenge();
       for (i, slot) in self.shards.as_slice().iter().enumerate() {
-        slot.lock.with(|inner| self.scavenge_shard(i, slot, inner));
+        if !self.presence.is_free(i) {
+          slot.lock.with(|inner| self.scavenge_shard(i, slot, inner));
+        }
       }
       *finished = pass;
     });

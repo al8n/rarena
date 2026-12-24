@@ -846,6 +846,18 @@ mod loom_models {
 
   type Handle<C> = Arc<SyncArena<'static, C>>;
 
+  /// An arena with one granule, and with one shard beside the overflow shard.
+  fn one_granule() -> Options {
+    Options::new()
+      .with_memory(
+        MemoryOptions::new()
+          .with_backing(BackingKind::AlignedHeap)
+          .with_virtual_capacity(3 * 4096),
+      )
+      .with_epoch(EpochOptions::new().with_chunk_size(4096))
+      .with_sync(SyncOptions::new().with_max_shards(1))
+  }
+
   /// The arena has one granule, and `f` gets the block that takes it. Meanwhile another thread makes a
   /// pass over all shards, for nothing if it comes too early.
   ///
@@ -856,15 +868,7 @@ mod loom_models {
     f: impl Fn(&Handle<C>, SendPtr) + Sync + Send + 'static,
   ) {
     check(move || {
-      let opts = Options::new()
-        .with_memory(
-          MemoryOptions::new()
-            .with_backing(BackingKind::AlignedHeap)
-            .with_virtual_capacity(3 * 4096),
-        )
-        .with_epoch(EpochOptions::new().with_chunk_size(4096))
-        .with_sync(SyncOptions::new().with_max_shards(1));
-      let handle = make(opts);
+      let handle = make(one_granule());
       let block = SendPtr(handle.allocate(L256).unwrap().cast());
 
       let other = handle.clone();
@@ -931,6 +935,21 @@ mod loom_models {
     during_a_pass(slab_handle, free_and_take);
     // Into the counter of a chunk.
     during_a_pass(epoch_handle, free_and_take);
+  }
+
+  /// The pass can skip the shard, because it is free, just before a thread takes it.
+  #[test]
+  fn loom_l5f_a_shard_that_is_taken_during_a_pass() {
+    check(|| {
+      let handle = slab_handle(one_granule());
+      let other = handle.clone();
+      let pass = thread::spawn(move || other.cell.pass_after_miss());
+      let block = SendPtr(handle.allocate(L256).unwrap().cast());
+      free_the_granule(&handle, block);
+      take_the_granule(&handle);
+      pass.join().unwrap();
+      destroy(handle);
+    });
   }
 
   #[test]
