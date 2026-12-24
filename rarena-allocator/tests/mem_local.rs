@@ -570,7 +570,7 @@ fn c5_mmap_prefault_mlock_hugepage_and_physical_purge() {
     match LocalEpochArena::try_new(mlock_opts) {
       Ok(a) => {
         let s = a.stats();
-        assert_eq!(s.pool().locked_bytes(), s.pool().usable_window_bytes());
+        assert_eq!(s.pool().locked_bytes(), s.pool().usable_bytes());
       }
       Err(InitError::MlockFailed(_)) => {}
       Err(other) => panic!("unexpected mlock error: {other:?}"),
@@ -590,7 +590,7 @@ fn c5_mmap_prefault_mlock_hugepage_and_physical_purge() {
   let hp_arena = LocalEpochArena::try_new(hp_fallback).expect("hugepage fallback regular");
   let hp_diag = hp_arena.take_diagnostics();
   // On hosts without 1 GiB hugepages (CI runners), fallback increments hugepage_fallback_events.
-  if hp_arena.stats().pool().usable_window_bytes() < (1 << 30) {
+  if hp_arena.stats().pool().usable_bytes() < (1 << 30) {
     assert_eq!(hp_diag.hugepage_fallback_events(), 1);
   }
 
@@ -609,7 +609,7 @@ fn c5_mmap_prefault_mlock_hugepage_and_physical_purge() {
   let shift25_arena =
     LocalEpochArena::try_new(shift25_regular).expect("explicit shift 25 fallback regular");
   let shift25_diag = shift25_arena.take_diagnostics();
-  if shift25_arena.stats().pool().usable_window_bytes() < (32 << 20) {
+  if shift25_arena.stats().pool().usable_bytes() < (32 << 20) {
     assert_eq!(shift25_diag.hugepage_fallback_events(), 1);
   }
 
@@ -625,7 +625,7 @@ fn c5_mmap_prefault_mlock_hugepage_and_physical_purge() {
   match LocalEpochArena::try_new(shift25_error) {
     Err(InitError::HugePageUnsupported(_)) => {}
     Ok(a) => {
-      assert!(a.stats().pool().usable_window_bytes() >= (32 << 20));
+      assert!(a.stats().pool().usable_bytes() >= (32 << 20));
       assert_eq!(a.take_diagnostics().hugepage_fallback_events(), 0);
     }
     Err(other) => panic!("unexpected explicit shift 25 error: {other:?}"),
@@ -725,13 +725,13 @@ fn external_slice_unaligned_prefixes_capacity_equations_and_forgotten_alloc() {
     let st = arena.stats();
     let pool = st.pool();
     assert_eq!(pool.requested_capacity(), req_cap);
-    assert_eq!(pool.raw_reserved_bytes(), req_cap);
-    assert_eq!(pool.committed_bytes(), pool.usable_window_bytes());
+    assert_eq!(pool.reserved_bytes(), req_cap);
+    assert_eq!(pool.committed_bytes(), pool.usable_bytes());
     assert_eq!(
-      pool.usable_window_bytes(),
-      pool.metadata_reserved_bytes() + pool.user_data_bytes()
+      pool.usable_bytes(),
+      pool.metadata_bytes() + pool.descriptor_bytes() + pool.data_bytes()
     );
-    assert!(pool.internal_meta_active_bytes() <= pool.user_data_bytes());
+    assert!(pool.descriptor_bytes() != 0);
 
     // Allocate, write bytes, intentionally forget the pointer, drop arena, and reclaim MaybeUninit backing.
     let l = Layout::from_size_align(128, 16).unwrap();

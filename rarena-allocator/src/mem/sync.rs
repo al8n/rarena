@@ -50,7 +50,7 @@ pub(super) use self::{
 };
 
 // The blocks that other threads have freed are named by their offsets. Every live allocation lies at
-// an offset >= metadata_reserved_bytes >= 4096 that is a multiple of a word, which leaves 0 and bit 0.
+// an offset >= metadata_bytes >= 4096 that is a multiple of a word, which leaves 0 and bit 0.
 const REMOTE_NONE: usize = 0;
 const REMOTE_REALLOC_FLAG: usize = 1usize;
 
@@ -1029,7 +1029,7 @@ impl RemoteLink {
   #[inline(always)]
   unsafe fn of(root: NonNull<u8>, raw_off: usize) -> NonNull<Self> {
     // SAFETY: Such a block has size >= size_of::<usize>(), alignment >= align_of::<usize>(), and lies
-    // strictly inside `[metadata_reserved_bytes..usable_len)`.
+    // strictly inside `[metadata_bytes..usable_len)`.
     unsafe { root.byte_add(raw_off & !REMOTE_REALLOC_FLAG) }.cast()
   }
 
@@ -1492,7 +1492,7 @@ pub struct SyncCell<'a, C: Config> {
   region_root_addr: usize,
   region_usable_len: usize,
   usable_base: NonNull<u8>,
-  metadata_reserved_bytes: usize,
+  metadata_bytes: usize,
   num_data_granules: u32,
   /// The most that one block can have.
   num_span_granules: u32,
@@ -1602,7 +1602,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
     let max_shards = opts.sync().max_shards();
     let shards = OwnedShards::<Shard<C>, StorageOf<C>>::layout(usize::from(max_shards) + 1)?;
     let heap = shards.size() + PresenceRef::layout(max_shards)?.size();
-    let metadata = layout.metadata_reserved_bytes;
+    let metadata = layout.metadata_bytes;
     Ok(Footprint::new(region, opts, metadata, data, control, heap))
   }
 
@@ -1611,7 +1611,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
     Place {
       root: region.usable_base,
       usable_len: region.usable_len,
-      metadata_reserved_bytes: layout.metadata_reserved_bytes,
+      metadata_bytes: layout.metadata_bytes,
       num_data_granules: layout.num_data_granules(),
       pagemap: pool.granules.pagemap_ptr(),
       #[cfg(rarena_asan_poison)]
@@ -1637,9 +1637,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
     // SAFETY: The caller has the whole region for itself. The pool and the engines, which are the last
     // to refer to it, are replaced below.
     let pool = unsafe {
-      self
-        .region
-        .clear(layout.metadata_reserved_bytes, every_byte);
+      self.region.clear(layout.metadata_bytes, every_byte);
       PoolState::new(
         self.region.usable_base,
         layout,
@@ -1672,9 +1670,9 @@ impl<'a, C: Config> SyncCell<'a, C> {
   /// `opts` has passed [`Self::validate`].
   fn build(mut region: Region<'a>, opts: Options) -> Result<Self, InitError> {
     let layout = Self::layout(region.usable_len, &opts)?;
-    region.initialize(layout.metadata_reserved_bytes, opts.memory())?;
+    region.initialize(layout.metadata_bytes, opts.memory())?;
 
-    // SAFETY: Capacity was validated and `[0..metadata_reserved_bytes)` was just zeroed.
+    // SAFETY: Capacity was validated and `[0..metadata_bytes)` was just zeroed.
     let pool = unsafe {
       PoolState::new(
         region.usable_base,
@@ -1720,7 +1718,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
       region_root_addr: region.usable_base.addr().get(),
       region_usable_len: region.usable_len,
       usable_base: region.usable_base,
-      metadata_reserved_bytes: layout.metadata_reserved_bytes,
+      metadata_bytes: layout.metadata_bytes,
       num_data_granules: layout.num_data_granules(),
       num_span_granules: layout.num_span_granules(),
       max_shards,
@@ -1761,7 +1759,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
 
   #[inline(always)]
   fn load_pagemap_for_off(&self, off: usize) -> Option<(u32, AtomicPageMapEntry)> {
-    let g = off.checked_sub(self.metadata_reserved_bytes)? >> C::GRANULE_SHIFT;
+    let g = off.checked_sub(self.metadata_bytes)? >> C::GRANULE_SHIFT;
     if g >= self.num_data_granules as usize {
       return None;
     }
@@ -2968,20 +2966,22 @@ impl<'a, C: Config> SyncCell<'a, C> {
 
     stats.pool = self.pool.0.with(|pool| {
       let region = &self.region;
+      let descriptor_bytes = pool.descriptor_bytes();
       PoolStats {
         requested_capacity: region.requested_capacity,
-        raw_reserved_bytes: region.raw_len,
+        reserved_bytes: region.raw_len,
         committed_bytes: region.committed_len,
-        usable_window_bytes: region.usable_len,
-        metadata_reserved_bytes: self.metadata_reserved_bytes,
-        user_data_bytes: region
+        usable_bytes: region.usable_len,
+        metadata_bytes: self.metadata_bytes,
+        descriptor_bytes,
+        data_bytes: region
           .usable_len
-          .saturating_sub(self.metadata_reserved_bytes),
-        internal_meta_active_bytes: pool.internal_meta_active_bytes(),
-        total_data_granules: pool.granules.num_data_granules(),
-        free_granules: pool.granules.free_granule_count(),
-        largest_free_span_granules: pool.granules.largest_free_span_granules(),
+          .saturating_sub(self.metadata_bytes)
+          .saturating_sub(descriptor_bytes),
         locked_bytes: region.locked_len,
+        granules: self.num_span_granules,
+        free_granules: pool.granules.free_granule_count(),
+        longest_free_run: pool.granules.longest_free_run(),
       }
     });
 
@@ -3030,7 +3030,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
     if mode == PurgeMode::ReleasePhysical {
       let region = &self.region;
       let root = region.usable_base.addr().get();
-      let meta = self.metadata_reserved_bytes;
+      let meta = self.metadata_bytes;
       if let Some(data) = root.checked_add(meta) {
         report = self.pool.0.with(|pool| {
           pool.run_physical_purge(
@@ -3059,7 +3059,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
     if mode == PurgeMode::ReleasePhysical {
       let region = &self.region;
       let root = region.usable_base.addr().get();
-      let meta = self.metadata_reserved_bytes;
+      let meta = self.metadata_bytes;
       if let Some(data) = root.checked_add(meta) {
         let phys = self.pool.0.with(|pool| {
           pool.run_physical_purge(

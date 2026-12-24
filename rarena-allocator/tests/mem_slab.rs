@@ -692,7 +692,7 @@ fn slab_mixed_lifetime_churn_and_cross_class_phase_shift() {
     let arena =
       LocalArena::<Detailed<Tracked<Slab, BITMAP>>>::try_from_slice(backing.as_mut_slice(), opts)
         .unwrap();
-    let initial_data_granules = arena.stats().pool().total_data_granules();
+    let granules = arena.stats().pool().granules() as usize;
 
     let l64 = Layout::from_size_align(64, 8).unwrap();
     let l256 = Layout::from_size_align(256, 8).unwrap();
@@ -724,7 +724,7 @@ fn slab_mixed_lifetime_churn_and_cross_class_phase_shift() {
         unsafe { arena.deallocate(p.cast(), l) };
       }
     }
-    assert!(max_pages_seen <= initial_data_granules as usize);
+    assert!(max_pages_seen <= granules);
 
     for (wave, anchor) in anchors.drain(..).enumerate() {
       // SAFETY: anchor survived all bursts intact.
@@ -749,8 +749,7 @@ fn slab_mixed_lifetime_churn_and_cross_class_phase_shift() {
     let l4k = Layout::from_size_align(4096, 8).unwrap();
     let l8k = Layout::from_size_align(8192, 8).unwrap();
     let phase_cycles = if cfg!(miri) { 2 } else { 4 };
-    // Two granules cover metadata prefix and InternalMeta, leaving at least 12 data pages.
-    let target_pages = (initial_data_granules as usize).saturating_sub(2);
+    let target_pages = granules - 1;
     assert!(target_pages >= 10);
 
     for _ in 0..phase_cycles {
@@ -793,11 +792,7 @@ fn slab_mixed_lifetime_churn_and_cross_class_phase_shift() {
         assert_eq!(st_post.slab().unwrap().empty_cached_pages(), 0);
         assert_eq!(st_post.slab().unwrap().partial_pages(), 0);
         assert_eq!(st_post.slab().unwrap().full_pages(), 0);
-        let meta_g = (st_post.pool().internal_meta_active_bytes() / 65_536) as u32;
-        assert_eq!(
-          st_post.pool().free_granules(),
-          st_post.pool().total_data_granules() - meta_g
-        );
+        assert_eq!(st_post.pool().free_granules(), st_post.pool().granules());
       }
     }
   }

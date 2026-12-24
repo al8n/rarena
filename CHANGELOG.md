@@ -74,6 +74,11 @@
 - The control methods return their value, and no `Result`. The errors that are left are `InitError`,
   `Busy` with the number of live blocks and the arena, and `DestroyError` for a thread-local handle.
   `InitError` names the option that is wrong, and has the number of the system's error.
+- `PoolStats` has the names of the new `Footprint`. `reserved_bytes`, `usable_bytes`, `metadata_bytes` and
+  `descriptor_bytes` were `raw_reserved_bytes`, `usable_window_bytes`, `metadata_reserved_bytes` and
+  `internal_meta_active_bytes`, and `longest_free_run` was `largest_free_span_granules`. `data_bytes` and
+  `granules`, which were `user_data_bytes` and `total_data_granules`, do not count the descriptors any
+  more. The tracing event has the same names.
 - `Options::validate`, the 16 functions like it and `TlsfOptions::validate_composite_span` are gone.
   `footprint` of an arena type makes the checks of its constructor.
 - `with_mlock(true)` locks the whole region. With `PreFault::Bytes`, it locked only that part.

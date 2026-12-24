@@ -166,7 +166,7 @@ pub(crate) struct MetadataLayout {
   directories: usize,
   links_off: usize,
   pagemap_off: usize,
-  pub(crate) metadata_reserved_bytes: usize,
+  pub(crate) metadata_bytes: usize,
   num_data_granules: u32,
   /// The data granules that hold the descriptors of each engine.
   descriptor_granules: u32,
@@ -217,7 +217,7 @@ impl MetadataLayout {
       directories,
       links_off,
       pagemap_off,
-      metadata_reserved_bytes: granules_to_bytes(reserved, page_shift).ok_or(overflow)?,
+      metadata_bytes: granules_to_bytes(reserved, page_shift).ok_or(overflow)?,
       num_data_granules,
       descriptor_granules,
     })
@@ -449,8 +449,8 @@ impl<C: Config> GranulePool<C> {
   }
 
   #[inline]
-  pub(crate) fn metadata_reserved_bytes(&self) -> usize {
-    self.layout.metadata_reserved_bytes
+  pub(crate) fn metadata_bytes(&self) -> usize {
+    self.layout.metadata_bytes
   }
 
   #[inline]
@@ -485,9 +485,7 @@ impl<C: Config> GranulePool<C> {
       start,
       count,
       C::GRANULE_SHIFT,
-      self
-        .root_addr()
-        .checked_add(self.metadata_reserved_bytes())?,
+      self.root_addr().checked_add(self.metadata_bytes())?,
       granules_to_bytes(self.num_data_granules(), C::GRANULE_SHIFT)?,
     )
   }
@@ -498,7 +496,7 @@ impl<C: Config> GranulePool<C> {
     Some(Span {
       start,
       count,
-      offset: self.metadata_reserved_bytes().checked_add(begin)?,
+      offset: self.metadata_bytes().checked_add(begin)?,
       bytes: end - begin,
     })
   }
@@ -514,7 +512,7 @@ impl<C: Config> GranulePool<C> {
   #[cfg(test)]
   #[inline(always)]
   pub(crate) fn slab_id(&self, off: usize) -> Option<u32> {
-    let g = off.checked_sub(self.metadata_reserved_bytes())? >> C::GRANULE_SHIFT;
+    let g = off.checked_sub(self.metadata_bytes())? >> C::GRANULE_SHIFT;
     self.page(u32::try_from(g).ok()?).slab_id()
   }
 
@@ -526,7 +524,7 @@ impl<C: Config> GranulePool<C> {
       .root
       .addr()
       .get()
-      .wrapping_add(self.layout.metadata_reserved_bytes);
+      .wrapping_add(self.layout.metadata_bytes);
     let g = addr.checked_sub(data_base)? >> C::GRANULE_SHIFT;
     if g >= self.layout.num_data_granules as usize {
       return None;
@@ -550,14 +548,14 @@ impl<C: Config> GranulePool<C> {
 
   #[inline]
   pub(crate) fn epoch_id(&self, off: usize) -> Option<u32> {
-    let g = off.checked_sub(self.metadata_reserved_bytes())? >> C::GRANULE_SHIFT;
+    let g = off.checked_sub(self.metadata_bytes())? >> C::GRANULE_SHIFT;
     self.page(u32::try_from(g).ok()?).epoch_id()
   }
 
   /// Look up an active or cached TLSF span by its usable-root-relative byte offset.
   #[inline]
   pub(crate) fn tlsf_span_id(&self, off: usize) -> Option<u32> {
-    let g = off.checked_sub(self.metadata_reserved_bytes())? >> C::GRANULE_SHIFT;
+    let g = off.checked_sub(self.metadata_bytes())? >> C::GRANULE_SHIFT;
     self.page(u32::try_from(g).ok()?).tlsf_span_id()
   }
 
@@ -719,9 +717,7 @@ impl<C: Config> GranulePool<C> {
     granules_to_bytes(req, C::GRANULE_SHIFT)?;
     let (start, found) = self.find_span(total)?;
     let (rel_start, _) = self.data_range(start, found)?;
-    let base = self
-      .root_addr()
-      .checked_add(self.metadata_reserved_bytes())?;
+    let base = self.root_addr().checked_add(self.metadata_bytes())?;
     let pad = abs_align_pad(base, rel_start, align)?;
     let prefix = u32::try_from(pad >> C::GRANULE_SHIFT).ok()?;
     let aligned = start.checked_add(prefix)?;
@@ -854,7 +850,7 @@ impl<C: Config> GranulePool<C> {
     }
   }
 
-  pub(crate) fn largest_free_span_granules(&self) -> u32 {
+  pub(crate) fn longest_free_run(&self) -> u32 {
     if self.bins.fl_bitmap == 0 {
       return u16::BITS - self.bins.small_bitmap.leading_zeros();
     }
@@ -1449,6 +1445,6 @@ impl<C: Config> GranulePool<C> {
     }
     assert_eq!(self.bins.fl_bitmap, fl_bits);
     assert!(runs.is_empty(), "unindexed physical runs");
-    assert_eq!(self.largest_free_span_granules(), largest);
+    assert_eq!(self.longest_free_run(), largest);
   }
 }

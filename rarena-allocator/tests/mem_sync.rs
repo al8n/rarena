@@ -1175,11 +1175,7 @@ fn soak_idle_producer_reclamation_pool_and_max_chunks_scavenge() {
     );
     let st = arena.stats();
     assert_eq!(st.region_live_allocs(), 0);
-    let meta_g = st.pool().internal_meta_active_bytes() / 4096;
-    assert_eq!(
-      st.pool().free_granules() as usize,
-      st.pool().total_data_granules() as usize - meta_g
-    );
+    assert_eq!(st.pool().free_granules(), st.pool().granules());
     #[cfg(all(target_os = "linux", not(miri)))]
     {
       // Confirm OS release advice succeeded on AnonymousMmap and check RSS is readable.
