@@ -14,18 +14,14 @@ use core::{
 
 use super::{
   config::Config,
-  error::{InitError, ResetError},
+  error::{Busy, InitError},
   granule::{DESC_NONE, DescriptorPool, GranulePool, Span, TagMode},
   math::{abs_align_pad, bytes_to_granules_ceil, granule_size, granules_to_bytes, run_for},
   options::EpochOptions,
   stats::EpochStats,
 };
 #[cfg(test)]
-use super::{
-  config::{DefaultSlabClasses, IntrusiveFreelist, Params},
-  engine::Hybrid,
-  granule::{GranuleSpanPool, MetadataLayout},
-};
+use super::{engine::Hybrid, granule::MetadataLayout, test_config::Pages4K};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -179,10 +175,10 @@ impl<C: Config> EpochEngine<C> {
   pub(crate) fn min_span_granules(opts: EpochOptions) -> Result<usize, InitError> {
     let chunks = opts.initial_chunks().max(1);
     if opts.max_chunks().is_some_and(|max| max < chunks) {
-      return Err(InitError::InvalidOptions);
+      return Err(EpochOptions::BAD_MAX_CHUNKS);
     }
     let pages = bytes_to_granules_ceil(opts.chunk_size(), C::GRANULE_SHIFT)
-      .ok_or(InitError::InvalidOptions)?;
+      .ok_or(EpochOptions::BAD_CHUNK_SIZE)?;
     chunks
       .checked_mul(pages as usize)
       .ok_or(InitError::CapacityTooSmall)
@@ -210,7 +206,7 @@ impl<C: Config> EpochEngine<C> {
     opts: EpochOptions,
     zero_on_free: bool,
   ) -> Result<Self, InitError> {
-    let rules = ChunkRules::new(opts, C::GRANULE_SHIFT).ok_or(InitError::InvalidOptions)?;
+    let rules = ChunkRules::new(opts, C::GRANULE_SHIFT).ok_or(EpochOptions::BAD_CHUNK_SIZE)?;
     let chunk_cap =
       granules_to_bytes(rules.chunk, C::GRANULE_SHIFT).ok_or(InitError::CapacityTooSmall)?;
     let sentinel = Self::empty_ptr();
@@ -262,7 +258,7 @@ impl<C: Config> EpochEngine<C> {
     for i in 0..self.initial_chunks {
       let (id, _) = self
         .acquire_ordinary(pool, None)
-        .map_err(|_| InitError::AllocationFailed)?;
+        .map_err(|AllocError| InitError::CapacityTooSmall)?;
       if i == 0 {
         self.activate(pool, id);
       } else {
@@ -741,10 +737,10 @@ impl<C: Config> EpochEngine<C> {
     }
   }
 
-  pub(crate) fn try_reset_all(&mut self, pool: &mut GranulePool<C>) -> Result<(), ResetError> {
+  pub(crate) fn try_reset_all(&mut self, pool: &mut GranulePool<C>) -> Result<(), Busy> {
     let live_allocs = self.epoch_region_live_allocs();
     if live_allocs != 0 {
-      return Err(ResetError::Busy { live_allocs });
+      return Err(Busy::new(live_allocs, ()));
     }
     self.reset_idle(pool);
     Ok(())
@@ -813,13 +809,6 @@ impl<C: Config> EpochEngine<C> {
     stats
   }
 }
-
-/// The engine with its parameters spelled out, for the unit tests.
-#[cfg(test)]
-pub(crate) type EpochCore<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool> =
-  EpochEngine<
-    Params<Hybrid, DefaultSlabClasses, IntrusiveFreelist, PAGE_SHIFT, 13, TAIL_LIFO, AUTO_RESET>,
-  >;
 
 #[cfg(test)]
 #[allow(
@@ -939,12 +928,12 @@ fn c4_active_replacement_rollback_and_sealed_frees() {
   struct Backing([MaybeUninit<u8>; 4 * 4096]);
   let mut storage = Backing([MaybeUninit::new(0); 4 * 4096]);
   let opts = EpochOptions::new().with_chunk_size(4096);
-  let layout = EpochCore::<12, true, true>::layout(storage.0.len(), opts).unwrap();
+  let layout = EpochEngine::<Pages4K<Hybrid>>::layout(storage.0.len(), opts).unwrap();
   let root = NonNull::from(&mut storage.0).cast::<u8>();
   // SAFETY: The aligned storage stays exclusively assigned to this pool and
   // its one descriptor directory. Its entire prefix is initialized to zero.
   let mut pool = unsafe {
-    GranuleSpanPool::<12>::new(
+    GranulePool::<Pages4K<Hybrid>>::new(
       root,
       layout,
       #[cfg(rarena_asan_poison)]
@@ -952,7 +941,7 @@ fn c4_active_replacement_rollback_and_sealed_frees() {
     )
   };
   // SAFETY: This fresh pool and directory are used only by this engine.
-  let mut epoch = unsafe { EpochCore::<12, true, true>::new(&mut pool, opts, true) }.unwrap();
+  let mut epoch = unsafe { EpochEngine::<Pages4K<Hybrid>>::new(&mut pool, opts, true) }.unwrap();
   let half = Layout::new::<[u8; 2048]>();
   let small = Layout::new::<[u8; 64]>();
   let offset = |block: NonNull<[u8]>| block.cast::<u8>().addr().get() - root.addr().get();
@@ -978,10 +967,7 @@ fn c4_active_replacement_rollback_and_sealed_frees() {
   assert_eq!(second + half.size(), next);
   assert_eq!(epoch.inactive_live_allocs, 2);
   assert_eq!(epoch.epoch_region_live_allocs(), 3);
-  assert_eq!(
-    epoch.try_reset_all(&mut pool),
-    Err(ResetError::Busy { live_allocs: 3 })
-  );
+  assert_eq!(epoch.try_reset_all(&mut pool), Err(Busy::new(3, ())));
   // SAFETY: Both allocations in the original chunk are still live.
   let old = unsafe { epoch.descriptors.get(old_id) };
   assert_eq!(old.state, ChunkState::Sealed);
@@ -1005,10 +991,7 @@ fn c4_active_replacement_rollback_and_sealed_frees() {
   );
   epoch.advance_epoch(&mut pool);
   assert_eq!(epoch.stats(&pool).active_capacity_bytes(), 0);
-  assert_eq!(
-    epoch.try_reset_all(&mut pool),
-    Err(ResetError::Busy { live_allocs: 1 })
-  );
+  assert_eq!(epoch.try_reset_all(&mut pool), Err(Busy::new(1, ())));
   // SAFETY: Sealing the empty chunk did not invalidate second.
   assert!(
     unsafe { epoch.resize_in_place(pool.root_addr() + second, half, larger, false) }.is_none()

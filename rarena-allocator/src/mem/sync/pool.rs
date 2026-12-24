@@ -274,8 +274,9 @@ impl SyncMetadataLayout {
     pm_size: usize,
     pm_align: usize,
   ) -> Result<Self, InitError> {
+    // Every configuration has a valid shift and one to three engines.
     if !is_valid_page_shift(page_shift) || !(1..=3).contains(&directories) {
-      return Err(InitError::InvalidOptions);
+      return Err(InitError::CapacityTooSmall);
     }
     let total = usable_len >> page_shift;
     if total > MAX_GRANULES as usize {
@@ -1011,7 +1012,7 @@ impl<T> SyncDescriptorPool<T> {
     }
     let directory = pool
       .directory_ptr(directory)
-      .ok_or(InitError::InvalidOptions)?;
+      .ok_or(InitError::CapacityTooSmall)?;
     let meta_granules = pool.layout().descriptor_granules;
     for entry in 0..meta_granules as usize {
       let meta = pool
