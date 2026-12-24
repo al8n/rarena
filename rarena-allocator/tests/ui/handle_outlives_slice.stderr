@@ -1,0 +1,24 @@
+error[E0597]: `buf` does not live long enough
+  --> tests/ui/handle_outlives_slice.rs:10:50
+   |
+ 8 |   let local = {
+   |       ----- borrow later stored here
+ 9 |     let mut buf = vec![MaybeUninit::uninit(); 8 << 20];
+   |         ------- binding `buf` declared here
+10 |     let arena = LocalHybridArena::try_from_slice(&mut buf, Options::new()).unwrap();
+   |                                                  ^^^^^^^^ borrowed value does not live long enough
+11 |     EpochView::new(Rc::new(arena))
+12 |   };
+   |   - `buf` dropped here while still borrowed
+
+error[E0597]: `buf` does not live long enough
+  --> tests/ui/handle_outlives_slice.rs:15:46
+   |
+13 |   let shared = {
+   |       ------ borrow later stored here
+14 |     let mut buf = vec![MaybeUninit::uninit(); 8 << 20];
+   |         ------- binding `buf` declared here
+15 |     Arc::new(SyncHybridArena::try_from_slice(&mut buf, Options::new()).unwrap())
+   |                                              ^^^^^^^^ borrowed value does not live long enough
+16 |   };
+   |   - `buf` dropped here while still borrowed

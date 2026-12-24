@@ -17,37 +17,20 @@ use core::{
 };
 
 use rarena_allocator::mem::{
-  BackingKind, DefaultSlabClasses, DefaultTlsfProfile, DestroyError, FallbackGlobal,
-  IntrusiveFreelist, LocalEpochArena, LocalHybridArena, LocalSlabArena, LocalSlabEpochArena,
-  LocalSlabTlsfArena, LocalTlsfArena, LocalTlsfEpochArena, MemoryOptions, Options, SyncHybridArena,
-  losses,
+  BackingKind, Hybrid, LocalArena, LocalEpochArena, LocalHybridArena, LocalSlabArena,
+  LocalSlabEpochArena, LocalSlabTlsfArena, LocalTlsfArena, LocalTlsfEpochArena, MemoryOptions,
+  Options, SyncArena, SyncHybridArena, losses,
 };
+
+mod support;
+
+use support::config::Fallback;
 
 const MIB: usize = 1 << 20;
 const CAPACITY: usize = 8 * MIB;
 
-type LocalFallback = LocalHybridArena<
-  'static,
-  DefaultSlabClasses,
-  IntrusiveFreelist,
-  DefaultTlsfProfile,
-  16,
-  13,
-  true,
-  true,
-  FallbackGlobal,
->;
-type SyncFallback = SyncHybridArena<
-  'static,
-  16,
-  13,
-  DefaultSlabClasses,
-  IntrusiveFreelist,
-  DefaultTlsfProfile,
-  true,
-  true,
-  FallbackGlobal,
->;
+type LocalFallback = LocalArena<'static, Fallback<Hybrid>>;
+type SyncFallback = SyncArena<'static, Fallback<Hybrid>>;
 
 fn options() -> Options {
   Options::new().with_memory(
@@ -71,8 +54,9 @@ fn a_busy_local_arena_comes_back() {
     ($($arena:ident),+) => {$(
       let arena = <$arena<'static>>::try_new(options()).unwrap();
       let blocks = [allocate(&arena, 64), allocate(&arena, 8)];
-      let (arena, err) = arena.try_destroy().unwrap_err();
-      assert_eq!(err, DestroyError::Busy { live_allocs: 2 });
+      let busy = arena.try_destroy().unwrap_err();
+      assert_eq!(busy.live_allocs(), 2);
+      let arena = busy.into_arena();
       for (block, size) in blocks.into_iter().zip([64, 8]) {
         // SAFETY: The arena came back with its blocks. This one is live, and has this layout.
         unsafe {
@@ -131,7 +115,7 @@ fn the_bytes_from_global_are_counted() {
   }
   check!(
     LocalFallback::try_new(options()).unwrap(),
-    |arena: &LocalFallback| arena.stats().unwrap()
+    |arena: &LocalFallback| arena.stats()
   );
   check!(
     SyncFallback::try_new(options()).unwrap(),
@@ -158,7 +142,7 @@ fn a_free_that_does_nothing_is_counted() {
   }
   macro_rules! local {
     ($arena:ident) => {
-      |arena: &$arena<'static>| arena.take_diagnostics().unwrap().ignored_frees()
+      |arena: &$arena<'static>| arena.take_diagnostics().ignored_frees()
     };
   }
   check!(
@@ -221,15 +205,13 @@ fn a_process_sees_what_it_has_lost() {
     )
   ))]
   {
-    use rarena_allocator::mem::{LocalHybridInner, tls::define_tls_arena};
-
-    define_tls_arena!(struct Scratch: LocalHybridInner<'static>;);
+    rarena_allocator::thread_local_arena! { struct Scratch: Hybrid; }
 
     std::thread::spawn(|| {
       // SAFETY: Nothing allows this, and nothing happens, because the handle has no arena.
-      unsafe { Scratch::new().deallocate(layout(8).dangling_ptr(), layout(8)) };
-      Scratch::init(options()).unwrap();
-      allocate(&Scratch::new(), 64);
+      unsafe { Scratch.deallocate(layout(8).dangling_ptr(), layout(8)) };
+      Scratch.init(options()).unwrap();
+      allocate(&Scratch, 64);
     })
     .join()
     .unwrap();

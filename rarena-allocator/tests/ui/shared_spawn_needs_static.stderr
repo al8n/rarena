@@ -1,0 +1,14 @@
+error[E0597]: `buf` does not live long enough
+  --> tests/ui/shared_spawn_needs_static.rs:9:56
+   |
+ 8 |   let mut buf = vec![MaybeUninit::uninit(); 8 << 20];
+   |       ------- binding `buf` declared here
+ 9 |   let arena = Arc::new(SyncHybridArena::try_from_slice(&mut buf, Options::new()).unwrap());
+   |                                                        ^^^^^^^^ borrowed value does not live long enough
+10 |   std::thread::spawn(move || arena.stats());
+   |   ----------------------------------------- argument requires that `buf` is borrowed for `'static`
+11 | }
+   | - `buf` dropped here while still borrowed
+   |
+note: requirement that the value outlives `'static` introduced here
+  --> $RUST/std/src/thread/functions.rs

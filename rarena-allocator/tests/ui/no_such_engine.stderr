@@ -1,0 +1,92 @@
+error[E0277]: `Epoch` has no slab engine
+ --> tests/ui/no_such_engine.rs:7:9
+  |
+7 |   epoch.set_slab_empty_page_cache_limit(0);
+  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this needs `Slab`, `SlabTlsf`, `SlabEpoch` or `Hybrid`
+  |
+  = help: the trait `HasSlab` is not implemented for `Epoch`
+help: the following other types implement trait `HasSlab`
+ --> src/mem/engine.rs
+  |
+  | impl HasSlab for Slab {}
+  | ^^^^^^^^^^^^^^^^^^^^^ `Slab`
+...
+  | impl<P: TlsfProfile> HasSlab for SlabTlsf<P> {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SlabTlsf<P>`
+...
+  | impl HasSlab for SlabEpoch {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^ `SlabEpoch`
+...
+  | impl<P: TlsfProfile> HasSlab for Hybrid<P> {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Hybrid<P>`
+note: required by a bound in `LocalArena::<'a, C>::set_slab_empty_page_cache_limit`
+ --> src/mem/local.rs
+  |
+  | impl<'a, C: Config> LocalArena<'a, C> {
+...
+  |   pub fn set_slab_empty_page_cache_limit(&self, pages: usize) -> usize
+  |   where
+  |     C::Engines: HasSlab,
+  |                 ^^^^^^^ required by this bound in `LocalArena::<'a, C>::set_slab_empty_page_cache_limit`
+
+error[E0277]: `Epoch` has no TLSF engine
+ --> tests/ui/no_such_engine.rs:8:9
+  |
+8 |   epoch.set_tlsf_empty_span_cache_limit(0);
+  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this needs `Tlsf`, `SlabTlsf`, `TlsfEpoch` or `Hybrid`
+  |
+  = help: the trait `HasTlsf` is not implemented for `Epoch`
+help: the following other types implement trait `HasTlsf`
+ --> src/mem/engine.rs
+  |
+  | impl<P: TlsfProfile> HasTlsf for Tlsf<P> {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Tlsf<P>`
+...
+  | impl<P: TlsfProfile> HasTlsf for SlabTlsf<P> {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SlabTlsf<P>`
+...
+  | impl<P: TlsfProfile> HasTlsf for TlsfEpoch<P> {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `TlsfEpoch<P>`
+...
+  | impl<P: TlsfProfile> HasTlsf for Hybrid<P> {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Hybrid<P>`
+note: required by a bound in `LocalArena::<'a, C>::set_tlsf_empty_span_cache_limit`
+ --> src/mem/local.rs
+  |
+  | impl<'a, C: Config> LocalArena<'a, C> {
+...
+  |   pub fn set_tlsf_empty_span_cache_limit(&self, spans: usize) -> usize
+  |   where
+  |     C::Engines: HasTlsf,
+  |                 ^^^^^^^ required by this bound in `LocalArena::<'a, C>::set_tlsf_empty_span_cache_limit`
+
+error[E0277]: `Slab` has no TLSF engine
+  --> tests/ui/no_such_engine.rs:10:8
+   |
+10 |   slab.set_tlsf_empty_span_cache_limit(0);
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this needs `Tlsf`, `SlabTlsf`, `TlsfEpoch` or `Hybrid`
+   |
+   = help: the trait `HasTlsf` is not implemented for `Slab`
+help: the following other types implement trait `HasTlsf`
+  --> src/mem/engine.rs
+   |
+   | impl<P: TlsfProfile> HasTlsf for Tlsf<P> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Tlsf<P>`
+...
+   | impl<P: TlsfProfile> HasTlsf for SlabTlsf<P> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SlabTlsf<P>`
+...
+   | impl<P: TlsfProfile> HasTlsf for TlsfEpoch<P> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `TlsfEpoch<P>`
+...
+   | impl<P: TlsfProfile> HasTlsf for Hybrid<P> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Hybrid<P>`
+note: required by a bound in `SyncArena::<'a, C>::set_tlsf_empty_span_cache_limit`
+  --> src/mem/sync.rs
+   |
+   | impl<'a, C: Config> SyncArena<'a, C> {
+...
+   |   pub fn set_tlsf_empty_span_cache_limit(&self, spans: usize) -> usize
+   |   where
+   |     C::Engines: HasTlsf,
+   |                 ^^^^^^^ required by this bound in `SyncArena::<'a, C>::set_tlsf_empty_span_cache_limit`
