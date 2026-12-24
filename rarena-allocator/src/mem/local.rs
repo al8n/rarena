@@ -1,4 +1,4 @@
-//! The arenas of a single thread: owners, views, and what goes to `Global`.
+//! The arena of a single thread: its interface, and what goes to `Global`.
 
 #[cfg(any(feature = "std", feature = "alloc"))]
 use core::cell::Cell;
@@ -7,42 +7,36 @@ use core::{
   cell::UnsafeCell,
   marker::PhantomData,
   mem::MaybeUninit,
+  ops::Range,
   ptr::{self, NonNull},
 };
 
 #[cfg(any(feature = "std", feature = "alloc"))]
-use std::{alloc::Global, rc::Rc};
+use std::alloc::Global;
 
+#[cfg(any(feature = "std", feature = "alloc"))]
+use super::footprint::Footprint;
 #[cfg(feature = "std")]
 use super::region::run_physical_purge_with_advisor;
 use super::{
-  config::{Config, DefaultSlabClasses, DefaultTlsfProfile, IntrusiveFreelist, Params},
-  engine::{Engines, Epoch, Hybrid, Slab, SlabEpoch, SlabTlsf, Tlsf, TlsfEpoch},
-  error::{ControlError, DestroyError, InitError, ResetError},
+  config::{Config, assert_config},
+  engine::{
+    Engines, Epoch, HasEpoch, HasSlab, HasTlsf, Hybrid, Slab, SlabEpoch, SlabTlsf, Tlsf, TlsfEpoch,
+  },
+  error::{Busy, InitError},
   granule::GranulePool,
-  options::{NoMetrics, Options, PurgeMode, ReturnError},
+  options::{Options, PurgeMode},
   region::Region,
   sealed,
   stats::{
     ArenaStats, DiagnosticsCounters, DiagnosticsSnapshot, MetricsTracker, PoolStats, PurgeReport,
   },
+  view::{EpochAccess, EpochView, allocator_methods},
 };
 
 mod inner;
 
 pub use inner::{LocalInner, LocalTlsf};
-
-/// A sealed arena implementation shared by local views and thread-local slots.
-pub trait LocalArenaBackend: sealed::Sealed + Backend {}
-
-/// A sealed arena implementation providing epoch operations.
-pub trait LocalEpochBackend: LocalArenaBackend + EpochBackend {}
-
-/// A sealed arena implementation providing slab cache controls.
-pub trait LocalSlabBackend: LocalArenaBackend + SlabBackend {}
-
-/// A sealed arena implementation providing composite TLSF empty-span cache controls.
-pub trait LocalTlsfCompositeBackend: LocalArenaBackend + TlsfCompositeBackend {}
 
 // A generic caller bounded by a public marker can resolve supertrait methods.
 // Require an internal token so no such caller can construct a detached backend.
@@ -51,7 +45,7 @@ pub struct OwnerToken(pub(super) ());
 
 /// A backend that can stand on memory which it borrows.
 #[doc(hidden)]
-pub trait SliceBackend<'a>: LocalArenaBackend {
+pub trait SliceBackend<'a>: Backend {
   fn try_borrowed(
     buf: &'a mut [MaybeUninit<u8>],
     opts: Options,
@@ -69,6 +63,9 @@ pub trait Backend: Sized {
   fn try_owned(opts: Options, token: OwnerToken) -> Result<Self, InitError>
   where
     Self: 'static;
+  /// What an arena with these options takes, if it has a size of `control` bytes itself.
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  fn footprint(opts: &Options, control: usize) -> Result<Footprint, InitError>;
   #[cfg(any(feature = "std", feature = "alloc"))]
   fn zero_on_free(&self) -> bool;
   fn bounds(&self) -> (NonNull<u8>, usize);
@@ -86,6 +83,12 @@ pub trait Backend: Sized {
   }
   fn stats(&self) -> ArenaStats;
   fn purge(&mut self, mode: PurgeMode) -> PurgeReport;
+  /// Begin again with an empty region. The counts of events, the limits of the caches and the blocks
+  /// from `Global` stay.
+  ///
+  /// # Safety
+  /// Nobody uses a block of the region any more.
+  unsafe fn reset(&mut self);
   fn allocate_region(&mut self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError>;
   #[inline(always)]
   fn allocate_epoch_region(
@@ -154,25 +157,20 @@ pub trait Backend: Sized {
     // SAFETY: forwarded to the backend's unified in-place resize routine.
     unsafe { self.resize_in_place(addr, old, new, kind) }
   }
+  /// Returns the old limit. An engine that is absent, or that keeps nothing, has none.
+  fn set_slab_empty_page_cache_limit(&mut self, _limit: usize) -> usize {
+    0
+  }
+  fn set_tlsf_empty_span_cache_limit(&mut self, _limit: usize) -> usize {
+    0
+  }
+  fn advance_epoch(&mut self) {}
+  fn reset_idle(&mut self) {}
+  fn try_reset_all(&mut self) -> Result<(), Busy> {
+    Ok(())
+  }
   #[cfg(test)]
   fn verify_invariants(&self);
-}
-
-#[doc(hidden)]
-pub trait EpochBackend {
-  fn advance_epoch(&mut self);
-  fn reset_idle(&mut self);
-  fn try_reset_all(&mut self) -> Result<(), ResetError>;
-}
-
-#[doc(hidden)]
-pub trait SlabBackend {
-  fn set_slab_empty_page_cache_limit(&mut self, limit: usize);
-}
-
-#[doc(hidden)]
-pub trait TlsfCompositeBackend {
-  fn set_tlsf_empty_span_cache_limit(&mut self, limit: usize);
 }
 
 fn build_pool_stats<C: Config>(
@@ -252,24 +250,29 @@ pub struct Accounting<M> {
 /// thing less: an arena never waits for `Global` twice, so a request that only `Global` could serve is
 /// refused.
 #[repr(C)]
-pub(crate) struct LocalCell<A: LocalArenaBackend> {
-  pub(super) inner: UnsafeCell<A>,
+pub(crate) struct LocalCell<A: Backend> {
+  inner: UnsafeCell<A>,
   /// The calls to `Global` that are under way for the arena.
   #[cfg(any(feature = "std", feature = "alloc"))]
-  pub(super) global_calls: Cell<usize>,
+  global_calls: Cell<usize>,
+  /// The closures that have the arena through a handle.
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  users: Cell<usize>,
 }
 
-impl<A: LocalArenaBackend> LocalCell<A> {
-  pub(super) fn new(inner: A) -> Self {
+impl<A: Backend> LocalCell<A> {
+  fn new(inner: A) -> Self {
     Self {
       inner: UnsafeCell::new(inner),
       #[cfg(any(feature = "std", feature = "alloc"))]
       global_calls: Cell::new(0),
+      #[cfg(any(feature = "std", feature = "alloc"))]
+      users: Cell::new(0),
     }
   }
 }
 
-impl<A: LocalArenaBackend> Drop for LocalCell<A> {
+impl<A: Backend> Drop for LocalCell<A> {
   fn drop(&mut self) {
     // The last owner is alone. A forgotten block of an owned region keeps its mapping alive, while
     // borrowed storage always returns to its original owner.
@@ -298,8 +301,7 @@ impl<'a, E: Entry> Access<'a, E> {
   pub(super) fn backend(&mut self) -> &mut E::Arena {
     // SAFETY: A local arena is `!Sync`, so only this thread comes here. Another operation can begin
     // while this one is under way, but only inside `external`, and the borrow of `self` ends this
-    // reference before that: backends and trackers call neither `Global` nor code of a user, and the
-    // closures of `with_access` do not either.
+    // reference before that: backends and trackers call neither `Global` nor code of a user.
     unsafe { &mut *self.cell.inner.get() }
   }
 
@@ -388,7 +390,7 @@ impl<'a, E: Entry> Access<'a, E> {
 
   #[inline(always)]
   unsafe fn deallocate(&mut self, ptr: NonNull<u8>, old: Layout) {
-    // Pass the absolute address. Only FallbackGlobal needs the region bounds.
+    // Pass the absolute address. Only an arena with a fallback needs the region bounds.
     let off = ptr.addr().get();
     #[cfg(any(feature = "std", feature = "alloc"))]
     if Self::FALLBACK_GLOBAL && !self.backend().in_region(off) {
@@ -407,8 +409,7 @@ impl<'a, E: Entry> Access<'a, E> {
       return;
     }
     let freed = Self::freed;
-    // SAFETY: every live nonzero block under ReturnError is a region block.
-    // Under FallbackGlobal we excluded Global blocks above.
+    // SAFETY: every live nonzero block is a region block, or the test above has excluded it.
     let tail_lifo_hit = if E::EPOCH_VIEW {
       unsafe { self.backend().deallocate_epoch_region(off, old, freed) }
     } else {
@@ -578,47 +579,33 @@ impl<'a, E: Entry> Access<'a, E> {
   }
 }
 
-/// Shared allocator front end. Pure zero-size cases precede even TLS lookup.
+/// One of the ways into an arena: through its first engine, or through the epoch engine.
 pub(super) trait Entry: Sized {
   const EPOCH_VIEW: bool;
-  type Arena: LocalArenaBackend;
-  type Error;
+  type Arena: Backend;
 
-  /// Runs one operation. `free` is the block that it gives back. `f` calls no code of a user.
-  fn with_access<U>(
-    &self,
-    free: Option<NonNull<u8>>,
-    f: impl FnOnce(&mut Access<'_, Self>) -> U,
-  ) -> Result<U, Self::Error>;
+  fn cell(&self) -> &LocalCell<Self::Arena>;
 
   #[inline(always)]
   fn allocate_impl(&self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
     if layout.size() == 0 {
       return Ok(NonNull::slice_from_raw_parts(layout.dangling_ptr(), 0));
     }
-    self
-      .with_access(
-        None,
-        // Here and in the free below. Without the attribute, whether LLVM inlines the hot path depends on
-        // how much code stands behind it.
-        #[inline(always)]
-        |access| access.allocate(layout, zeroed),
-      )
-      .map_err(|_| AllocError)?
+    Access::<Self>::new(self.cell()).allocate(layout, zeroed)
   }
 
+  /// # Safety
+  /// As for [`Allocator::deallocate`].
   #[inline(always)]
   unsafe fn deallocate_impl(&self, ptr: NonNull<u8>, old: Layout) {
     if old.size() != 0 {
-      // SAFETY: the caller supplied a live allocation with a fitting layout.
-      let _ = self.with_access(
-        Some(ptr),
-        #[inline(always)]
-        |access| unsafe { access.deallocate(ptr, old) },
-      );
+      // SAFETY: The caller supplied a live allocation with a fitting layout.
+      unsafe { Access::<Self>::new(self.cell()).deallocate(ptr, old) };
     }
   }
 
+  /// # Safety
+  /// As for the method of [`Allocator`] that `kind` names.
   #[inline(always)]
   unsafe fn resize_impl(
     &self,
@@ -631,173 +618,81 @@ pub(super) trait Entry: Sized {
       return self.allocate_impl(new, kind == Resize::GrowZeroed);
     }
     if new.size() == 0 {
-      // SAFETY: shrinking a live nonempty block to zero transfers the same ownership as a free.
+      // SAFETY: Shrinking a live nonempty block to zero transfers the same ownership as a free.
       unsafe { self.deallocate_impl(ptr, old) };
       return Ok(NonNull::slice_from_raw_parts(new.dangling_ptr(), 0));
     }
-    // SAFETY: the caller supplied the live pointer, fitting layout and legal resize direction.
-    self
-      .with_access(None, |access| unsafe { access.resize(ptr, old, new, kind) })
-      .map_err(|_| AllocError)?
+    // SAFETY: The caller supplied the live pointer, fitting layout and legal resize direction.
+    unsafe { Access::<Self>::new(self.cell()).resize(ptr, old, new, kind) }
   }
-}
-
-// Keep every Allocator implementation on the same six entry points.
-macro_rules! allocator_methods {
-  () => {
-    #[inline(always)]
-    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-      self.allocate_impl(layout, false)
-    }
-    #[inline(always)]
-    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-      self.allocate_impl(layout, true)
-    }
-    #[inline(always)]
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, old: Layout) {
-      // SAFETY: forwarded unchanged under the Allocator contract.
-      unsafe { self.deallocate_impl(ptr, old) }
-    }
-    #[inline(always)]
-    unsafe fn grow(
-      &self,
-      ptr: NonNull<u8>,
-      old: Layout,
-      new: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
-      // SAFETY: the caller satisfies the grow contract.
-      unsafe { self.resize_impl(ptr, old, new, $crate::mem::local::Resize::Grow) }
-    }
-    #[inline(always)]
-    unsafe fn grow_zeroed(
-      &self,
-      ptr: NonNull<u8>,
-      old: Layout,
-      new: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
-      // SAFETY: the caller satisfies the grow_zeroed contract.
-      unsafe { self.resize_impl(ptr, old, new, $crate::mem::local::Resize::GrowZeroed) }
-    }
-    #[inline(always)]
-    unsafe fn shrink(
-      &self,
-      ptr: NonNull<u8>,
-      old: Layout,
-      new: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
-      // SAFETY: the caller satisfies the shrink contract.
-      unsafe { self.resize_impl(ptr, old, new, $crate::mem::local::Resize::Shrink) }
-    }
-  };
-}
-pub(super) use allocator_methods;
-
-pub(super) trait LocalOwner {
-  const EPOCH_VIEW: bool = false;
-  type Target: LocalArenaBackend;
-  fn cell(&self) -> &LocalCell<Self::Target>;
-}
-
-impl<H: LocalOwner> Entry for H {
-  const EPOCH_VIEW: bool = H::EPOCH_VIEW;
-  type Arena = H::Target;
-  type Error = ControlError;
-
-  #[inline(always)]
-  fn with_access<U>(
-    &self,
-    _free: Option<NonNull<u8>>,
-    f: impl FnOnce(&mut Access<'_, Self>) -> U,
-  ) -> Result<U, ControlError> {
-    Ok(f(&mut Access::new(self.cell())))
-  }
-}
-
-macro_rules! control_methods {
-  () => {
-    /// Snapshot capacity, ownership and any enabled metrics.
-    pub fn stats(&self) -> Result<ArenaStats, ControlError> {
-      self.with_access(None, |access| access.backend().stats())
-    }
-
-    /// Drain diagnostic events without resetting allocation gauges or metrics.
-    pub fn take_diagnostics(&self) -> Result<DiagnosticsSnapshot, ControlError> {
-      self.with_access(None, |access| access.take_diagnostics())
-    }
-
-    /// Drain caches and optionally release free pages. Standalone TLSF returns an empty report.
-    pub fn purge(&self, mode: PurgeMode) -> Result<PurgeReport, ControlError> {
-      self.with_access(None, |access| access.backend().purge(mode))
-    }
-  };
-}
-
-macro_rules! epoch_methods {
-  () => {
-    /// Seal the active epoch. Its live allocations remain valid.
-    pub fn advance_epoch(&self) -> Result<(), ControlError> {
-      self.with_access(None, |access| access.backend().advance_epoch())
-    }
-
-    /// Recycle only chunks that have no live allocations.
-    pub fn reset_idle(&self) -> Result<(), ControlError> {
-      self.with_access(None, |access| access.backend().reset_idle())
-    }
-
-    /// Reset every epoch chunk, failing without mutation while any epoch block is live.
-    pub fn try_reset_all(&self) -> Result<(), ResetError> {
-      let Ok(result) = self.with_access(None, |access| access.backend().try_reset_all());
-      result
-    }
-  };
-}
-
-macro_rules! slab_methods {
-  () => {
-    /// Update the per-class cached empty-page limit and immediately return any excess cached empty
-    /// slab pages to `GranulePool`.
-    pub fn set_slab_empty_page_cache_limit(&self, limit: usize) -> Result<(), ControlError> {
-      self.with_access(None, |access| {
-        access.backend().set_slab_empty_page_cache_limit(limit)
-      })
-    }
-  };
-}
-
-macro_rules! tlsf_composite_methods {
-  () => {
-    /// Update the composite TLSF cached empty-span limit and immediately retire any excess cached
-    /// spans back into `GranulePool`.
-    pub fn set_tlsf_empty_span_cache_limit(&self, limit: usize) -> Result<(), ControlError> {
-      self.with_access(None, |access| {
-        access.backend().set_tlsf_empty_span_cache_limit(limit)
-      })
-    }
-  };
 }
 
 type LocalOf<'a, C> = <<C as Config>::Engines as Engines>::Local<'a, C>;
 
-/// Single-threaded arena with the engines that its configuration names.
+/// An arena for one thread, with the engines and the other choices of its [`Config`].
 ///
-/// Allocations live in separate backing storage and survive moves of the arena.
-/// Its borrowed view and owned handles share the same allocation domain.
+/// `&LocalArena` is an [`Allocator`], and so is `Rc<LocalArena>`: that one can go into collections
+/// that live as long as it does. The aliases [`LocalSlabArena`], [`LocalTlsfArena`],
+/// [`LocalEpochArena`], [`LocalSlabTlsfArena`], [`LocalTlsfEpochArena`], [`LocalSlabEpochArena`] and
+/// [`LocalHybridArena`] name the seven combinations of engines with the default of everything else.
 ///
-/// With `FallbackGlobal`, a global allocator that itself uses this arena may do so at any time. Only a
-/// request that the arena would have to pass on to the global allocator is refused while that one is
-/// already at work for the arena.
-pub struct LocalArena<'a, C: Config> {
+/// ```
+/// # use rarena_allocator::mem::InitError;
+/// # #[cfg(any(feature = "std", feature = "alloc"))] {
+/// use rarena_allocator::mem::{LocalHybridArena, MemoryOptions, Options};
+///
+/// let opts = Options::new().with_memory(MemoryOptions::new().with_virtual_capacity(16 << 20));
+/// let arena = LocalHybridArena::try_new(opts)?;
+/// let mut names = Vec::new_in(&arena);
+/// names.push("allocated in the arena");
+/// # }
+/// # Ok::<(), InitError>(())
+/// ```
+///
+/// Its blocks stay where they are if the arena moves. Dropping an arena with a live block keeps the
+/// memory of the arena for ever, and [`losses`](super::losses) counts it.
+///
+/// With [`OnExhausted::FallbackGlobal`](super::OnExhausted::FallbackGlobal), a global allocator that
+/// itself uses this arena may do so at any time. Only a request that the arena would have to pass on
+/// to the global allocator is refused while that one is already at work for the arena.
+pub struct LocalArena<'a, C: Config = Hybrid> {
   cell: LocalCell<LocalOf<'a, C>>,
   // Says `!Send` and `!Sync` in the type itself, whatever the engines hold.
   _thread: PhantomData<*mut ()>,
 }
 
+/// A [`LocalArena`] for small objects of fixed sizes.
+pub type LocalSlabArena<'a> = LocalArena<'a, Slab>;
+/// A [`LocalArena`] for blocks of any size, in one span over the whole region.
+pub type LocalTlsfArena<'a> = LocalArena<'a, Tlsf>;
+/// A [`LocalArena`] that hands out one block after the other, and reuses whole chunks.
+pub type LocalEpochArena<'a> = LocalArena<'a, Epoch>;
+/// A [`LocalArena`] for small objects and for larger ones.
+pub type LocalSlabTlsfArena<'a> = LocalArena<'a, SlabTlsf>;
+/// A [`LocalArena`] for blocks of any size, with an [epoch view](LocalArena::epoch).
+pub type LocalTlsfEpochArena<'a> = LocalArena<'a, TlsfEpoch>;
+/// A [`LocalArena`] for small objects, with an [epoch view](LocalArena::epoch).
+pub type LocalSlabEpochArena<'a> = LocalArena<'a, SlabEpoch>;
+/// A [`LocalArena`] with all three engines.
+pub type LocalHybridArena<'a> = LocalArena<'a, Hybrid>;
+
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 impl<C: Config> LocalArena<'static, C> {
-  /// Reserve owned backing storage and initialize the engines.
+  /// Makes an arena with memory of its own.
   pub fn try_new(opts: Options) -> Result<Self, InitError> {
+    const { assert_config::<C>() };
     LocalOf::<'static, C>::try_owned(opts, OwnerToken(())).map(Self::over)
+  }
+
+  /// Checks what [`try_new`](Self::try_new) checks, and says how much memory the arena would take. It
+  /// asks nobody for any.
+  ///
+  /// If explicit huge pages are missing then, and the options allow ordinary ones, the arena can be
+  /// smaller.
+  pub fn footprint(opts: &Options) -> Result<Footprint, InitError> {
+    const { assert_config::<C>() };
+    LocalOf::<'static, C>::footprint(opts, size_of::<Self>())
   }
 }
 
@@ -809,73 +704,149 @@ impl<'a, C: Config> LocalArena<'a, C> {
     }
   }
 
-  /// Exclusively borrow an uninitialized byte slice for the arena's full lifetime.
+  /// Makes an arena in the memory of `buf`, which it borrows for as long as it lives.
   ///
-  /// The slice determines capacity. Both edges are aligned inward to a granule, or to
-  /// [`TlsfProfile::MIN_ALIGN`](super::TlsfProfile::MIN_ALIGN) if the arena has TLSF alone. Locking
-  /// and huge-page requests are unsupported with borrowed storage.
+  /// The slice decides about the capacity. The arena begins and ends at a multiple of a granule inside
+  /// it, or of the alignment of a block if it has a TLSF engine alone. Locked memory and huge pages
+  /// are for arenas with memory of their own.
   pub fn try_from_slice(buf: &'a mut [MaybeUninit<u8>], opts: Options) -> Result<Self, InitError> {
+    const { assert_config::<C>() };
     LocalOf::<'a, C>::try_borrowed(buf, opts, OwnerToken(())).map(Self::over)
   }
 
-  /// Destroy the arena if none of its blocks is live. Otherwise it comes back with their number.
+  fn access(&self) -> Access<'_, Self> {
+    Access::new(&self.cell)
+  }
+
+  /// The addresses of the arena's memory.
+  #[inline]
+  pub fn bounds(&self) -> Range<usize> {
+    let (base, len) = self.access().backend().bounds();
+    let start = base.addr().get();
+    start..start + len
+  }
+
+  /// The start of the arena's memory. The pointer may be used for all of it, so it is the way from an
+  /// offset to a pointer and back.
   ///
-  /// Dropping an arena with a live block cannot tell, and the memory of the arena is lost:
-  /// `losses()` counts it.
-  #[allow(
-    clippy::result_large_err,
-    reason = "The arena comes back by value, as with the shared arenas"
-  )]
-  pub fn try_destroy(mut self) -> Result<(), (Self, DestroyError)> {
-    let live_allocs = self.cell.inner.get_mut().total_live_allocs();
+  /// The memory behind it belongs to the blocks that the arena has given out, and to the arena.
+  #[inline]
+  pub fn base(&self) -> NonNull<u8> {
+    self.access().backend().bounds().0
+  }
+
+  /// Whether `ptr` points into the arena's memory. A block that came from the global allocator does
+  /// not.
+  #[inline]
+  pub fn contains(&self, ptr: *const u8) -> bool {
+    self.access().backend().in_region(ptr.addr())
+  }
+
+  /// What the arena holds at the moment, and the metrics if it has any.
+  pub fn stats(&self) -> ArenaStats {
+    self.access().backend().stats()
+  }
+
+  /// The rare events since the last call. This call sets their counts back to zero.
+  pub fn take_diagnostics(&self) -> DiagnosticsSnapshot {
+    self.access().take_diagnostics()
+  }
+
+  /// Gives cached memory that no block needs back to the pool of the arena, and on demand to the
+  /// system.
+  pub fn purge(&self, mode: PurgeMode) -> PurgeReport {
+    self.access().backend().purge(mode)
+  }
+
+  /// Destroys the arena if none of its blocks is live. Otherwise it comes back with their number.
+  ///
+  /// Dropping an arena with a live block keeps its memory for ever: the arena cannot tell anybody.
+  pub fn try_destroy(self) -> Result<(), Busy<Self>> {
+    let live_allocs = self.access().backend().total_live_allocs();
     if live_allocs != 0 {
-      return Err((self, DestroyError::Busy { live_allocs }));
+      return Err(Busy::new(live_allocs, self));
     }
     Ok(())
   }
 
-  /// Move the arena into a cloneable local handle. All existing blocks keep their addresses.
-  #[cfg(any(feature = "std", feature = "alloc"))]
-  #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
-  pub fn into_handle(self) -> LocalHandle<LocalOf<'a, C>> {
-    LocalHandle {
-      cell: Rc::new(self.cell),
-    }
+  /// Empties the whole arena, whatever its blocks were. A block that was forgotten goes with the rest.
+  ///
+  /// This is safe, because everything that owns a block borrows the arena, or keeps the count of its
+  /// `Rc` above one. Blocks that came from the global allocator are not the arena's, and stay.
+  pub fn reset(&mut self) {
+    // SAFETY: Whoever has `&mut` to an allocator can also put another one in its place and drop it, so
+    // nobody may rely on its blocks any more.
+    unsafe { self.cell.inner.get_mut().reset() };
   }
 
-  control_methods!();
-}
-
-impl<'a, C: Config> LocalArena<'a, C>
-where
-  LocalOf<'a, C>: LocalEpochBackend,
-{
-  /// Borrow the epoch view of this arena.
-  pub fn epoch(&self) -> LocalEpochRef<'_, LocalOf<'a, C>> {
-    LocalEpochRef { cell: &self.cell }
+  /// Changes how many empty pages the slab engine keeps for each size class, and returns the old
+  /// number. What is above the new one goes back at once.
+  pub fn set_slab_empty_page_cache_limit(&self, pages: usize) -> usize
+  where
+    C::Engines: HasSlab,
+  {
+    self
+      .access()
+      .backend()
+      .set_slab_empty_page_cache_limit(pages)
   }
 
-  epoch_methods!();
+  /// Changes how many empty spans the TLSF engine keeps, and returns the old number. What is above the
+  /// new one goes back at once.
+  ///
+  /// An arena with a TLSF engine alone has one span, and nothing to keep.
+  pub fn set_tlsf_empty_span_cache_limit(&self, spans: usize) -> usize
+  where
+    C::Engines: HasTlsf,
+  {
+    self
+      .access()
+      .backend()
+      .set_tlsf_empty_span_cache_limit(spans)
+  }
+
+  /// The epoch engine of the arena, as an allocator of its own.
+  // The bound stands on the method, or the compiler does not print the text of `HasEpoch`.
+  #[inline]
+  pub fn epoch(&self) -> EpochView<&Self>
+  where
+    C::Engines: HasEpoch,
+  {
+    EpochView::new(self)
+  }
+
+  /// Ends the epoch. The next block of the epoch engine begins a chunk, and the blocks before it stay
+  /// valid.
+  pub fn advance_epoch(&self)
+  where
+    C::Engines: HasEpoch,
+  {
+    self.access().backend().advance_epoch();
+  }
+
+  /// Makes the chunks of past epochs that have no live block ready for new ones.
+  pub fn reset_idle(&self)
+  where
+    C::Engines: HasEpoch,
+  {
+    self.access().backend().reset_idle();
+  }
+
+  /// Empties the epoch engine, if none of its blocks is live. Otherwise it stays as it is.
+  pub fn try_reset_all(&self) -> Result<(), Busy>
+  where
+    C::Engines: HasEpoch,
+  {
+    self.access().backend().try_reset_all()
+  }
 }
 
-impl<'a, C: Config> LocalArena<'a, C>
-where
-  LocalOf<'a, C>: LocalSlabBackend,
-{
-  slab_methods!();
-}
+impl<'a, C: Config> Entry for LocalArena<'a, C> {
+  const EPOCH_VIEW: bool = false;
+  type Arena = LocalOf<'a, C>;
 
-impl<'a, C: Config> LocalArena<'a, C>
-where
-  LocalOf<'a, C>: LocalTlsfCompositeBackend,
-{
-  tlsf_composite_methods!();
-}
-
-impl<'a, C: Config> LocalOwner for LocalArena<'a, C> {
-  type Target = LocalOf<'a, C>;
   #[inline(always)]
-  fn cell(&self) -> &LocalCell<Self::Target> {
+  fn cell(&self) -> &LocalCell<Self::Arena> {
     &self.cell
   }
 }
@@ -884,7 +855,82 @@ impl<'a, C: Config> LocalOwner for LocalArena<'a, C> {
 // Moving this owner preserves the backing region and every root-derived allocation address. References
 // also implement Allocator through core's blanket implementation.
 unsafe impl<C: Config> Allocator for LocalArena<'_, C> {
-  self::allocator_methods!();
+  allocator_methods!(allocate_impl, deallocate_impl, resize_impl);
+}
+
+/// The epoch view of an arena, for one operation.
+struct EpochEntry<'b, 'a, C: Config>(&'b LocalArena<'a, C>);
+
+impl<'a, C: Config> Entry for EpochEntry<'_, 'a, C> {
+  const EPOCH_VIEW: bool = true;
+  type Arena = LocalOf<'a, C>;
+
+  #[inline(always)]
+  fn cell(&self) -> &LocalCell<Self::Arena> {
+    &self.0.cell
+  }
+}
+
+impl<C: Config> sealed::Sealed for LocalArena<'_, C> {}
+impl<C: Config> EpochAccess for LocalArena<'_, C>
+where
+  C::Engines: HasEpoch,
+{
+  #[inline(always)]
+  fn allocate_epoch(&self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
+    EpochEntry(self).allocate_impl(layout, zeroed)
+  }
+
+  #[inline(always)]
+  unsafe fn deallocate_epoch(&self, ptr: NonNull<u8>, old: Layout) {
+    // SAFETY: Forwarded unchanged.
+    unsafe { EpochEntry(self).deallocate_impl(ptr, old) }
+  }
+
+  #[inline(always)]
+  unsafe fn resize_epoch(
+    &self,
+    ptr: NonNull<u8>,
+    old: Layout,
+    new: Layout,
+    kind: Resize,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    // SAFETY: Forwarded unchanged.
+    unsafe { EpochEntry(self).resize_impl(ptr, old, new, kind) }
+  }
+}
+
+/// What the slot of a thread-local handle needs to know before it drops its arena.
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[allow(
+  dead_code,
+  reason = "Only the targets with native thread-local storage have such a handle"
+)]
+impl<C: Config> LocalArena<'_, C> {
+  pub(super) fn live_allocs(&self) -> usize {
+    self.access().backend().total_live_allocs()
+  }
+
+  /// Whether somebody further up on the stack comes back to this arena.
+  pub(super) fn is_in_use(&self) -> bool {
+    self.cell.users.get() != 0 || self.cell.global_calls.get() != 0
+  }
+
+  /// Runs `f`, and the arena is in use meanwhile.
+  #[inline]
+  pub(super) fn while_in_use<R>(&self, f: impl FnOnce() -> R) -> R {
+    struct User<'a>(&'a Cell<usize>);
+    impl Drop for User<'_> {
+      fn drop(&mut self) {
+        self.0.set(self.0.get().wrapping_sub(1));
+      }
+    }
+
+    let users = &self.cell.users;
+    users.set(users.get().wrapping_add(1));
+    let _user = User(users);
+    f()
+  }
 }
 
 #[cfg(test)]
@@ -894,561 +940,16 @@ impl<C: Config> LocalArena<'_, C> {
   }
 }
 
-type EpochParams<const PAGE_SHIFT: u32, const TAIL_LIFO: bool, const AUTO_RESET: bool, O, M> =
-  Params<Epoch, DefaultSlabClasses, IntrusiveFreelist, PAGE_SHIFT, 13, TAIL_LIFO, AUTO_RESET, O, M>;
-
-/// Backend of a standalone epoch arena, for local views and TLS handles.
-pub type LocalEpochInner<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = LocalInner<'a, EpochParams<PAGE_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-/// Single-threaded bump arena with epoch retirement and optional tail reuse.
-pub type LocalEpochArena<
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = LocalArena<'a, EpochParams<PAGE_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-type TlsfParams<P, O, M> =
-  Params<Tlsf<P>, DefaultSlabClasses, IntrusiveFreelist, 16, 13, true, true, O, M>;
-
-/// Backend of a standalone TLSF arena, for local views and TLS handles.
-pub type LocalTlsfInner<'a, P = DefaultTlsfProfile, O = ReturnError, M = NoMetrics> =
-  LocalTlsf<'a, P, TlsfParams<P, O, M>>;
-
-/// Single-threaded two-level segregated fit allocator over one contiguous span.
-///
-/// The arena coalesces neighboring free blocks and returns the full usable
-/// payload of each allocation. The profile controls block alignment, size
-/// limits and the inline free-list tables. It does not require a granule pool.
-///
-/// For over-aligned requests the bounded search can report exhaustion even
-/// if a block in an intermediate size class happens to have suitable alignment.
-/// With [`ReturnError`] such a miss returns [`AllocError`].
-pub type LocalTlsfArena<'a, P = DefaultTlsfProfile, O = ReturnError, M = NoMetrics> =
-  LocalArena<'a, TlsfParams<P, O, M>>;
-
-type SlabParams<C, T, const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32, O, M> =
-  Params<Slab, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT, true, true, O, M>;
-
-/// Backend of a standalone slab arena, for local views and TLS handles.
-pub type LocalSlabInner<
-  'a,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  O = ReturnError,
-  M = NoMetrics,
-> = LocalInner<'a, SlabParams<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT, O, M>>;
-
-/// Single-threaded small-object slab arena backed by `GranulePool`.
-///
-/// Requests matching the configured [`SizeClassTable`](super::SizeClassTable) are served from
-/// uniform per-class slab pages using either [`IntrusiveFreelist`] or
-/// [`BitmapTracker`](super::BitmapTracker). Requests that exceed `1 << SMALL_MAX_SHIFT` or require
-/// stricter alignment than any configured class satisfy route to `O` ([`ReturnError`] or
-/// `FallbackGlobal`).
-pub type LocalSlabArena<
-  'a,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  O = ReturnError,
-  M = NoMetrics,
-> = LocalArena<'a, SlabParams<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT, O, M>>;
-
-type SlabTlsfParams<C, T, TP, const PAGE_SHIFT: u32, const SMALL_MAX_SHIFT: u32, O, M> =
-  Params<SlabTlsf<TP>, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT, true, true, O, M>;
-
-/// Backend of a composite slab and TLSF arena, for local views and TLS handles.
-pub type LocalSlabTlsfInner<
-  'a,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  TP = DefaultTlsfProfile,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  O = ReturnError,
-  M = NoMetrics,
-> = LocalInner<'a, SlabTlsfParams<C, T, TP, PAGE_SHIFT, SMALL_MAX_SHIFT, O, M>>;
-
-/// Single-threaded composite arena combining small-object Slab, direct `HugeSpan`, and composite
-/// TLSF over one shared `GranulePool`.
-///
-/// Allocations route `Slab` (if fits) -> `HugeSpan` (if `>= huge_direct_threshold`) -> `Tlsf` ->
-/// `OomPolicy`, with unified `PageMap` dispatch on deallocation and resize.
-pub type LocalSlabTlsfArena<
-  'a,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  TP = DefaultTlsfProfile,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  O = ReturnError,
-  M = NoMetrics,
-> = LocalArena<'a, SlabTlsfParams<C, T, TP, PAGE_SHIFT, SMALL_MAX_SHIFT, O, M>>;
-
-type TlsfEpochParams<
-  TP,
-  const PAGE_SHIFT: u32,
-  const TAIL_LIFO: bool,
-  const AUTO_RESET: bool,
-  O,
-  M,
-> = Params<
-  TlsfEpoch<TP>,
-  DefaultSlabClasses,
-  IntrusiveFreelist,
-  PAGE_SHIFT,
-  13,
-  TAIL_LIFO,
-  AUTO_RESET,
-  O,
-  M,
->;
-
-/// Backend of a dual-view TLSF and epoch arena, for local views and TLS handles.
-pub type LocalTlsfEpochInner<
-  'a,
-  TP = DefaultTlsfProfile,
-  const PAGE_SHIFT: u32 = 16,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = LocalInner<'a, TlsfEpochParams<TP, PAGE_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-/// Single-threaded dual-view arena combining TLSF + direct `HugeSpan` (primary view) and Epoch
-/// bump allocation (`.epoch()` view) over one shared `GranulePool`.
-pub type LocalTlsfEpochArena<
-  'a,
-  TP = DefaultTlsfProfile,
-  const PAGE_SHIFT: u32 = 16,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = LocalArena<'a, TlsfEpochParams<TP, PAGE_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-type SlabEpochParams<
-  C,
-  T,
-  const PAGE_SHIFT: u32,
-  const SMALL_MAX_SHIFT: u32,
-  const TAIL_LIFO: bool,
-  const AUTO_RESET: bool,
-  O,
-  M,
-> = Params<SlabEpoch, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>;
-
-/// Backend of a dual-view slab and epoch arena, for local views and TLS handles.
-pub type LocalSlabEpochInner<
-  'a,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = LocalInner<'a, SlabEpochParams<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-/// Single-threaded dual-view arena combining small-object Slab (primary view) and Epoch bump
-/// allocation (`.epoch()` view) over one shared `GranulePool`.
-///
-/// Sizes or alignments that do not fit the configured [`SizeClassTable`](super::SizeClassTable)
-/// route strictly to `O` on the primary view and never spill into `Epoch`.
-pub type LocalSlabEpochArena<
-  'a,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = LocalArena<'a, SlabEpochParams<C, T, PAGE_SHIFT, SMALL_MAX_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-type HybridParams<
-  C,
-  T,
-  TP,
-  const PAGE_SHIFT: u32,
-  const SMALL_MAX_SHIFT: u32,
-  const TAIL_LIFO: bool,
-  const AUTO_RESET: bool,
-  O,
-  M,
-> = Params<Hybrid<TP>, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>;
-
-/// Backend of a hybrid arena, for local views and TLS handles.
-pub type LocalHybridInner<
-  'a,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  TP = DefaultTlsfProfile,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> =
-  LocalInner<'a, HybridParams<C, T, TP, PAGE_SHIFT, SMALL_MAX_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-/// Full single-threaded hybrid dual-view arena combining small-object Slab, direct `HugeSpan`,
-/// composite TLSF, and Epoch bump allocation over one shared `GranulePool`.
-///
-/// Primary allocations route `Slab` (if fits) -> `HugeSpan` (if `>= huge_direct_threshold`) ->
-/// `Tlsf` -> `OomPolicy`, while `.epoch()` routes `Epoch` -> `OomPolicy`. Both views dispatch
-/// deallocations and in-place resizes across all four `PageMap` owners plus `Global`, and
-/// cross-view relocations target the called handle's view.
-pub type LocalHybridArena<
-  'a,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  TP = DefaultTlsfProfile,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> =
-  LocalArena<'a, HybridParams<C, T, TP, PAGE_SHIFT, SMALL_MAX_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-/// A copyable epoch view that borrows its arena.
-pub struct LocalEpochRef<'b, A: LocalEpochBackend> {
-  cell: &'b LocalCell<A>,
-}
-
-impl<A: LocalEpochBackend> Copy for LocalEpochRef<'_, A> {}
-
-impl<A: LocalEpochBackend> Clone for LocalEpochRef<'_, A> {
-  fn clone(&self) -> Self {
-    *self
-  }
-}
-
-impl<A: LocalEpochBackend> LocalEpochRef<'_, A> {
-  control_methods!();
-  epoch_methods!();
-}
-
-impl<A: LocalEpochBackend> LocalOwner for LocalEpochRef<'_, A> {
-  const EPOCH_VIEW: bool = true;
-  type Target = A;
-  #[inline(always)]
-  fn cell(&self) -> &LocalCell<A> {
-    self.cell
-  }
-}
-
-// SAFETY: every copy borrows the same cell as the arena.
-unsafe impl<A: LocalEpochBackend> Allocator for LocalEpochRef<'_, A> {
-  self::allocator_methods!();
-}
-
-/// Borrowed view of a standalone epoch arena.
-pub type LocalEpochArenaRef<
-  'b,
-  'a,
-  const PAGE_SHIFT: u32 = 16,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = LocalEpochRef<'b, LocalEpochInner<'a, PAGE_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-/// Borrowed epoch view of a dual-view TLSF + Epoch arena.
-pub type LocalTlsfEpochArenaRef<
-  'b,
-  'a,
-  TP = DefaultTlsfProfile,
-  const PAGE_SHIFT: u32 = 16,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = LocalEpochRef<'b, LocalTlsfEpochInner<'a, TP, PAGE_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-/// Borrowed epoch view of a dual-view Slab + Epoch arena.
-pub type LocalSlabEpochArenaRef<
-  'b,
-  'a,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = LocalEpochRef<
-  'b,
-  LocalSlabEpochInner<'a, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>,
->;
-
-/// Borrowed epoch view of a full hybrid arena.
-pub type LocalHybridRef<
-  'b,
-  'a,
-  C = DefaultSlabClasses,
-  T = IntrusiveFreelist,
-  TP = DefaultTlsfProfile,
-  const PAGE_SHIFT: u32 = 16,
-  const SMALL_MAX_SHIFT: u32 = 13,
-  const TAIL_LIFO: bool = true,
-  const AUTO_RESET: bool = true,
-  O = ReturnError,
-  M = NoMetrics,
-> = LocalEpochRef<
-  'b,
-  LocalHybridInner<'a, C, T, TP, PAGE_SHIFT, SMALL_MAX_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>,
->;
-
-#[cfg(any(feature = "std", feature = "alloc"))]
-mod handles {
-  use super::*;
-
-  /// A cloneable local allocator that shares its arena with all clones.
-  pub struct LocalHandle<A: LocalArenaBackend> {
-    pub(super) cell: Rc<LocalCell<A>>,
-  }
-
-  /// A cloneable epoch view of the same allocation domain as its primary handle.
-  pub struct LocalEpochHandle<A: LocalEpochBackend> {
-    cell: Rc<LocalCell<A>>,
-  }
-
-  macro_rules! handle_impl {
-    ($handle:ident, $bound:ident, $epoch_view:expr) => {
-      impl<A: $bound> Clone for $handle<A> {
-        fn clone(&self) -> Self {
-          Self {
-            cell: Rc::clone(&self.cell),
-          }
-        }
-      }
-
-      impl<A: $bound> LocalOwner for $handle<A> {
-        const EPOCH_VIEW: bool = $epoch_view;
-        type Target = A;
-        #[inline(always)]
-        fn cell(&self) -> &LocalCell<A> {
-          &self.cell
-        }
-      }
-
-      impl<A: $bound> $handle<A> {
-        control_methods!();
-      }
-
-      // SAFETY: every clone shares the same cell, and the call borrows one of them. So the cell
-      // outlives the call, whatever happens to the other clones meanwhile.
-      unsafe impl<A: $bound> Allocator for $handle<A> {
-        super::allocator_methods!();
-      }
-    };
-  }
-
-  handle_impl!(LocalHandle, LocalArenaBackend, false);
-  handle_impl!(LocalEpochHandle, LocalEpochBackend, true);
-
-  impl<A: LocalEpochBackend> LocalHandle<A> {
-    /// Clone the shared cell into an epoch view.
-    pub fn epoch(&self) -> LocalEpochHandle<A> {
-      LocalEpochHandle {
-        cell: Rc::clone(&self.cell),
-      }
-    }
-
-    epoch_methods!();
-  }
-
-  impl<A: LocalEpochBackend> LocalEpochHandle<A> {
-    epoch_methods!();
-  }
-
-  impl<A: LocalSlabBackend> LocalHandle<A> {
-    slab_methods!();
-  }
-
-  impl<A: LocalTlsfCompositeBackend> LocalHandle<A> {
-    tlsf_composite_methods!();
-  }
-
-  /// Owned primary handle for a standalone epoch arena.
-  pub type LocalEpochArenaHandle<
-    'a,
-    const PAGE_SHIFT: u32 = 16,
-    const TAIL_LIFO: bool = true,
-    const AUTO_RESET: bool = true,
-    O = ReturnError,
-    M = NoMetrics,
-  > = LocalHandle<LocalEpochInner<'a, PAGE_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-  /// Cloneable local handle for a standalone TLSF arena.
-  #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
-  pub type LocalTlsfArenaHandle<'a, P = DefaultTlsfProfile, O = ReturnError, M = NoMetrics> =
-    LocalHandle<LocalTlsfInner<'a, P, O, M>>;
-
-  /// Cloneable local handle for a standalone slab arena.
-  #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
-  pub type LocalSlabArenaHandle<
-    'a,
-    C = DefaultSlabClasses,
-    T = IntrusiveFreelist,
-    const PAGE_SHIFT: u32 = 16,
-    const SMALL_MAX_SHIFT: u32 = 13,
-    O = ReturnError,
-    M = NoMetrics,
-  > = LocalHandle<LocalSlabInner<'a, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT, O, M>>;
-
-  /// Cloneable local handle for a composite Slab + TLSF arena.
-  #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
-  pub type LocalSlabTlsfArenaHandle<
-    'a,
-    C = DefaultSlabClasses,
-    T = IntrusiveFreelist,
-    TP = DefaultTlsfProfile,
-    const PAGE_SHIFT: u32 = 16,
-    const SMALL_MAX_SHIFT: u32 = 13,
-    O = ReturnError,
-    M = NoMetrics,
-  > = LocalHandle<LocalSlabTlsfInner<'a, C, T, TP, PAGE_SHIFT, SMALL_MAX_SHIFT, O, M>>;
-
-  /// Cloneable primary handle for a dual-view TLSF + Epoch arena.
-  #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
-  pub type LocalTlsfEpochArenaHandle<
-    'a,
-    TP = DefaultTlsfProfile,
-    const PAGE_SHIFT: u32 = 16,
-    const TAIL_LIFO: bool = true,
-    const AUTO_RESET: bool = true,
-    O = ReturnError,
-    M = NoMetrics,
-  > = LocalHandle<LocalTlsfEpochInner<'a, TP, PAGE_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-  /// Cloneable epoch-view handle for a dual-view TLSF + Epoch arena.
-  #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
-  pub type LocalTlsfEpochArenaEpochHandle<
-    'a,
-    TP = DefaultTlsfProfile,
-    const PAGE_SHIFT: u32 = 16,
-    const TAIL_LIFO: bool = true,
-    const AUTO_RESET: bool = true,
-    O = ReturnError,
-    M = NoMetrics,
-  > = LocalEpochHandle<LocalTlsfEpochInner<'a, TP, PAGE_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
-
-  /// Cloneable primary handle for a dual-view Slab + Epoch arena.
-  #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
-  pub type LocalSlabEpochArenaHandle<
-    'a,
-    C = DefaultSlabClasses,
-    T = IntrusiveFreelist,
-    const PAGE_SHIFT: u32 = 16,
-    const SMALL_MAX_SHIFT: u32 = 13,
-    const TAIL_LIFO: bool = true,
-    const AUTO_RESET: bool = true,
-    O = ReturnError,
-    M = NoMetrics,
-  > = LocalHandle<
-    LocalSlabEpochInner<'a, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>,
-  >;
-
-  /// Cloneable epoch-view handle for a dual-view Slab + Epoch arena.
-  #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
-  pub type LocalSlabEpochArenaEpochHandle<
-    'a,
-    C = DefaultSlabClasses,
-    T = IntrusiveFreelist,
-    const PAGE_SHIFT: u32 = 16,
-    const SMALL_MAX_SHIFT: u32 = 13,
-    const TAIL_LIFO: bool = true,
-    const AUTO_RESET: bool = true,
-    O = ReturnError,
-    M = NoMetrics,
-  > = LocalEpochHandle<
-    LocalSlabEpochInner<'a, C, T, PAGE_SHIFT, SMALL_MAX_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>,
-  >;
-
-  /// Cloneable primary handle for a full hybrid arena.
-  #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
-  pub type LocalHybridHandle<
-    'a,
-    C = DefaultSlabClasses,
-    T = IntrusiveFreelist,
-    TP = DefaultTlsfProfile,
-    const PAGE_SHIFT: u32 = 16,
-    const SMALL_MAX_SHIFT: u32 = 13,
-    const TAIL_LIFO: bool = true,
-    const AUTO_RESET: bool = true,
-    O = ReturnError,
-    M = NoMetrics,
-  > = LocalHandle<
-    LocalHybridInner<'a, C, T, TP, PAGE_SHIFT, SMALL_MAX_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>,
-  >;
-
-  /// Cloneable epoch-view handle for a full hybrid arena.
-  #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
-  pub type LocalHybridEpochHandle<
-    'a,
-    C = DefaultSlabClasses,
-    T = IntrusiveFreelist,
-    TP = DefaultTlsfProfile,
-    const PAGE_SHIFT: u32 = 16,
-    const SMALL_MAX_SHIFT: u32 = 13,
-    const TAIL_LIFO: bool = true,
-    const AUTO_RESET: bool = true,
-    O = ReturnError,
-    M = NoMetrics,
-  > = LocalEpochHandle<
-    LocalHybridInner<'a, C, T, TP, PAGE_SHIFT, SMALL_MAX_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>,
-  >;
-
-  /// Owned epoch view for a standalone epoch arena.
-  pub type LocalEpochArenaEpochHandle<
-    'a,
-    const PAGE_SHIFT: u32 = 16,
-    const TAIL_LIFO: bool = true,
-    const AUTO_RESET: bool = true,
-    O = ReturnError,
-    M = NoMetrics,
-  > = LocalEpochHandle<LocalEpochInner<'a, PAGE_SHIFT, TAIL_LIFO, AUTO_RESET, O, M>>;
-}
-
-#[cfg(any(feature = "std", feature = "alloc"))]
-pub use handles::{
-  LocalEpochArenaEpochHandle, LocalEpochArenaHandle, LocalEpochHandle, LocalHandle,
-  LocalHybridEpochHandle, LocalHybridHandle, LocalSlabArenaHandle, LocalSlabEpochArenaEpochHandle,
-  LocalSlabEpochArenaHandle, LocalSlabTlsfArenaHandle, LocalTlsfArenaHandle,
-  LocalTlsfEpochArenaEpochHandle, LocalTlsfEpochArenaHandle,
-};
-
 #[cfg(test)]
 #[test]
 fn tlsf_fitting_layouts_account_for_the_entire_physical_payload() {
-  use super::{DetailedMetrics, TlsfOptions};
+  use super::{options::TlsfOptions, test_config::Detailed};
 
   #[repr(align(64))]
   struct Storage([MaybeUninit<u8>; 4096]);
-  type Arena<'a> = LocalTlsfArena<'a, DefaultTlsfProfile, ReturnError, DetailedMetrics>;
+  type Arena<'a> = LocalArena<'a, Detailed<Tlsf>>;
   let snapshot = |arena: &Arena<'_>| {
-    let ArenaStats { metrics, .. } = arena.stats().unwrap();
+    let ArenaStats { metrics, .. } = arena.stats();
     metrics.unwrap()
   };
   let mut storage = Storage([MaybeUninit::uninit(); 4096]);
@@ -1501,8 +1002,7 @@ fn tlsf_forgotten_arena_leaves_every_borrowed_byte_accessible() {
   struct Storage([MaybeUninit<u8>; 4096]);
   let mut storage = Storage([MaybeUninit::uninit(); 4096]);
   {
-    let arena =
-      LocalTlsfArena::<DefaultTlsfProfile>::try_from_slice(&mut storage.0, Options::new()).unwrap();
+    let arena = LocalTlsfArena::try_from_slice(&mut storage.0, Options::new()).unwrap();
     let _block = arena.allocate(Layout::new::<u8>()).unwrap();
     // The caller can end the borrow without ever running the arena's Drop.
     core::mem::forget(Box::new(arena));
@@ -1534,7 +1034,7 @@ fn tlsf_owned_storage_is_poisoned_until_clean_drop() {
       .with_backing(BackingKind::AlignedHeap)
       .with_virtual_capacity(4096),
   );
-  let mut arena = LocalTlsfArena::<DefaultTlsfProfile>::try_new(opts).unwrap();
+  let mut arena = LocalTlsfArena::try_new(opts).unwrap();
   let layout = Layout::new::<u8>();
   let block = arena.allocate(layout).unwrap();
   let (root, len) = arena.cell.inner.get_mut().bounds();
