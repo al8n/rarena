@@ -1,196 +1,173 @@
-//! Error types for the `mem` virtual-memory and local/TLS arena allocator surface.
+//! The errors of the arenas in memory.
 
 use core::fmt;
 
-/// Error returned when validating options or initializing a `mem` arena or TLS slot.
+/// An option that stands in the way of an arena.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadOption(&'static str);
+
+impl BadOption {
+  pub(crate) const fn new(name: &'static str) -> Self {
+    Self(name)
+  }
+
+  /// The way to the option from [`Options`](super::Options), for example `"tlsf.span_size"`.
+  #[inline]
+  pub const fn name(self) -> &'static str {
+    self.0
+  }
+}
+
+impl fmt::Display for BadOption {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(self.0)
+  }
+}
+
+/// Why the operating system has refused something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OsError(Option<i32>);
+
+impl OsError {
+  /// There was no system call, or it gave no reason.
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  pub(crate) const UNKNOWN: Self = Self(None);
+
+  #[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
+  pub(crate) const fn from_raw(code: i32) -> Self {
+    Self(Some(code))
+  }
+
+  /// The number of the error: `errno`, or on Windows what `GetLastError` returned.
+  ///
+  /// The global allocator gives no number, so there is none for memory that comes from it.
+  #[inline]
+  pub const fn raw(self) -> Option<i32> {
+    self.0
+  }
+}
+
+impl fmt::Display for OsError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self.0 {
+      Some(code) => write!(f, "OS error {code}"),
+      None => f.write_str("no reason given"),
+    }
+  }
+}
+
+/// Why an arena could not be made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InitError {
-  /// One or more option invariants were violated.
-  InvalidOptions,
-  /// The requested backing or option is not supported on this target or backing kind.
-  UnsupportedOption,
-  /// Explicit huge pages / large pages were requested without fallback and are unavailable.
-  HugePageUnsupported,
-  /// The usable region cannot hold the metadata prefix and minimum engine capacity.
+  /// No arena can work with this value of the option.
+  InvalidOptions(BadOption),
+  /// What the option asks for does not exist on this target, or for memory of this kind.
+  UnsupportedOption(BadOption),
+  /// The capacity does not hold what the arena needs for itself and the first block of every engine.
+  /// `footprint` says how it is divided.
   CapacityTooSmall,
-  /// The usable region exceeds the 28-bit granule index limit (`MAX_GRANULES`).
+  /// The capacity is more than 2²⁸ − 1 granules, so it needs larger ones.
   ExceedsMaxGranules,
-  /// A span or capacity exceeds the configured profile's maximum block size.
+  /// The capacity, or a span, is longer than the largest block of the TLSF profile.
   ExceedsProfileLimit,
-  /// Backing memory reservation or allocation failed.
-  AllocationFailed,
-  /// Locking the backing memory in RAM (`mlock` / `VirtualLock`) failed.
-  MlockFailed,
-  /// The thread-local arena slot is already initialized.
+  /// There is no memory for the arena.
+  AllocationFailed(OsError),
+  /// There are no explicit huge pages for the arena, and the options want no other ones.
+  HugePageUnsupported(OsError),
+  /// The memory could not be locked in RAM. Most often, the limit for locked memory is lower.
+  MlockFailed(OsError),
+  /// The handle has an arena already.
   AlreadyInitialized,
-  /// The thread is tearing down and its thread-local arena slot is permanently terminated.
+  /// The thread is ending, and nothing would drop the arena any more.
   ThreadTeardown,
 }
 
 impl fmt::Display for InitError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
-      Self::InvalidOptions => f.write_str("invalid arena options"),
-      Self::UnsupportedOption => f.write_str("unsupported arena option for target or backing"),
-      Self::HugePageUnsupported => f.write_str("requested explicit huge pages are unsupported"),
-      Self::CapacityTooSmall => {
-        f.write_str("backing capacity is too small for arena metadata and minimum data")
+      Self::InvalidOptions(option) => write!(f, "invalid value for the option `{option}`"),
+      Self::UnsupportedOption(option) => {
+        write!(f, "the option `{option}` is not supported here")
       }
-      Self::ExceedsMaxGranules => f.write_str("backing capacity exceeds the 28-bit granule limit"),
-      Self::ExceedsProfileLimit => f.write_str("span size exceeds the configured profile limit"),
-      Self::AllocationFailed => f.write_str("backing memory reservation or allocation failed"),
-      Self::MlockFailed => f.write_str("locking backing memory in RAM failed"),
-      Self::AlreadyInitialized => f.write_str("thread-local arena slot is already initialized"),
-      Self::ThreadTeardown => {
-        f.write_str("thread-local arena slot is terminated during thread teardown")
+      Self::CapacityTooSmall => f.write_str("the capacity is too small for the arena's engines"),
+      Self::ExceedsMaxGranules => f.write_str("the capacity has too many granules"),
+      Self::ExceedsProfileLimit => {
+        f.write_str("the capacity or a span exceeds the limit of the TLSF profile")
       }
+      Self::AllocationFailed(err) => write!(f, "no memory for the arena ({err})"),
+      Self::HugePageUnsupported(err) => write!(f, "no huge pages for the arena ({err})"),
+      Self::MlockFailed(err) => write!(f, "cannot lock the arena in RAM ({err})"),
+      Self::AlreadyInitialized => f.write_str("the handle has an arena already"),
+      Self::ThreadTeardown => f.write_str("the thread is ending"),
     }
   }
 }
 
 impl core::error::Error for InitError {}
 
-/// Error returned by local arena control-plane operations (`stats`, `purge`, `reset_idle`, etc.).
+/// Some blocks are still live, so nothing has happened.
 ///
-/// It has no value: they always succeed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ControlError {}
+/// If the arena was to be destroyed, it is in here.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Busy<A = ()> {
+  live_allocs: usize,
+  arena: A,
+}
 
-impl fmt::Display for ControlError {
-  fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match *self {}
+impl<A> Busy<A> {
+  pub(crate) const fn new(live_allocs: usize, arena: A) -> Self {
+    Self { live_allocs, arena }
+  }
+
+  /// How many blocks are live. It is never 0.
+  #[inline]
+  pub const fn live_allocs(&self) -> usize {
+    self.live_allocs
+  }
+
+  /// Gives the arena back.
+  #[inline]
+  pub fn into_arena(self) -> A {
+    self.arena
   }
 }
 
-impl core::error::Error for ControlError {}
-
-/// Error returned by local `try_reset_all()`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ResetError {
-  /// One or more epoch allocations are still live.
-  Busy {
-    /// Number of currently live epoch allocations blocking full reset.
-    live_allocs: usize,
-  },
-}
-
-impl fmt::Display for ResetError {
+impl<A> fmt::Debug for Busy<A> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match self {
-      Self::Busy { live_allocs } => {
-        write!(
-          f,
-          "cannot reset arena while {live_allocs} epoch allocation(s) remain live"
-        )
-      }
-    }
+    f.debug_struct("Busy")
+      .field("live_allocs", &self.live_allocs)
+      .finish_non_exhaustive()
   }
 }
 
-impl core::error::Error for ResetError {}
-
-/// Error returned by thread-local arena control-plane operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum TlsControlError {
-  /// The thread-local arena slot has not been initialized (or has been destroyed).
-  NotInitialized,
-  /// The thread is tearing down and its thread-local arena slot is permanently terminated.
-  ThreadTeardown,
-}
-
-impl fmt::Display for TlsControlError {
+impl<A> fmt::Display for Busy<A> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match self {
-      Self::NotInitialized => f.write_str("thread-local arena slot is not initialized"),
-      Self::ThreadTeardown => {
-        f.write_str("thread-local arena slot is terminated during thread teardown")
-      }
-    }
+    write!(f, "{} blocks of the arena are still live", self.live_allocs)
   }
 }
 
-impl core::error::Error for TlsControlError {}
+impl<A> core::error::Error for Busy<A> {}
 
-/// Error returned by thread-local `try_reset_all()`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum TlsResetError {
-  /// The thread-local arena slot has not been initialized (or has been destroyed).
-  NotInitialized,
-  /// The thread is tearing down and its thread-local arena slot is permanently terminated.
-  ThreadTeardown,
-  /// One or more epoch allocations are still live.
-  Busy {
-    /// Number of currently live epoch allocations blocking full reset.
-    live_allocs: usize,
-  },
-}
-
-impl fmt::Display for TlsResetError {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match self {
-      Self::NotInitialized => f.write_str("thread-local arena slot is not initialized"),
-      Self::ThreadTeardown => {
-        f.write_str("thread-local arena slot is terminated during thread teardown")
-      }
-      Self::Busy { live_allocs } => {
-        write!(
-          f,
-          "cannot reset thread-local arena while {live_allocs} epoch allocation(s) remain live"
-        )
-      }
-    }
-  }
-}
-
-impl core::error::Error for TlsResetError {}
-
-/// Error returned by explicit `try_destroy()` operations.
+/// Why the arena of a thread-local handle could not be destroyed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DestroyError {
-  /// The thread-local arena slot has not been initialized (or has already been destroyed).
-  NotInitialized,
-  /// The thread-local arena waits for the global allocator, which has called the code that wants to
-  /// destroy it.
-  InFlight,
-  /// The thread is tearing down and its thread-local arena slot is permanently terminated.
-  ThreadTeardown,
-  /// The arena has blocks that are still live.
-  Busy {
-    /// Number of currently live allocations blocking destruction.
-    live_allocs: usize,
-  },
-  /// Other shared handles still reference the same concurrent arena (`strong_count >= 2`).
-  SharedHandles {
-    /// Number of live strong handle references to the shared arena.
-    strong_count: usize,
-  },
+  /// The handle has no arena on this thread.
+  NoArena,
+  /// Somebody is using the arena further up on the stack: a closure in `with`, or the global allocator
+  /// that the arena has asked.
+  InUse,
+  /// Some of its blocks are live.
+  Busy(Busy),
 }
 
 impl fmt::Display for DestroyError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
-      Self::NotInitialized => f.write_str("thread-local arena slot is not initialized"),
-      Self::InFlight => f.write_str("thread-local arena waits for the global allocator"),
-      Self::ThreadTeardown => {
-        f.write_str("thread-local arena slot is terminated during thread teardown")
-      }
-      Self::Busy { live_allocs } => {
-        write!(
-          f,
-          "cannot destroy arena while {live_allocs} allocation(s) remain live"
-        )
-      }
-      Self::SharedHandles { strong_count } => {
-        write!(
-          f,
-          "cannot destroy shared arena while {strong_count} handle reference(s) remain live"
-        )
-      }
+      Self::NoArena => f.write_str("the handle has no arena on this thread"),
+      Self::InUse => f.write_str("the arena is in use further up on the stack"),
+      Self::Busy(busy) => busy.fmt(f),
     }
   }
 }
