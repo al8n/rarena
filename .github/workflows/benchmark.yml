@@ -56,7 +56,7 @@ jobs:
       - name: Install Rust MSRV
         run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
       - name: Cache cargo build and registry
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -110,7 +110,7 @@ jobs:
       - name: Install Rust MSRV
         run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
       - name: Cache cargo registry
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -198,7 +198,7 @@ jobs:
       - name: Install Rust MSRV
         run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
       - name: Cache cargo registry
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -271,7 +271,7 @@ jobs:
       - name: Install Rust MSRV
         run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
       - name: Cache cargo registry
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -352,7 +352,7 @@ jobs:
       - name: Install Rust MSRV
         run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
       - name: Cache cargo registry
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -422,7 +422,7 @@ jobs:
           rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
           sudo apt-get update && sudo apt-get install -y valgrind
       - name: Cache cargo registry
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -468,7 +468,7 @@ jobs:
       - name: Install Rust MSRV
         run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
       - name: Cache cargo registry
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -533,7 +533,7 @@ jobs:
           rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
           sudo apt-get update && sudo apt-get install -y valgrind
       - name: Cache cargo registry
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry

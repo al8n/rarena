@@ -56,7 +56,7 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install ${{ env.MSRV }} --component clippy --no-self-update && rustup default ${{ env.MSRV }}
       - name: Cache cargo build and registry
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -112,7 +112,7 @@ jobs:
             i686-unknown-linux-gnu
           rustup toolchain install nightly --no-self-update
       - name: Cache cargo build and registry
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -221,7 +221,7 @@ jobs:
       - name: Install Rust MSRV
         run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
       - name: Cache cargo build and registry
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -274,7 +274,7 @@ jobs:
       - name: Install Rust MSRV
         run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
       - name: Cache cargo build and registry
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -311,7 +311,7 @@ jobs:
       - name: Install Rust MSRV
         run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
       - name: Cache cargo build and registry
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -353,7 +353,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Cache cargo build and registry
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -388,7 +388,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Cache cargo build and registry
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -419,7 +419,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Cache cargo build and registry
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -454,7 +454,7 @@ jobs:
       - name: Install cargo-tarpaulin
         run: cargo install cargo-tarpaulin
       - name: Cache cargo build and registry
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
