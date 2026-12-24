@@ -8,11 +8,14 @@ use core::{
 use std::{alloc::System, rc::Rc};
 
 use rarena_allocator::mem::{
-  BackingKind, BitmapTracker, DefaultSlabClasses, DefaultTlsfProfile, DetailedMetrics,
-  EpochOptions, FallbackGlobal, IntrusiveFreelist, LocalEpochArena, LocalHybridArena,
-  LocalSlabArena, LocalTlsfArena, MemoryOptions, Options, PurgeMode, ResetError, SizeClassTable,
-  TlsfOptions,
+  BackingKind, DestroyError, Epoch, EpochOptions, Hybrid, InitError, LocalArena, LocalEpochArena,
+  LocalHybridArena, LocalSlabArena, LocalTlsfArena, MemoryOptions, Options, PurgeMode, Slab,
+  SlabEpoch, SlabTlsf, SyncArena, Tlsf, TlsfEpoch, TlsfOptions,
 };
+
+mod support;
+
+use support::config::{Bits, ClassList, Classes, Detailed, Fallback, Pages4K};
 
 struct HookAllocator;
 
@@ -134,11 +137,11 @@ macro_rules! test_nested_calls {
         };
         assert!(arena.allocate(LARGE).is_err());
 
-        let stats = arena.stats().unwrap();
+        let stats = arena.stats();
         assert_eq!((stats.region_live_allocs(), stats.fallback_live_allocs()), (1, 0));
         assert_eq!(stats.metrics().unwrap().failed_alloc_count(), 2);
-        assert_eq!(arena.take_diagnostics().unwrap().oom_events(), 2);
-        arena.purge(PurgeMode::ToPool).unwrap();
+        assert_eq!(arena.take_diagnostics().oom_events(), 2);
+        arena.purge(PurgeMode::ToPool);
         let $a = &*arena;
         let _ = $a;
         $control
@@ -157,10 +160,10 @@ macro_rules! test_nested_calls {
       let block = arena.allocate(LARGE).unwrap().cast::<u8>();
       assert!(NESTED.take().is_none(), "nobody has called the hook");
 
-      let stats = arena.stats().unwrap();
+      let stats = arena.stats();
       assert_eq!((stats.region_live_allocs(), stats.fallback_live_allocs()), (0, 1));
       assert_eq!(stats.fallback_live_bytes(), LARGE.size());
-      assert_eq!(arena.take_diagnostics().unwrap().fallback_events(), 1);
+      assert_eq!(arena.take_diagnostics().fallback_events(), 1);
       // The arena waits for nothing now, so `Global` serves it again.
       let other = arena.allocate(LARGE).unwrap().cast::<u8>();
       for block in [block, other] {
@@ -173,8 +176,8 @@ macro_rules! test_nested_calls {
 }
 
 struct Small4K;
-impl SizeClassTable for Small4K {
-  const SLOTS: &'static [usize] = &[16, 32, 64, 128, 256, 512, 1024, 2048];
+impl ClassList for Small4K {
+  const SIZES: &'static [usize] = &[16, 32, 64, 128, 256, 512, 1024, 2048];
 }
 
 fn options(capacity: usize) -> Options {
@@ -194,39 +197,34 @@ fn options(capacity: usize) -> Options {
 
 test_nested_calls!(
   nested_calls_use_an_epoch_arena:
-    LocalEpochArena<'static, 12, true, true, FallbackGlobal, DetailedMetrics>,
+    LocalArena<'static, Detailed<Fallback<Pages4K<Epoch>>>>,
     4 * 4096,
     |arena| {
-      arena.advance_epoch().unwrap();
-      arena.reset_idle().unwrap();
-      assert_eq!(arena.try_reset_all(), Err(ResetError::Busy { live_allocs: 1 }));
+      arena.advance_epoch();
+      arena.reset_idle();
+      assert_eq!(arena.try_reset_all().unwrap_err().live_allocs(), 1);
     };
   nested_calls_use_a_tlsf_arena:
-    LocalTlsfArena<'static, DefaultTlsfProfile, FallbackGlobal, DetailedMetrics>,
+    LocalArena<'static, Detailed<Fallback<Tlsf>>>,
     4096,
     |arena| {};
   nested_calls_use_a_slab_arena:
-    LocalSlabArena<
-      'static, DefaultSlabClasses, IntrusiveFreelist, 16, 13, FallbackGlobal, DetailedMetrics,
-    >,
+    LocalArena<'static, Detailed<Fallback<Slab>>>,
     256 * 1024,
     |arena| {
-      arena.set_slab_empty_page_cache_limit(0).unwrap();
+      arena.set_slab_empty_page_cache_limit(0);
     };
   nested_calls_use_a_hybrid_arena:
-    LocalHybridArena<
-      'static, Small4K, IntrusiveFreelist, DefaultTlsfProfile, 12, 11, true, true, FallbackGlobal,
-      DetailedMetrics,
-    >,
+    LocalArena<'static, Detailed<Fallback<Classes<Pages4K<Hybrid>, Small4K>>>>,
     12 * 4096,
     |arena| {
-      arena.set_tlsf_empty_span_cache_limit(0).unwrap();
+      arena.set_tlsf_empty_span_cache_limit(0);
       let view = arena.epoch();
       let block = view.allocate(SMALL).unwrap();
-      view.advance_epoch().unwrap();
+      arena.advance_epoch();
       // SAFETY: The block is live, and either view frees it.
       unsafe { arena.deallocate(block.cast(), SMALL) };
-      view.try_reset_all().unwrap();
+      arena.try_reset_all().unwrap();
     };
 );
 
@@ -244,8 +242,7 @@ fn r64_global_to_global_realloc_failure_increments_failed_and_oom() {
         .with_initial_chunks(1)
         .with_max_chunks(Some(1)),
     );
-  let arena =
-    LocalEpochArena::<12, true, true, FallbackGlobal, DetailedMetrics>::try_new(opts).unwrap();
+  let arena = LocalArena::<Detailed<Fallback<Pages4K<Epoch>>>>::try_new(opts).unwrap();
 
   // Allocate directly on Global via fallback. The two granules that an empty arena has are too few.
   let l12k = Layout::from_size_align(12_288, 8).unwrap();
@@ -254,7 +251,7 @@ fn r64_global_to_global_realloc_failure_increments_failed_and_oom() {
   let blk = arena.allocate(l12k).expect("fallback alloc");
   // SAFETY: blk is live with 12288 bytes.
   unsafe { blk.cast::<u8>().as_ptr().write_bytes(0x5C, 12_288) };
-  let _ = arena.take_diagnostics().unwrap();
+  let _ = arena.take_diagnostics();
 
   // Inject Global failure on grow, grow_zeroed, and shrink!
   FAIL_NEXT_GLOBAL.with(|f| f.set(true));
@@ -276,18 +273,18 @@ fn r64_global_to_global_realloc_failure_increments_failed_and_oom() {
     assert!(slice.iter().all(|&b| b == 0x5C));
   }
 
-  let st = arena.stats().unwrap();
+  let st = arena.stats();
   let m = st.metrics().unwrap();
   assert_eq!(st.fallback_live_allocs(), 1);
   assert_eq!(m.failed_alloc_count(), 3);
   assert_eq!(m.realloc_count(), 0);
-  let diag = arena.take_diagnostics().unwrap();
+  let diag = arena.take_diagnostics();
   assert_eq!(diag.oom_events(), 3);
   assert_eq!(diag.fallback_events(), 0);
 
   // SAFETY: blk is live on Global with l12k.
   unsafe { arena.deallocate(blk.cast(), l12k) };
-  assert_eq!(arena.stats().unwrap().total_live_allocs(), 0);
+  assert_eq!(arena.stats().total_live_allocs(), 0);
 }
 
 #[cfg(all(
@@ -327,59 +324,58 @@ fn r64_global_to_global_realloc_failure_increments_failed_and_oom() {
 ))]
 #[test]
 fn nested_calls_use_a_thread_local_handle() {
-  use rarena_allocator::mem::{
-    DestroyError, InitError, LocalEpochInner, TlsControlError, tls::define_tls_arena,
-  };
+  rarena_allocator::thread_local_arena! { struct Scratch: Detailed<Fallback<Pages4K<Epoch>>>; }
 
-  define_tls_arena!(struct Scratch: LocalEpochInner<'static, 12, true, true, FallbackGlobal, DetailedMetrics>;);
+  fn live() -> Option<usize> {
+    Scratch.with(|arena| arena.stats().total_live_allocs())
+  }
 
   /// The slot is still empty while `init` makes an arena, so the nested one comes first.
   fn during_init() {
-    assert_eq!(Scratch::stats(), Err(TlsControlError::NotInitialized));
-    assert_eq!(Scratch::try_destroy(), Err(DestroyError::NotInitialized));
-    Scratch::init(options(4 * 4096)).unwrap();
+    assert_eq!(live(), None);
+    assert_eq!(Scratch.try_destroy(), Err(DestroyError::NoArena));
+    Scratch.init(options(4 * 4096)).unwrap();
   }
 
   /// The arena has no live block, but it waits for `Global`.
   fn during_an_allocation() {
-    assert_eq!(Scratch::stats().unwrap().total_live_allocs(), 0);
+    assert_eq!(live(), Some(0));
     assert_eq!(
-      Scratch::init(options(4 * 4096)),
+      Scratch.init(options(4 * 4096)),
       Err(InitError::AlreadyInitialized)
     );
-    assert_eq!(Scratch::try_destroy(), Err(DestroyError::InFlight));
+    assert_eq!(Scratch.try_destroy(), Err(DestroyError::InUse));
   }
 
   /// The arena has left the slot before its memory goes back, so there is room for another one.
   fn during_the_end() {
-    assert_eq!(Scratch::stats(), Err(TlsControlError::NotInitialized));
-    assert!(Scratch::new().allocate(SMALL).is_err());
-    Scratch::init(options(4 * 4096)).unwrap();
+    assert_eq!(live(), None);
+    assert!(Scratch.allocate(SMALL).is_err());
+    Scratch.init(options(4 * 4096)).unwrap();
   }
 
   std::thread::spawn(|| {
-    let handle = Scratch::new();
     ON_ALLOC_HOOK.set(Some(during_init));
     assert_eq!(
-      Scratch::init(options(4 * 4096)),
+      Scratch.init(options(4 * 4096)),
       Err(InitError::AlreadyInitialized)
     );
 
     ON_ALLOC_HOOK.set(Some(during_an_allocation));
-    let block = handle.allocate(LARGE).unwrap();
+    let block = Scratch.allocate(LARGE).unwrap();
     assert!(ON_ALLOC_HOOK.get().is_none());
-    assert_eq!(
-      Scratch::try_destroy(),
-      Err(DestroyError::Busy { live_allocs: 1 })
-    );
+    let Err(DestroyError::Busy(busy)) = Scratch.try_destroy() else {
+      panic!("the block is live");
+    };
+    assert_eq!(busy.live_allocs(), 1);
     // SAFETY: The block is live with this layout.
-    unsafe { handle.deallocate(block.cast(), LARGE) };
+    unsafe { Scratch.deallocate(block.cast(), LARGE) };
 
     ON_DEALLOC_HOOK.set(Some(during_the_end));
-    Scratch::try_destroy().unwrap();
-    assert_eq!(Scratch::stats().unwrap().total_live_allocs(), 0);
-    Scratch::try_destroy().unwrap();
-    assert_eq!(Scratch::stats(), Err(TlsControlError::NotInitialized));
+    Scratch.try_destroy().unwrap();
+    assert_eq!(live(), Some(0));
+    Scratch.try_destroy().unwrap();
+    assert_eq!(live(), None);
   })
   .join()
   .unwrap();
@@ -387,8 +383,6 @@ fn nested_calls_use_a_thread_local_handle() {
 
 #[test]
 fn c10_w3_zero_harness_allocations_during_timed_window() {
-  use rarena_allocator::mem::{NoMetrics, ReturnError};
-
   let opts = Options::new()
     .with_memory(
       MemoryOptions::new()
@@ -400,7 +394,7 @@ fn c10_w3_zero_harness_allocations_during_timed_window() {
         .with_chunk_size(64 * 1024)
         .with_initial_chunks(2),
     );
-  let arena = LocalEpochArena::<16, true, true, ReturnError, NoMetrics>::try_new(opts).unwrap();
+  let arena = LocalEpochArena::try_new(opts).unwrap();
   let mut bufs: Vec<(NonNull<u8>, Layout)> = Vec::with_capacity(14);
   let l64 = Layout::from_size_align(64, 8).unwrap();
   let l256 = Layout::from_size_align(256, 8).unwrap();
@@ -429,20 +423,17 @@ fn c10_w3_zero_harness_allocations_during_timed_window() {
     0,
     "W3 hot loop on rarena must perform 0 Global allocations"
   );
-  assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
+  assert_eq!(arena.stats().region_live_allocs(), 0);
 }
 
 #[test]
 fn r64_tlsf_global_realloc_failure_increments_failed_and_oom() {
-  let handle =
-    LocalTlsfArena::<DefaultTlsfProfile, FallbackGlobal, DetailedMetrics>::try_new(options(4096))
-      .unwrap()
-      .into_handle();
+  let handle = LocalArena::<Detailed<Fallback<Tlsf>>>::try_new(options(4096)).unwrap();
   let l64 = Layout::from_size_align(64, 8).unwrap();
   let l8k = Layout::from_size_align(8192, 8).unwrap();
   let reg = handle.allocate(l64).unwrap();
   let fb = handle.allocate(l8k).expect("fallback alloc");
-  let _ = handle.take_diagnostics().unwrap();
+  let _ = handle.take_diagnostics();
 
   // Inject Global -> Global realloc failures and confirm failed_alloc_count & oom_events increment.
   let l16k = Layout::from_size_align(16384, 8).unwrap();
@@ -457,35 +448,25 @@ fn r64_tlsf_global_realloc_failure_increments_failed_and_oom() {
   // SAFETY: fb is live on Global with l8k.
   assert!(unsafe { handle.shrink(fb.cast(), l8k, l4k) }.is_err());
 
-  assert_eq!(
-    handle
-      .stats()
-      .unwrap()
-      .metrics()
-      .unwrap()
-      .failed_alloc_count(),
-    3
-  );
-  assert_eq!(handle.take_diagnostics().unwrap().oom_events(), 3);
+  assert_eq!(handle.stats().metrics().unwrap().failed_alloc_count(), 3);
+  assert_eq!(handle.take_diagnostics().oom_events(), 3);
 
   // SAFETY: fb and reg are live with l8k and l64.
   unsafe {
     handle.deallocate(fb.cast(), l8k);
     handle.deallocate(reg.cast(), l64);
   }
-  assert_eq!(handle.stats().unwrap().total_live_allocs(), 0);
+  assert_eq!(handle.stats().total_live_allocs(), 0);
 }
 
 #[test]
 fn c10_w4_w5_zero_harness_allocations_rarena_and_rlsf() {
-  use rarena_allocator::mem::{NoMetrics, ReturnError};
-
   let opts = Options::new().with_memory(
     MemoryOptions::new()
       .with_backing(BackingKind::AlignedHeap)
       .with_virtual_capacity(512 * 1024),
   );
-  let arena = LocalTlsfArena::<DefaultTlsfProfile, ReturnError, NoMetrics>::try_new(opts).unwrap();
+  let arena = LocalTlsfArena::try_new(opts).unwrap();
   let mut live: Vec<(NonNull<u8>, Layout)> = Vec::with_capacity(64);
   let l_small = Layout::from_size_align(128, 8).unwrap();
   let l_snap = Layout::from_size_align(64 * 1024, 64).unwrap();
@@ -520,7 +501,7 @@ fn c10_w4_w5_zero_harness_allocations_rarena_and_rlsf() {
     0,
     "W4/W5 hot loops on LocalTlsfArena must perform 0 Global allocations"
   );
-  assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
+  assert_eq!(arena.stats().region_live_allocs(), 0);
 
   // Third-party rlsf 0.2 uses integer-to-pointer casts and header alignment assumptions
   // incompatible with Miri's strict-provenance and symbolic-alignment checks.
@@ -571,22 +552,12 @@ fn c10_w4_w5_zero_harness_allocations_rarena_and_rlsf() {
 
 #[test]
 fn slab_zero_harness_allocs() {
-  use rarena_allocator::mem::{NoMetrics, ReturnError};
-
   let opts = options(256 * 1024);
   for is_bitmap in [false, true] {
     let mut stack: Vec<(NonNull<u8>, Layout)> = Vec::with_capacity(64);
     let l128 = Layout::from_size_align(128, 8).unwrap();
     if is_bitmap {
-      let arena = LocalSlabArena::<
-        DefaultSlabClasses,
-        BitmapTracker,
-        16,
-        13,
-        ReturnError,
-        NoMetrics,
-      >::try_new(opts)
-      .unwrap();
+      let arena = LocalArena::<Bits<Slab>>::try_new(opts).unwrap();
       let before = THREAD_ALLOC_CALLS.with(Cell::get);
       for _ in 0..4 {
         stack.clear();
@@ -605,15 +576,7 @@ fn slab_zero_harness_allocs() {
         "W1/W2 hot loop on LocalSlabArena[Bitmap] must perform 0 Global allocations"
       );
     } else {
-      let arena = LocalSlabArena::<
-        DefaultSlabClasses,
-        IntrusiveFreelist,
-        16,
-        13,
-        ReturnError,
-        NoMetrics,
-      >::try_new(opts)
-      .unwrap();
+      let arena = LocalSlabArena::try_new(opts).unwrap();
       let before = THREAD_ALLOC_CALLS.with(Cell::get);
       for _ in 0..4 {
         stack.clear();
@@ -637,8 +600,6 @@ fn slab_zero_harness_allocs() {
 
 #[test]
 fn hybrid_zero_harness_allocs() {
-  use rarena_allocator::mem::{NoMetrics, ReturnError};
-
   // Verify zero Global allocations across Slab, TLSF, HugeSpan, and Epoch in LocalHybridArena.
   let hot_opts = Options::new()
     .with_memory(
@@ -656,18 +617,7 @@ fn hybrid_zero_harness_allocs() {
         .with_span_size(256 * 1024)
         .with_huge_direct_threshold(256 * 1024),
     );
-  let arena = LocalHybridArena::<
-    DefaultSlabClasses,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    16,
-    13,
-    true,
-    true,
-    ReturnError,
-    NoMetrics,
-  >::try_new(hot_opts)
-  .unwrap();
+  let arena = LocalHybridArena::try_new(hot_opts).unwrap();
   let l_slab = Layout::from_size_align(128, 8).unwrap();
   let l_tlsf = Layout::from_size_align(16 * 1024, 64).unwrap();
   let l_huge = Layout::from_size_align(256 * 1024, 64 * 1024).unwrap();
@@ -692,5 +642,57 @@ fn hybrid_zero_harness_allocs() {
     0,
     "LocalHybridArena hot loop must perform 0 Global allocations"
   );
-  assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
+  assert_eq!(arena.stats().region_live_allocs(), 0);
+}
+
+/// What the docs of `Options::strict` promise. Locked memory needs a limit that not every system has, so
+/// these arenas have the same memory without the lock.
+#[test]
+fn an_arena_without_a_fallback_asks_nobody_for_memory() {
+  // Miri takes milliseconds for each block, and there are 14 arenas.
+  let (capacity, smallest) = if cfg!(miri) {
+    (128 << 10, 2048)
+  } else {
+    (256 << 10, 32)
+  };
+  macro_rules! check {
+    ($arena:ident<$engines:ident>) => {{
+      let arena = $arena::<Detailed<Pages4K<$engines>>>::try_new(options(capacity)).unwrap();
+      let mut blocks = Vec::with_capacity(16 << 10);
+      // The standard library registers a destructor when a thread uses a shared arena for the first
+      // time. The docs name this exception.
+      let first = arena.allocate(SMALL).unwrap();
+      // SAFETY: The block is live with this layout.
+      unsafe { arena.deallocate(first.cast(), SMALL) };
+
+      let before = THREAD_ALLOC_CALLS.with(Cell::get);
+      for _ in 0..2 {
+        for size in [smallest, 2048, 20_000, 70_000] {
+          let layout = Layout::from_size_align(size, 16).unwrap();
+          while let Ok(block) = arena.allocate(layout) {
+            blocks.push((block.cast::<u8>(), layout));
+          }
+        }
+        for (block, layout) in blocks.drain(..) {
+          // SAFETY: Each block is freed once, with its layout.
+          unsafe { arena.deallocate(block, layout) };
+        }
+        arena.purge(PurgeMode::ToPool);
+      }
+      assert_eq!(arena.stats().total_live_allocs(), 0);
+      assert_ne!(arena.take_diagnostics().oom_events(), 0);
+      assert_eq!(
+        THREAD_ALLOC_CALLS.with(Cell::get),
+        before,
+        concat!(stringify!($arena), " with ", stringify!($engines))
+      );
+    }};
+  }
+  macro_rules! check_all {
+    ($($engines:ident),*) => {$(
+      check!(LocalArena<$engines>);
+      check!(SyncArena<$engines>);
+    )*};
+  }
+  check_all!(Slab, Tlsf, Epoch, SlabTlsf, TlsfEpoch, SlabEpoch, Hybrid);
 }

@@ -1,0 +1,30 @@
+error: lifetime may not live long enough
+ --> tests/ui/shared_invariant.rs:6:3
+  |
+5 | fn shorter<'a, 'b: 'a>(arena: SyncHybridArena<'b>) -> SyncHybridArena<'a> {
+  |            --  -- lifetime `'b` defined here
+  |            |
+  |            lifetime `'a` defined here
+6 |   arena
+  |   ^^^^^ function was supposed to return data with lifetime `'b` but it is returning data with lifetime `'a`
+  |
+  = help: consider adding the following bound: `'a: 'b`
+  = note: requirement occurs because of the type `SyncArena<'_>`, which makes the generic argument `'_` invariant
+  = note: the struct `SyncArena<'a, C>` is invariant over the parameter `'a`
+  = help: see <https://doc.rust-lang.org/nomicon/subtyping.html> for more information about variance
+
+error: lifetime may not live long enough
+  --> tests/ui/shared_invariant.rs:12:3
+   |
+ 9 | fn shorter_view<'r, 'a, 'b: 'a>(
+   |                     --  -- lifetime `'b` defined here
+   |                     |
+   |                     lifetime `'a` defined here
+...
+12 |   view
+   |   ^^^^ function was supposed to return data with lifetime `'b` but it is returning data with lifetime `'a`
+   |
+   = help: consider adding the following bound: `'a: 'b`
+   = note: requirement occurs because of the type `SyncArena<'_>`, which makes the generic argument `'_` invariant
+   = note: the struct `SyncArena<'a, C>` is invariant over the parameter `'a`
+   = help: see <https://doc.rust-lang.org/nomicon/subtyping.html> for more information about variance

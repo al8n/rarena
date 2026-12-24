@@ -1,7 +1,0 @@
-error[E0515]: cannot return value referencing local variable `buf`
- --> tests/ui/slab_handle_escape.rs:7:3
-  |
-6 |   let arena = LocalSlabArena::try_from_slice(&mut buf, Options::new()).unwrap();
-  |                                              -------- `buf` is borrowed here
-7 |   arena.into_handle().clone()
-  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^ returns a value referencing data owned by the current function
