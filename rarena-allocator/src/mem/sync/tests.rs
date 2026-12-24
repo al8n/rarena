@@ -7,15 +7,15 @@ mod unit {
     SHARD_STATE_FREE, SyncMetadataLayout, alloc_arena_id_from, pack_presence_word,
     unpack_presence_gen, unpack_presence_state, unpack_presence_wrap_epoch,
   };
+  #[cfg(feature = "std")]
   use crate::mem::{
+    BackingKind, MemoryOptions, PurgeMode, SyncArena, Tlsf, TlsfOptions, test_config::Pages4K,
+  };
+  use crate::mem::{
+    error::{BadOption, OsError},
     math::{MAX_GRANULES, granule_size},
     options::{Options, SyncOptions},
     stats::SyncStats,
-  };
-  #[cfg(feature = "std")]
-  use crate::mem::{
-    options::{BackingKind, MemoryOptions, PurgeMode, TlsfOptions},
-    sync::SyncTlsfArena,
   };
   #[cfg(feature = "std")]
   use core::alloc::{Allocator, Layout};
@@ -72,15 +72,15 @@ mod unit {
     // Invalid parameters and MAX_GRANULES boundary.
     assert_eq!(
       SyncMetadataLayout::with_atomics(11, 16 << 12, 1, 8, 8, 8).unwrap_err(),
-      InitError::InvalidOptions
+      InitError::CapacityTooSmall
     );
     assert_eq!(
       SyncMetadataLayout::with_atomics(12, 16 << 12, 0, 8, 8, 8).unwrap_err(),
-      InitError::InvalidOptions
+      InitError::CapacityTooSmall
     );
     assert_eq!(
       SyncMetadataLayout::with_atomics(12, 16 << 12, 4, 8, 8, 8).unwrap_err(),
-      InitError::InvalidOptions
+      InitError::CapacityTooSmall
     );
     assert_eq!(
       SyncMetadataLayout::with_atomics(12, 0, 1, 8, 8, 8).unwrap_err(),
@@ -150,13 +150,13 @@ mod unit {
       Options::new()
         .with_sync(SyncOptions::new().with_max_shards(0))
         .validate_sync(),
-      Err(InitError::InvalidOptions)
+      Err(InitError::InvalidOptions(BadOption::new("sync.max_shards")))
     );
     assert_eq!(
       Options::new()
         .with_sync(SyncOptions::new().with_max_shards(SyncOptions::MAX_DYNAMIC_SHARDS + 1))
         .validate_sync(),
-      Err(InitError::InvalidOptions)
+      Err(InitError::InvalidOptions(BadOption::new("sync.max_shards")))
     );
     assert!(
       Options::new()
@@ -178,7 +178,7 @@ mod unit {
     assert_eq!(alloc_arena_id_from(&counter), Ok(u64::MAX - 1));
     assert_eq!(
       alloc_arena_id_from(&counter),
-      Err(InitError::AllocationFailed)
+      Err(InitError::AllocationFailed(OsError::UNKNOWN))
     );
     assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
   }
@@ -241,7 +241,7 @@ mod unit {
       )
       .with_sync(SyncOptions::new().with_max_shards(2));
 
-    let arena = SyncTlsfArena::<12>::try_new(opts).unwrap();
+    let arena = SyncArena::<Pages4K<Tlsf>>::try_new(opts).unwrap();
     let l_huge = Layout::from_size_align(4096, 4096).unwrap();
     let l_small = Layout::from_size_align(128, 16).unwrap();
 
@@ -299,27 +299,18 @@ mod loom_models {
   };
 
   use super::super::{
-    Ordering, REMOTE_NONE, SHARD_STATE_ABANDONED, SHARD_STATE_ACTIVE, ShardSlot, SyncCell,
-    SyncEpochArena, SyncEpochInner, SyncHandle, SyncSlabArena, SyncSlabInner, SyncTlsfArena,
+    Ordering, REMOTE_NONE, SHARD_STATE_ABANDONED, SHARD_STATE_ACTIVE, ShardSlot,
     pack_presence_word,
     pool::{AtomicBool, AtomicPtr, AtomicUsize},
     pop_remote, push_remote, tls_binding,
   };
   use crate::mem::{
-    config::{Config, SizeClassTable},
-    error::DestroyError,
-    options::{
-      BackingKind, DetailedMetrics, EpochOptions, MemoryOptions, Options, PurgeMode, ReturnError,
-      SlabOptions, SyncOptions, TlsfOptions,
-    },
+    BackingKind, Config, Epoch, EpochOptions, MemoryOptions, Options, PurgeMode, Slab, SlabOptions,
+    SyncArena, SyncOptions, Tlsf, TlsfOptions,
+    test_config::{Detailed, Pages4K, Reuse},
   };
   use loom::sync::Arc;
   use loom::thread;
-
-  struct Small4KClasses;
-  impl SizeClassTable for Small4KClasses {
-    const SLOTS: &'static [usize] = &[8, 16, 32, 64, 128, 256, 512, 1024, 2048];
-  }
 
   #[derive(Clone, Copy)]
   struct SendPtr(NonNull<u8>);
@@ -332,6 +323,14 @@ mod loom_models {
     fn ptr(self) -> NonNull<u8> {
       self.0
     }
+  }
+
+  /// Every other owner is gone.
+  fn destroy<C: Config>(arena: Arc<SyncArena<'static, C>>) {
+    let Ok(arena) = Arc::try_unwrap(arena) else {
+      panic!("somebody else has the arena");
+    };
+    assert!(arena.try_destroy().is_ok());
   }
 
   /// Checks a model in a thread with a stack of 256 KiB.
@@ -430,9 +429,7 @@ mod loom_models {
         .with_slab(SlabOptions::new().with_empty_page_cache_limit(1))
         .with_sync(SyncOptions::new().with_max_shards(1));
 
-      let handle = SyncSlabArena::<12, 11, Small4KClasses>::try_new(opts)
-        .unwrap()
-        .into_handle();
+      let handle = Arc::new(SyncArena::<Pages4K<Slab>>::try_new(opts).unwrap());
       let handoff = Arc::new(AtomicPtr::new(ptr::null_mut()));
       let layout = Layout::from_size_align(64, 8).unwrap();
 
@@ -482,7 +479,7 @@ mod loom_models {
       assert_eq!(sync.active_shards(), 0);
       assert_eq!(sync.abandoned_shards(), 0);
       assert_eq!(sync.free_shards(), 1);
-      assert!(handle.try_destroy().is_ok());
+      destroy(handle);
     });
   }
 
@@ -498,9 +495,7 @@ mod loom_models {
         .with_slab(SlabOptions::new().with_empty_page_cache_limit(1))
         .with_sync(SyncOptions::new().with_max_shards(1));
 
-      let handle = SyncSlabArena::<12, 11, Small4KClasses>::try_new(opts)
-        .unwrap()
-        .into_handle();
+      let handle = Arc::new(SyncArena::<Pages4K<Slab>>::try_new(opts).unwrap());
       let handoff = Arc::new(AtomicPtr::new(ptr::null_mut()));
       let release_producer = Arc::new(AtomicBool::new(false));
       let layout = Layout::from_size_align(64, 8).unwrap();
@@ -537,7 +532,7 @@ mod loom_models {
 
       release_producer.store(true, Ordering::Release);
       t_a.join().unwrap();
-      assert!(handle.try_destroy().is_ok());
+      destroy(handle);
     });
   }
 
@@ -553,13 +548,13 @@ mod loom_models {
         )
         .with_sync(SyncOptions::new().with_max_shards(1));
 
-      let arena = SyncSlabArena::<12, 11, Small4KClasses>::try_new(opts).unwrap();
+      let arena = SyncArena::<Pages4K<Slab>>::try_new(opts).unwrap();
       arena.cell.presence.set_wrap_limits_for_test(2, 1);
       arena.cell.presence.state(0).unwrap().store(
         pack_presence_word(SHARD_STATE_ABANDONED, 2, 0),
         Ordering::Release,
       );
-      let handle = arena.into_handle();
+      let handle = Arc::new(arena);
 
       let h1 = handle.clone();
       let t1 = thread::spawn(move || {
@@ -588,7 +583,7 @@ mod loom_models {
       t2.join().unwrap();
       let _ = handle.purge(PurgeMode::ToPool);
       assert_eq!(handle.stats().region_live_allocs(), 0);
-      assert!(handle.try_destroy().is_ok());
+      destroy(handle);
     });
 
     // Part B: terminal Exhausted transition falls back cleanly to OVERFLOW_SHARD without deadlock.
@@ -601,9 +596,9 @@ mod loom_models {
         )
         .with_sync(SyncOptions::new().with_max_shards(1));
 
-      let arena = SyncSlabArena::<12, 11, Small4KClasses>::try_new(opts).unwrap();
+      let arena = SyncArena::<Pages4K<Slab>>::try_new(opts).unwrap();
       arena.cell.presence.set_wrap_limits_for_test(1, 0);
-      let handle = arena.into_handle();
+      let handle = Arc::new(arena);
       let handoff = Arc::new(AtomicPtr::new(ptr::null_mut()));
       let layout = Layout::from_size_align(64, 8).unwrap();
 
@@ -636,7 +631,7 @@ mod loom_models {
       assert_eq!(handle.stats().sync().unwrap().overflow_live_allocs(), 1);
       // SAFETY: `blk` was just allocated with `layout`.
       unsafe { handle.deallocate(blk.cast(), layout) };
-      assert!(handle.try_destroy().is_ok());
+      destroy(handle);
     });
   }
 
@@ -653,9 +648,7 @@ mod loom_models {
         .with_epoch(EpochOptions::new().with_chunk_size(4096))
         .with_sync(SyncOptions::new().with_max_shards(2));
 
-      let handle = SyncEpochArena::<12, true, true, ReturnError, DetailedMetrics>::try_new(opts)
-        .unwrap()
-        .into_handle();
+      let handle = Arc::new(SyncArena::<Detailed<Pages4K<Epoch>>>::try_new(opts).unwrap());
       let handoff_small = Arc::new(AtomicPtr::new(ptr::null_mut()));
       let handoff_over = Arc::new(AtomicPtr::new(ptr::null_mut()));
       let l1 = Layout::from_size_align(1, 1).unwrap();
@@ -718,7 +711,7 @@ mod loom_models {
       assert_eq!(m.live_returned_bytes(), 0);
       assert_eq!(m.alloc_count(), 3);
       assert_eq!(m.dealloc_count(), 3);
-      assert!(handle.try_destroy().is_ok());
+      destroy(handle);
     });
   }
 
@@ -738,7 +731,7 @@ mod loom_models {
         )
         .with_sync(SyncOptions::new().with_max_shards(2));
 
-      let handle = SyncTlsfArena::<12>::try_new(opts).unwrap().into_handle();
+      let handle = Arc::new(SyncArena::<Pages4K<Tlsf>>::try_new(opts).unwrap());
       let l4k = Layout::from_size_align(4096, 4096).unwrap();
       let l8k = Layout::from_size_align(8192, 4096).unwrap();
       let l64 = Layout::from_size_align(64, 16).unwrap();
@@ -785,7 +778,7 @@ mod loom_models {
       t2.join().unwrap();
       // SAFETY: `pinned` remained live with `l4k`.
       unsafe { handle.deallocate(pinned.cast(), l4k) };
-      assert!(handle.try_destroy().is_ok());
+      destroy(handle);
     });
   }
 
@@ -805,9 +798,7 @@ mod loom_models {
             .with_scavenge_on_oom(true),
         );
 
-      let handle = SyncSlabArena::<12, 11, Small4KClasses>::try_new(opts)
-        .unwrap()
-        .into_handle();
+      let handle = Arc::new(SyncArena::<Pages4K<Slab>>::try_new(opts).unwrap());
       let l64 = Layout::from_size_align(64, 8).unwrap();
       let l256 = Layout::from_size_align(256, 8).unwrap();
       let l512 = Layout::from_size_align(512, 8).unwrap();
@@ -846,14 +837,14 @@ mod loom_models {
       // SAFETY: `live` is live with `l512`.
       unsafe { handle.deallocate(live.cast(), l512) };
       assert!(handle.take_diagnostics().scavenge_calls() >= 1);
-      assert!(handle.try_destroy().is_ok());
+      destroy(handle);
     });
   }
 
   const L64: Layout = Layout::new::<[u64; 8]>();
   const L256: Layout = Layout::new::<[u64; 32]>();
 
-  type Handle<C> = SyncHandle<SyncCell<'static, C>>;
+  type Handle<C> = Arc<SyncArena<'static, C>>;
 
   /// The arena has one granule, and `f` gets the block that takes it. Meanwhile another thread makes a
   /// pass over all shards, for nothing if it comes too early.
@@ -880,17 +871,16 @@ mod loom_models {
       let pass = thread::spawn(move || other.cell.pass_after_miss());
       f(&handle, block);
       pass.join().unwrap();
-      assert!(handle.try_destroy().is_ok());
+      destroy(handle);
     });
   }
 
-  fn slab_handle(opts: Options) -> SyncHandle<SyncSlabInner<'static, 12, 11, Small4KClasses>> {
-    let arena = SyncSlabArena::<12, 11, Small4KClasses>::try_new(opts);
-    arena.unwrap().into_handle()
+  fn slab_handle(opts: Options) -> Handle<Pages4K<Slab>> {
+    Arc::new(SyncArena::try_new(opts).unwrap())
   }
 
-  fn epoch_handle(opts: Options) -> SyncHandle<SyncEpochInner<'static, 12>> {
-    SyncEpochArena::<12>::try_new(opts).unwrap().into_handle()
+  fn epoch_handle(opts: Options) -> Handle<Pages4K<Epoch>> {
+    Arc::new(SyncArena::try_new(opts).unwrap())
   }
 
   /// Gives back the block that takes the only granule.
@@ -955,9 +945,8 @@ mod loom_models {
         .with_epoch(EpochOptions::new().with_chunk_size(4096))
         .with_sync(SyncOptions::new().with_max_shards(2));
 
-      let handle = SyncEpochArena::<12, true, false>::try_new(opts)
-        .unwrap()
-        .into_handle();
+      let handle =
+        Arc::new(SyncArena::<Reuse<Pages4K<Epoch>, true, false>>::try_new(opts).unwrap());
       let phase = Arc::new(AtomicUsize::new(0)); // 0 = before alloc, 1 = live, 2 = freed.
       let layout = Layout::from_size_align(16, 8).unwrap();
 
@@ -993,40 +982,7 @@ mod loom_models {
       t1.join().unwrap();
       t2.join().unwrap();
       handle.try_reset_all().unwrap();
-      assert!(handle.try_destroy().is_ok());
-    });
-  }
-
-  #[test]
-  fn loom_l6b_handle_try_destroy_races_sibling_drop() {
-    check(|| {
-      let opts = Options::new()
-        .with_memory(
-          MemoryOptions::new()
-            .with_backing(BackingKind::AlignedHeap)
-            .with_virtual_capacity(4 * 4096),
-        )
-        .with_sync(SyncOptions::new().with_max_shards(1));
-
-      let h1 = SyncSlabArena::<12, 11, Small4KClasses>::try_new(opts)
-        .unwrap()
-        .into_handle();
-      let h2 = h1.clone();
-
-      let t_drop = thread::spawn(move || {
-        drop(h2);
-      });
-
-      let res = h1.try_destroy();
-      t_drop.join().unwrap();
-      match res {
-        Ok(()) => {}
-        Err((h, DestroyError::SharedHandles { strong_count })) => {
-          assert!(strong_count >= 2);
-          assert!(h.try_destroy().is_ok());
-        }
-        Err((_, other)) => panic!("unexpected destroy error: {other:?}"),
-      }
+      destroy(handle);
     });
   }
 }

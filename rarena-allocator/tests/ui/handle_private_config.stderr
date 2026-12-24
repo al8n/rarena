@@ -1,0 +1,27 @@
+error[E0446]: private type `Private` in public interface
+  --> tests/ui/handle_private_config.rs:17:3
+   |
+11 |   struct Private;
+   |   -------------- `Private` declared as private
+...
+17 |   static_arena! { pub struct Public: Private; }
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ can't leak private type
+   |
+   = note: this error originates in the macro `$crate::__arena_handle` which comes from the expansion of the macro `static_arena` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0446]: private type `Private` in public interface
+  --> tests/ui/handle_private_config.rs:17:3
+   |
+11 |   struct Private;
+   |   -------------- `Private` declared as private
+...
+17 |   static_arena! { pub struct Public: Private; }
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ can't leak private type
+   |
+   = note: this error originates in the macro `$crate::__arena_handle` which comes from the expansion of the macro `static_arena` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: type `Private` is private
+  --> tests/ui/handle_private_config.rs:21:3
+   |
+21 |   handles::Public.get();
+   |   ^^^^^^^^^^^^^^^^^^^^^ private type

@@ -10,16 +10,21 @@ use core::{
   mem::MaybeUninit,
   sync::atomic::{AtomicBool, Ordering},
 };
-use std::sync::{Arc, Mutex};
+use std::{
+  rc::Rc,
+  sync::{Arc, Mutex},
+};
 
 #[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
-use rarena_allocator::mem::SyncHybridArena;
 use rarena_allocator::mem::{
-  BackingKind, BitmapTracker, DefaultSlabClasses, DefaultTlsfProfile, DetailedMetrics,
-  EpochOptions, FallbackGlobal, IntrusiveFreelist, LocalEpochArena, LocalHybridArena,
-  LocalSlabArena, LocalTlsfArena, MemoryOptions, NoMetrics, Options, PurgeMode, ReturnError,
-  SyncOptions, TlsfOptions,
+  BackingKind, Epoch, EpochOptions, Hybrid, LocalArena, MemoryOptions, Options, PurgeMode, Slab,
+  SyncArena, SyncOptions, Tlsf, TlsfOptions,
 };
+
+mod support;
+
+use support::config::{Bits, Detailed, Fallback, Pages4K, Reuse};
+
 use tracing::{Event, Id, Metadata, Subscriber, span};
 
 struct GuardSubscriber {
@@ -91,8 +96,7 @@ fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
           .with_virtual_capacity(256 * 1024),
       )
       .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024));
-    let arena1 =
-      LocalEpochArena::<16, true, true, ReturnError, DetailedMetrics>::try_new(opts1).unwrap();
+    let arena1 = LocalArena::<Detailed<Epoch>>::try_new(opts1).unwrap();
 
     let mut pages = vec![AlignedPage([MaybeUninit::new(0); 4096]); 8];
     let len = pages.len() * 4096;
@@ -101,7 +105,7 @@ fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
       unsafe { core::slice::from_raw_parts_mut(pages.as_mut_ptr().cast::<MaybeUninit<u8>>(), len) };
     let opts2 = Options::new().with_epoch(EpochOptions::new().with_chunk_size(4096));
     let arena2 =
-      LocalEpochArena::<12, false, false, FallbackGlobal, NoMetrics>::try_from_slice(slice, opts2)
+      LocalArena::<Fallback<Reuse<Pages4K<Epoch>, false, false>>>::try_from_slice(slice, opts2)
         .unwrap();
 
     let l64 = Layout::from_size_align(64, 8).unwrap();
@@ -120,21 +124,20 @@ fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
     // SAFETY: p2 is live with l64.
     unsafe { arena2.deallocate(p2.cast(), l64) };
 
-    arena1.advance_epoch().unwrap();
-    arena1.reset_idle().unwrap();
+    arena1.advance_epoch();
+    arena1.reset_idle();
     arena1.try_reset_all().unwrap();
-    let stats = arena1.stats().unwrap();
-    let report = arena1.purge(PurgeMode::ToPool).unwrap();
-    let diag = arena1.take_diagnostics().unwrap();
+    let stats = arena1.stats();
+    let report = arena1.purge(PurgeMode::ToPool);
+    let diag = arena1.take_diagnostics();
 
-    let h = arena2.into_handle();
-    let _ = h.stats().unwrap();
+    let h = Rc::new(arena2);
+    let _ = h.stats();
     drop(h);
     drop(arena1);
 
     // Also exercise LocalTlsfArena while subscriber panics on ANY trace call!
-    let tlsf_arena =
-      LocalTlsfArena::<DefaultTlsfProfile, ReturnError, DetailedMetrics>::try_new(opts1).unwrap();
+    let tlsf_arena = LocalArena::<Detailed<Tlsf>>::try_new(opts1).unwrap();
     let pt = tlsf_arena.allocate(l64).unwrap();
     // SAFETY: pt is live with l64.
     let pt = unsafe { tlsf_arena.grow_zeroed(pt.cast(), l64, l128) }.unwrap();
@@ -142,20 +145,12 @@ fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
     let pt = unsafe { tlsf_arena.shrink(pt.cast(), l128, l32) }.unwrap();
     // SAFETY: pt is live with l32.
     unsafe { tlsf_arena.deallocate(pt.cast(), l32) };
-    let tlsf_stats = tlsf_arena.stats().unwrap();
-    let _ = tlsf_arena.purge(PurgeMode::ToPool).unwrap();
-    let _ = tlsf_arena.take_diagnostics().unwrap();
+    let tlsf_stats = tlsf_arena.stats();
+    let _ = tlsf_arena.purge(PurgeMode::ToPool);
+    let _ = tlsf_arena.take_diagnostics();
     drop(tlsf_arena);
 
-    let slab_fl = LocalSlabArena::<
-      DefaultSlabClasses,
-      IntrusiveFreelist,
-      16,
-      13,
-      ReturnError,
-      DetailedMetrics,
-    >::try_new(opts1)
-    .unwrap();
+    let slab_fl = LocalArena::<Detailed<Slab>>::try_new(opts1).unwrap();
     let ps = slab_fl.allocate(l64).unwrap();
     // SAFETY: ps is live with l64.
     let ps = unsafe { slab_fl.grow_zeroed(ps.cast(), l64, l128) }.unwrap();
@@ -163,21 +158,17 @@ fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
     let ps = unsafe { slab_fl.shrink(ps.cast(), l128, l32) }.unwrap();
     // SAFETY: ps is live with l32.
     unsafe { slab_fl.deallocate(ps.cast(), l32) };
-    slab_fl.set_slab_empty_page_cache_limit(1).unwrap();
-    let slab_stats = slab_fl.stats().unwrap();
-    let _ = slab_fl.purge(PurgeMode::ToPool).unwrap();
-    let _ = slab_fl.take_diagnostics().unwrap();
+    slab_fl.set_slab_empty_page_cache_limit(1);
+    let slab_stats = slab_fl.stats();
+    let _ = slab_fl.purge(PurgeMode::ToPool);
+    let _ = slab_fl.take_diagnostics();
     drop(slab_fl);
 
-    let slab_bm =
-      LocalSlabArena::<DefaultSlabClasses, BitmapTracker, 16, 13, ReturnError, NoMetrics>::try_new(
-        opts1,
-      )
-      .unwrap();
+    let slab_bm = LocalArena::<Bits<Slab>>::try_new(opts1).unwrap();
     let pb = slab_bm.allocate_zeroed(l64).unwrap();
     // SAFETY: pb is live with l64.
     unsafe { slab_bm.deallocate(pb.cast(), l64) };
-    let _ = slab_bm.purge(PurgeMode::ToPool).unwrap();
+    let _ = slab_bm.purge(PurgeMode::ToPool);
     drop(slab_bm);
 
     let hyb_opts = Options::new()
@@ -192,25 +183,14 @@ fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
           .with_span_size(256 * 1024)
           .with_huge_direct_threshold(256 * 1024),
       );
-    let hybrid = LocalHybridArena::<
-      DefaultSlabClasses,
-      IntrusiveFreelist,
-      DefaultTlsfProfile,
-      16,
-      13,
-      true,
-      true,
-      ReturnError,
-      DetailedMetrics,
-    >::try_new(hyb_opts)
-    .unwrap();
+    let hybrid = LocalArena::<Detailed<Hybrid>>::try_new(hyb_opts).unwrap();
     let l16k = Layout::from_size_align(16 * 1024, 64).unwrap();
     let l256k = Layout::from_size_align(256 * 1024, 64 * 1024).unwrap();
     let hs = hybrid.allocate(l64).unwrap();
     let ht = hybrid.allocate(l16k).unwrap();
     let hh = hybrid.allocate(l256k).unwrap();
     let he = hybrid.epoch().allocate(l64).unwrap();
-    let hybrid_stats = hybrid.stats().unwrap();
+    let hybrid_stats = hybrid.stats();
     // SAFETY: All four allocations are live with their layouts.
     unsafe {
       hybrid.deallocate(hs.cast(), l64);
@@ -218,30 +198,19 @@ fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
       hybrid.deallocate(hh.cast(), l256k);
       hybrid.epoch().deallocate(he.cast(), l64);
     }
-    hybrid.set_slab_empty_page_cache_limit(1).unwrap();
-    hybrid.set_tlsf_empty_span_cache_limit(1).unwrap();
-    hybrid.advance_epoch().unwrap();
-    hybrid.reset_idle().unwrap();
+    hybrid.set_slab_empty_page_cache_limit(1);
+    hybrid.set_tlsf_empty_span_cache_limit(1);
+    hybrid.advance_epoch();
+    hybrid.reset_idle();
     hybrid.try_reset_all().unwrap();
-    let _ = hybrid.purge(PurgeMode::ToPool).unwrap();
-    let _ = hybrid.take_diagnostics().unwrap();
+    let _ = hybrid.purge(PurgeMode::ToPool);
+    let _ = hybrid.take_diagnostics();
     drop(hybrid);
 
     #[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
     let (sync_stats, sync_diag) = {
       let sync_opts = hyb_opts.with_sync(SyncOptions::new().with_max_shards(4));
-      let sync_arena = SyncHybridArena::<
-        16,
-        13,
-        DefaultSlabClasses,
-        IntrusiveFreelist,
-        DefaultTlsfProfile,
-        true,
-        true,
-        ReturnError,
-        DetailedMetrics,
-      >::try_new(sync_opts)
-      .unwrap();
+      let sync_arena = SyncArena::<Detailed<Hybrid>>::try_new(sync_opts).unwrap();
       let ss = sync_arena.allocate(l64).unwrap();
       let st = sync_arena.allocate(l16k).unwrap();
       let sh = sync_arena.allocate(l256k).unwrap();

@@ -32,7 +32,7 @@ macro_rules! test_both {
         #[test]
         #[ignore = "asks the system"]
         fn $name() {
-          super::$name(<super::LocalHybridArena<'_>>::try_new, |arena| arena.stats().unwrap());
+          super::$name(<super::LocalHybridArena<'_>>::try_new, |arena| arena.stats());
         }
       )+
     }
@@ -132,11 +132,17 @@ fn explicit_pages_need_no_lock<A: Allocator>(
   drop(arena);
   assert_eq!(free_huge_pages(), before);
 
-  // A part of it. The page that the part ends in belongs to it.
+  // A lock is one of the whole region, even if only a part is to be there from the start.
   let part = memory.with_prefault(PreFault::Bytes(3 * MIB));
   let arena = try_new(Options::new().with_memory(part)).unwrap();
+  assert_eq!(before - free_huge_pages(), 5);
+  assert_eq!(stats(&arena).pool().locked_bytes(), capacity);
+  drop(arena);
+
+  // Without a lock, the page that the part ends in is there as well.
+  let arena = try_new(Options::new().with_memory(part.with_mlock(false))).unwrap();
   assert_eq!(before - free_huge_pages(), 2);
-  assert_eq!(stats(&arena).pool().locked_bytes(), 4 * MIB);
+  assert_eq!(stats(&arena).pool().locked_bytes(), 0);
 }
 
 fn transparent_pages_are_huge<A: Allocator>(
@@ -166,8 +172,10 @@ fn a_lock_beyond_the_limit_is_an_error<A: Allocator>(
   let memory = MemoryOptions::new()
     .with_virtual_capacity(lock_limit() + 4 * MIB)
     .with_mlock(true);
-  assert_eq!(
-    try_new(Options::new().with_memory(memory)).err(),
-    Some(InitError::MlockFailed)
-  );
+  let err = try_new(Options::new().with_memory(memory)).err();
+  let Some(InitError::MlockFailed(reason)) = err else {
+    panic!("{err:?}");
+  };
+  // ENOMEM, or EPERM if the limit is zero.
+  assert!(matches!(reason.raw(), Some(12 | 1)), "{reason}");
 }

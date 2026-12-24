@@ -7,14 +7,18 @@ use core::{
 };
 
 use rarena_allocator::mem::{
-  BitmapTracker, DefaultSlabClasses, DefaultTlsfProfile, DetailedMetrics, EpochOptions,
-  FreeTracker, IntrusiveFreelist, LocalHybridArena, LocalSlabEpochArena, LocalSlabTlsfArena,
-  LocalTlsfEpochArena, MemoryOptions, MetricsPolicy, MetricsSnapshot, NoMetrics, Options,
-  PurgeMode, ResetError, ReturnError, SizeClassTable, SlabOptions, TlsfOptions,
+  DetailedMetrics, EpochOptions, Hybrid, LocalArena, LocalHybridArena, LocalSlabEpochArena,
+  LocalSlabTlsfArena, LocalTlsfEpochArena, MemoryOptions, Metrics, MetricsSnapshot, NoMetrics,
+  Options, PurgeMode, SlabEpoch, SlabOptions, SlabTlsf, TlsfEpoch, TlsfOptions,
 };
 
+mod support;
+
 #[cfg(any(feature = "std", feature = "alloc"))]
-use rarena_allocator::mem::{BackingKind, FallbackGlobal};
+use rarena_allocator::mem::BackingKind;
+#[cfg(any(feature = "std", feature = "alloc"))]
+use support::config::Fallback;
+use support::config::{Bits, Counting, Detailed, Pages4K, Tracked};
 
 #[repr(C, align(4096))]
 struct Aligned4K([MaybeUninit<u8>; 4096]);
@@ -40,11 +44,6 @@ impl AlignedBacking {
       core::slice::from_raw_parts_mut(self.pages.as_mut_ptr().cast::<MaybeUninit<u8>>(), len)
     }
   }
-}
-
-struct Small4KClasses;
-impl SizeClassTable for Small4KClasses {
-  const SLOTS: &'static [usize] = &[8, 16, 32, 64, 128, 256, 512, 1024, 2048];
 }
 
 fn composite_4k_opts(zero_on_free: bool) -> Options {
@@ -147,171 +146,70 @@ fn exercise_allocator_contract<A: Allocator>(alloc: &A, small: usize, medium: us
 fn composite_four_arenas_allocator_contract_matrix() {
   // Verify exact 0-byte NoMetrics overhead across all four composite arenas.
   assert_eq!(
-    size_of::<
-      LocalSlabTlsfArena<
-        'static,
-        DefaultSlabClasses,
-        IntrusiveFreelist,
-        DefaultTlsfProfile,
-        16,
-        13,
-        ReturnError,
-        DetailedMetrics,
-      >,
-    >()
-      - size_of::<
-        LocalSlabTlsfArena<
-          'static,
-          DefaultSlabClasses,
-          IntrusiveFreelist,
-          DefaultTlsfProfile,
-          16,
-          13,
-          ReturnError,
-          NoMetrics,
-        >,
-      >(),
+    size_of::<LocalArena<'static, Detailed<SlabTlsf>>>() - size_of::<LocalSlabTlsfArena<'static>>(),
     size_of::<MetricsSnapshot>()
   );
   assert_eq!(
-    size_of::<
-      LocalTlsfEpochArena<
-        'static,
-        DefaultTlsfProfile,
-        16,
-        true,
-        true,
-        ReturnError,
-        DetailedMetrics,
-      >,
-    >()
-      - size_of::<
-        LocalTlsfEpochArena<'static, DefaultTlsfProfile, 16, true, true, ReturnError, NoMetrics>,
-      >(),
+    size_of::<LocalArena<'static, Detailed<TlsfEpoch>>>()
+      - size_of::<LocalTlsfEpochArena<'static>>(),
     size_of::<MetricsSnapshot>()
   );
   assert_eq!(
-    size_of::<
-      LocalSlabEpochArena<
-        'static,
-        DefaultSlabClasses,
-        IntrusiveFreelist,
-        16,
-        13,
-        true,
-        true,
-        ReturnError,
-        DetailedMetrics,
-      >,
-    >()
-      - size_of::<
-        LocalSlabEpochArena<
-          'static,
-          DefaultSlabClasses,
-          IntrusiveFreelist,
-          16,
-          13,
-          true,
-          true,
-          ReturnError,
-          NoMetrics,
-        >,
-      >(),
+    size_of::<LocalArena<'static, Detailed<SlabEpoch>>>()
+      - size_of::<LocalSlabEpochArena<'static>>(),
     size_of::<MetricsSnapshot>()
   );
   assert_eq!(
-    size_of::<
-      LocalHybridArena<
-        'static,
-        DefaultSlabClasses,
-        IntrusiveFreelist,
-        DefaultTlsfProfile,
-        16,
-        13,
-        true,
-        true,
-        ReturnError,
-        DetailedMetrics,
-      >,
-    >()
-      - size_of::<
-        LocalHybridArena<
-          'static,
-          DefaultSlabClasses,
-          IntrusiveFreelist,
-          DefaultTlsfProfile,
-          16,
-          13,
-          true,
-          true,
-          ReturnError,
-          NoMetrics,
-        >,
-      >(),
+    size_of::<LocalArena<'static, Detailed<Hybrid>>>() - size_of::<LocalHybridArena<'static>>(),
     size_of::<MetricsSnapshot>()
   );
 
-  fn run_matrix<T: FreeTracker, M: MetricsPolicy>(zero_on_free: bool) {
+  fn run_matrix<const BITMAP: bool, M: Metrics>(zero_on_free: bool) {
     let opts = composite_4k_opts(zero_on_free);
 
     let mut b1 = AlignedBacking::new(32 * 4096, 0xA5);
-    let slab_tlsf = LocalSlabTlsfArena::<
-      Small4KClasses,
-      T,
-      DefaultTlsfProfile,
-      12,
-      11,
-      ReturnError,
-      M,
-    >::try_from_slice(b1.as_mut_slice(), opts)
+    let slab_tlsf = LocalArena::<Counting<Tracked<Pages4K<SlabTlsf>, BITMAP>, M>>::try_from_slice(
+      b1.as_mut_slice(),
+      opts,
+    )
     .unwrap();
     exercise_allocator_contract(&slab_tlsf, 64, 3000, 10_000);
-    let st = slab_tlsf.stats().unwrap();
+    let st = slab_tlsf.stats();
     assert_eq!(st.region_live_allocs(), 0);
     assert!(st.slab().is_some() && st.tlsf().is_some() && st.epoch().is_none());
 
     let mut b2 = AlignedBacking::new(32 * 4096, 0xA5);
     let tlsf_epoch =
-      LocalTlsfEpochArena::<DefaultTlsfProfile, 12, true, true, ReturnError, M>::try_from_slice(
-        b2.as_mut_slice(),
-        opts,
-      )
-      .unwrap();
+      LocalArena::<Counting<Pages4K<TlsfEpoch>, M>>::try_from_slice(b2.as_mut_slice(), opts)
+        .unwrap();
     exercise_allocator_contract(&tlsf_epoch, 64, 3000, 10_000);
     exercise_allocator_contract(&tlsf_epoch.epoch(), 64, 3000, 10_000);
-    let st = tlsf_epoch.stats().unwrap();
+    let st = tlsf_epoch.stats();
     assert_eq!(st.region_live_allocs(), 0);
     assert!(st.slab().is_none() && st.tlsf().is_some() && st.epoch().is_some());
 
     let mut b3 = AlignedBacking::new(32 * 4096, 0xA5);
     let slab_epoch =
-      LocalSlabEpochArena::<Small4KClasses, T, 12, 11, true, true, ReturnError, M>::try_from_slice(
+      LocalArena::<Counting<Tracked<Pages4K<SlabEpoch>, BITMAP>, M>>::try_from_slice(
         b3.as_mut_slice(),
         opts,
       )
       .unwrap();
     exercise_allocator_contract(&slab_epoch, 32, 256, 1024);
     exercise_allocator_contract(&slab_epoch.epoch(), 64, 3000, 10_000);
-    let st = slab_epoch.stats().unwrap();
+    let st = slab_epoch.stats();
     assert_eq!(st.region_live_allocs(), 0);
     assert!(st.slab().is_some() && st.tlsf().is_none() && st.epoch().is_some());
 
     let mut b4 = AlignedBacking::new(40 * 4096, 0xA5);
-    let hybrid = LocalHybridArena::<
-      Small4KClasses,
-      T,
-      DefaultTlsfProfile,
-      12,
-      11,
-      true,
-      true,
-      ReturnError,
-      M,
-    >::try_from_slice(b4.as_mut_slice(), opts)
+    let hybrid = LocalArena::<Counting<Tracked<Pages4K<Hybrid>, BITMAP>, M>>::try_from_slice(
+      b4.as_mut_slice(),
+      opts,
+    )
     .unwrap();
     exercise_allocator_contract(&hybrid, 64, 3000, 10_000);
     exercise_allocator_contract(&hybrid.epoch(), 64, 3000, 10_000);
-    let st = hybrid.stats().unwrap();
+    let st = hybrid.stats();
     assert_eq!(st.region_live_allocs(), 0);
     assert!(st.slab().is_some() && st.tlsf().is_some() && st.epoch().is_some());
     if let Some(m) = st.metrics() {
@@ -321,9 +219,9 @@ fn composite_four_arenas_allocator_contract_matrix() {
   }
 
   for zof in [false, true] {
-    run_matrix::<IntrusiveFreelist, NoMetrics>(zof);
-    run_matrix::<IntrusiveFreelist, DetailedMetrics>(zof);
-    run_matrix::<BitmapTracker, DetailedMetrics>(zof);
+    run_matrix::<false, NoMetrics>(zof);
+    run_matrix::<false, DetailedMetrics>(zof);
+    run_matrix::<true, DetailedMetrics>(zof);
   }
 
   #[cfg(any(feature = "std", feature = "alloc"))]
@@ -334,18 +232,7 @@ fn composite_four_arenas_allocator_contract_matrix() {
         .with_virtual_capacity(16 * 4096)
         .with_zero_on_free(true),
     );
-    let hybrid = LocalHybridArena::<
-      Small4KClasses,
-      IntrusiveFreelist,
-      DefaultTlsfProfile,
-      12,
-      11,
-      true,
-      true,
-      FallbackGlobal,
-      DetailedMetrics,
-    >::try_new(opts)
-    .unwrap();
+    let hybrid = LocalArena::<Detailed<Fallback<Pages4K<Hybrid>>>>::try_new(opts).unwrap();
     // Oversized request exceeding remaining pool falls back to Global cleanly.
     let huge_fb = Layout::from_size_align(128 * 1024, 64).unwrap();
     let p = hybrid.allocate_zeroed(huge_fb).unwrap();
@@ -358,11 +245,11 @@ fn composite_four_arenas_allocator_contract_matrix() {
       );
       hybrid.deallocate(p.cast(), huge_fb);
     }
-    let st = hybrid.stats().unwrap();
+    let st = hybrid.stats();
     assert_eq!(st.total_live_allocs(), 0);
     assert_eq!(st.metrics().unwrap().fallback_alloc_count(), 1);
     assert_eq!(st.metrics().unwrap().fallback_dealloc_count(), 1);
-    assert_eq!(hybrid.take_diagnostics().unwrap().fallback_events(), 1);
+    assert_eq!(hybrid.take_diagnostics().fallback_events(), 1);
   }
 }
 
@@ -514,57 +401,32 @@ fn hugespan_four_path_nonzero_start_and_rollback() {
   let l_guard_huge = Layout::from_size_align(4096, 4096).unwrap();
 
   let mut b1 = AlignedBacking::new(24 * 4096, 0xCC);
-  let slab_tlsf = LocalSlabTlsfArena::<
-    Small4KClasses,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    12,
-    11,
-    ReturnError,
-    DetailedMetrics,
-  >::try_from_slice(b1.as_mut_slice(), opts)
-  .unwrap();
+  let slab_tlsf =
+    LocalArena::<Detailed<Pages4K<SlabTlsf>>>::try_from_slice(b1.as_mut_slice(), opts).unwrap();
   verify_four_paths(
     &slab_tlsf,
-    |a| a.stats().unwrap(),
-    |a| a.take_diagnostics().unwrap(),
+    |a| a.stats(),
+    |a| a.take_diagnostics(),
     l_guard_huge,
   );
 
   let mut b2 = AlignedBacking::new(24 * 4096, 0xCC);
-  let tlsf_epoch = LocalTlsfEpochArena::<
-    DefaultTlsfProfile,
-    12,
-    true,
-    true,
-    ReturnError,
-    DetailedMetrics,
-  >::try_from_slice(b2.as_mut_slice(), opts)
-  .unwrap();
+  let tlsf_epoch =
+    LocalArena::<Detailed<Pages4K<TlsfEpoch>>>::try_from_slice(b2.as_mut_slice(), opts).unwrap();
   verify_four_paths(
     &tlsf_epoch,
-    |a| a.stats().unwrap(),
-    |a| a.take_diagnostics().unwrap(),
+    |a| a.stats(),
+    |a| a.take_diagnostics(),
     l_guard_huge,
   );
 
   let mut b3 = AlignedBacking::new(24 * 4096, 0xCC);
-  let hybrid = LocalHybridArena::<
-    Small4KClasses,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    12,
-    11,
-    true,
-    true,
-    ReturnError,
-    DetailedMetrics,
-  >::try_from_slice(b3.as_mut_slice(), opts)
-  .unwrap();
+  let hybrid =
+    LocalArena::<Detailed<Pages4K<Hybrid>>>::try_from_slice(b3.as_mut_slice(), opts).unwrap();
   verify_four_paths(
     &hybrid,
-    |a| a.stats().unwrap(),
-    |a| a.take_diagnostics().unwrap(),
+    |a| a.stats(),
+    |a| a.take_diagnostics(),
     l_guard_huge,
   );
 }
@@ -580,71 +442,37 @@ fn slab_epoch_strict_isolation_and_cross_view_routing() {
   // and never route them into Epoch.
   {
     let mut backing = AlignedBacking::new(24 * 4096, 0);
-    let arena = LocalSlabEpochArena::<
-      Small4KClasses,
-      IntrusiveFreelist,
-      12,
-      11,
-      true,
-      true,
-      ReturnError,
-      DetailedMetrics,
-    >::try_from_slice(backing.as_mut_slice(), opts)
-    .unwrap();
+    let arena =
+      LocalArena::<Detailed<Pages4K<SlabEpoch>>>::try_from_slice(backing.as_mut_slice(), opts)
+        .unwrap();
 
     assert!(arena.allocate(l3000).is_err());
-    let st = arena.stats().unwrap();
+    let st = arena.stats();
     assert_eq!(st.region_live_allocs(), 0);
     assert_eq!(st.epoch().unwrap().epoch_region_live_allocs(), 0);
-    assert_eq!(arena.take_diagnostics().unwrap().oom_events(), 1);
+    assert_eq!(arena.take_diagnostics().oom_events(), 1);
 
     // Same layout succeeds through the explicit Epoch view.
     let ep = arena.epoch().allocate(l3000).unwrap();
-    assert_eq!(
-      arena
-        .stats()
-        .unwrap()
-        .epoch()
-        .unwrap()
-        .epoch_region_live_allocs(),
-      1
-    );
+    assert_eq!(arena.stats().epoch().unwrap().epoch_region_live_allocs(), 1);
     // SAFETY: ep is live with l3000.
     unsafe { arena.deallocate(ep.cast(), l3000) };
-    assert_eq!(
-      arena
-        .stats()
-        .unwrap()
-        .epoch()
-        .unwrap()
-        .epoch_region_live_allocs(),
-      0
-    );
+    assert_eq!(arena.stats().epoch().unwrap().epoch_region_live_allocs(), 0);
 
     // Cross-view Slab -> Epoch relocation via epoch().grow_zeroed updates epoch_region_live_allocs.
     let slab_p = arena.allocate(l64).unwrap();
     // SAFETY: slab_p is live over 0..64.
     unsafe { slab_p.cast::<u8>().as_ptr().write_bytes(0x41, 64) };
-    assert_eq!(
-      arena
-        .stats()
-        .unwrap()
-        .epoch()
-        .unwrap()
-        .epoch_region_live_allocs(),
-      0
-    );
+    assert_eq!(arena.stats().epoch().unwrap().epoch_region_live_allocs(), 0);
     arena.try_reset_all().unwrap();
 
     // SAFETY: slab_p is live with l64.
     let moved_ep = unsafe { arena.epoch().grow_zeroed(slab_p.cast(), l64, l3000) }.unwrap();
-    let st = arena.stats().unwrap();
+    let st = arena.stats();
     assert_eq!(st.region_live_allocs(), 1);
     assert_eq!(st.epoch().unwrap().epoch_region_live_allocs(), 1);
-    assert_eq!(
-      arena.try_reset_all(),
-      Err(ResetError::Busy { live_allocs: 1 })
-    );
+    let busy = arena.try_reset_all().unwrap_err();
+    assert_eq!(busy.live_allocs(), 1);
     // SAFETY: 0..64 preserved and 64..3000 zeroed.
     unsafe {
       let s = core::slice::from_raw_parts(moved_ep.cast::<u8>().as_ptr(), 3000);
@@ -660,7 +488,7 @@ fn slab_epoch_strict_isolation_and_cross_view_routing() {
     let back_slab = unsafe { arena.shrink(moved_ep.cast(), l3000, l64) }.unwrap();
     // SAFETY: ep_tail is live with l64.
     unsafe { arena.epoch().deallocate(ep_tail.cast(), l64) };
-    let st = arena.stats().unwrap();
+    let st = arena.stats();
     assert_eq!(st.region_live_allocs(), 1);
     assert_eq!(st.epoch().unwrap().epoch_region_live_allocs(), 0);
     assert_eq!(st.slab().unwrap().live_slots(), 1);
@@ -675,10 +503,10 @@ fn slab_epoch_strict_isolation_and_cross_view_routing() {
       );
       arena.epoch().deallocate(back_slab.cast(), l64);
     }
-    assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
+    assert_eq!(arena.stats().region_live_allocs(), 0);
   }
 
-  // FallbackGlobal on LocalSlabEpochArena routes non-fitting primary requests to Global, never Epoch.
+  // With a fallback, an arena with a slab and an epoch engine routes non-fitting primary requests to Global, never Epoch.
   #[cfg(any(feature = "std", feature = "alloc"))]
   {
     let fb_opts = opts.with_memory(
@@ -686,65 +514,36 @@ fn slab_epoch_strict_isolation_and_cross_view_routing() {
         .with_backing(BackingKind::AlignedHeap)
         .with_virtual_capacity(16 * 4096),
     );
-    let arena = LocalSlabEpochArena::<
-      Small4KClasses,
-      IntrusiveFreelist,
-      12,
-      11,
-      true,
-      true,
-      FallbackGlobal,
-      DetailedMetrics,
-    >::try_new(fb_opts)
-    .unwrap();
+    let arena = LocalArena::<Detailed<Fallback<Pages4K<SlabEpoch>>>>::try_new(fb_opts).unwrap();
     let fb = arena.allocate(l3000).unwrap();
-    let st = arena.stats().unwrap();
+    let st = arena.stats();
     assert_eq!(st.region_live_allocs(), 0);
     assert_eq!(st.fallback_live_allocs(), 1);
     assert_eq!(st.epoch().unwrap().epoch_region_live_allocs(), 0);
     // SAFETY: fb is live on Global with l3000.
     unsafe { arena.epoch().deallocate(fb.cast(), l3000) };
-    assert_eq!(arena.stats().unwrap().total_live_allocs(), 0);
+    assert_eq!(arena.stats().total_live_allocs(), 0);
   }
 
   // LocalHybridArena cross-view relocations: Slab <-> Epoch, Tlsf <-> Epoch, HugeSpan <-> Epoch.
   {
     let mut backing = AlignedBacking::new(40 * 4096, 0);
-    let hybrid = LocalHybridArena::<
-      Small4KClasses,
-      IntrusiveFreelist,
-      DefaultTlsfProfile,
-      12,
-      11,
-      true,
-      true,
-      ReturnError,
-      DetailedMetrics,
-    >::try_from_slice(backing.as_mut_slice(), opts)
-    .unwrap();
+    let hybrid =
+      LocalArena::<Detailed<Pages4K<Hybrid>>>::try_from_slice(backing.as_mut_slice(), opts)
+        .unwrap();
 
     // TLSF -> Epoch relocation.
     let tlsf_p = hybrid.allocate(l3000).unwrap();
     // SAFETY: tlsf_p is live over 0..3000.
     unsafe { tlsf_p.cast::<u8>().as_ptr().write_bytes(0x52, 3000) };
     assert_eq!(
-      hybrid
-        .stats()
-        .unwrap()
-        .epoch()
-        .unwrap()
-        .epoch_region_live_allocs(),
+      hybrid.stats().epoch().unwrap().epoch_region_live_allocs(),
       0
     );
     // SAFETY: tlsf_p is live with l3000; growing past TLSF span forces relocation via epoch view.
     let ep_from_tlsf = unsafe { hybrid.epoch().grow(tlsf_p.cast(), l3000, l8192) }.unwrap();
     assert_eq!(
-      hybrid
-        .stats()
-        .unwrap()
-        .epoch()
-        .unwrap()
-        .epoch_region_live_allocs(),
+      hybrid.stats().epoch().unwrap().epoch_region_live_allocs(),
       1
     );
     // SAFETY: 0..3000 survived relocation into Epoch.
@@ -757,12 +556,7 @@ fn slab_epoch_strict_isolation_and_cross_view_routing() {
       hybrid.deallocate(ep_from_tlsf.cast(), l8192);
     }
     assert_eq!(
-      hybrid
-        .stats()
-        .unwrap()
-        .epoch()
-        .unwrap()
-        .epoch_region_live_allocs(),
+      hybrid.stats().epoch().unwrap().epoch_region_live_allocs(),
       0
     );
 
@@ -788,12 +582,7 @@ fn slab_epoch_strict_isolation_and_cross_view_routing() {
         .is_multiple_of(16_384)
     );
     assert_eq!(
-      hybrid
-        .stats()
-        .unwrap()
-        .epoch()
-        .unwrap()
-        .epoch_region_live_allocs(),
+      hybrid.stats().epoch().unwrap().epoch_region_live_allocs(),
       1
     );
     // SAFETY: 0..8192 preserved and 8192..16384 zeroed.
@@ -804,7 +593,7 @@ fn slab_epoch_strict_isolation_and_cross_view_routing() {
       hybrid.deallocate(ep_from_huge.cast(), l16k_aligned);
       hybrid.deallocate(block_succ.cast(), l8192);
     }
-    assert_eq!(hybrid.stats().unwrap().region_live_allocs(), 0);
+    assert_eq!(hybrid.stats().region_live_allocs(), 0);
   }
 }
 
@@ -825,18 +614,8 @@ fn composite_tlsf_span_cache_and_cross_engine_purge() {
         .with_empty_span_cache_limit(2),
     );
   let mut backing = AlignedBacking::new(32 * 4096, 0);
-  let hybrid = LocalHybridArena::<
-    Small4KClasses,
-    IntrusiveFreelist,
-    DefaultTlsfProfile,
-    12,
-    11,
-    true,
-    true,
-    ReturnError,
-    DetailedMetrics,
-  >::try_from_slice(backing.as_mut_slice(), opts)
-  .unwrap();
+  let hybrid =
+    LocalArena::<Detailed<Pages4K<Hybrid>>>::try_from_slice(backing.as_mut_slice(), opts).unwrap();
 
   let l64 = Layout::from_size_align(64, 8).unwrap();
   let l3000 = Layout::from_size_align(3000, 16).unwrap();
@@ -847,7 +626,7 @@ fn composite_tlsf_span_cache_and_cross_engine_purge() {
   let t2 = hybrid.allocate(l3000).unwrap();
   let t3 = hybrid.allocate(l3000).unwrap();
   let e1 = hybrid.epoch().allocate(l3000).unwrap();
-  hybrid.advance_epoch().unwrap();
+  hybrid.advance_epoch();
   let e2 = hybrid.epoch().allocate(l3000).unwrap();
 
   // SAFETY: All six blocks are live with their layouts.
@@ -859,16 +638,16 @@ fn composite_tlsf_span_cache_and_cross_engine_purge() {
     hybrid.epoch().deallocate(e1.cast(), l3000);
     hybrid.epoch().deallocate(e2.cast(), l3000);
   }
-  hybrid.advance_epoch().unwrap();
+  hybrid.advance_epoch();
 
-  let st = hybrid.stats().unwrap();
+  let st = hybrid.stats();
   assert_eq!(st.slab().unwrap().empty_cached_pages(), 1);
   assert!(st.tlsf().unwrap().empty_cached_spans() >= 1);
 
   // Reactivating a cached TLSF span leaves empty_cached_spans reduced without allocating a new span.
   let cached_before = st.tlsf().unwrap().empty_cached_spans();
   let t_reuse = hybrid.allocate(l3000).unwrap();
-  let st_reuse = hybrid.stats().unwrap();
+  let st_reuse = hybrid.stats();
   assert_eq!(
     st_reuse.tlsf().unwrap().empty_cached_spans(),
     cached_before - 1
@@ -876,23 +655,23 @@ fn composite_tlsf_span_cache_and_cross_engine_purge() {
   // SAFETY: t_reuse is live with l3000.
   unsafe { hybrid.deallocate(t_reuse.cast(), l3000) };
   assert_eq!(
-    hybrid.stats().unwrap().tlsf().unwrap().empty_cached_spans(),
+    hybrid.stats().tlsf().unwrap().empty_cached_spans(),
     cached_before
   );
 
   // Lowering the TLSF empty-span cache limit evicts excess cached spans immediately.
-  hybrid.set_tlsf_empty_span_cache_limit(1).unwrap();
-  assert!(hybrid.stats().unwrap().tlsf().unwrap().empty_cached_spans() <= 1);
+  hybrid.set_tlsf_empty_span_cache_limit(1);
+  assert!(hybrid.stats().tlsf().unwrap().empty_cached_spans() <= 1);
 
   // purge(ToPool) flushes Slab, TLSF, and excess Epoch chunks into GranuleSpanPool.
-  let r1 = hybrid.purge(PurgeMode::ToPool).unwrap();
+  let r1 = hybrid.purge(PurgeMode::ToPool);
   assert!(r1.returned_to_pool_bytes() > 0);
-  let r2 = hybrid.purge(PurgeMode::ToPool).unwrap();
+  let r2 = hybrid.purge(PurgeMode::ToPool);
   assert_eq!(r2.returned_to_pool_bytes(), 0);
-  let st_post = hybrid.stats().unwrap();
+  let st_post = hybrid.stats();
   assert_eq!(st_post.slab().unwrap().empty_cached_pages(), 0);
   assert_eq!(st_post.tlsf().unwrap().empty_cached_spans(), 0);
-  assert_eq!(hybrid.take_diagnostics().unwrap().purge_calls(), 2);
+  assert_eq!(hybrid.take_diagnostics().purge_calls(), 2);
 
   // Coalesced pool granules can immediately satisfy a large HugeSpan allocation.
   let l_big = Layout::from_size_align(20 * 4096, 4096).unwrap();
@@ -921,18 +700,9 @@ fn cross_engine_phase_shift_anti_hoarding_and_rss_soak() {
           .with_huge_direct_threshold(32 * 4096)
           .with_empty_span_cache_limit(4),
       );
-    let arena = LocalHybridArena::<
-      Small4KClasses,
-      IntrusiveFreelist,
-      DefaultTlsfProfile,
-      12,
-      11,
-      true,
-      true,
-      ReturnError,
-      DetailedMetrics,
-    >::try_from_slice(backing.as_mut_slice(), opts)
-    .unwrap();
+    let arena =
+      LocalArena::<Detailed<Pages4K<Hybrid>>>::try_from_slice(backing.as_mut_slice(), opts)
+        .unwrap();
 
     let l32 = Layout::from_size_align(32, 8).unwrap();
     let l2k = Layout::from_size_align(2048, 8).unwrap();
@@ -954,7 +724,7 @@ fn cross_engine_phase_shift_anti_hoarding_and_rss_soak() {
         // SAFETY: p is live with l.
         unsafe { arena.deallocate(p, l) };
       }
-      let _ = arena.purge(PurgeMode::ToPool).unwrap();
+      let _ = arena.purge(PurgeMode::ToPool);
 
       // Phase 2: 2 KiB Slab wave.
       let n2k = if cfg!(miri) { 16 } else { 96 };
@@ -966,7 +736,7 @@ fn cross_engine_phase_shift_anti_hoarding_and_rss_soak() {
         // SAFETY: p is live with l.
         unsafe { arena.deallocate(p, l) };
       }
-      let _ = arena.purge(PurgeMode::ToPool).unwrap();
+      let _ = arena.purge(PurgeMode::ToPool);
 
       // Phase 3: TLSF wave.
       let n_tlsf = if cfg!(miri) { 8 } else { 32 };
@@ -978,7 +748,7 @@ fn cross_engine_phase_shift_anti_hoarding_and_rss_soak() {
         // SAFETY: p is live with l.
         unsafe { arena.deallocate(p, l) };
       }
-      let _ = arena.purge(PurgeMode::ToPool).unwrap();
+      let _ = arena.purge(PurgeMode::ToPool);
 
       // Phase 4: HugeSpan wave.
       let h = arena.allocate(l_huge).unwrap();
@@ -993,12 +763,12 @@ fn cross_engine_phase_shift_anti_hoarding_and_rss_soak() {
         let ep = arena.epoch().allocate(l4k_tlsf).unwrap();
         // SAFETY: ep is live with l4k_tlsf.
         unsafe { arena.epoch().deallocate(ep.cast(), l4k_tlsf) };
-        arena.advance_epoch().unwrap();
+        arena.advance_epoch();
       }
-      arena.reset_idle().unwrap();
-      let _ = arena.purge(PurgeMode::ToPool).unwrap();
+      arena.reset_idle();
+      let _ = arena.purge(PurgeMode::ToPool);
 
-      let st = arena.stats().unwrap();
+      let st = arena.stats();
       assert_eq!(st.region_live_allocs(), 0);
       assert_eq!(st.slab().unwrap().empty_cached_pages(), 0);
       assert_eq!(st.slab().unwrap().partial_pages(), 0);
@@ -1016,12 +786,12 @@ fn cross_engine_phase_shift_anti_hoarding_and_rss_soak() {
     }
 
     // Near-full-capacity HugeSpan proves coalesced pool recovery without hoarding.
-    let cap_g = arena.stats().unwrap().pool().largest_free_span_granules();
+    let cap_g = arena.stats().pool().largest_free_span_granules();
     let near_full = Layout::from_size_align((cap_g as usize) * 4096, 4096).unwrap();
     let full_blk = arena.allocate(near_full).unwrap();
     // SAFETY: full_blk is live with near_full.
     unsafe { arena.deallocate(full_blk.cast(), near_full) };
-    assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
+    assert_eq!(arena.stats().region_live_allocs(), 0);
   }
 
   // Native AnonymousMmap phase-shift + ReleasePhysical RSS reclamation while keeping VA intact.
@@ -1046,20 +816,9 @@ fn cross_engine_phase_shift_anti_hoarding_and_rss_soak() {
           .with_huge_direct_threshold(1024 * 1024)
           .with_empty_span_cache_limit(2),
       );
-    let arena = LocalHybridArena::<
-      DefaultSlabClasses,
-      IntrusiveFreelist,
-      DefaultTlsfProfile,
-      16,
-      13,
-      true,
-      true,
-      ReturnError,
-      NoMetrics,
-    >::try_new(opts)
-    .unwrap();
+    let arena = LocalHybridArena::try_new(opts).unwrap();
 
-    let va_before = arena.stats().unwrap().pool().usable_window_bytes();
+    let va_before = arena.stats().pool().usable_window_bytes();
     let l32 = Layout::from_size_align(32, 8).unwrap();
     let l4k = Layout::from_size_align(4096, 8).unwrap();
     let l64k = Layout::from_size_align(64 * 1024, 64).unwrap();
@@ -1074,7 +833,7 @@ fn cross_engine_phase_shift_anti_hoarding_and_rss_soak() {
       // SAFETY: p is live with l.
       unsafe { arena.deallocate(p.cast(), l) };
     }
-    let _ = arena.purge(PurgeMode::ToPool).unwrap();
+    let _ = arena.purge(PurgeMode::ToPool);
 
     for _ in 0..256 {
       ptrs.push((arena.allocate(l4k).unwrap(), l4k));
@@ -1083,7 +842,7 @@ fn cross_engine_phase_shift_anti_hoarding_and_rss_soak() {
       // SAFETY: p is live with l.
       unsafe { arena.deallocate(p.cast(), l) };
     }
-    let _ = arena.purge(PurgeMode::ToPool).unwrap();
+    let _ = arena.purge(PurgeMode::ToPool);
 
     for _ in 0..16 {
       ptrs.push((arena.allocate(l64k).unwrap(), l64k));
@@ -1092,7 +851,7 @@ fn cross_engine_phase_shift_anti_hoarding_and_rss_soak() {
       // SAFETY: p is live with l.
       unsafe { arena.deallocate(p.cast(), l) };
     }
-    let _ = arena.purge(PurgeMode::ToPool).unwrap();
+    let _ = arena.purge(PurgeMode::ToPool);
 
     let spike = arena.allocate(l8m).unwrap();
     // Fault every 4 KiB page in the 8 MiB HugeSpan spike.
@@ -1112,7 +871,7 @@ fn cross_engine_phase_shift_anti_hoarding_and_rss_soak() {
     // SAFETY: spike is live with l8m.
     unsafe { arena.deallocate(spike.cast(), l8m) };
 
-    let r1 = arena.purge(PurgeMode::ReleasePhysical).unwrap();
+    let r1 = arena.purge(PurgeMode::ReleasePhysical);
     assert_eq!(
       r1.advised_attempted_bytes(),
       r1.advised_succeeded_bytes() + r1.failed_bytes()
@@ -1133,7 +892,7 @@ fn cross_engine_phase_shift_anti_hoarding_and_rss_soak() {
     }
 
     // Repeated ReleasePhysical is idempotent and preserves VA reservation.
-    let r2 = arena.purge(PurgeMode::ReleasePhysical).unwrap();
+    let r2 = arena.purge(PurgeMode::ReleasePhysical);
     assert_eq!(r2.returned_to_pool_bytes(), 0);
     assert_eq!(
       r2.advised_attempted_bytes(),
@@ -1143,10 +902,7 @@ fn cross_engine_phase_shift_anti_hoarding_and_rss_soak() {
       r2.scanned_free_bytes(),
       r2.advised_attempted_bytes() + r2.skipped_bytes()
     );
-    assert_eq!(
-      arena.stats().unwrap().pool().usable_window_bytes(),
-      va_before
-    );
+    assert_eq!(arena.stats().pool().usable_window_bytes(), va_before);
 
     // Full-capacity zeroed reuse after physical purge.
     let spike2 = arena.allocate_zeroed(l8m).unwrap();
@@ -1159,7 +915,7 @@ fn cross_engine_phase_shift_anti_hoarding_and_rss_soak() {
     }
     // SAFETY: spike2 is live with l8m.
     unsafe { arena.deallocate(spike2.cast(), l8m) };
-    assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
+    assert_eq!(arena.stats().region_live_allocs(), 0);
   }
 }
 
@@ -1180,16 +936,8 @@ fn external_slice_composite_all_four_arenas() {
   // Slice with +17 byte offset exercises abs_align_pad trimming cleanly.
   let mut raw = vec![MaybeUninit::<u8>::new(0xA5); 26 * 4096 + 17];
   {
-    let arena = LocalSlabTlsfArena::<
-      Small4KClasses,
-      IntrusiveFreelist,
-      DefaultTlsfProfile,
-      12,
-      11,
-      ReturnError,
-      DetailedMetrics,
-    >::try_from_slice(&mut raw[17..], opts)
-    .unwrap();
+    let arena =
+      LocalArena::<Detailed<Pages4K<SlabTlsf>>>::try_from_slice(&mut raw[17..], opts).unwrap();
     let s = arena.allocate(l64).unwrap();
     let t = arena.allocate(l3000).unwrap();
     let h = arena.allocate(l8192).unwrap();
@@ -1206,20 +954,13 @@ fn external_slice_composite_all_four_arenas() {
       arena.deallocate(t.cast(), l3000);
       arena.deallocate(s.cast(), l64);
     }
-    let _ = arena.purge(PurgeMode::ToPool).unwrap();
-    assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
+    let _ = arena.purge(PurgeMode::ToPool);
+    assert_eq!(arena.stats().region_live_allocs(), 0);
   }
 
   {
-    let arena = LocalTlsfEpochArena::<
-      DefaultTlsfProfile,
-      12,
-      true,
-      true,
-      ReturnError,
-      DetailedMetrics,
-    >::try_from_slice(&mut raw[17..], opts)
-    .unwrap();
+    let arena =
+      LocalArena::<Detailed<Pages4K<TlsfEpoch>>>::try_from_slice(&mut raw[17..], opts).unwrap();
     let t = arena.allocate(l3000).unwrap();
     let e = arena.epoch().allocate(l64).unwrap();
     // SAFETY: t and e are live; cross-view free exercises unified PageMap dispatch.
@@ -1227,22 +968,13 @@ fn external_slice_composite_all_four_arenas() {
       arena.epoch().deallocate(t.cast(), l3000);
       arena.deallocate(e.cast(), l64);
     }
-    let _ = arena.purge(PurgeMode::ToPool).unwrap();
-    assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
+    let _ = arena.purge(PurgeMode::ToPool);
+    assert_eq!(arena.stats().region_live_allocs(), 0);
   }
 
   {
-    let arena = LocalSlabEpochArena::<
-      Small4KClasses,
-      BitmapTracker,
-      12,
-      11,
-      true,
-      true,
-      ReturnError,
-      NoMetrics,
-    >::try_from_slice(&mut raw[17..], opts)
-    .unwrap();
+    let arena =
+      LocalArena::<Bits<Pages4K<SlabEpoch>>>::try_from_slice(&mut raw[17..], opts).unwrap();
     let s = arena.allocate(l64).unwrap();
     let e = arena.epoch().allocate(l3000).unwrap();
     // SAFETY: s and e are live; cross-view free exercises unified PageMap dispatch.
@@ -1250,23 +982,13 @@ fn external_slice_composite_all_four_arenas() {
       arena.epoch().deallocate(s.cast(), l64);
       arena.deallocate(e.cast(), l3000);
     }
-    let _ = arena.purge(PurgeMode::ToPool).unwrap();
-    assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
+    let _ = arena.purge(PurgeMode::ToPool);
+    assert_eq!(arena.stats().region_live_allocs(), 0);
   }
 
   {
-    let arena = LocalHybridArena::<
-      Small4KClasses,
-      IntrusiveFreelist,
-      DefaultTlsfProfile,
-      12,
-      11,
-      true,
-      true,
-      ReturnError,
-      DetailedMetrics,
-    >::try_from_slice(&mut raw[17..], opts)
-    .unwrap();
+    let arena =
+      LocalArena::<Detailed<Pages4K<Hybrid>>>::try_from_slice(&mut raw[17..], opts).unwrap();
     let s = arena.allocate(l64).unwrap();
     let t = arena.allocate(l3000).unwrap();
     let h = arena.allocate(l8192).unwrap();
@@ -1278,8 +1000,8 @@ fn external_slice_composite_all_four_arenas() {
       arena.epoch().deallocate(h.cast(), l8192);
       arena.deallocate(e.cast(), l3000);
     }
-    let _ = arena.purge(PurgeMode::ToPool).unwrap();
-    assert_eq!(arena.stats().unwrap().region_live_allocs(), 0);
+    let _ = arena.purge(PurgeMode::ToPool);
+    assert_eq!(arena.stats().region_live_allocs(), 0);
   }
 }
 
@@ -1301,18 +1023,7 @@ fn asan_hugespan_uaf_and_tail_shrink_negative_controls() {
       );
     let l2g = Layout::from_size_align(8192, 4096).unwrap();
     let l1g = Layout::from_size_align(4096, 4096).unwrap();
-    let arena = LocalHybridArena::<
-      Small4KClasses,
-      IntrusiveFreelist,
-      DefaultTlsfProfile,
-      12,
-      11,
-      true,
-      true,
-      ReturnError,
-      NoMetrics,
-    >::try_new(opts)
-    .expect("asan hybrid");
+    let arena = LocalArena::<Pages4K<Hybrid>>::try_new(opts).expect("asan hybrid");
 
     match mode.as_str() {
       "hugespan_uaf" => {
