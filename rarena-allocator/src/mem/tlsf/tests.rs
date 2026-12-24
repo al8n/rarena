@@ -390,8 +390,7 @@ mod invariants {
     let mut active = 0;
     let mut short = 0;
     let mut g = 0;
-    let offset =
-      |g| pool.metadata_reserved_bytes() + granules_to_bytes(g, C::GRANULE_SHIFT).unwrap();
+    let offset = |g| pool.metadata_bytes() + granules_to_bytes(g, C::GRANULE_SHIFT).unwrap();
     let (bump, _, free_head, _) = engine.descriptors.allocation_state();
     while g < pool.num_data_granules() {
       let Some(id) = pool.tlsf_span_id(offset(g)) else {
@@ -490,7 +489,7 @@ mod span_tests {
     // SAFETY: N bytes of unique storage back these tables. Leave every
     // descriptor slot genuinely uninitialized until the pool writes it.
     let mut pool = unsafe {
-      root.as_ptr().write_bytes(0, layout.metadata_reserved_bytes);
+      root.as_ptr().write_bytes(0, layout.metadata_bytes);
       Pool::new(
         root,
         layout,
@@ -562,7 +561,7 @@ mod span_tests {
           assert_eq!(engine.descriptors.live_constructions, pass);
           assert_eq!(engine.descriptors.allocation_state(), before);
           assert_eq!(pool.free_granule_count(), free);
-          assert_eq!(pool.largest_free_span_granules(), free);
+          assert_eq!(pool.longest_free_run(), free);
         }
 
         // A single byte exercises the 32-bit SL5 minimum-size bin as well.
@@ -889,7 +888,7 @@ mod span_tests {
       arena.verify_invariants();
       // The first unpadded payload is A bytes past the actual usable root.
       assert_eq!((addr(first) - A) % 64, residue);
-      assert_eq!(arena.stats().pool.usable_window_bytes, G - residue);
+      assert_eq!(arena.stats().pool.usable_bytes, G - residue);
       let aligned = Layout::from_size_align(79, 256).unwrap();
       let next = arena.allocate(aligned).unwrap();
       arena.verify_invariants();
@@ -1109,7 +1108,7 @@ mod span_tests {
         pool.free_granule_count() + engine.descriptors.meta_granules(),
         pool.num_data_granules()
       );
-      assert_eq!(pool.largest_free_span_granules(), pool.free_granule_count());
+      assert_eq!(pool.longest_free_run(), pool.free_granule_count());
 
       // Next wave can reclaim full span capacity after purge.
       let full_span_layout = Layout::from_size_align(2 * G - A - W, A).unwrap();

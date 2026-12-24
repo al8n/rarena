@@ -178,21 +178,24 @@ pub trait Backend: Sized {
 fn build_pool_stats<C: Config>(
   region: &Region<'_>,
   pool: &GranulePool<C>,
-  internal_meta_active_bytes: usize,
+  descriptor_bytes: usize,
 ) -> PoolStats {
-  let metadata_reserved_bytes = pool.metadata_reserved_bytes();
+  let metadata_bytes = pool.metadata_bytes();
   PoolStats {
     requested_capacity: region.requested_capacity,
-    raw_reserved_bytes: region.raw_len,
+    reserved_bytes: region.raw_len,
     committed_bytes: region.committed_len,
-    usable_window_bytes: region.usable_len,
-    metadata_reserved_bytes,
-    user_data_bytes: region.usable_len.saturating_sub(metadata_reserved_bytes),
-    internal_meta_active_bytes,
-    total_data_granules: pool.num_data_granules(),
-    free_granules: pool.free_granule_count(),
-    largest_free_span_granules: pool.largest_free_span_granules(),
+    usable_bytes: region.usable_len,
+    metadata_bytes,
+    descriptor_bytes,
+    data_bytes: region
+      .usable_len
+      .saturating_sub(metadata_bytes)
+      .saturating_sub(descriptor_bytes),
     locked_bytes: region.locked_len,
+    granules: pool.num_span_granules(),
+    free_granules: pool.free_granule_count(),
+    longest_free_run: pool.longest_free_run(),
   }
 }
 
@@ -209,7 +212,7 @@ fn finish_pool_purge<C: Config>(
   #[cfg(feature = "std")]
   if mode == PurgeMode::ReleasePhysical {
     let root = region.usable_base.addr().get();
-    let meta = pool.metadata_reserved_bytes();
+    let meta = pool.metadata_bytes();
     if let Some(data) = root.checked_add(meta) {
       report = run_physical_purge_with_advisor(
         pool.free_runs(),

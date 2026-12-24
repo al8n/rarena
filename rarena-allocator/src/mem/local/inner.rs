@@ -89,7 +89,7 @@ impl<'a, C: Config> LocalInner<'a, C> {
 
   fn build(mut region: Region<'a>, opts: Options) -> Result<Self, InitError> {
     let layout = Self::layout(region.usable_len, &opts)?;
-    region.initialize(layout.metadata_reserved_bytes, opts.memory())?;
+    region.initialize(layout.metadata_bytes, opts.memory())?;
     // SAFETY: Capacity was validated against this exact window and its prefix was just zeroed. The
     // pool is used only together with its owning region.
     let mut pool = unsafe {
@@ -388,7 +388,7 @@ impl<C: Config> Backend for LocalInner<'_, C> {
     let layout = Self::layout(region.usable_len, opts)?;
     let data = granules_to_bytes(layout.num_span_granules(), C::GRANULE_SHIFT)
       .ok_or(InitError::ExceedsMaxGranules)?;
-    let metadata = layout.metadata_reserved_bytes;
+    let metadata = layout.metadata_bytes;
     Ok(Footprint::new(region, opts, metadata, data, control, 0))
   }
 
@@ -433,13 +433,13 @@ impl<C: Config> Backend for LocalInner<'_, C> {
   }
 
   fn stats(&self) -> ArenaStats {
-    let internal_meta = self
+    let descriptor_bytes = self
       .slab
       .meta_bytes()
       .saturating_add(self.spans.meta_bytes())
       .saturating_add(self.epoch.meta_bytes());
     let mut stats = ArenaStats {
-      pool: build_pool_stats(&self.region, &self.pool, internal_meta),
+      pool: build_pool_stats(&self.region, &self.pool, descriptor_bytes),
       fallback_live_allocs: self.counts.fallback_live_allocs,
       fallback_live_bytes: self.counts.fallback_live_bytes,
       metrics: self.counts.metrics.snapshot(),
@@ -643,9 +643,7 @@ impl<C: Config> Backend for LocalInner<'_, C> {
     // SAFETY: The caller has the whole region for itself. The pool and the engines, which are the last
     // to refer to it, are replaced below.
     let mut pool = unsafe {
-      self
-        .region
-        .clear(layout.metadata_reserved_bytes, every_byte);
+      self.region.clear(layout.metadata_bytes, every_byte);
       GranulePool::new(
         self.region.usable_base,
         layout,
@@ -823,10 +821,10 @@ impl<P: TlsfProfile, C: Config> Backend for LocalTlsf<'_, P, C> {
     ArenaStats {
       pool: PoolStats {
         requested_capacity: region.requested_capacity,
-        raw_reserved_bytes: region.raw_len,
+        reserved_bytes: region.raw_len,
         committed_bytes: region.committed_len,
-        usable_window_bytes: region.usable_len,
-        user_data_bytes: region.usable_len,
+        usable_bytes: region.usable_len,
+        data_bytes: region.usable_len,
         locked_bytes: region.locked_len,
         ..PoolStats::default()
       },

@@ -582,7 +582,7 @@ impl<C: Config> SlabEngine<C> {
   }
 
   #[inline]
-  pub(crate) fn internal_meta_active_bytes(&self) -> usize {
+  pub(crate) fn descriptor_bytes(&self) -> usize {
     granules_to_bytes(self.descriptors.meta_granules(), C::GRANULE_SHIFT).unwrap_or(0)
   }
 
@@ -1526,7 +1526,7 @@ impl<C: Config> SlabEngine<C> {
     assert_eq!(total_live, self.slab_region_live_allocs());
 
     let mut map_slabs = BTreeSet::new();
-    let meta_bytes = pool.metadata_reserved_bytes();
+    let meta_bytes = pool.metadata_bytes();
     for g in 0..pool.num_data_granules() {
       let off = meta_bytes + (g as usize) * page_size;
       if let Some(pid) = pool.slab_id(off) {

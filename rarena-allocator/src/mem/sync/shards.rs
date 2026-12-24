@@ -56,7 +56,7 @@ pub struct PoolState<C> {
 impl<C: Config> PoolState<C> {
   /// # Safety
   /// `root` must point to a granule-aligned, non-wrapping region matching `layout` whose metadata
-  /// prefix `[0..metadata_reserved_bytes)` was just zeroed. `layout` must have a directory for each
+  /// prefix `[0..metadata_bytes)` was just zeroed. `layout` must have a directory for each
   /// engine of `C`.
   pub(crate) unsafe fn new(
     root: NonNull<u8>,
@@ -112,7 +112,7 @@ impl<C: Config> PoolState<C> {
     }
   }
 
-  pub(crate) fn internal_meta_active_bytes(&self) -> usize {
+  pub(crate) fn descriptor_bytes(&self) -> usize {
     let mut granules = 0u32;
     if let Some(d) = &self.slab_descs {
       granules = granules.saturating_add(d.meta_granules());
@@ -154,7 +154,7 @@ impl<C: Config> PoolState<C> {
 pub struct Place {
   pub(crate) root: NonNull<u8>,
   pub(crate) usable_len: usize,
-  pub(crate) metadata_reserved_bytes: usize,
+  pub(crate) metadata_bytes: usize,
   pub(crate) num_data_granules: u32,
   pub(crate) pagemap: NonNull<AtomicU64>,
   #[cfg(rarena_asan_poison)]
@@ -844,7 +844,7 @@ pub struct SyncTlsfShard<P: TlsfProfile, C> {
   tlsf_dir: NonNull<AtomicPtr<u8>>,
   pagemap: NonNull<AtomicU64>,
   root: NonNull<u8>,
-  metadata_reserved_bytes: usize,
+  metadata_bytes: usize,
   num_data_granules: u32,
   usable_len: usize,
   span_granules: u32,
@@ -880,7 +880,7 @@ impl<P: TlsfProfile, C: Config> SyncTlsfShard<P, C> {
       tlsf_dir,
       pagemap: at.pagemap,
       root: at.root,
-      metadata_reserved_bytes: at.metadata_reserved_bytes,
+      metadata_bytes: at.metadata_bytes,
       num_data_granules: at.num_data_granules,
       usable_len: at.usable_len,
       span_granules,
@@ -909,7 +909,7 @@ impl<P: TlsfProfile, C: Config> SyncTlsfShard<P, C> {
 
   #[inline]
   fn tlsf_span_id_from_off(&self, off: usize) -> Option<u32> {
-    let g = off.checked_sub(self.metadata_reserved_bytes)? >> C::GRANULE_SHIFT;
+    let g = off.checked_sub(self.metadata_bytes)? >> C::GRANULE_SHIFT;
     if g >= self.num_data_granules as usize {
       return None;
     }
@@ -1007,7 +1007,7 @@ impl<P: TlsfProfile, C: Config> SyncTlsfShard<P, C> {
     let window = SpanWindow {
       root,
       usable_len,
-      first: self.metadata_reserved_bytes,
+      first: self.metadata_bytes,
       page_shift: C::GRANULE_SHIFT,
     };
     let span_granules = self.span_granules;
