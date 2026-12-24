@@ -12,7 +12,7 @@ use core::{
 
 use super::{
   config::{
-    DefaultTlsfProfile, TLSF_NONE_OFF as NONE, TLSF_WORD_SIZE as W, TlsfProfile, tlsf_fl_shift,
+    FullTlsf, TLSF_NONE_OFF as NONE, TLSF_WORD_SIZE as W, TlsfProfile, tlsf_fl_shift,
     tlsf_max_block_size, tlsf_min_block_size,
   },
   error::InitError,
@@ -432,7 +432,7 @@ impl HeadSlot<'_> {
 /// The size-class index stores only region-relative offsets. The backing and
 /// its lifetime belong to the enclosing arena, which supplies its root on use.
 #[repr(C)]
-pub(crate) struct TlsfCore<P: TlsfProfile = DefaultTlsfProfile> {
+pub(crate) struct TlsfCore<P: TlsfProfile = FullTlsf> {
   fl_bitmap: u64,
   sl_bitmap: P::SlBitmap,
   blocks: P::BlockRows,
@@ -444,10 +444,10 @@ pub(crate) struct TlsfCore<P: TlsfProfile = DefaultTlsfProfile> {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-  use super::config::{TlsfSl4Align16Fl28, TlsfSl5Align16Fl32};
+  use super::config::CompactTlsf;
   let extra = if cfg!(rarena_asan_poison) { 8 } else { 0 };
-  assert!(size_of::<TlsfCore<TlsfSl4Align16Fl28>>() == 3_176 + extra);
-  assert!(size_of::<TlsfCore<TlsfSl5Align16Fl32>>() == 7_288 + extra);
+  assert!(size_of::<TlsfCore<CompactTlsf>>() == 3_176 + extra);
+  assert!(size_of::<TlsfCore<FullTlsf>>() == 7_288 + extra);
 };
 
 impl<P: TlsfProfile> TlsfCore<P> {
@@ -1487,18 +1487,11 @@ impl<P: TlsfProfile> TlsfCore<P> {
 // indexed free block. Its descriptor also links it into the eviction list.
 use core::marker::PhantomData;
 
-#[cfg(test)]
-use super::granule::GranuleSpanPool;
 use super::{
   config::Config,
   granule::{DESC_NONE, DescriptorPool, GranulePool, Span, TagMode},
   math::{bytes_to_granules_ceil, granule_size, granules_to_bytes},
   options::TlsfOptions,
-};
-#[cfg(any(feature = "std", test))]
-use super::{
-  config::{DefaultSlabClasses, IntrusiveFreelist, Params},
-  engine::Hybrid,
 };
 
 #[repr(u8)]
@@ -1595,11 +1588,6 @@ pub struct SpanTlsf<P: TlsfProfile, C> {
   zero_on_free: bool,
   _config: PhantomData<C>,
 }
-
-/// The engine with its parameters spelled out, for the unit tests.
-#[cfg(test)]
-pub(crate) type CompositeTlsf<P, const PAGE_SHIFT: u32> =
-  SpanTlsf<P, Params<Hybrid, DefaultSlabClasses, IntrusiveFreelist, PAGE_SHIFT>>;
 
 impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
   /// # Safety
@@ -1930,8 +1918,10 @@ impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
     pool: &mut GranulePool<C>,
     limit: usize,
   ) -> usize {
+    let old = self.options.empty_span_cache_limit();
     self.options.set_empty_span_cache_limit(limit);
-    self.drain_to(pool, limit)
+    self.drain_to(pool, limit);
+    old
   }
 
   /// Whether a purge would give a span back.
@@ -1978,15 +1968,25 @@ impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
 #[doc(hidden)]
 pub fn measure_tlsf_vs_pagemap_ops(granules: u32) -> (usize, usize) {
   use super::{
+    engine::Tlsf,
     granule::MetadataLayout,
-    options::{BackingKind, MemoryOptions},
+    options::{BackingKind, MemoryOptions, NoMetrics},
     region::Region,
   };
 
+  const SHIFT: u32 = 12;
+
+  struct Measured;
+  impl Config for Measured {
+    type Engines = Tlsf;
+    type Metrics = NoMetrics;
+    const GRANULE_SHIFT: u32 = SHIFT;
+  }
+
   fn observe_heads<T>(
-    index: &mut TlsfCore<DefaultTlsfProfile>,
+    index: &mut TlsfCore<FullTlsf>,
     steps: &mut usize,
-    operation: impl FnOnce(&mut TlsfCore<DefaultTlsfProfile>) -> T,
+    operation: impl FnOnce(&mut TlsfCore<FullTlsf>) -> T,
   ) -> T {
     let heads = index.blocks;
     let result = operation(index);
@@ -2001,12 +2001,9 @@ pub fn measure_tlsf_vs_pagemap_ops(granules: u32) -> (usize, usize) {
   }
 
   fn sample(granules: u32) -> Option<(usize, usize)> {
-    const SHIFT: u32 = 12;
-    type Pool = GranulePool<Params<Hybrid, DefaultSlabClasses, IntrusiveFreelist, SHIFT>>;
+    type Pool = GranulePool<Measured>;
     let bytes = granules_to_bytes(granules, SHIFT)?;
-    if bytes.checked_sub(DefaultTlsfProfile::MIN_ALIGN)?
-      > tlsf_max_block_size::<DefaultTlsfProfile>()
-    {
+    if bytes.checked_sub(FullTlsf::MIN_ALIGN)? > tlsf_max_block_size::<FullTlsf>() {
       return None;
     }
     // Reserve spare space for the prefix and a free suffix. A single engine
@@ -2035,8 +2032,7 @@ pub fn measure_tlsf_vs_pagemap_ops(granules: u32) -> (usize, usize) {
     };
     let span = pool.alloc_granules_aligned(granules, granule_size(SHIFT), TagMode::TlsfSpan(0))?;
     let end = span.offset.checked_add(span.bytes)?;
-    let bounds =
-      SpanBounds::new::<DefaultTlsfProfile>(root, region.usable_len, span.offset, end).ok()?;
+    let bounds = SpanBounds::new::<FullTlsf>(root, region.usable_len, span.offset, end).ok()?;
     let observed = |pool: &Pool, tag| {
       (span.offset..end)
         .step_by(granule_size(SHIFT))
@@ -2050,7 +2046,7 @@ pub fn measure_tlsf_vs_pagemap_ops(granules: u32) -> (usize, usize) {
     // SAFETY: The checked span is exclusively owned and remains valid for
     // every operation below, including all its metadata and the sentinel.
     let mut index = unsafe {
-      TlsfCore::<DefaultTlsfProfile>::standalone(
+      TlsfCore::<FullTlsf>::standalone(
         root,
         bounds,
         #[cfg(rarena_asan_poison)]
