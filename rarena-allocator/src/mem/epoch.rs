@@ -22,7 +22,11 @@ use super::{
   stats::EpochStats,
 };
 #[cfg(test)]
-use super::{engine::Hybrid, granule::MetadataLayout, test_config::Pages4K};
+use super::{
+  engine::Hybrid,
+  granule::{MetadataLayout, NO_DRAWERS},
+  test_config::Pages4K,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -810,7 +814,7 @@ impl<C: Config> EpochEngine<C> {
 impl<C: Config> EpochEngine<C> {
   /// Validate the full bootstrap. A lazy arena must still be able to create one chunk.
   pub(crate) fn layout(usable_len: usize, opts: EpochOptions) -> Result<MetadataLayout, InitError> {
-    let layout = MetadataLayout::for_granules(C::GRANULE_SHIFT, usable_len, 1)?;
+    let layout = MetadataLayout::for_granules(C::GRANULE_SHIFT, usable_len, 1, NO_DRAWERS)?;
     if Self::min_span_granules(opts)? > layout.num_span_granules() as usize {
       return Err(InitError::CapacityTooSmall);
     }
