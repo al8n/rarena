@@ -2,7 +2,7 @@ name: spike
 
 on:
   push:
-    branches: ['spike/threads-5']
+    branches: ['spike/threads-6']
 
 concurrency:
   group: spike-${{ github.ref }}

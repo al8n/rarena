@@ -427,12 +427,18 @@ impl SlabAccess {
     });
     if !ClassTable::<C>::BITMAP {
       let mut head = meta.free_head_off;
+      let mut cursor = meta.bump_cursor;
       for off in offs {
+        if C::SPIKE_REWIND && off as u32 + meta.slot_size == cursor {
+          cursor = off as u32;
+          continue;
+        }
         // SAFETY: The slot is free now.
         unsafe { self.write_free_link(meta.page_base, off, meta.slot_size as usize, head) };
         head = off as u32;
       }
       meta.free_head_off = head;
+      meta.bump_cursor = cursor;
       return;
     }
     if meta.tier == BitmapTier::TierC {
@@ -543,6 +549,10 @@ impl SlabAccess {
     ptr_off_in_page: usize,
   ) {
     if !ClassTable::<C>::BITMAP {
+      if C::SPIKE_REWIND && ptr_off_in_page as u32 + meta.slot_size == meta.bump_cursor {
+        meta.bump_cursor = ptr_off_in_page as u32;
+        return;
+      }
       let prev_head = meta.free_head_off;
       // SAFETY: The relinquished slot starts at `page_base + ptr_off_in_page`.
       unsafe {

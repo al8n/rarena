@@ -14,11 +14,8 @@ use std::{sync::Mutex, thread, time::Instant};
 use rarena_allocator::mem::{
   BackingKind, Config, EpochOptions, Hybrid, MemoryOptions, NoMetrics, Options, PreFault,
   SlabOptions, SlotTracker, SyncArena, SyncOptions, TlsfOptions,
-  threads::{Drawered, InRuns, Threaded, Way},
+  threads::{InRuns, Threaded, Way},
 };
-
-/// Drawers of up to 64 blocks and 64 KiB. A free looks the class up.
-type Drawers = Drawered<65536, true, false>;
 
 /// Pages that know their free slots by bits.
 struct Bits;
@@ -29,27 +26,37 @@ impl Config for Bits {
   const SLOT_TRACKER: SlotTracker = SlotTracker::Bitmap;
 }
 
-/// `-runs`: slots of one page go back together, and slots with bits come a word at a time. `-keep`: a shard keeps
-/// up to 16 empty pages of each class instead of 2.
-const TARGETS: [&str; 9] = [
-  "S0",
-  "S3-map",
-  "S3-map-bits",
+/// Pages that take a slot at the end of the ones that they have handed out back without their list.
+struct Rewind;
+
+impl Config for Rewind {
+  type Engines = Hybrid;
+  type Metrics = NoMetrics;
+  const SPIKE_REWIND: bool = true;
+}
+
+/// `runs`: slots of one page go back together, and slots with bits come a word at a time. `rewind`: the same with
+/// such pages. The number says how many empty pages of each class a shard keeps, otherwise 2.
+const TARGETS: [&str; 8] = [
   "S3-runs",
-  "S3-runs-bits",
-  "S3-runs-keep",
-  "S3-runs-bits-keep",
+  "S3-rewind",
+  "S3-rewind-4",
+  "S3-rewind-8",
+  "S3-rewind-16",
+  "S3-runs-bits-16",
   "mimalloc3",
   "jemalloc",
 ];
 
 /// The row, the threads.
-const ROWS: [(&str, usize); 9] = [
+const ROWS: [(&str, usize); 11] = [
   ("own-4096", 1),
   ("small-4096", 1),
   ("burst-32", 1),
   ("burst-1000", 1),
   ("deep-10000", 1),
+  ("fifo-10000", 1),
+  ("random-10000", 1),
   ("small-4096", 4),
   ("burst-32", 4),
   ("burst-1000", 4),
@@ -75,6 +82,7 @@ fn arena<C: Config>(bytes: usize, pages: usize) -> SyncArena<'static, C> {
 #[derive(Default)]
 struct Home {
   list: Option<SyncArena<'static, Hybrid>>,
+  rewind: Option<SyncArena<'static, Rewind>>,
   bits: Option<SyncArena<'static, Bits>>,
 }
 
@@ -83,10 +91,20 @@ impl Home {
     match name {
       "mimalloc3" | "jemalloc" => Self::default(),
       name => {
-        let pages = if name.ends_with("-keep") { 16 } else { 2 };
+        let pages = name
+          .rsplit('-')
+          .next()
+          .and_then(|pages| pages.parse().ok())
+          .unwrap_or(2);
         if name.contains("-bits") {
           return Self {
             bits: Some(arena(128 << 20, pages)),
+            ..Self::default()
+          };
+        }
+        if name.contains("-rewind") {
+          return Self {
+            rewind: Some(arena(128 << 20, pages)),
             ..Self::default()
           };
         }
@@ -99,15 +117,12 @@ impl Home {
   }
 
   fn live(&self) -> usize {
-    let list = self
-      .list
-      .as_ref()
-      .map_or(0, |arena| arena.stats().region_live_allocs());
-    list
-      + self
-        .bits
+    fn of<C: Config>(arena: &Option<SyncArena<'static, C>>) -> usize {
+      arena
         .as_ref()
         .map_or(0, |arena| arena.stats().region_live_allocs())
+    }
+    of(&self.list) + of(&self.rewind) + of(&self.bits)
   }
 }
 
@@ -119,19 +134,6 @@ trait Target {
   unsafe fn free(&mut self, ptr: NonNull<u8>, layout: Layout);
   /// The thread is done with it.
   fn leave(&mut self) {}
-}
-
-struct Direct<'a, C: Config>(&'a SyncArena<'static, C>);
-impl<C: Config> Target for Direct<'_, C> {
-  #[inline(always)]
-  fn alloc(&mut self, layout: Layout) -> NonNull<u8> {
-    self.0.allocate(layout).unwrap().cast()
-  }
-  #[inline(always)]
-  unsafe fn free(&mut self, ptr: NonNull<u8>, layout: Layout) {
-    // SAFETY: The caller promises the same.
-    unsafe { self.0.deallocate(ptr, layout) }
-  }
 }
 
 struct Tls<'a, C: Config, W: Way>(Threaded<'a, C, W>);
@@ -309,15 +311,24 @@ impl<T: Target, const QUEUE: bool, const SMALL: bool> Work for Table<T, QUEUE, S
   }
 }
 
-/// Allocates so many blocks, and frees them all: the last one first, or in the order of allocation if `FIFO`.
-struct Burst<T, const FIFO: bool, const POWERS: bool> {
+/// Allocates so many blocks, and frees them all.
+struct Burst<T, const ORDER: u8, const POWERS: bool> {
   target: T,
   blocks: Vec<Block>,
+  /// A random order.
+  order: Vec<u32>,
   rng: SplitMix64,
   len: usize,
 }
 
-impl<T: Target, const FIFO: bool, const POWERS: bool> Work for Burst<T, FIFO, POWERS> {
+/// The last one first.
+const REVERSE: u8 = 0;
+/// In the order of allocation.
+const SAME: u8 = 1;
+/// In a random order, the same one each time.
+const RANDOM: u8 = 2;
+
+impl<T: Target, const ORDER: u8, const POWERS: bool> Work for Burst<T, ORDER, POWERS> {
   #[inline(never)]
   fn run(&mut self, pairs: usize) {
     for _ in 0..pairs.div_ceil(self.len) {
@@ -329,10 +340,15 @@ impl<T: Target, const FIFO: bool, const POWERS: bool> Work for Burst<T, FIFO, PO
         };
         self.blocks.push(block);
       }
-      if FIFO {
+      if ORDER == SAME {
         for block in &self.blocks {
           // SAFETY: Each block is freed once, and the list is cleared below.
           unsafe { block.free(&mut self.target) };
+        }
+      } else if ORDER == RANDOM {
+        for &at in &self.order {
+          // SAFETY: As above. The order has each place once.
+          unsafe { self.blocks[at as usize].free(&mut self.target) };
         }
       } else {
         for block in self.blocks.iter().rev() {
@@ -349,13 +365,19 @@ impl<T: Target, const FIFO: bool, const POWERS: bool> Work for Burst<T, FIFO, PO
   }
 }
 
-fn burst<T: Target, const FIFO: bool, const POWERS: bool>(
+fn burst<T: Target, const ORDER: u8, const POWERS: bool>(
   target: T,
   len: usize,
-) -> Burst<T, FIFO, POWERS> {
+) -> Burst<T, ORDER, POWERS> {
+  let mut rng = SplitMix64(0x5241_5245_4E41_0011);
+  let mut order: Vec<u32> = (0..len as u32).collect();
+  for at in (1..len).rev() {
+    order.swap(at, rng.next() as usize % (at + 1));
+  }
   Burst {
     target,
     blocks: Vec::with_capacity(len),
+    order,
     rng: SplitMix64(0x5241_5245_4E41_0007),
     len,
   }
@@ -365,9 +387,11 @@ fn work<'a, T: Target + 'a>(row: &str, target: T) -> Box<dyn Work + 'a> {
   match row {
     "own-4096" => Box::new(Table::<T, false, false>::new(target, 4096)),
     "small-4096" => Box::new(Table::<T, false, true>::new(target, 4096)),
-    "burst-32" => Box::new(burst::<T, false, false>(target, 32)),
-    "burst-1000" => Box::new(burst::<T, true, false>(target, 1000)),
-    "deep-10000" => Box::new(burst::<T, false, true>(target, 10_000)),
+    "burst-32" => Box::new(burst::<T, REVERSE, false>(target, 32)),
+    "burst-1000" => Box::new(burst::<T, SAME, false>(target, 1000)),
+    "deep-10000" => Box::new(burst::<T, REVERSE, true>(target, 10_000)),
+    "fifo-10000" => Box::new(burst::<T, SAME, true>(target, 10_000)),
+    "random-10000" => Box::new(burst::<T, RANDOM, true>(target, 10_000)),
     other => panic!("no row {other}"),
   }
 }
@@ -375,12 +399,11 @@ fn work<'a, T: Target + 'a>(row: &str, target: T) -> Box<dyn Work + 'a> {
 fn start<'a>(name: &str, row: &str, home: &'a Home) -> Box<dyn Work + 'a> {
   let list = || home.list.as_ref().unwrap();
   let bits = || home.bits.as_ref().unwrap();
+  let rewind = || home.rewind.as_ref().unwrap();
   match name {
-    "S0" => work(row, Direct(list())),
-    "S3-map" => work(row, Tls(Threaded::<_, Drawers>::new(list()))),
-    "S3-map-bits" => work(row, Tls(Threaded::<_, Drawers>::new(bits()))),
-    "S3-runs" | "S3-runs-keep" => work(row, Tls(Threaded::<_, InRuns>::new(list()))),
-    "S3-runs-bits" | "S3-runs-bits-keep" => work(row, Tls(Threaded::<_, InRuns>::new(bits()))),
+    "S3-runs-bits-16" => work(row, Tls(Threaded::<_, InRuns>::new(bits()))),
+    "S3-runs" => work(row, Tls(Threaded::<_, InRuns>::new(list()))),
+    name if name.starts_with("S3-rewind") => work(row, Tls(Threaded::<_, InRuns>::new(rewind()))),
     "mimalloc3" => work(row, Foreign(mimalloc::MiMalloc)),
     "jemalloc" => work(row, Foreign(tikv_jemallocator::Jemalloc)),
     other => panic!("no target {other}"),
