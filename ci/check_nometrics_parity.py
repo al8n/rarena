@@ -48,22 +48,22 @@ class Row:
 # `memcpy` by the processor. A new one is a decision: it gets a commit that says what it buys, and in that
 # pull request the ceiling alone holds the row.
 ROWS = (
-    Row("W1[Freelist]", "w1_slab", "rarena_w1_freelist_hot", "--callgrind", 146_000, 196_000),
-    Row("W1[Bitmap]", "w1_slab", "rarena_w1_bitmap_hot", "--callgrind-bitmap", 205_000, 213_000),
-    Row("W1[Hybrid]", "w1_slab", "rarena_w1_hybrid_hot", "--callgrind-hybrid", 178_000, 207_000),
+    Row("W1[Freelist]", "w1_slab", "rarena_w1_freelist_hot", "--callgrind", 142_000, 157_000),
+    Row("W1[Bitmap]", "w1_slab", "rarena_w1_bitmap_hot", "--callgrind-bitmap", 153_000, 164_000),
+    Row("W1[Hybrid]", "w1_slab", "rarena_w1_hybrid_hot", "--callgrind-hybrid", 144_000, 159_000),
     # The bench has this one without metrics only, and it is not compared with the stripped copy.
-    Row("W1[Hybrid, TLS handle]", "w1_slab", "rarena_w1_tls_hybrid_hot", "--callgrind-tls", 186_000, None),
-    Row("W2[Freelist]", "w2_churn", "rarena_w2_freelist_hot", "--callgrind", 493_000, 664_000),
-    Row("W2[Bitmap]", "w2_churn", "rarena_w2_bitmap_hot", "--callgrind-bitmap", 659_000, 721_000),
-    Row("W2[Hybrid]", "w2_churn", "rarena_w2_hybrid_hot", "--callgrind-hybrid", 591_000, 685_000),
+    Row("W1[Hybrid, TLS handle]", "w1_slab", "rarena_w1_tls_hybrid_hot", "--callgrind-tls", 179_000, None),
+    Row("W2[Freelist]", "w2_churn", "rarena_w2_freelist_hot", "--callgrind", 358_000, 399_000),
+    Row("W2[Bitmap]", "w2_churn", "rarena_w2_bitmap_hot", "--callgrind-bitmap", 387_000, 418_000),
+    Row("W2[Hybrid]", "w2_churn", "rarena_w2_hybrid_hot", "--callgrind-hybrid", 380_000, 410_000),
     # An arena that is full, as a cache has it: it refuses again and again.
     Row("W2[Hybrid, full]", "w2_churn", "rarena_w2_full_hot", "--callgrind-full", 21_707_000, 23_444_000),
     Row("W3", "w3_epoch", "rarena_w3_hot", "--callgrind", 112_000, 148_000),
     Row("W3[Hybrid::epoch]", "w3_epoch", "rarena_w3_hybrid_hot", "--callgrind-hybrid", 112_000, 207_000),
     Row("W4", "w4_tlsf", "rarena_w4_hot", "--callgrind", 172_000, 185_000),
-    Row("W4[Hybrid]", "w4_tlsf", "rarena_w4_hybrid_hot", "--callgrind-hybrid", 132_000, 152_000),
+    Row("W4[Hybrid]", "w4_tlsf", "rarena_w4_hybrid_hot", "--callgrind-hybrid", 103_000, 109_000),
     Row("W5", "w5_overaligned", "rarena_w5_hot", "--callgrind", 1_183_000, 1_282_000),
-    Row("W5[Hybrid]", "w5_overaligned", "rarena_w5_hybrid_hot", "--callgrind-hybrid", 1_106_000, 1_252_000),
+    Row("W5[Hybrid]", "w5_overaligned", "rarena_w5_hybrid_hot", "--callgrind-hybrid", 681_000, 768_000),
     Row("W6[SyncHybrid 1T]", "w6_concurrent", "rarena_w6_sync_hybrid_hot", "--callgrind", 407_000, 420_000),
 )
 
