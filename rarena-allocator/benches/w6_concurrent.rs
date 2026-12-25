@@ -262,12 +262,22 @@ impl<C: Config> W6Target for SyncArena<'static, C> {
   }
 }
 
+/// Pages that know their free slots by bits.
+struct WithBits;
+
+impl rarena_allocator::mem::Config for WithBits {
+  type Engines = Hybrid;
+  type Metrics = rarena_allocator::mem::NoMetrics;
+  const SLOT_TRACKER: rarena_allocator::mem::SlotTracker =
+    rarena_allocator::mem::SlotTracker::Bitmap;
+}
+
 /// A spike: a shared arena with drawers behind thread-local storage.
 struct WithDrawers(
   rarena_allocator::mem::threads::Threaded<
     'static,
-    Hybrid,
-    rarena_allocator::mem::threads::Drawered<65536, true, false>,
+    WithBits,
+    rarena_allocator::mem::threads::InRuns,
   >,
 );
 
@@ -1851,7 +1861,10 @@ fn main() {
       }
       // The threads of the runner end without emptying their drawers, so this arena is never dropped.
       "drawers" => {
-        let arena = Box::leak(Box::new(SyncHybridArena::try_new(w6_options()).unwrap()));
+        let opts = w6_options()
+          .with_slab(rarena_allocator::mem::SlabOptions::new().with_empty_page_cache_limit(8));
+        let arena = rarena_allocator::mem::SyncArena::try_new(opts).unwrap();
+        let arena = Box::leak(Box::new(arena));
         let target = WithDrawers(rarena_allocator::mem::threads::Threaded::new(arena));
         run_abba_for(Arc::new(target), &contender, max_blocks, samples, |_| {});
       }

@@ -19,43 +19,27 @@ use core::{
 use std::{sync::Mutex, thread, time::Duration, time::Instant};
 
 use rarena_allocator::mem::{
-  BackingKind, EpochOptions, Hybrid, MemoryOptions, Options, PreFault, SyncHybridArena,
-  SyncOptions, TlsfOptions,
-  threads::{Drawered, ThreadHandle, Threaded, Way},
+  BackingKind, Config, EpochOptions, Hybrid, MemoryOptions, NoMetrics, Options, PreFault,
+  SlabOptions, SlotTracker, SyncArena, SyncOptions, TlsfOptions,
+  threads::{InRuns, ThreadHandle, Threaded, Way},
 };
 
-type Arena = SyncHybridArena<'static>;
+/// Pages that know their free slots by bits.
+struct Bits;
 
-/// A shard of its own, and no drawers.
-type Alone = Drawered<0, false, true>;
-/// Drawers of up to 64 blocks and 64 KiB. A free knows the class from the layout.
-type Drawers = Drawered<65536, false, false>;
-/// The same, and a free looks the class up.
-type DrawersMap = Drawered<65536, true, false>;
-/// The same as `Drawers`, over a shard whose lock is held.
-type DrawersHeld = Drawered<65536, false, true>;
-/// Drawers of up to 16 KiB.
-type DrawersSmall = Drawered<16384, false, false>;
+impl Config for Bits {
+  type Engines = Hybrid;
+  type Metrics = NoMetrics;
+  const SLOT_TRACKER: SlotTracker = SlotTracker::Bitmap;
+}
 
-/// Drawers of up to 32 KiB.
-type DrawersMiddle = Drawered<32768, false, false>;
+type Arena = SyncArena<'static, Bits>;
 
-const TARGETS: [&str; 11] = [
-  "S0",
-  "S1",
-  "S2",
-  "S2-map",
-  "S2-held",
-  "S2-32k",
-  "S2-16k",
-  "S3",
-  "S3-map",
-  "mimalloc3",
-  "jemalloc",
-];
+const TARGETS: [&str; 5] = ["S0", "S2-final", "S3-final", "mimalloc3", "jemalloc"];
 
 fn arena(bytes: usize) -> Arena {
   let opts = Options::new()
+    .with_slab(SlabOptions::new().with_empty_page_cache_limit(8))
     .with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AnonymousMmap)
@@ -65,7 +49,7 @@ fn arena(bytes: usize) -> Arena {
     .with_epoch(EpochOptions::new().with_chunk_size(1 << 20))
     .with_tlsf(TlsfOptions::new().with_span_size(4 << 20))
     .with_sync(SyncOptions::new().with_max_shards(8));
-  SyncHybridArena::try_new(opts).unwrap()
+  SyncArena::try_new(opts).unwrap()
 }
 
 /// One thread's way to an allocator.
@@ -102,7 +86,7 @@ impl Local for Direct<'_> {
   }
 }
 
-struct Handle<'a, W: Way>(ThreadHandle<'a, Hybrid, W>);
+struct Handle<'a, W: Way>(ThreadHandle<'a, Bits, W>);
 impl<W: Way> Local for Handle<'_, W> {
   fn try_alloc(&mut self, layout: Layout) -> Option<NonNull<u8>> {
     self.0.allocate(layout).ok().map(NonNull::cast)
@@ -121,7 +105,7 @@ impl<W: Way> Local for Handle<'_, W> {
   }
 }
 
-struct Tls<'a, W: Way>(Threaded<'a, Hybrid, W>);
+struct Tls<'a, W: Way>(Threaded<'a, Bits, W>);
 impl<W: Way> Local for Tls<'_, W> {
   fn try_alloc(&mut self, layout: Layout) -> Option<NonNull<u8>> {
     self.0.allocate(layout).ok().map(NonNull::cast)
@@ -401,36 +385,12 @@ macro_rules! with_target {
         let $local = Direct($arena);
         $run
       }
-      "S1" => {
-        let $local = Handle::<Alone>(ThreadHandle::new($arena).unwrap());
+      "S2-final" => {
+        let $local = Handle::<InRuns>(ThreadHandle::new($arena).unwrap());
         $run
       }
-      "S2" => {
-        let $local = Handle::<Drawers>(ThreadHandle::new($arena).unwrap());
-        $run
-      }
-      "S2-map" => {
-        let $local = Handle::<DrawersMap>(ThreadHandle::new($arena).unwrap());
-        $run
-      }
-      "S2-held" => {
-        let $local = Handle::<DrawersHeld>(ThreadHandle::new($arena).unwrap());
-        $run
-      }
-      "S2-32k" => {
-        let $local = Handle::<DrawersMiddle>(ThreadHandle::new($arena).unwrap());
-        $run
-      }
-      "S2-16k" => {
-        let $local = Handle::<DrawersSmall>(ThreadHandle::new($arena).unwrap());
-        $run
-      }
-      "S3" => {
-        let $local = Tls::<Drawers>(Threaded::new($arena));
-        $run
-      }
-      "S3-map" => {
-        let $local = Tls::<DrawersMap>(Threaded::new($arena));
+      "S3-final" => {
+        let $local = Tls::<InRuns>(Threaded::new($arena));
         $run
       }
       "mimalloc3" => {
