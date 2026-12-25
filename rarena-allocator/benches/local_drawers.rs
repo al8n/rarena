@@ -489,7 +489,7 @@ fn main() {
       } else {
         TARGETS.to_vec()
       };
-      run_steady(&names, 61, 60_000);
+      run_steady(&names, 150, 65_536);
     }
     Some("--count") => {
       let mut work = start(arg(1).unwrap(), arg(2).unwrap());

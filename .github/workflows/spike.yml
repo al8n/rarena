@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup toolchain install 1.100.0 --no-self-update --profile minimal && rustup default 1.100.0
       - run: cargo bench -p rarena-allocator --bench local_drawers -- --verify
-      - run: cargo test -p rarena-allocator --lib mem::
+      - run: 'cargo test -p rarena-allocator --lib mem::'
       - name: The same with the address sanitizer over the global allocator's memory
         if: always()
         run: |
