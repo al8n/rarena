@@ -106,7 +106,7 @@ fn c8_c9_tls_full_lifecycle_reinit_and_detailed_metrics() {
     // SAFETY: p is live with l64.
     unsafe { p.cast::<u8>().as_ptr().write_bytes(0x2A, 64) };
     assert_eq!(live_blocks(TlsLifecycle.try_destroy()), 1);
-    let busy = TlsLifecycle.with(|arena| arena.try_reset_all()).unwrap();
+    let busy = TlsLifecycle.with(|arena| arena.try_reset_epochs()).unwrap();
     assert_eq!(busy.unwrap_err().live_allocs(), 1);
 
     // SAFETY: p is live with l64.
@@ -130,9 +130,11 @@ fn c8_c9_tls_full_lifecycle_reinit_and_detailed_metrics() {
     // SAFETY: p is live with l128.
     unsafe { h.deallocate(p.cast(), l128) };
     TlsLifecycle.with(|arena| arena.advance_epoch()).unwrap();
-    TlsLifecycle.with(|arena| arena.reset_idle()).unwrap();
     TlsLifecycle
-      .with(|arena| arena.try_reset_all())
+      .with(|arena| arena.reset_idle_epochs())
+      .unwrap();
+    TlsLifecycle
+      .with(|arena| arena.try_reset_epochs())
       .unwrap()
       .unwrap();
     let _ = TlsLifecycle
@@ -561,8 +563,8 @@ fn tls_dual_view_composite_lifecycle_and_handles() {
     TlsHybrid
       .with(|arena| {
         arena.advance_epoch();
-        arena.reset_idle();
-        arena.try_reset_all().unwrap();
+        arena.reset_idle_epochs();
+        arena.try_reset_epochs().unwrap();
         arena.purge(PurgeMode::ToPool);
         assert_eq!(arena.take_diagnostics().purge_calls(), 1);
       })
@@ -608,7 +610,7 @@ fn tls_dual_view_composite_lifecycle_and_handles() {
       .with(|arena| arena.set_tlsf_empty_span_cache_limit(0))
       .unwrap();
     TlsTlsfEpoch
-      .with(|arena| arena.try_reset_all())
+      .with(|arena| arena.try_reset_epochs())
       .unwrap()
       .unwrap();
     TlsTlsfEpoch.try_destroy().expect("destroy tlsf+epoch");
@@ -628,7 +630,7 @@ fn tls_dual_view_composite_lifecycle_and_handles() {
       .with(|arena| arena.set_slab_empty_page_cache_limit(0))
       .unwrap();
     TlsSlabEpoch
-      .with(|arena| arena.try_reset_all())
+      .with(|arena| arena.try_reset_epochs())
       .unwrap()
       .unwrap();
     TlsSlabEpoch.try_destroy().expect("destroy slab+epoch");

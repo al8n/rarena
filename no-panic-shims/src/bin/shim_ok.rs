@@ -60,8 +60,8 @@ fn exercise_local_external_no_metrics(
   }
 
   arena.advance_epoch();
-  arena.reset_idle();
-  let _ = arena.try_reset_all();
+  arena.reset_idle_epochs();
+  let _ = arena.try_reset_epochs();
   let s = arena.stats();
   acc = acc.wrapping_add(s.pool().usable_bytes());
   let d = arena.take_diagnostics();
@@ -110,8 +110,8 @@ fn exercise_local_external_detailed(
     unsafe { arena.deallocate(p.cast(), cur) };
   }
   arena.advance_epoch();
-  arena.reset_idle();
-  let _ = arena.try_reset_all();
+  arena.reset_idle_epochs();
+  let _ = arena.try_reset_epochs();
   let s = arena.stats();
   acc = acc.wrapping_add(s.total_live_allocs());
   if let Some(m) = s.metrics() {
@@ -184,7 +184,7 @@ fn exercise_local_mmap(sz1: usize, align: usize) -> usize {
     unsafe { arena.deallocate(p.cast(), l1) };
   }
   arena.advance_epoch();
-  arena.reset_idle();
+  arena.reset_idle_epochs();
   let r = arena.purge(PurgeMode::ReleasePhysical);
   acc = acc.wrapping_add(r.advised_attempted_bytes());
   acc
@@ -594,7 +594,7 @@ fn exercise_composite_external(
     }
     let _ = arena.set_tlsf_empty_span_cache_limit(0);
     arena.advance_epoch();
-    let _ = arena.try_reset_all();
+    let _ = arena.try_reset_epochs();
     let _ = arena.purge(PurgeMode::ToPool);
   }
 
@@ -634,8 +634,8 @@ fn exercise_composite_external(
     let _ = arena.set_slab_empty_page_cache_limit(1);
     let _ = arena.set_tlsf_empty_span_cache_limit(1);
     arena.advance_epoch();
-    arena.reset_idle();
-    let _ = arena.try_reset_all();
+    arena.reset_idle_epochs();
+    let _ = arena.try_reset_epochs();
     let _ = arena.stats();
     let _ = arena.take_diagnostics();
     let _ = arena.purge(PurgeMode::ReleasePhysical);
@@ -775,8 +775,8 @@ mod tls_shims {
         unsafe { handle.deallocate(p.cast(), cur) };
       }
       let _ = TlsNoMetrics.with(|arena| arena.advance_epoch());
-      let _ = TlsNoMetrics.with(|arena| arena.reset_idle());
-      let _ = TlsNoMetrics.with(|arena| arena.try_reset_all());
+      let _ = TlsNoMetrics.with(|arena| arena.reset_idle_epochs());
+      let _ = TlsNoMetrics.with(|arena| arena.try_reset_epochs());
       let _ = TlsNoMetrics.with(|arena| arena.stats());
       let _ = TlsNoMetrics.with(|arena| arena.take_diagnostics());
       let _ = TlsNoMetrics.with(|arena| arena.purge(PurgeMode::ToPool));
@@ -1038,8 +1038,8 @@ mod tls_shims {
       let _ = TlsHybridNoMetrics.with(|arena| arena.set_tlsf_empty_span_cache_limit(1));
       let _ = TlsHybridNoMetrics.with(|arena| {
         arena.advance_epoch();
-        arena.reset_idle();
-        let _ = arena.try_reset_all();
+        arena.reset_idle_epochs();
+        let _ = arena.try_reset_epochs();
         let _ = arena.stats();
         let _ = arena.take_diagnostics();
         arena.purge(PurgeMode::ToPool)
@@ -1352,8 +1352,8 @@ fn exercise_sync_external_epoch(buf: &mut [MaybeUninit<u8>], sz1: usize, align: 
       unsafe { view.deallocate(p.cast(), l1) };
     }
     arena.advance_epoch();
-    arena.reset_idle();
-    let _ = arena.try_reset_all();
+    arena.reset_idle_epochs();
+    let _ = arena.try_reset_epochs();
     let _ = arena.try_destroy();
   }
   acc
@@ -1428,8 +1428,8 @@ fn exercise_sync_hybrid_owned_fallback_detailed(sz1: usize, sz2: usize, align: u
       unsafe { arena.deallocate(p.cast(), l1) };
     }
     arena.advance_epoch();
-    arena.reset_idle();
-    let _ = arena.try_reset_all();
+    arena.reset_idle_epochs();
+    let _ = arena.try_reset_epochs();
     let _ = arena.try_destroy();
   }
 

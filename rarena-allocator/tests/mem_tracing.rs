@@ -125,8 +125,8 @@ fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
     unsafe { arena2.deallocate(p2.cast(), l64) };
 
     arena1.advance_epoch();
-    arena1.reset_idle();
-    arena1.try_reset_all().unwrap();
+    arena1.reset_idle_epochs();
+    arena1.try_reset_epochs().unwrap();
     let stats = arena1.stats();
     let report = arena1.purge(PurgeMode::ToPool);
     let diag = arena1.take_diagnostics();
@@ -201,8 +201,8 @@ fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
     hybrid.set_slab_empty_page_cache_limit(1);
     hybrid.set_tlsf_empty_span_cache_limit(1);
     hybrid.advance_epoch();
-    hybrid.reset_idle();
-    hybrid.try_reset_all().unwrap();
+    hybrid.reset_idle_epochs();
+    hybrid.try_reset_epochs().unwrap();
     let _ = hybrid.purge(PurgeMode::ToPool);
     let _ = hybrid.take_diagnostics();
     drop(hybrid);
@@ -226,8 +226,8 @@ fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
       let _ = sync_arena.set_slab_empty_page_cache_limit(1);
       let _ = sync_arena.set_tlsf_empty_span_cache_limit(1);
       sync_arena.advance_epoch();
-      sync_arena.reset_idle();
-      sync_arena.try_reset_all().unwrap();
+      sync_arena.reset_idle_epochs();
+      sync_arena.try_reset_epochs().unwrap();
       let _ = sync_arena.purge(PurgeMode::ToPool);
       let diag_snap = sync_arena.take_diagnostics();
       drop(sync_arena);

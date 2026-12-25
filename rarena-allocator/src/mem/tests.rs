@@ -889,7 +889,7 @@ fn huge_page_policy_explicit_shift_validation() {
         .with_huge_page_fallback(HugePageFallback::Regular),
     );
     #[cfg(all(feature = "std", not(target_family = "wasm")))]
-    let refusal = InitError::InvalidOptions(BadOption::new("memory.huge_pages"));
+    let refusal = InitError::InvalidOption(BadOption::new("memory.huge_pages"));
     #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
     let refusal = MemoryOptions::BAD_BACKING;
     assert_eq!(opts.validate_config(16, true, true), Err(refusal));
@@ -1563,9 +1563,9 @@ fn hybrid_cross_engine_shadow_fuzzer() {
         }
         8 => match rng.next() % 5 {
           0 => arena.advance_epoch(),
-          1 => arena.reset_idle(),
+          1 => arena.reset_idle_epochs(),
           2 => {
-            let _ = arena.try_reset_all();
+            let _ = arena.try_reset_epochs();
           }
           3 => {
             let _ = arena.purge(PurgeMode::ToPool);
@@ -1604,7 +1604,7 @@ fn hybrid_cross_engine_shadow_fuzzer() {
     }
     assert_eq!(live_bytes, 0);
     let _ = arena.purge(PurgeMode::ToPool);
-    arena.try_reset_all().unwrap();
+    arena.try_reset_epochs().unwrap();
     arena.verify_invariants();
     let st = arena.stats();
     assert_eq!(st.region_live_allocs(), 0);

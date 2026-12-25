@@ -945,7 +945,7 @@ impl<S, M> Drop for OwnedShards<S, M> {
   }
 }
 
-/// The shards of an arena while [`Self::with`] holds all their locks, for `try_reset_all()`.
+/// The shards of an arena while [`Self::with`] holds all their locks, for `try_reset_epochs()`.
 #[cfg(not(all(loom, test)))]
 struct LockedShards<'a, S, M> {
   shards: &'a [ShardSlot<S, M>],
@@ -3115,7 +3115,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
     }
   }
 
-  pub(crate) fn reset_idle(&self) {
+  pub(crate) fn reset_idle_epochs(&self) {
     for slot in self.shards.as_slice() {
       slot
         .lock
@@ -3123,7 +3123,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
     }
   }
 
-  pub(crate) fn try_reset_all(&self) -> Result<(), Busy> {
+  pub(crate) fn try_reset_epochs(&self) -> Result<(), Busy> {
     let shards = self.shards.as_slice();
     LockedShards::with(shards, |locked| {
       // Phase 1: Verify zero live epoch allocations across all shards BEFORE any mutation.
@@ -3337,20 +3337,20 @@ impl<'a, C: Config> SyncArena<'a, C> {
   }
 
   /// Makes the chunks of past epochs that have no live block ready for new ones.
-  pub fn reset_idle(&self)
+  pub fn reset_idle_epochs(&self)
   where
     C::Engines: HasEpoch,
   {
-    self.cell.reset_idle();
+    self.cell.reset_idle_epochs();
   }
 
   /// Empties the epoch engines of all shards, if none of their blocks is live. Otherwise they stay as
   /// they are.
-  pub fn try_reset_all(&self) -> Result<(), Busy>
+  pub fn try_reset_epochs(&self) -> Result<(), Busy>
   where
     C::Engines: HasEpoch,
   {
-    self.cell.try_reset_all()
+    self.cell.try_reset_epochs()
   }
 }
 

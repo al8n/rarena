@@ -663,11 +663,11 @@ impl<C: Config> Backend for LocalInner<'_, C> {
     self.epoch.advance_epoch(&mut self.pool);
   }
 
-  fn reset_idle(&mut self) {
+  fn reset_idle_epochs(&mut self) {
     self.epoch.reset_idle(&mut self.pool);
   }
 
-  fn try_reset_all(&mut self) -> Result<(), Busy> {
+  fn try_reset_epochs(&mut self) -> Result<(), Busy> {
     self.epoch.try_reset_all(&mut self.pool)
   }
 
