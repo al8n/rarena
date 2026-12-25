@@ -37,6 +37,7 @@ use super::{
 };
 
 mod inner;
+pub mod keep;
 
 pub use inner::{LocalInner, LocalTlsf};
 
@@ -70,6 +71,10 @@ pub trait Backend: Sized {
   fn footprint(opts: &Options, control: usize) -> Result<Footprint, InitError>;
   #[cfg(any(feature = "std", feature = "alloc"))]
   fn zero_on_free(&self) -> bool;
+  /// For a spike: where the first granule is, how many there are, and the class of each page.
+  fn class_map(&self) -> (usize, usize, *const u8) {
+    (0, 0, core::ptr::null())
+  }
   fn bounds(&self) -> (NonNull<u8>, usize);
   #[inline]
   fn in_region(&self, addr: usize) -> bool {

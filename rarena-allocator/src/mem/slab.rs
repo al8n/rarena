@@ -503,6 +503,8 @@ pub struct SlabEngine<C> {
   empty_count: [u32; MAX_SLAB_CLASSES],
   /// The sum of `empty_count`.
   empty_pages: u32,
+  /// The class of the page in each granule.
+  classes: std::vec::Vec<u8>,
   _config: PhantomData<C>,
 }
 
@@ -540,8 +542,13 @@ impl<C: Config> SlabEngine<C> {
       empty_head: [DESC_NONE; MAX_SLAB_CLASSES],
       empty_count: [0; MAX_SLAB_CLASSES],
       empty_pages: 0,
+      classes: std::vec![super::config::LUT_NONE; pool.num_data_granules() as usize],
       _config: PhantomData,
     })
+  }
+
+  pub(crate) fn classes(&self) -> *const u8 {
+    self.classes.as_ptr()
   }
 
   #[inline(always)]
@@ -766,6 +773,7 @@ impl<C: Config> SlabEngine<C> {
     }
     #[cfg(not(rarena_asan_poison))]
     let _ = page_base;
+    self.classes[granule_start as usize] = super::config::LUT_NONE;
     pool.release_span(granule_start, 1);
     // SAFETY: `pid` is unlinked from all lists and its PageMap entry has been cleared.
     unsafe { self.descriptors.retire_id(pid) };
@@ -855,6 +863,9 @@ impl<C: Config> SlabEngine<C> {
       pid,
       PageListState::Partial,
     );
+    // SAFETY: `pid` is a Live descriptor just linked at `partial_head[cls]`.
+    let granule_start = unsafe { self.descriptors.get(pid) }.granule_start;
+    self.classes[granule_start as usize] = cls as u8;
     // SAFETY: `pid` is a Live descriptor just linked at `partial_head[cls]`.
     let meta_ptr = unsafe { self.meta_ptr_fast(pid) };
     self.set_partial_cache_ptr(cls, Some(meta_ptr));

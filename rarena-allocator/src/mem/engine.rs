@@ -231,6 +231,11 @@ pub trait Engine<C: Config>: Sized {
     None
   }
 
+  /// The class of the page in each granule, for a spike.
+  fn classes(&self) -> *const u8 {
+    core::ptr::null()
+  }
+
   /// Whether the engine can have kept something for this block that `allocate_at_hand` does not see.
   #[inline(always)]
   fn may_fit(_layout: Layout) -> bool {
@@ -524,6 +529,10 @@ impl<C: Config> Engine<C> for SlabEngine<C> {
   #[inline]
   fn live_allocs(&self) -> usize {
     self.slab_region_live_allocs()
+  }
+
+  fn classes(&self) -> *const u8 {
+    SlabEngine::classes(self)
   }
 
   fn meta_bytes(&self) -> usize {

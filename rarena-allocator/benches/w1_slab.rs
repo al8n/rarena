@@ -6,6 +6,7 @@ use core::{
 };
 use std::{alloc::Global, time::Instant};
 
+use rarena_allocator::mem::keep::{Arrays, Keep, Keeping, Lists};
 use rarena_allocator::mem::{
   BackingKind, Config, EpochOptions, Hybrid, LocalArena, LocalHybridArena, LocalSlabArena,
   MemoryOptions, MetricsSnapshot, Options, Slab, TlsfOptions,
@@ -81,6 +82,19 @@ trait W1Target {
   /// # Safety
   /// `ptr` must be a live block allocated from `self` with `layout`.
   unsafe fn dealloc(&mut self, ptr: NonNull<u8>, layout: Layout);
+}
+
+impl<K: Keep> W1Target for Keeping<'_, Hybrid, K> {
+  #[inline(always)]
+  fn alloc(&mut self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
+    Allocator::allocate(self, layout).map(NonNull::cast)
+  }
+
+  #[inline(always)]
+  unsafe fn dealloc(&mut self, ptr: NonNull<u8>, layout: Layout) {
+    // SAFETY: forwarded unchanged.
+    unsafe { Allocator::deallocate(self, ptr, layout) };
+  }
 }
 
 impl<C: Config> W1Target for LocalArena<'_, C> {
@@ -510,6 +524,17 @@ fn run_abba_for_tracker<const BITMAP: bool>(contender: &str, max_blocks: usize, 
   );
 }
 
+fn run_abba_for_keeping<K: Keep>(contender: &str, max_blocks: usize, samples: usize) {
+  let arena = LocalHybridArena::try_new(make_hybrid_opts()).expect("rarena hybrid init");
+  run_abba_target(
+    &mut Keeping::<Hybrid, K>::new(arena),
+    |a| assert_eq!(a.stats().region_live_allocs(), 0),
+    contender,
+    max_blocks,
+    samples,
+  );
+}
+
 fn run_abba_for_hybrid<const BITMAP: bool>(contender: &str, max_blocks: usize, samples: usize) {
   let mut rarena =
     LocalArena::<Tracked<Hybrid, BITMAP>>::try_new(make_hybrid_opts()).expect("rarena hybrid init");
@@ -798,6 +823,9 @@ fn main() {
       "freelist" => run_abba_for_tracker::<false>(&contender, max_blocks, samples),
       "bitmap" => run_abba_for_tracker::<true>(&contender, max_blocks, samples),
       "hybrid" => run_abba_for_hybrid::<false>(&contender, max_blocks, samples),
+      "arrays-64" => run_abba_for_keeping::<Arrays<64>>(&contender, max_blocks, samples),
+      "arrays-16" => run_abba_for_keeping::<Arrays<16>>(&contender, max_blocks, samples),
+      "lists-64" => run_abba_for_keeping::<Lists<64>>(&contender, max_blocks, samples),
       "hybrid-bitmap" => run_abba_for_hybrid::<true>(&contender, max_blocks, samples),
       other => panic!("unsupported variant: {other}"),
     }

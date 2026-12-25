@@ -404,6 +404,14 @@ impl<C: Config> Backend for LocalInner<'_, C> {
     }
   }
 
+  fn class_map(&self) -> (usize, usize, *const u8) {
+    (
+      self.region.usable_base.addr().get() + self.pool.metadata_bytes(),
+      self.pool.num_data_granules() as usize,
+      self.slab.classes(),
+    )
+  }
+
   #[inline]
   fn bounds(&self) -> (NonNull<u8>, usize) {
     (self.region.usable_base, self.region.usable_len)

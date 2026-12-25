@@ -63,6 +63,8 @@ pub use footprint::Footprint;
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub use handle::{ArenaHandle, Behind};
+#[doc(hidden)]
+pub use local::keep;
 pub use local::{
   LocalArena, LocalEpochArena, LocalHybridArena, LocalSlabArena, LocalSlabEpochArena,
   LocalSlabTlsfArena, LocalTlsfArena, LocalTlsfEpochArena,

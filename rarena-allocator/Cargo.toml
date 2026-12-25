@@ -149,3 +149,8 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(rarena_msan_neg)',
   'cfg(tarpaulin)',
 ] }
+
+[[bench]]
+name = "local_drawers"
+harness = false
+required-features = ["std", "mem"]
