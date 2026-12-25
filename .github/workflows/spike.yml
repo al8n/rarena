@@ -2,7 +2,7 @@ name: spike
 
 on:
   push:
-    branches: ['spike/threads-7']
+    branches: ['spike/threads-8']
 
 concurrency:
   group: spike-${{ github.ref }}
@@ -27,6 +27,7 @@ jobs:
         run: |
           cargo bench -p rarena-allocator --bench threads --profile dev -- --verify | tail -5
           cargo bench -p rarena-allocator --bench threads -- --verify | tail -5
+          cargo bench -p rarena-allocator --bench bursts --profile dev -- --verify | tail -5
       - name: The thread sanitizer on our own targets
         env: { RUSTFLAGS: "-Zsanitizer=thread" }
         run: cargo +nightly bench -Zbuild-std -p rarena-allocator --target x86_64-unknown-linux-gnu --bench threads -- --verify S0 S2-final S3-final | tail -5
@@ -51,6 +52,9 @@ jobs:
           cargo bench -p rarena-allocator --bench threads --no-run --message-format=json 2> build.log > build.json || { tail -80 build.log; exit 1; }
           bin="$(python3 -c 'import json; print([m["executable"] for l in open("build.json") if (m:=json.loads(l)).get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]=="threads"][-1])')"
           echo "BIN=$bin" >> "$GITHUB_ENV"
+          cargo bench -p rarena-allocator --bench bursts --no-run --message-format=json 2> build.log > build.json || { tail -80 build.log; exit 1; }
+          bin="$(python3 -c 'import json; print([m["executable"] for l in open("build.json") if (m:=json.loads(l)).get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]=="bursts"][-1])')"
+          echo "BURSTS=$bin" >> "$GITHUB_ENV"
           bash ci/cpu_model.sh; nproc; free -g | head -2; cat /sys/kernel/mm/transparent_hugepage/enabled
       - name: Warm and steady
         shell: bash
@@ -64,7 +68,7 @@ jobs:
           "$BIN" --grow S2-final 1 50000 | grep clock
           for round in $(seq 9); do
             for threads in 1 4; do
-              for target in S0 S3-final mimalloc3 jemalloc; do "$BIN" --grow "$target" "$threads" 50000 | grep grow >> grow.csv; done
+              for target in S3-list S3-bits S3-final mimalloc3 jemalloc; do "$BIN" --grow "$target" "$threads" 50000 | grep grow >> grow.csv; done
             done
           done
           wc -l grow.csv
@@ -77,31 +81,13 @@ jobs:
       - name: The tables
         if: success() || failure()
         run: python3 ci/spike/threads_table.py steady.csv grow.csv fill.csv | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Bursts
+        if: success() || failure()
+        shell: bash
+        run: |
+          set -o pipefail
+          "$BURSTS" --steady 200 65536 > bursts.csv
+          cat bursts.csv
       - name: The lines themselves
         if: success() || failure()
         run: cat steady.csv grow.csv fill.csv
-
-  w6a:
-    name: w6a (${{ matrix.os }})
-    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, ubuntu-24.04-arm] } }
-    runs-on: ${{ matrix.os }}
-    env:
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C llvm-args=-align-all-functions=6 -C target-cpu=native
-      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C llvm-args=-align-all-functions=6 -C target-cpu=native
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install 1.100.0 --no-self-update && rustup default 1.100.0
-      - name: Build
-        shell: bash
-        run: |
-          cargo bench -p rarena-allocator --bench w6_concurrent --no-run --message-format=json 2> build.log > build.json || { tail -80 build.log; exit 1; }
-          bin="$(python3 -c 'import json; print([m["executable"] for l in open("build.json") if (m:=json.loads(l)).get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]=="w6_concurrent"][-1])')"
-          echo "BIN=$bin" >> "$GITHUB_ENV"; bash ci/cpu_model.sh
-      - name: W6a as in the benchmarks, today's arena and the one with drawers
-        shell: bash
-        run: |
-          for variant in sync_hybrid drawers; do
-            for contender in mimalloc3 jemalloc; do
-              python3 ci/abba_w3.py --bench-bin "$BIN" --workload W6a_concurrent_mix --max-cv inf --label "W6a[$variant]" --variant $variant --contender $contender --blocks 14 --samples 50 --json-out "$variant-$contender.json" | tee -a "$GITHUB_STEP_SUMMARY"
-            done
-          done

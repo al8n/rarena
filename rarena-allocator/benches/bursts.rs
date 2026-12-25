@@ -35,15 +35,22 @@ impl Config for Rewind {
   const SPIKE_REWIND: bool = true;
 }
 
+/// Pages with bits that hand new slots out by a cursor, and have bits only for those that came back.
+struct Cursor;
+
+impl Config for Cursor {
+  type Engines = Hybrid;
+  type Metrics = NoMetrics;
+  const SLOT_TRACKER: SlotTracker = SlotTracker::Bitmap;
+  const SPIKE_CURSOR: bool = true;
+}
+
 /// `runs`: slots of one page go back together, and slots with bits come a word at a time. `rewind`: the same with
 /// such pages. The number says how many empty pages of each class a shard keeps, otherwise 2.
-const TARGETS: [&str; 8] = [
-  "S3-runs",
-  "S3-rewind",
-  "S3-rewind-4",
+const TARGETS: [&str; 5] = [
   "S3-rewind-8",
-  "S3-rewind-16",
-  "S3-runs-bits-16",
+  "S3-runs-bits-8",
+  "S3-cursor-8",
   "mimalloc3",
   "jemalloc",
 ];
@@ -84,6 +91,7 @@ struct Home {
   list: Option<SyncArena<'static, Hybrid>>,
   rewind: Option<SyncArena<'static, Rewind>>,
   bits: Option<SyncArena<'static, Bits>>,
+  cursor: Option<SyncArena<'static, Cursor>>,
 }
 
 impl Home {
@@ -99,6 +107,12 @@ impl Home {
         if name.contains("-bits") {
           return Self {
             bits: Some(arena(128 << 20, pages)),
+            ..Self::default()
+          };
+        }
+        if name.contains("-cursor") {
+          return Self {
+            cursor: Some(arena(128 << 20, pages)),
             ..Self::default()
           };
         }
@@ -122,7 +136,7 @@ impl Home {
         .as_ref()
         .map_or(0, |arena| arena.stats().region_live_allocs())
     }
-    of(&self.list) + of(&self.rewind) + of(&self.bits)
+    of(&self.list) + of(&self.rewind) + of(&self.bits) + of(&self.cursor)
   }
 }
 
@@ -400,8 +414,10 @@ fn start<'a>(name: &str, row: &str, home: &'a Home) -> Box<dyn Work + 'a> {
   let list = || home.list.as_ref().unwrap();
   let bits = || home.bits.as_ref().unwrap();
   let rewind = || home.rewind.as_ref().unwrap();
+  let cursor = || home.cursor.as_ref().unwrap();
   match name {
-    "S3-runs-bits-16" => work(row, Tls(Threaded::<_, InRuns>::new(bits()))),
+    "S3-runs-bits-8" => work(row, Tls(Threaded::<_, InRuns>::new(bits()))),
+    "S3-cursor-8" => work(row, Tls(Threaded::<_, InRuns>::new(cursor()))),
     "S3-runs" => work(row, Tls(Threaded::<_, InRuns>::new(list()))),
     name if name.starts_with("S3-rewind") => work(row, Tls(Threaded::<_, InRuns>::new(rewind()))),
     "mimalloc3" => work(row, Foreign(mimalloc::MiMalloc)),

@@ -172,6 +172,7 @@ impl SlabMeta {
       let cap = geom.slot_cap as usize;
       match geom.tier {
         BitmapTier::TierA => mask_low_bits(cap),
+        BitmapTier::TierB if C::SPIKE_CURSOR => 0,
         BitmapTier::TierB => mask_low_bits(bitmap_words(cap)),
         BitmapTier::TierC => mask_low_bits(geom.l1_words as usize),
       }
@@ -371,7 +372,7 @@ impl SlabAccess {
   /// # Safety
   /// `meta` is a Live descriptor of a page with bits in the descriptor (`TierA`) or in two levels (`TierB`).
   #[inline(always)]
-  pub(crate) unsafe fn take_bits(
+  pub(crate) unsafe fn take_bits<C: Config>(
     self,
     meta: &mut SlabMeta,
     out: &mut [core::mem::MaybeUninit<NonNull<u8>>],
@@ -408,7 +409,36 @@ impl SlabAccess {
       }
       meta.inline_bits &= meta.inline_bits - 1;
     }
+    if C::SPIKE_CURSOR {
+      while n < out.len() {
+        // SAFETY: As above.
+        let Some(off) = (unsafe { self.new_slot(meta) }) else {
+          break;
+        };
+        // SAFETY: The slot lies in the page.
+        out[n].write(unsafe { meta.page_base.byte_add(off) });
+        n += 1;
+      }
+    }
     n
+  }
+
+  /// A slot that the page has not handed out since it began. For a spike.
+  ///
+  /// # Safety
+  /// `meta` is a Live descriptor of a page with bits in two levels.
+  #[inline(always)]
+  unsafe fn new_slot(self, meta: &mut SlabMeta) -> Option<usize> {
+    let at = meta.bump_cursor;
+    if at == meta.slot_cap {
+      return None;
+    }
+    if at & 63 == 0 {
+      // SAFETY: `at >> 6` is a leaf word of the page. None of its slots has been handed out.
+      unsafe { self.write_bitmap_u64(meta.page_base, (at >> 6) as usize * 8, 0) };
+    }
+    meta.bump_cursor = at + 1;
+    Some(meta.data_origin as usize + at as usize * meta.slot_size as usize)
   }
 
   /// Frees slots of one page. For a spike.
@@ -512,6 +542,10 @@ impl SlabAccess {
       BitmapTier::TierB => {
         let l1 = meta.inline_bits;
         if l1 == 0 {
+          if C::SPIKE_CURSOR {
+            // SAFETY: The page is Live and has its bits in two levels.
+            return unsafe { self.new_slot(meta) };
+          }
           return None;
         }
         let w = l1.trailing_zeros() as usize;
@@ -756,6 +790,7 @@ impl<C: Config> SlabEngine<C> {
     let cap = meta.slot_cap as usize;
     match meta.tier {
       BitmapTier::TierA => {}
+      BitmapTier::TierB if C::SPIKE_CURSOR => {}
       BitmapTier::TierB => {
         let w = bitmap_words(cap);
         let last = w.saturating_sub(1);

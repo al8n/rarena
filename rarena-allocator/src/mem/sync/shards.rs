@@ -458,7 +458,7 @@ impl<C: Config> SyncSlabShard<C> {
       let mut got = 0;
       if words && ClassTable::<C>::BITMAP && meta.tier != BitmapTier::TierC {
         // SAFETY: The page is Live and has its bits in one or two levels.
-        got = unsafe { access.take_bits(meta, &mut out[taken..taken + here]) };
+        got = unsafe { access.take_bits::<C>(meta, &mut out[taken..taken + here]) };
       } else {
         for slot in &mut out[taken..taken + here] {
           // SAFETY: The page has this many free slots.
@@ -708,6 +708,9 @@ impl<C: Config> SyncSlabShard<C> {
           let meta = meta_ptr.cast::<SlabMeta>().as_mut();
           if !ClassTable::<C>::BITMAP {
             meta.free_head_off = FREE_NONE;
+            meta.bump_cursor = 0;
+          } else if C::SPIKE_CURSOR && meta.tier == BitmapTier::TierB {
+            meta.inline_bits = 0;
             meta.bump_cursor = 0;
           }
           meta.prev = DESC_NONE;

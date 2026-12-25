@@ -33,11 +33,21 @@ impl Config for Bits {
   const SLOT_TRACKER: SlotTracker = SlotTracker::Bitmap;
 }
 
-type Arena = SyncArena<'static, Bits>;
+/// The same, but new slots come from a cursor, and only those that came back have bits.
+struct Cursor;
+
+impl Config for Cursor {
+  type Engines = Hybrid;
+  type Metrics = NoMetrics;
+  const SLOT_TRACKER: SlotTracker = SlotTracker::Bitmap;
+  const SPIKE_CURSOR: bool = true;
+}
+
+type Arena = SyncArena<'static, Cursor>;
 
 const TARGETS: [&str; 5] = ["S0", "S2-final", "S3-final", "mimalloc3", "jemalloc"];
 
-fn arena(bytes: usize) -> Arena {
+fn arena<C: Config>(bytes: usize) -> SyncArena<'static, C> {
   let opts = Options::new()
     .with_slab(SlabOptions::new().with_empty_page_cache_limit(8))
     .with_memory(
@@ -70,8 +80,8 @@ trait Local {
   fn leave(&mut self) {}
 }
 
-struct Direct<'a>(&'a Arena);
-impl Local for Direct<'_> {
+struct Direct<'a, C: Config>(&'a SyncArena<'static, C>);
+impl<C: Config> Local for Direct<'_, C> {
   fn try_alloc(&mut self, layout: Layout) -> Option<NonNull<u8>> {
     self.0.allocate(layout).ok().map(NonNull::cast)
   }
@@ -86,8 +96,8 @@ impl Local for Direct<'_> {
   }
 }
 
-struct Handle<'a, W: Way>(ThreadHandle<'a, Bits, W>);
-impl<W: Way> Local for Handle<'_, W> {
+struct Handle<'a, C: Config, W: Way>(ThreadHandle<'a, C, W>);
+impl<C: Config, W: Way> Local for Handle<'_, C, W> {
   fn try_alloc(&mut self, layout: Layout) -> Option<NonNull<u8>> {
     self.0.allocate(layout).ok().map(NonNull::cast)
   }
@@ -105,8 +115,8 @@ impl<W: Way> Local for Handle<'_, W> {
   }
 }
 
-struct Tls<'a, W: Way>(Threaded<'a, Bits, W>);
-impl<W: Way> Local for Tls<'_, W> {
+struct Tls<'a, C: Config, W: Way>(Threaded<'a, C, W>);
+impl<C: Config, W: Way> Local for Tls<'_, C, W> {
   fn try_alloc(&mut self, layout: Layout) -> Option<NonNull<u8>> {
     self.0.allocate(layout).ok().map(NonNull::cast)
   }
@@ -386,11 +396,11 @@ macro_rules! with_target {
         $run
       }
       "S2-final" => {
-        let $local = Handle::<InRuns>(ThreadHandle::new($arena).unwrap());
+        let $local = Handle::<_, InRuns>(ThreadHandle::new($arena).unwrap());
         $run
       }
       "S3-final" => {
-        let $local = Tls::<InRuns>(Threaded::new($arena));
+        let $local = Tls::<_, InRuns>(Threaded::new($arena));
         $run
       }
       "mimalloc3" => {
@@ -597,7 +607,7 @@ fn grow(local: &mut impl Local, thread: usize, count: usize, barrier: &Barrier) 
 
 /// Prints `grow,threads,target,what,p50,p99,p99.9,max,mean` in nanoseconds. The cost of reading the clock is in
 /// them, and the line `clock` says how much that is.
-fn run_grow(name: &str, threads: usize, count: usize) {
+fn run_grow<C: Config>(name: &str, label: &str, threads: usize, count: usize) {
   let rate = ticks_per_ns();
   let mut empty: Vec<f64> = (0..10_000)
     .map(|_| {
@@ -610,7 +620,7 @@ fn run_grow(name: &str, threads: usize, count: usize) {
     "clock,{:.3} ticks per ns,{:.1} ns for an empty measurement",
     rate, empty[5_000]
   );
-  let arena = arena(512 << 20);
+  let arena = arena::<C>(512 << 20);
   let barrier = Barrier::new(threads);
   let all: Mutex<[Vec<u32>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
   thread::scope(|scope| {
@@ -637,7 +647,7 @@ fn run_grow(name: &str, threads: usize, count: usize) {
     let at = |q: f64| times[((times.len() - 1) as f64 * q) as usize] as f64 / rate;
     let mean = times.iter().map(|&t| t as f64).sum::<f64>() / times.len() as f64 / rate;
     println!(
-      "grow,{threads},{name},{what},{:.1},{:.1},{:.1},{:.1},{:.1}",
+      "grow,{threads},{label},{what},{:.1},{:.1},{:.1},{:.1},{:.1}",
       at(0.5),
       at(0.99),
       at(0.999),
@@ -687,7 +697,7 @@ fn fill(local: &mut impl Local, thread: usize, full: &AtomicBool, barrier: &Barr
 
 /// Prints `fill,threads,MiB,target,share`: the bytes that the program has, of those that are there for blocks.
 fn run_fill(name: &str, threads: usize, mib: usize) {
-  let arena = arena(mib << 20);
+  let arena: Arena = arena(mib << 20);
   let (barrier, full, live) = (
     Barrier::new(threads),
     AtomicBool::new(false),
@@ -712,7 +722,7 @@ fn run_fill(name: &str, threads: usize, mib: usize) {
 }
 
 fn run_spin(name: &str, threads: usize, table: usize, quarter: bool, time: Duration) {
-  let arena = arena(128 << 20);
+  let arena: Arena = arena(128 << 20);
   let rings: Vec<Ring> = (0..threads).map(|_| Ring::new()).collect();
   let (barrier, stop, steps) = (
     Barrier::new(threads),
@@ -757,9 +767,16 @@ fn main() {
   let number = |text: &str| text.parse::<usize>().unwrap();
   match args[..] {
     ["--steady", rounds, steps] => run_steady(&TARGETS, number(rounds), number(steps)),
-    ["--grow", name, threads, count] => run_grow(name, number(threads), number(count)),
+    ["--grow", name, threads, count] => {
+      let (threads, count) = (number(threads), number(count));
+      match name {
+        "S3-list" => run_grow::<Hybrid>("S3-final", name, threads, count),
+        "S3-bits" => run_grow::<Bits>("S3-final", name, threads, count),
+        _ => run_grow::<Cursor>(name, name, threads, count),
+      }
+    }
     ["--count", name, table, steps] => {
-      let arena = arena(64 << 20);
+      let arena: Arena = arena(64 << 20);
       let mut worker = work(name, &arena, 0, number(table), None);
       worker.run(number(steps));
       worker.clear();
@@ -783,7 +800,7 @@ fn main() {
       };
       run_steady(names, 3, 2048);
       for name in names {
-        run_grow(name, 2, 2000);
+        run_grow::<Cursor>(name, name, 2, 2000);
         if name.starts_with('S') {
           run_fill(name, 2, 16);
         }
