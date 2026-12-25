@@ -190,7 +190,7 @@ Remaining segments are reinserted only if they are larger than `Options::minimum
 
   ```text
   +---------------------------+-----------+----------+-----------+---------+----------+--------+
-  |          1 byte           |  1 byte   | 2 bytes  |  2 bytes  | 2 bytes | 32 bytes | ...... |
+  |          1 byte           |  1 byte   | 2 bytes  |  2 bytes  | 2 bytes | 48 bytes | ...... |
   +---------------------------+-----------+----------+-----------+---------+----------+--------+
   | reserved (null pointer)   | freelist  |  magic   | ext. ver. | version |  header  |  data  |
   +---------------------------+-----------+----------+-----------+---------+----------+--------+

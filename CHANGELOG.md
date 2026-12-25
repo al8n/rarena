@@ -1,7 +1,23 @@
 # 0.7.0 (UNRELEASED)
 
+The last releases are 0.6.0 of `rarena-allocator` and 0.4.0 of `rarena`. All that they had is in the module
+`offset` now.
+
 `offset`, BREAKING CHANGES
 
+- The module stands behind the feature `offset`, which is not on by default. `sync::Arena` is
+  `offset::sync::Arena`, and so on. `memmap` needs `offset` and `std`, and turns neither of them on.
+- The oldest compiler is Rust 1.100.
+- A new file has format v1. Its header has 48 bytes instead of 24, so its data begins 24 bytes later. A
+  file of 0.4 to 0.6 still opens, but only for reading, unless
+  `with_legacy_v0_policy(LegacyV0Policy::ReadWriteCompat)` is set. It keeps its format, and
+  `with_format_version(FormatVersion::V0)` makes a new file in it.
+- `alloc_bytes` and `alloc_aligned_bytes` do not fill their bytes with zeros any more. `alloc_bytes_zeroed`
+  does, and so do all of them with `Options::with_zeroed(true)`.
+- `memory`, `data`, `allocated_memory`, `checksum` and all `get_*` of an `Allocator` are `unsafe`, because
+  somebody else can write to the same bytes meanwhile. The view that `as_read_only` gives of a read-only
+  arena has them as safe functions.
+- `checksum` takes a `core::hash::BuildHasher`. The re-export of `dbutils::checksum` is gone.
 - The default free list policy is `Freelist::Pessimistic` (best fit). It was `Freelist::Optimistic`.
 - `Allocator::dealloc` returns `true` for bytes that it has counted as discarded.
 - `Buffer` is sealed.
@@ -24,6 +40,11 @@
 
 `offset`, FEATURES
 
+- `alloc_uninit` reserves memory that nobody has written to, and `commit` hands it out. `alloc_contiguous`
+  reserves room for several values at once.
+- `SubBump` takes a chunk of an arena for one thread, which then allocates from it without an atomic
+  operation.
+- With format v1, the free spans are in lists by size, so finding one is `O(1)`.
 - `Options::with_huge_pages(HugePagePolicy::Transparent)`: on Linux, an anonymous arena begins at a
   huge page and gets them wherever the system has one, without any setup. `Allocator::huge_pages`
   tells what an arena got.
