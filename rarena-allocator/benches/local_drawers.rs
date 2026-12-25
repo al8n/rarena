@@ -13,8 +13,8 @@ use core::{
 use std::time::Instant;
 
 use rarena_allocator::mem::{
-  BackingKind, Config, EpochOptions, Hybrid, LocalArena, MemoryOptions, NoMetrics, Options,
-  PreFault, SlabOptions, TlsfOptions,
+  BackingKind, Config, EpochOptions, Hybrid, LocalArena, MemoryOptions, Options, PreFault,
+  SlabOptions, TlsfOptions,
 };
 
 /// The number behind the name says how many empty pages of a class stay with the arena, otherwise 2.
@@ -185,7 +185,7 @@ fn overwritten(size: usize) -> ! {
   std::process::exit(1);
 }
 
-trait Work {
+pub trait Work {
   /// So many frees and as many allocations.
   fn run(&mut self, pairs: usize);
   fn finish(self: Box<Self>) -> usize;

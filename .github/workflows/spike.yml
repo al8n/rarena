@@ -75,8 +75,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
-        n: [1, 2, 3]
+        include: [{os: ubuntu-24.04-arm, n: 1}, {os: ubuntu-24.04-arm, n: 2}, {os: ubuntu-latest, n: 1}]
     env:
       RUSTFLAGS: -C llvm-args=-align-all-functions=6 -C target-cpu=native
     steps:
@@ -132,6 +131,83 @@ jobs:
           done
           python3 ci/abba_w3.py --mean w7 --threshold 1.00
 
+  hunt:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8]
+    env:
+      RUSTFLAGS: -C llvm-args=-align-all-functions=6 -C target-cpu=native
+    steps:
+      - name: Is it the processor that we look for?
+        run: |
+          model="$(lscpu | sed -n 's/^ *Model name: *//p')"; echo "$model"
+          case "$model" in *9V74*) echo "HIT=1" >> "$GITHUB_ENV";; esac
+      - uses: actions/checkout@v7
+        if: env.HIT
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install 1.100.0 --no-self-update --profile minimal && rustup default 1.100.0
+        if: env.HIT
+      - name: Build
+        if: env.HIT
+        run: |
+          set -euo pipefail
+          bash ci/cpu_model.sh
+          build() {
+            (cd "$1" && cargo bench -p rarena-allocator --bench "$2" --no-run --message-format=json) \
+              | python3 -c 'import json,sys; exes=[m["executable"] for l in sys.stdin if (m:=json.loads(l)).get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]==sys.argv[1]]; print(exes[-1])' "$2"
+          }
+          git worktree add -q --detach "$RUNNER_TEMP/old" origin/spike/local-drawers-9
+          git worktree add -q --detach "$RUNNER_TEMP/base" origin/main
+          echo "NEW=$(build . local_drawers)" >> "$GITHUB_ENV"
+          echo "OLD=$(build "$RUNNER_TEMP/old" local_drawers)" >> "$GITHUB_ENV"
+          echo "W1=$(build . w1_slab)" >> "$GITHUB_ENV"
+          echo "W2=$(build . w2_churn)" >> "$GITHUB_ENV"
+          echo "W7=$(build . w7_reuse)" >> "$GITHUB_ENV"
+          echo "W1_BASE=$(build "$RUNNER_TEMP/base" w1_slab)" >> "$GITHUB_ENV"
+          echo "W2_BASE=$(build "$RUNNER_TEMP/base" w2_churn)" >> "$GITHUB_ENV"
+      - name: The rows, in turns with the binary of the last spike
+        if: env.HIT
+        run: |
+          bash ci/cpu_model.sh
+          for n in 1 2 3 4 5 6 7 8; do "$OLD" --steady today last-64 mimalloc3 jemalloc; "$NEW" --steady; done | tee steady.csv
+      - name: Filling an arena
+        if: env.HIT
+        run: |
+          for mib in 4 16 64; do "$OLD" --fill today $mib; "$OLD" --fill last-64 $mib; "$NEW" --fill new $mib; done
+      - name: W1 and W2
+        if: always() && env.HIT
+        run: |
+          for variant in freelist hybrid; do
+            python3 ci/abba_w3.py --bench-bin "$W1" --base-bin "$W1_BASE" --workload W1 --label "W1[$variant]" --variant $variant --blocks 10 --samples 100 --max-cv inf --json-out w1.json
+            python3 ci/abba_w3.py --bench-bin "$W2" --base-bin "$W2_BASE" --workload W2 --label "W2[$variant]" --variant $variant --blocks 10 --samples 100 --max-cv inf --json-out w2.json
+          done
+          for other in jemalloc mimalloc3; do
+            python3 ci/abba_w3.py --bench-bin "$W1" --workload W1 --label "W1[hybrid]" --variant hybrid --contender $other --blocks 10 --samples 100 --max-cv inf --json-out w1.json
+            python3 ci/abba_w3.py --bench-bin "$W2" --workload W2 --label "W2[hybrid]" --variant hybrid --contender $other --blocks 10 --samples 100 --max-cv inf --json-out w2.json
+          done
+      - name: W7 as in the benchmarks
+        if: always() && env.HIT
+        run: |
+          set -euo pipefail
+          bash ci/cpu_model.sh
+          mkdir w7
+          for contender in mimalloc3 jemalloc; do
+            for row in own-512 own-4096 small-4096 queue-1024 burst-32 burst-1000 deep-10000 fifo-10000 random-10000; do
+              python3 ci/abba_w3.py --bench-bin "$W7" --workload W7_reuse --label "W7[$row]" --variant "$row" --contender "$contender" --threshold 1.05 --samples 25 --max-cv inf --json-out "w7/$row-$contender.json"
+            done
+          done
+          python3 ci/abba_w3.py --mean w7 --threshold 1.00
+      - name: Does this machine count its events?
+        if: always() && env.HIT
+        run: |
+          sudo sysctl kernel.perf_event_paranoid=-1 || true
+          sudo apt-get install -y "linux-tools-$(uname -r)" > /dev/null 2>&1 || true
+          for t in today last-64; do perf stat -e cycles,instructions,branch-misses,L1-dcache-load-misses,ls_any_fills_from_sys.all_dram_io "$OLD" --count $t deep-10000 20000000 2>&1 | tail -12 || true; done
+          perf stat -e cycles,instructions,branch-misses "$NEW" --count new deep-10000 20000000 2>&1 | tail -12 || true
+
   counts:
     runs-on: ubuntu-latest
     env:
@@ -169,8 +245,8 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
-          for size in 1048576 524288; do
-            for row in own-4096 deep-10000 fifo-10000 random-10000; do
+          for size in 1048576; do
+            for row in own-512 own-4096 small-4096 queue-1024 burst-32 burst-1000 deep-10000 fifo-10000 random-10000; do
               for t in today last-64 new new-8 mimalloc3; do
                 bin="$NEW"; case $t in today|last-64) bin="$OLD";; esac
                 valgrind --tool=callgrind --cache-sim=yes --branch-sim=yes --LL=$size,8,64 --collect-atstart=no --toggle-collect=counted --callgrind-out-file=out "$bin" --count $t $row 100000 > /dev/null 2> err || { cat err; exit 1; }
