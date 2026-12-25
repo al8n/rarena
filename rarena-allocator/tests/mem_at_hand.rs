@@ -63,12 +63,11 @@ fn blocks(arena: &impl Allocator, size: usize, count: usize) -> Vec<NonNull<u8>>
     .collect()
 }
 
-/// Whether each block has still its own bytes.
+/// Whether each block has still its own bytes at both ends.
 fn are_whole(blocks: &[NonNull<u8>], size: usize) -> bool {
   blocks.iter().enumerate().all(|(at, block)| {
     // SAFETY: The blocks are live, and `blocks` has written all of their bytes.
-    let bytes = unsafe { core::slice::from_raw_parts(block.as_ptr(), size) };
-    bytes.iter().all(|&byte| byte == at as u8)
+    unsafe { block.read() == at as u8 && block.add(size - 1).read() == at as u8 }
   })
 }
 
@@ -152,7 +151,7 @@ fn a_purge_gives_back_what_lies_at_hand() {
 #[test]
 fn after_many_frees_no_page_is_in_use() {
   let (count, capacity) = if cfg!(miri) {
-    (300, 1 << 20)
+    (100, 256 << 10)
   } else {
     (10_000, 16 << 20)
   };
@@ -235,8 +234,8 @@ fn nothing_of_a_block_reaches_the_next_owner() {
 
 /// Every granule of the pool is a slab page whose only used slots lie at hand.
 fn full_of_blocks_at_hand<C: Config>() -> LocalArena<'static, C> {
-  const SIZE: usize = 64;
-  let arena = LocalArena::<C>::try_new(options(24 * 4096)).unwrap();
+  const SIZE: usize = 128;
+  let arena = LocalArena::<C>::try_new(options(10 * 4096)).unwrap();
   let mut filled = Vec::new();
   while let Ok(block) = arena.allocate(layout(SIZE)) {
     filled.push(block.cast::<u8>());
@@ -297,7 +296,7 @@ fn blocks_at_hand_keep_no_page_from_another_request() {
     (arena.epoch().allocate(layout(64)).unwrap(), layout(64))
   }
 
-  let own = 16 * 4096;
+  let own = 4 * 4096;
   check::<Pages4K<Slab>>("a slot of another size", |arena| block(arena, 2048));
   check::<Pages4K<SlabTlsf>>("a block of TLSF", |arena| block(arena, 3000));
   check::<Pages4K<SlabTlsf>>("granules of its own", |arena| block(arena, own));

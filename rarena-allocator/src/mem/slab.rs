@@ -390,7 +390,8 @@ impl SlabAccess {
         return Some(off as usize);
       }
       let cursor = meta.bump_cursor;
-      let next_cursor = cursor.checked_add(meta.slot_size)?;
+      // Neither is longer than a granule, so the sum does not wrap.
+      let next_cursor = cursor.wrapping_add(meta.slot_size);
       if (next_cursor as usize) > granule_size(C::GRANULE_SHIFT) {
         return None;
       }
@@ -1188,10 +1189,14 @@ impl<C: Config> SlabEngine<C> {
     addr: usize,
     freed: impl FnOnce(usize),
   ) -> bool {
-    let (page, off) = self.drawers.page_at(addr);
-    // SAFETY: The map names this drawer for the granule of the block.
-    if let Some(block) = unsafe { self.drawers.put(page.drawer(), off) } {
-      let size = Drawers::<C>::slot_size(page.drawer());
+    let Some((page, off)) = self.drawers.page_at(addr) else {
+      return false;
+    };
+    let drawer = page.drawer();
+    // SAFETY: `page_at` has found `off` inside of the data, and the map names the drawer for the slots there. The
+    // caller has given this one up.
+    if let Some(block) = unsafe { self.drawers.put(drawer, off) } {
+      let size = Drawers::<C>::slot_size(drawer);
       // SAFETY: The caller has given the slot up.
       unsafe { self.wipe(block, size) };
       freed(size);
@@ -1207,8 +1212,8 @@ impl<C: Config> SlabEngine<C> {
       self.wipe(self.drawers.block(off), size);
       freed(size);
       let used = self.return_slot(pool, meta_ptr, addr);
-      if !ClassTable::<C>::BITMAP && used == Some(self.drawers.length(page.drawer())) {
-        self.close_drawer(pool, page.drawer(), meta_ptr);
+      if !ClassTable::<C>::BITMAP && used == Some(self.drawers.length(drawer)) {
+        self.close_drawer(pool, drawer, meta_ptr);
       }
     }
     true
@@ -1251,9 +1256,10 @@ impl<C: Config> SlabEngine<C> {
   fn empty_drawer(&mut self, pool: &mut GranulePool<C>, drawer: Drawer) {
     while let Some(block) = self.drawers.take(drawer) {
       let addr = block.addr().get();
-      let (page, _) = self.drawers.page_at(addr);
-      debug_assert!(page.meta().is_some());
-      if let Some(meta_ptr) = page.meta() {
+      let page = self.drawers.page_at(addr);
+      let meta_ptr = page.and_then(|(page, _)| page.meta());
+      debug_assert!(meta_ptr.is_some());
+      if let Some(meta_ptr) = meta_ptr {
         // SAFETY: A block at hand is a used slot of a Live page, and nobody but the drawer had it.
         unsafe { self.return_slot(pool, meta_ptr, addr) };
       }
@@ -1444,7 +1450,7 @@ impl<C: Config> SlabEngine<C> {
   /// # Safety
   /// `addr` identifies a live, exclusively owned slab slot in `pool`.
   pub(crate) unsafe fn deallocate_addr(&mut self, pool: &mut GranulePool<C>, addr: usize) {
-    let (page, off) = self.drawers.page_at(addr);
+    let (page, off) = self.drawers.page_at(addr).expect("a block of the arena");
     let meta_ptr = page.meta().expect("a block of this engine");
     // SAFETY: Only Live pages are in the map, and the caller gives this slot up.
     unsafe {
@@ -1480,7 +1486,7 @@ impl<C: Config> SlabEngine<C> {
     let data = pool.root_addr() + pool.metadata_bytes();
     for granule in 0..pool.num_data_granules() as usize {
       let addr = data + (granule << C::GRANULE_SHIFT);
-      let (page, _) = self.drawers.page_at(addr);
+      let (page, _) = self.drawers.page_at(addr).unwrap();
       // SAFETY: As above.
       let meta_ptr = pool
         .slab_id_for_addr(addr)

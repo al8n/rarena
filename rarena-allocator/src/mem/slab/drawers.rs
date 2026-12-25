@@ -4,7 +4,7 @@
 //! class, the next allocation of the class takes the last one out, and neither looks at a page. For its page,
 //! a block at hand is a used slot. So the page stays, and stays in the map.
 
-use core::{alloc::Layout, marker::PhantomData, ptr::NonNull};
+use core::{alloc::Layout, hint::assert_unchecked, marker::PhantomData, ptr::NonNull};
 
 use super::{
   super::{
@@ -35,10 +35,12 @@ impl Drawer {
     Self(((cls + 1) % DRAWERS) as u8)
   }
 
-  /// Below `DRAWERS`, and the compiler sees that.
   #[inline(always)]
   pub(super) const fn index(self) -> usize {
-    self.0 as usize % DRAWERS
+    // SAFETY: `of` and `PageRef::drawer` are the only ways to a number, and both keep it below `DRAWERS`. With
+    // that, no index of a drawer needs a check.
+    unsafe { assert_unchecked((self.0 as usize) < DRAWERS) };
+    self.0 as usize
   }
 }
 
@@ -195,18 +197,19 @@ impl<C: Config> Drawers<C> {
     table[drawer.index()]
   }
 
-  /// What the map says of the granule of `addr`, and how far `addr` is behind the start of the data.
+  /// What the map says of the granule of `addr`, and how far `addr` is behind the start of the data. `None` if
+  /// it is not inside of the data.
   #[inline(always)]
-  pub(super) fn page_at(&self, addr: usize) -> (PageRef, usize) {
+  pub(super) fn page_at(&self, addr: usize) -> Option<(PageRef, usize)> {
     // Below the data, this is a large number.
     let off = addr.wrapping_sub(self.data.addr().get());
     let granule = off >> C::GRANULE_SHIFT;
     if granule >= self.granules {
-      return (PageRef::NONE, off);
+      return None;
     }
     // SAFETY: The map has an entry for each granule.
     let page = unsafe { self.map.add(granule).read() };
-    (PageRef(page), off)
+    Some((PageRef(page), off))
   }
 
   /// Says that a granule is this page, or that it is none any more.
@@ -246,15 +249,14 @@ impl<C: Config> Drawers<C> {
   /// Puts the block at `off` into a drawer, and returns it. `None` if the drawer is full or closed.
   ///
   /// # Safety
-  /// `drawer` is the one that the map names for the granule of `off`.
+  /// `off` is inside of the data. A slot of the drawer's class lies there, and its owner has given it up.
   #[inline(always)]
   pub(super) unsafe fn put(&mut self, drawer: Drawer, off: usize) -> Option<NonNull<u8>> {
     let top = &mut self.tops[drawer.index()];
     if *top == self.limits[drawer.index()] {
       return None;
     }
-    // SAFETY: Below its limit, a drawer has a place. And the map names one with room only for granules, so
-    // `off` is inside of the data.
+    // SAFETY: Below its limit, a drawer has a place. The caller vouches for `off`.
     unsafe {
       let block = self.data.byte_add(off);
       top.write(block.as_ptr());

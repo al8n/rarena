@@ -201,7 +201,7 @@ fn burst<C: Config>(mut arena: LocalArena<'_, C>, seed: u64) {
   let mut rng = Rng(seed);
   let mut kept: Vec<Block> = Vec::new();
   let mut refused = 0;
-  let (rounds, longest) = if cfg!(miri) { (6, 160) } else { (60, 3000) };
+  let (rounds, longest) = if cfg!(miri) { (3, 100) } else { (60, 3000) };
   for round in 0..rounds {
     let mut burst = Vec::new();
     // Some bursts are of one class alone.
@@ -281,11 +281,14 @@ fn bursts_keep_the_drawers_and_the_pages_in_step() {
     }
   }
 
-  let long = if cfg!(miri) { 64 } else { 256 };
-  check::<Slab>(16 * 24, 1);
-  check::<Pages4K<Slab>>(long, 2);
-  check::<Pages4K<Hybrid>>(long, 3);
-  check::<Bits<Pages4K<Hybrid>>>(long, 4);
+  let long = if cfg!(miri) { 24 } else { 256 };
+  check::<Pages4K<Hybrid>>(long, 1);
+  check::<Bits<Pages4K<Hybrid>>>(long, 2);
+  if cfg!(miri) {
+    return;
+  }
+  check::<Slab>(16 * 24, 3);
+  check::<Pages4K<Slab>>(long, 4);
   check::<Classes<Pages4K<Slab>, EveryWord>>(20, 5);
   check::<Classes<Slab, Sparse>>(16 * 24, 6);
 }

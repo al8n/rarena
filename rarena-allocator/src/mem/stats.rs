@@ -128,9 +128,9 @@ pub struct SlabStats {
   pub(crate) live_slots: usize,
   /// The bytes of the slots that these blocks have.
   pub(crate) live_slot_bytes: usize,
-  /// How many blocks lie at hand: they are not live any more, and wait for the next allocations of their size
-  /// class. They go back to their pages before the arena refuses anything, and with `purge`. A shared arena
-  /// has none.
+  /// How many blocks lie at hand. They are free, and wait for the next allocations of their size class. Their
+  /// pages keep them until `purge` takes them back, or until the arena needs the memory. A shared arena has
+  /// none.
   pub(crate) cached_slots: usize,
   /// The bytes of the slots that these blocks have.
   pub(crate) cached_slot_bytes: usize,
