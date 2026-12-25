@@ -14,8 +14,7 @@ use std::time::Instant;
 
 use rarena_allocator::mem::{
   BackingKind, Config, EpochOptions, Hybrid, LocalArena, MemoryOptions, NoMetrics, Options,
-  PreFault, TlsfOptions,
-  keep::{Arrays, Keep, Keeping},
+  PreFault, SlotTracker, TlsfOptions,
 };
 
 /// Stacks of `N` blocks in front of the engines, and a rule for a page whose used slots all lie in one:
@@ -29,14 +28,25 @@ impl<const N: usize, const RULE: u8> Config for Front<N, RULE> {
   const SPIKE_RULE: u8 = RULE;
 }
 
+/// The same with pages that know their free slots by bits, and without stacks if `N` is 0. No rule: there is no
+/// list to get rid of.
+struct Bits<const N: usize>;
+
+impl<const N: usize> Config for Bits<N> {
+  type Engines = Hybrid;
+  type Metrics = NoMetrics;
+  const SLOT_TRACKER: SlotTracker = SlotTracker::Bitmap;
+  const SPIKE_FRONT: usize = N;
+}
+
 const TARGETS: [&str; 9] = [
   "today",
-  "arrays-64",
+  "today-bits",
   "front-64",
-  "front-64-keep",
-  "front-64-drop",
+  "front-64-bits",
   "front-32",
-  "front-16",
+  "front-32-bits",
+  "front-64-keep",
   "mimalloc3",
   "jemalloc",
 ];
@@ -84,24 +94,6 @@ trait Target {
 }
 
 impl<C: Config> Target for LocalArena<'static, C> {
-  #[inline(always)]
-  fn try_alloc(&mut self, layout: Layout) -> Option<NonNull<u8>> {
-    self.allocate(layout).ok().map(NonNull::cast)
-  }
-  #[inline(always)]
-  unsafe fn free(&mut self, ptr: NonNull<u8>, layout: Layout) {
-    // SAFETY: The caller promises the same.
-    unsafe { self.deallocate(ptr, layout) }
-  }
-  fn live(&self) -> usize {
-    self.stats().region_live_allocs()
-  }
-  fn data_bytes(&self) -> usize {
-    self.stats().pool().data_bytes()
-  }
-}
-
-impl<K: Keep> Target for Keeping<'static, Hybrid, K> {
   #[inline(always)]
   fn try_alloc(&mut self, layout: Layout) -> Option<NonNull<u8>> {
     self.allocate(layout).ok().map(NonNull::cast)
@@ -350,10 +342,6 @@ macro_rules! with_target {
         let $target = arena::<Hybrid>($bytes);
         $run
       }
-      "arrays-64" => {
-        let $target = Keeping::<Hybrid, Arrays<64>>::new(arena($bytes));
-        $run
-      }
       "front-64" => {
         let $target = arena::<Front<64, 1>>($bytes);
         $run
@@ -362,16 +350,20 @@ macro_rules! with_target {
         let $target = arena::<Front<64, 0>>($bytes);
         $run
       }
-      "front-64-drop" => {
-        let $target = arena::<Front<64, 2>>($bytes);
-        $run
-      }
       "front-32" => {
         let $target = arena::<Front<32, 1>>($bytes);
         $run
       }
-      "front-16" => {
-        let $target = arena::<Front<16, 1>>($bytes);
+      "today-bits" => {
+        let $target = arena::<Bits<0>>($bytes);
+        $run
+      }
+      "front-64-bits" => {
+        let $target = arena::<Bits<64>>($bytes);
+        $run
+      }
+      "front-32-bits" => {
+        let $target = arena::<Bits<32>>($bytes);
         $run
       }
       "mimalloc3" => {
