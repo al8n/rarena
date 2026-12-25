@@ -1,0 +1,594 @@
+name: spike
+on:
+  push:
+    branches:
+    - spike/local-drawers-12
+concurrency:
+  group: spike-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+  MSRV: 1.100.0
+  ENFORCE: ''
+jobs:
+  test:
+    name: test (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - os: ubuntu-latest
+          label: ubuntu-x86_64
+    runs-on: "${{ matrix.os }}"
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust MSRV
+      run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: "${{ runner.os }}-${{ runner.arch }}-test-${{ hashFiles('**/Cargo.toml') }}"
+        restore-keys: "${{ runner.os }}-${{ runner.arch }}-test-\n"
+    - name: Run library and integration tests across feature tiers
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo test -p rarena-allocator
+        cargo test -p rarena-allocator --no-default-features --features mem
+        cargo test -p rarena-allocator --no-default-features --features mem,alloc
+        cargo test -p rarena-allocator --no-default-features --features offset,std
+        cargo test -p rarena-allocator --all-features
+        cargo test -p rarena --all-features
+    - name: Run doctests across feature sets
+      shell: bash
+      run: |
+        set -euo pipefail
+        for pkg in rarena-allocator rarena; do
+          cargo test --doc -p "$pkg"
+          cargo test --doc -p "$pkg" --no-default-features --features offset,std
+          cargo test --doc -p "$pkg" --no-default-features --features offset,std,memmap
+          cargo test --doc -p "$pkg" --all-features
+        done
+    - name: Ask the system for huge and for locked pages
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo sysctl vm.nr_hugepages=16
+        for transparent in madvise never; do
+          sudo tee /sys/kernel/mm/transparent_hugepage/enabled <<< "$transparent"
+          cargo test -p rarena-allocator --all-features --test offset_pages --test mem_pages -- --ignored --test-threads=1
+        done
+  clippy:
+    name: clippy (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+        - ubuntu-latest
+    runs-on: "${{ matrix.os }}"
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust
+      run: rustup toolchain install ${{ env.MSRV }} --component clippy --no-self-update && rustup default ${{ env.MSRV }}
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: "${{ runner.os }}-clippy-${{ hashFiles('**/Cargo.toml') }}"
+        restore-keys: "${{ runner.os }}-clippy-\n"
+    - name: Workspace clippy (--all-targets --all-features)
+      run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+    - name: Per-tier library clippy on rarena-allocator and rarena
+      shell: bash
+      run: |
+        set -euo pipefail
+        for pkg in rarena-allocator rarena; do
+          for flags in \
+            "--no-default-features" \
+            "--no-default-features --features alloc" \
+            "--no-default-features --features mem" \
+            "--no-default-features --features mem,serde" \
+            "--no-default-features --features mem,alloc" \
+            "--no-default-features --features mem,alloc,tracing" \
+            "--no-default-features --features mem,std" \
+            "--no-default-features --features offset,alloc" \
+            "--no-default-features --features offset,alloc,serde" \
+            "--no-default-features --features offset,alloc,tracing" \
+            "--no-default-features --features offset,std" \
+            "--no-default-features --features offset,std,memmap" \
+            "--no-default-features --features offset,std,allocator_api2" \
+            "--all-features"
+          do
+            echo "=== clippy -p $pkg --lib $flags ==="
+            cargo clippy -p "$pkg" --lib $flags -- -D warnings
+          done
+        done
+  tiers-and-cross:
+    name: tiers-and-cross
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust MSRV and nightly
+      run: |
+        rustup toolchain install ${{ env.MSRV }} --no-self-update
+        rustup default ${{ env.MSRV }}
+        rustup target add \
+          thumbv6m-none-eabi \
+          thumbv7em-none-eabihf \
+          wasm32-unknown-unknown \
+          wasm32-wasip1 \
+          x86_64-pc-windows-gnu \
+          aarch64-linux-android \
+          i686-unknown-linux-gnu
+        rustup toolchain install nightly --no-self-update
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ubuntu-tiers-cross-${{ hashFiles('**/Cargo.toml') }}
+        restore-keys: 'ubuntu-tiers-cross-
+
+'
+    - name: Verify zero std/OS/loom leaks in no_std tiers via cargo tree
+      shell: bash
+      run: |
+        set -euo pipefail
+        for feat in "mem" "mem,serde"; do
+          tree="$(cargo tree -p rarena-allocator --no-default-features --features "$feat" -e features,no-dev)"
+          echo "=== tree ($feat) ==="
+          echo "$tree"
+          deps="$(printf '%s\n' "$tree" | tail -n +2)"
+          if printf '%s\n' "$deps" | grep -Eq 'feature "(std|alloc)"|\b(rustix|windows-sys|loom|memmap2|fs4|libc)\b'; then
+            echo "::error::unexpected std/alloc/OS/loom leak in bare no_std tier ($feat)"
+            exit 1
+          fi
+        done
+        for feat in "mem,alloc" "mem,alloc,tracing" "offset,alloc" "offset,alloc,tracing" "offset,alloc,serde"; do
+          tree="$(cargo tree -p rarena-allocator --no-default-features --features "$feat" -e features,no-dev)"
+          echo "=== tree ($feat) ==="
+          echo "$tree"
+          deps="$(printf '%s\n' "$tree" | tail -n +2)"
+          if printf '%s\n' "$deps" | grep -Eq 'feature "std"|\b(rustix|windows-sys|loom|memmap2|fs4|libc)\b'; then
+            echo "::error::unexpected std/OS/loom leak in alloc tier ($feat)"
+            exit 1
+          fi
+        done
+    - name: Mandatory retained offset,alloc unit-test gate (-D warnings)
+      shell: bash
+      run: |
+        set -euo pipefail
+        RUSTFLAGS="-D warnings" cargo +${{ env.MSRV }} test -p rarena-allocator --no-default-features --features offset,alloc --lib
+    - name: Cross-check thumbv6m-none-eabi (mem, mem+serde) and bare link test
+      shell: bash
+      run: |
+        set -euo pipefail
+        for pkg in rarena-allocator rarena; do
+          RUSTFLAGS="-D warnings" cargo check -p "$pkg" --lib --target thumbv6m-none-eabi --no-default-features --features mem
+          RUSTFLAGS="-D warnings" cargo check -p "$pkg" --lib --target thumbv6m-none-eabi --no-default-features --features mem,serde
+        done
+        RUSTFLAGS="-D warnings" cargo build --manifest-path ci/thumbv6m-link-test/Cargo.toml --target thumbv6m-none-eabi --release
+    - name: Cross-check thumbv7em-none-eabihf
+      shell: bash
+      run: |
+        set -euo pipefail
+        for feat in "mem" "mem,alloc" "mem,serde" "mem,alloc,tracing" "offset,alloc" "offset,alloc,serde"; do
+          RUSTFLAGS="-D warnings" cargo check -p rarena-allocator --lib --target thumbv7em-none-eabihf --no-default-features --features "$feat"
+        done
+    - name: Cross-check wasm32 targets
+      shell: bash
+      run: |
+        set -euo pipefail
+        for target in wasm32-unknown-unknown wasm32-wasip1; do
+          for feat in "mem" "mem,alloc" "mem,std" "mem,serde" "mem,alloc,tracing" "offset,alloc" "offset,std" "offset,alloc,tracing" "offset,alloc,serde"; do
+            RUSTFLAGS="-D warnings" cargo check -p rarena-allocator --lib --target "$target" --no-default-features --features "$feat"
+          done
+        done
+    - name: Verify zero get_unchecked in offset production source
+      shell: bash
+      run: |
+        set -euo pipefail
+        if grep -rnE 'get_unchecked(_mut)?\s*\(' rarena-allocator/src/offset/ --exclude='*tests*'; then
+          echo "::error::unexpected get_unchecked call in rarena-allocator/src/offset/"
+          exit 1
+        fi
+    - name: Cross-check non-TLS and 32-bit targets
+      shell: bash
+      run: |
+        set -euo pipefail
+        for target in x86_64-pc-windows-gnu aarch64-linux-android i686-unknown-linux-gnu; do
+          for feat in "mem,std" "offset,std,memmap" "mem,offset,std,memmap,serde,tracing,allocator_api2"; do
+            RUSTFLAGS="-D warnings" cargo check -p rarena-allocator --lib --target "$target" --no-default-features --features "$feat"
+          done
+        done
+    - name: Source-parity verification of mem::tls and mem::sync target_thread_local gates
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -m py_compile ci/check_tls_targets.py
+        python3 ci/check_tls_targets.py --selftest
+        NIGHTLY_RUSTC="$(rustup which --toolchain nightly rustc)"
+        python3 ci/check_tls_targets.py --tls-rs rarena-allocator/src/mem/tls.rs --sync-rs rarena-allocator/src/mem/sync.rs --rustc "$NIGHTLY_RUSTC"
+  no-panic:
+    name: no-panic-shims (unwind)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_RELEASE_LTO: fat
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
+      CARGO_PROFILE_RELEASE_PANIC: unwind
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust MSRV
+      run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ubuntu-no-panic-${{ hashFiles('**/Cargo.toml') }}
+        restore-keys: 'ubuntu-no-panic-
+
+'
+    - name: Verify zero reachable panics under release panic=unwind (default + tracing)
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo build --release -p no-panic-shims --bin shim_ok
+        cargo build --release -p no-panic-shims --bin shim_ok --features tracing
+    - name: Negative control (shim_lie MUST fail to link)
+      shell: bash
+      run: |
+        set -euo pipefail
+        if RUSTFLAGS="--cfg rarena_no_panic_lie" cargo build --release -p no-panic-shims --bin shim_lie; then
+          echo "::error::no-panic negative control shim_lie unexpectedly succeeded!"
+          exit 1
+        fi
+        echo "Negative control shim_lie failed to link as required."
+    - name: zero_on_free with link-time optimization
+      run: cargo test --release -p rarena-allocator --features std,mem --test mem_zero_on_free
+  loom:
+    name: loom (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+        - ubuntu-latest
+    runs-on: "${{ matrix.os }}"
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust MSRV
+      run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: "${{ runner.os }}-loom-${{ hashFiles('**/Cargo.toml') }}"
+        restore-keys: "${{ runner.os }}-loom-\n"
+    - name: Verify named Loom witness selection and run Loom suite
+      shell: bash
+      run: |
+        set -euo pipefail
+        witnesses=(
+          'offset::tests::loom_cfg_witness_active'
+          'offset::sync::tests::loom_offset_v1_witness_active'
+          'mem::sync::tests::loom_sync_cfg_witness_active'
+        )
+        plain_list="$(cargo test -p rarena-allocator --features std,mem,offset --lib -- --list)"
+        for witness in "${witnesses[@]}"; do
+          if grep -Fq "$witness" <<< "$plain_list"; then
+            echo "::error::$witness must NOT be listed without --cfg loom"
+            exit 1
+          fi
+        done
+        loom_list="$(RUSTFLAGS="--cfg loom" cargo test -p rarena-allocator --features std,mem,offset --lib -- --list)"
+        for witness in "${witnesses[@]}"; do
+          if ! grep -Fq "$witness" <<< "$loom_list"; then
+            echo "::error::$witness MUST be listed under --cfg loom"
+            exit 1
+          fi
+        done
+        RUSTFLAGS="--cfg loom" cargo test -p rarena-allocator --no-default-features --features std,offset,memmap --lib
+        RUSTFLAGS="--cfg loom" cargo test -p rarena-allocator --features std,mem --lib --release -- mem::sync::tests::
+  sanitizer:
+    name: sanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v7
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ubuntu-sanitizer-${{ hashFiles('**/Cargo.toml') }}
+        restore-keys: 'ubuntu-sanitizer-
+
+'
+    - name: Install Rust nightly + rust-src
+      run: |
+        rustup toolchain install nightly --component rust-src --no-self-update
+        rustup default nightly
+    - name: Run ASan / LSan / MSan / TSan
+      run: bash ci/sanitizer.sh
+  docs:
+    name: docs
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust nightly
+      run: rustup toolchain install nightly --no-self-update && rustup default nightly
+    - name: Build docs with -Dwarnings
+      run: cargo doc --workspace --exclude no-panic-shims --lib --no-deps --all-features
+      env:
+        RUSTDOCFLAGS: "--cfg docsrs -Dwarnings"
+  miri-sb:
+    name: miri-sb (${{ matrix.target }})
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - os: ubuntu-latest
+          target: aarch64-unknown-linux-gnu
+        - os: ubuntu-latest
+          target: i686-unknown-linux-gnu
+    runs-on: "${{ matrix.os }}"
+    steps:
+    - uses: actions/checkout@v7
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: "${{ runner.os }}-miri-sb-${{ matrix.target }}-${{ hashFiles('**/Cargo.toml') }}"
+        restore-keys: "${{ runner.os }}-miri-sb-${{ matrix.target }}-\n"
+    - name: Run split Miri Stacked Borrows (Jobs A, B, C)
+      run: bash ci/miri_sb.sh "${{ matrix.target }}"
+  miri-tb:
+    name: miri-tb (${{ matrix.target }})
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - os: ubuntu-latest
+          target: i686-unknown-linux-gnu
+    runs-on: "${{ matrix.os }}"
+    steps:
+    - uses: actions/checkout@v7
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: "${{ runner.os }}-miri-tb-${{ matrix.target }}-${{ hashFiles('**/Cargo.toml') }}"
+        restore-keys: "${{ runner.os }}-miri-tb-${{ matrix.target }}-\n"
+    - name: Run split Miri Tree Borrows (Jobs A, B, C)
+      run: bash ci/miri_tb.sh "${{ matrix.target }}"
+  bench-check:
+    name: bench-check (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - os: ubuntu-latest
+          label: ubuntu-x86_64
+    runs-on: "${{ matrix.os }}"
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust MSRV
+      run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: "${{ runner.os }}-${{ runner.arch }}-bench-check-${{ hashFiles('**/Cargo.toml') }}"
+        restore-keys: "${{ runner.os }}-${{ runner.arch }}-bench-check-\n"
+    - name: Compile all benchmarks
+      run: cargo bench -p rarena-allocator --all-features --benches --no-run
+    - name: Verify W1-W7 and O1-O4 portable checksums, op-counters, and negative controls
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo bench -p rarena-allocator --bench w1_slab -- --verify
+        cargo bench -p rarena-allocator --bench w2_churn -- --verify
+        cargo bench -p rarena-allocator --bench w3_epoch -- --verify
+        cargo bench -p rarena-allocator --bench w4_tlsf -- --verify
+        cargo bench -p rarena-allocator --bench w5_overaligned -- --verify
+        cargo bench -p rarena-allocator --bench w6_concurrent -- --verify
+        cargo bench -p rarena-allocator --bench w7_reuse -- --verify
+        cargo bench -p rarena-allocator --no-default-features --features offset,std --bench offset_perf -- --verify
+    - name: Selftest benchmark Python evaluators
+      if: matrix.label == 'ubuntu-x86_64'
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -m py_compile ci/abba_w3.py ci/check_nometrics_parity.py ci/check_offset_callgrind.py
+        python3 ci/abba_w3.py --selftest
+        python3 ci/check_nometrics_parity.py --selftest
+        python3 ci/check_offset_callgrind.py --selftest
+  w1-w2-w7-abba:
+    name: w1-w2-w7-abba (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - os: ubuntu-latest
+          label: ubuntu-x86_64
+          target: x86_64-unknown-linux-gnu
+        - os: ubuntu-24.04-arm
+          label: ubuntu-aarch64
+          target: aarch64-unknown-linux-gnu
+    runs-on: "${{ matrix.os }}"
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C llvm-args=-align-all-functions=6 -C target-cpu=native"
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C llvm-args=-align-all-functions=6 -C target-cpu=native"
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust MSRV
+      run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
+    - name: Cache cargo registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+        key: "${{ runner.os }}-${{ runner.arch }}-w1-w2-reg-${{ hashFiles('**/Cargo.toml') }}"
+        restore-keys: "${{ runner.os }}-${{ runner.arch }}-w1-w2-reg-\n"
+    - name: Build W1, W2 and W7 benchmark binaries
+      shell: bash
+      run: |
+        set -euo pipefail
+        w1_bin="$(cargo bench -p rarena-allocator --bench w1_slab --target "${{ matrix.target }}" --no-run --message-format=json \
+          | python3 -c 'import json,sys; exes=[m["executable"] for line in sys.stdin if (m:=json.loads(line)).get("reason")=="compiler-artifact" and m.get("executable") and m.get("target",{}).get("name")=="w1_slab"]; assert exes, "w1_slab binary not found"; print(exes[-1])')"
+        w2_bin="$(cargo bench -p rarena-allocator --bench w2_churn --target "${{ matrix.target }}" --no-run --message-format=json \
+          | python3 -c 'import json,sys; exes=[m["executable"] for line in sys.stdin if (m:=json.loads(line)).get("reason")=="compiler-artifact" and m.get("executable") and m.get("target",{}).get("name")=="w2_churn"]; assert exes, "w2_churn binary not found"; print(exes[-1])')"
+        w7_bin="$(cargo bench -p rarena-allocator --bench w7_reuse --target "${{ matrix.target }}" --no-run --message-format=json \
+          | python3 -c 'import json,sys; exes=[m["executable"] for line in sys.stdin if (m:=json.loads(line)).get("reason")=="compiler-artifact" and m.get("executable") and m.get("target",{}).get("name")=="w7_reuse"]; assert exes, "w7_reuse binary not found"; print(exes[-1])')"
+        echo "W1_BIN=$w1_bin" >> "$GITHUB_ENV"
+        echo "W2_BIN=$w2_bin" >> "$GITHUB_ENV"
+        echo "W7_BIN=$w7_bin" >> "$GITHUB_ENV"
+    - name: Run W1 and W2 ABBA contender gates (mimalloc3, jemalloc + informational rlsf, system, bitmap)
+      shell: bash
+      env:
+        BLOCKS: "${{ inputs.blocks || '10' }}"
+        SAMPLES: "${{ inputs.samples || '100' }}"
+      run: |
+        set -euo pipefail
+        mkdir -p "$RUNNER_TEMP/w1-w2"
+        {
+          echo "## W1 & W2 Slab ABBA Results (${{ matrix.label }})"
+          echo ""
+          echo "CPU: $(bash ci/cpu_model.sh)"
+          echo ""
+          echo "| Comparison | Geom Mean | 95% CI | Gate | Verdict |"
+          echo "| :--- | :---: | :---: | :---: | :---: |"
+        } | tee "$RUNNER_TEMP/w1-w2/summary.md"
+        rc=0
+        python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Freelist]" --variant freelist --contender mimalloc3 --threshold 1.05 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_fl_mimalloc3.json" $ENFORCE | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+        python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Freelist]" --variant freelist --contender jemalloc --threshold 1.00 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_fl_jemalloc.json" $ENFORCE | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+        python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Freelist]" --variant freelist --contender rlsf --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_fl_rlsf.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+        python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Freelist]" --variant freelist --contender system --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_fl_system.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+        python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Bitmap]" --variant bitmap --contender mimalloc3 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_bm_mimalloc3.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+        python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Bitmap]" --variant bitmap --contender jemalloc --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_bm_jemalloc.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+        python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Hybrid]" --variant hybrid --contender mimalloc3 --threshold 1.05 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_hyb_mimalloc3.json" $ENFORCE | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+        python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Hybrid]" --variant hybrid --contender jemalloc --threshold 1.00 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_hyb_jemalloc.json" $ENFORCE | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+        python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Hybrid]" --variant hybrid --contender rlsf --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_hyb_rlsf.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+        python3 ci/abba_w3.py --bench-bin "$W1_BIN" --workload W1_small_lifo --label "W1[Hybrid]" --variant hybrid --contender system --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w1_hyb_system.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+        python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Freelist]" --variant freelist --contender mimalloc3 --threshold 1.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_fl_mimalloc3.json" $ENFORCE | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+        python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Freelist]" --variant freelist --contender jemalloc --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_fl_jemalloc.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+        python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Freelist]" --variant freelist --contender rlsf --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_fl_rlsf.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+        python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Freelist]" --variant freelist --contender system --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_fl_system.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+        python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Bitmap]" --variant bitmap --contender mimalloc3 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_bm_mimalloc3.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+        python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Bitmap]" --variant bitmap --contender jemalloc --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_bm_jemalloc.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+        python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Hybrid]" --variant hybrid --contender mimalloc3 --threshold 1.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_hyb_mimalloc3.json" $ENFORCE | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+        python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Hybrid]" --variant hybrid --contender jemalloc --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_hyb_jemalloc.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+        python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Hybrid]" --variant hybrid --contender rlsf --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_hyb_rlsf.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+        python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Hybrid]" --variant hybrid --contender system --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_hyb_system.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+        python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Hybrid, full, fallback]" --variant hybrid-full-fallback --contender system --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_hyb_full_fallback.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+        python3 ci/abba_w3.py --bench-bin "$W2_BIN" --workload W2_small_random_churn --label "W2[Hybrid, full, evicting]" --variant hybrid-full-evicting --contender rlsf --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w1-w2/w2_hyb_full_evicting.json" | tee -a "$RUNNER_TEMP/w1-w2/summary.md" || rc=1
+        python3 ci/abba_w3.py --tally "$RUNNER_TEMP/w1-w2" | tee -a "$RUNNER_TEMP/w1-w2/summary.md"
+        cat "$RUNNER_TEMP/w1-w2/summary.md" >> "$GITHUB_STEP_SUMMARY"
+        exit "$rc"
+    - name: Run the nine rows of W7 against mimalloc3 and jemalloc
+      if: "${{ !cancelled() && env.W7_BIN != '' }}"
+      shell: bash
+      env:
+        BLOCKS: "${{ inputs.blocks || '10' }}"
+        SAMPLES: "${{ inputs.samples || '100' }}"
+      run: |
+        set -euo pipefail
+        mkdir -p "$RUNNER_TEMP/w7"
+        {
+          echo "## W7 ABBA Results: blocks that are used again (${{ matrix.label }})"
+          echo ""
+          echo "CPU: $(bash ci/cpu_model.sh)"
+          echo ""
+          echo "| Comparison | Geom Mean | 95% CI | Gate | Verdict |"
+          echo "| :--- | :---: | :---: | :---: | :---: |"
+        } | tee "$RUNNER_TEMP/w7/summary.md"
+        rc=0
+        for contender in mimalloc3 jemalloc; do
+          for row in own-512 own-4096 small-4096 queue-1024 burst-32 burst-1000 deep-10000 fifo-10000 random-10000; do
+            python3 ci/abba_w3.py --bench-bin "$W7_BIN" --workload W7_reuse --label "W7[$row]" --variant "$row" --contender "$contender" --threshold 1.05 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w7/$row-$contender.json" $ENFORCE | tee -a "$RUNNER_TEMP/w7/summary.md" || rc=1
+          done
+        done
+        python3 ci/abba_w3.py --mean "$RUNNER_TEMP/w7" --threshold 1.00 $ENFORCE | tee -a "$RUNNER_TEMP/w7/summary.md" || rc=1
+        python3 ci/abba_w3.py --tally "$RUNNER_TEMP/w7" | tee -a "$RUNNER_TEMP/w7/summary.md"
+        cat "$RUNNER_TEMP/w7/summary.md" >> "$GITHUB_STEP_SUMMARY"
+        exit "$rc"
+    - name: Upload W1, W2 and W7 ABBA artifacts
+      if: "${{ !cancelled() }}"
+      uses: actions/upload-artifact@v7
+      with:
+        name: w1-w2-w7-abba-${{ matrix.label }}
+        path: |
+          ${{ runner.temp }}/w1-w2/
+          ${{ runner.temp }}/w7/
+        retention-days: 30
+  nometrics-callgrind-parity:
+    name: nometrics-callgrind-parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+    - name: Install Rust MSRV and valgrind
+      shell: bash
+      run: |
+        set -euo pipefail
+        rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
+        sudo apt-get update && sudo apt-get install -y valgrind
+    - name: Cache cargo registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+        key: ubuntu-callgrind-reg-${{ hashFiles('**/Cargo.toml') }}
+        restore-keys: 'ubuntu-callgrind-reg-
+
+'
+    - name: Compare the instructions of W1 to W6 with the stripped copy, the merge base and the ceilings
+      shell: bash
+      run: |
+        set -euo pipefail
+        base_arg=()
+        if [ -n "$(git rev-parse origin/main)" ]; then
+          base_dir="$RUNNER_TEMP/merge-base"
+          rm -rf "$base_dir"
+          git worktree add --detach "$base_dir" "$(git rev-parse origin/main)"
+          base_arg=(--base-dir "$base_dir")
+        fi
+        python3 ci/check_nometrics_parity.py --repo-root . "${base_arg[@]}" --work-dir "$RUNNER_TEMP/nometrics-parity" --summary-out "$GITHUB_STEP_SUMMARY"
+        if [ -n "$(git rev-parse origin/main)" ]; then
+          git worktree remove --force "$RUNNER_TEMP/merge-base"
+        fi
