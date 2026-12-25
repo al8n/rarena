@@ -188,7 +188,7 @@ impl SlabMeta {
       slot_cap: geom.slot_cap,
       used: 0,
       data_origin: geom.data_origin,
-      free_head_off: FREE_NONE,
+      free_head_off: if C::SPIKE_CURSOR { 0 } else { FREE_NONE },
       bump_cursor: 0,
       prev: DESC_NONE,
       next: DESC_NONE,
@@ -433,10 +433,6 @@ impl SlabAccess {
     if at == meta.slot_cap {
       return None;
     }
-    if at & 63 == 0 {
-      // SAFETY: `at >> 6` is a leaf word of the page. None of its slots has been handed out.
-      unsafe { self.write_bitmap_u64(meta.page_base, (at >> 6) as usize * 8, 0) };
-    }
     meta.bump_cursor = at + 1;
     Some(meta.data_origin as usize + at as usize * meta.slot_size as usize)
   }
@@ -486,6 +482,12 @@ impl SlabAccess {
       }
       // SAFETY: `w` is a leaf word of this page.
       unsafe {
+        if C::SPIKE_CURSOR {
+          while meta.free_head_off as usize <= w {
+            self.write_bitmap_u64(meta.page_base, meta.free_head_off as usize * 8, 0);
+            meta.free_head_off += 1;
+          }
+        }
         let old = self.read_bitmap_u64(meta.page_base, w * 8);
         self.write_bitmap_u64(meta.page_base, w * 8, old | bits);
       }
@@ -615,6 +617,13 @@ impl SlabAccess {
         let w = slot_idx >> 6;
         let b = slot_idx & 63;
         let l2_off = w * 8;
+        if C::SPIKE_CURSOR {
+          while meta.free_head_off as usize <= w {
+            // SAFETY: This is a leaf word of the page, at most `w`.
+            unsafe { self.write_bitmap_u64(meta.page_base, meta.free_head_off as usize * 8, 0) };
+            meta.free_head_off += 1;
+          }
+        }
         // SAFETY: `slot_idx < slot_cap <= 4096` implies `w < W`.
         let l2 = unsafe { self.read_bitmap_u64(meta.page_base, l2_off) };
         // SAFETY: `l2_off` is the exact leaf word read above.

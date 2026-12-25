@@ -711,6 +711,7 @@ impl<C: Config> SyncSlabShard<C> {
             meta.bump_cursor = 0;
           } else if C::SPIKE_CURSOR && meta.tier == BitmapTier::TierB {
             meta.inline_bits = 0;
+            meta.free_head_off = 0;
             meta.bump_cursor = 0;
           }
           meta.prev = DESC_NONE;

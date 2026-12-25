@@ -113,7 +113,7 @@ pub trait Config: Sized + 'static {
   /// Whether the epoch engine uses a chunk again as soon as its last block is freed.
   const EPOCH_AUTO_RESET: bool = true;
   /// A spike: whether a page with bits hands new slots out by a cursor, and has bits only for those that came
-  /// back.
+  /// back. It writes a word when the first slot comes back into it.
   #[doc(hidden)]
   const SPIKE_CURSOR: bool = false;
   /// A spike: whether a page takes a slot at the end of the ones that it has handed out back without its list.
