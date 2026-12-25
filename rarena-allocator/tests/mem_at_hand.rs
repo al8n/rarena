@@ -13,7 +13,7 @@ use core::{
 };
 
 use rarena_allocator::mem::{
-  BackingKind, Config, EpochOptions, HasEpoch, Hybrid, LocalArena, MemoryOptions, Options,
+  BackingKind, Config, EpochOptions, HasEpoch, HasSlab, Hybrid, LocalArena, MemoryOptions, Options,
   PurgeMode, Slab, SlabEpoch, SlabStats, SlabTlsf, TlsfOptions, losses,
 };
 
@@ -117,7 +117,7 @@ fn the_last_block_comes_back_first() {
 
 #[test]
 fn a_purge_gives_back_what_lies_at_hand() {
-  fn check<C: Config>() {
+  fn check<C: Config<Engines: HasSlab>>() {
     let arena = LocalArena::<C>::try_new(options(256 << 10)).unwrap();
     let fresh = arena.stats().pool().free_granules();
     // Of each size fewer than stay at hand. So every page has blocks at hand and no others.

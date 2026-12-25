@@ -369,7 +369,7 @@ fn run_verify() {
   }
 
   // The control: somebody writes to a block of the table.
-  let mut table = Table::<_, SMALL, false>::new(Arena::new(), 8);
+  let table = Table::<_, SMALL, false>::new(Arena::new(), 8);
   // SAFETY: The block is live, and it has at least 8 bytes.
   unsafe {
     let word = table.blocks[3].ptr.cast::<u64>();

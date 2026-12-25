@@ -58,23 +58,31 @@ fn every_size_finds_the_drawer_of_its_class() {
       let drawer = Drawers::<C>::for_layout(layout(size, STEP));
       assert_eq!(drawer.is_some(), size <= LARGEST);
       if let Some(drawer) = drawer {
-        assert_eq!(drawer.class(), class, "{size}");
+        assert_eq!(drawer, class.map_or(Drawer::NONE, Drawer::of), "{size}");
       }
       assert!(Drawers::<C>::for_layout(layout(size, 2 * STEP)).is_none());
     }
     for (cls, &size) in C::SIZE_CLASSES.iter().enumerate() {
-      assert_eq!(Drawers::<C>::slot_size(Drawer::of(cls)), size);
+      let drawer = Drawer::of(cls);
+      if drawer != Drawer::NONE {
+        assert_eq!(drawer.index(), cls + 1);
+        assert_eq!(Drawers::<C>::slot_size(drawer), size);
+      }
     }
   }
   check::<Slab>();
   check::<Pages4K<Slab>>();
   check::<Classes<Pages4K<Slab>, EveryWord>>();
   check::<Classes<Slab, Sparse>>();
+  // The last one of 64 classes has no drawer.
   assert_eq!(Drawer::of(DRAWERS - 1), Drawer::NONE);
-  assert_eq!(Drawer::NONE.class(), None);
+  assert_eq!(
+    Drawers::<Classes<Pages4K<Slab>, EveryWord>>::all().count(),
+    63
+  );
 }
 
-/// The tables of an arena fill whole granules, and the drawers fit into the rest of the last one or take
+/// The tables of an arena fill whole granules. The drawers fit into the rest of the last one, or they take
 /// little.
 #[test]
 fn drawers_take_little_of_an_arena() {
@@ -85,24 +93,28 @@ fn drawers_take_little_of_an_arena() {
     })
   }
 
+  type Many = Classes<Pages4K<Slab>, EveryWord>;
   for granules in (3..5000).step_by(if cfg!(miri) { 499 } else { 1 }) {
-    // With 64 KiB and the default classes, no drawer gets shorter.
+    // With the default classes, no drawer gets shorter. Up to 165 MiB, they cost nothing.
     let [without, with] = layouts::<Slab>(granules);
     assert_eq!(with.drawers.unwrap().most, 64);
     let taken = without.num_data_granules() - with.num_data_granules();
-    assert!(taken == 0 || taken == 1 && granules > 4000);
+    assert!(
+      taken == 0 || taken == 1 && granules > 165 * 16,
+      "{granules}"
+    );
 
     // 64 classes in 4 KiB would take more than a 64th of the shortest arenas.
-    let [without, with] = layouts::<Classes<Pages4K<Slab>, EveryWord>>(granules);
+    let [without, with] = layouts::<Many>(granules);
     let layout = with.drawers.unwrap();
-    assert!(layout.most == 64 || granules < 200);
-    assert!(layout.most >= 4);
+    assert!(layout.most == 64 || granules < 200, "{granules}");
+    assert!(layout.most >= 4, "{granules}");
     let taken = without.num_data_granules() - with.num_data_granules();
-    assert!(taken as usize <= granules / 64 + 1);
-    let end = layout.places_off
-      + Drawers::<Classes<Pages4K<Slab>, EveryWord>>::places(layout.most)
-        * size_of::<NonNull<u8>>();
-    assert!(layout.map_off + granules <= layout.places_off && end <= with.metadata_bytes);
+    assert!(taken as usize <= granules / 64 + 1, "{granules}");
+    let word = size_of::<NonNull<u8>>();
+    assert_eq!(layout.places_off, layout.map_off + granules * word);
+    let end = layout.places_off + Drawers::<Many>::places(layout.most) * word;
+    assert!(end <= with.metadata_bytes);
   }
 }
 
@@ -173,7 +185,11 @@ impl Block {
 
 fn options() -> Options {
   Options::new()
-    .with_epoch(EpochOptions::new().with_chunk_size(16 << 10))
+    .with_epoch(
+      EpochOptions::new()
+        .with_chunk_size(16 << 10)
+        .with_initial_chunks(0),
+    )
     .with_tlsf(TlsfOptions::new().with_span_size(16 << 10))
 }
 

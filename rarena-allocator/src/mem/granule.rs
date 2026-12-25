@@ -158,10 +158,14 @@ impl TagMode {
   }
 }
 
-/// Where the slab engine has its map of the size classes, and its drawers.
+/// For [`MetadataLayout::for_granules`], if there is no slab engine.
+#[cfg(any(feature = "std", test))]
+pub(crate) const NO_DRAWERS: Option<fn(u32) -> usize> = None;
+
+/// Where the slab engine has its map of the slab pages, and its drawers.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DrawerLayout {
-  /// A byte for each granule.
+  /// A pointer for each granule.
   pub(crate) map_off: usize,
   /// The pointers of all drawers, one drawer behind the other.
   pub(crate) places_off: usize,
@@ -181,21 +185,18 @@ impl DrawerLayout {
     total: usize,
     page_shift: u32,
     usable_len: usize,
-    places: fn(u32) -> usize,
+    places: impl Fn(u32) -> usize,
   ) -> Option<(Self, usize)> {
-    let map_end = tables.checked_add(total)?;
-    let without = bytes_to_granules_ceil(map_end, page_shift)?;
-    let places_off = checked_align_up(map_end, align_of::<NonNull<u8>>())?;
+    let map_off = checked_align_up(tables, align_of::<NonNull<u8>>())?;
+    let places_off = map_off.checked_add(total.checked_mul(size_of::<NonNull<u8>>())?)?;
+    let without = bytes_to_granules_ceil(places_off, page_shift)?;
     let mut most = Self::MOST;
     loop {
       let bytes = places(most).checked_mul(size_of::<NonNull<u8>>())?;
-      let end = match bytes {
-        0 => map_end,
-        _ => places_off.checked_add(bytes)?,
-      };
+      let end = places_off.checked_add(bytes)?;
       if bytes <= usable_len / 64 || bytes_to_granules_ceil(end, page_shift)? == without {
         let layout = Self {
-          map_off: tables,
+          map_off,
           places_off,
           most,
         };
@@ -228,7 +229,7 @@ impl MetadataLayout {
     page_shift: u32,
     usable_len: usize,
     directories: usize,
-    places: Option<fn(u32) -> usize>,
+    places: Option<impl Fn(u32) -> usize>,
   ) -> Result<Self, InitError> {
     // Every configuration has a valid shift and one to three engines.
     if !is_valid_page_shift(page_shift) || !(1..=3).contains(&directories) {
@@ -1397,7 +1398,7 @@ impl MetadataLayout {
     usable_len: usize,
     directories: usize,
   ) -> Result<Self, InitError> {
-    Self::for_granules(PAGE_SHIFT, usable_len, directories, None)
+    Self::for_granules(PAGE_SHIFT, usable_len, directories, NO_DRAWERS)
   }
 
   pub(crate) fn table_offsets(&self) -> (usize, usize, usize, usize) {
