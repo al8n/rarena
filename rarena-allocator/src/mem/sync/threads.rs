@@ -338,6 +338,18 @@ impl Drawers {
     self.len[cls] = keep as u32;
   }
 
+  /// The bytes of the blocks that lie in the drawers, and the most that can.
+  fn held<C: Config, W: Way>(&self) -> (usize, usize) {
+    let bytes = |blocks: &[u32]| {
+      C::SIZE_CLASSES
+        .iter()
+        .zip(blocks)
+        .map(|(size, &n)| size * n as usize)
+        .sum()
+    };
+    (bytes(&self.len), bytes(&Tables::<C, W>::CAP))
+  }
+
   fn flush_all<C: Config, W: Way>(&mut self, cell: &SyncCell<'static, C>, shard: (u16, u32)) {
     for cls in 0..C::SIZE_CLASSES.len() {
       if self.len[cls] != 0 {
@@ -437,6 +449,12 @@ impl<'h, C: Config, W: Way> ThreadHandle<'h, C, W> {
       });
     }
     None
+  }
+
+  /// The bytes of the blocks that lie in the drawers, and the most that can.
+  pub fn held(&self) -> (usize, usize) {
+    // SAFETY: The handle stays on one thread, and nobody else has a reference.
+    unsafe { &*self.drawers.get() }.held::<C, W>()
   }
 
   #[inline(always)]
@@ -609,6 +627,74 @@ impl<'h, C: Config, W: Way> Threaded<'h, C, W> {
         .drawers()
         .put::<C, W>(self.cell, block, layout, || self.cell.bind_shard())
     }
+  }
+
+  /// # Safety
+  /// As for `Allocator::grow_zeroed`.
+  #[inline]
+  pub unsafe fn grow_zeroed(
+    &self,
+    block: NonNull<u8>,
+    old: Layout,
+    new: Layout,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    let slot = self.slot_len(block);
+    if new.size() <= slot && block.addr().get() & (new.align() - 1) == 0 {
+      // SAFETY: The caller owns the whole slot.
+      unsafe {
+        block
+          .byte_add(old.size())
+          .as_ptr()
+          .write_bytes(0, slot - old.size());
+      }
+      return Ok(NonNull::slice_from_raw_parts(block, slot));
+    }
+    let next = self.allocate(new)?;
+    // SAFETY: Both blocks are live and have the bytes of the old one.
+    unsafe {
+      let to = next.cast::<u8>();
+      to.copy_from_nonoverlapping(block, old.size());
+      to.byte_add(old.size())
+        .as_ptr()
+        .write_bytes(0, next.len() - old.size());
+      self.deallocate(block, old);
+    }
+    Ok(next)
+  }
+
+  /// # Safety
+  /// As for `Allocator::shrink`.
+  #[inline]
+  pub unsafe fn shrink(
+    &self,
+    block: NonNull<u8>,
+    old: Layout,
+    new: Layout,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    let slot = self.slot_len(block);
+    if new.size() <= slot && block.addr().get() & (new.align() - 1) == 0 {
+      return Ok(NonNull::slice_from_raw_parts(block, slot));
+    }
+    let next = self.allocate(new)?;
+    // SAFETY: Both blocks are live and have the bytes of the new one.
+    unsafe {
+      next
+        .cast::<u8>()
+        .copy_from_nonoverlapping(block, new.size());
+      self.deallocate(block, old);
+    }
+    Ok(next)
+  }
+
+  /// 0 if the block is no slot.
+  #[inline(always)]
+  fn slot_len(&self, block: NonNull<u8>) -> usize {
+    let sizes = &Tables::<C, W>::SIZE;
+    self
+      .cell
+      .class_in_map(block)
+      .and_then(|cls| sizes.get(cls).copied())
+      .unwrap_or(0)
   }
 
   /// What a thread would do when it ends.

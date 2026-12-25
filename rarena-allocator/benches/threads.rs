@@ -36,12 +36,16 @@ type DrawersHeld = Drawered<65536, false, true>;
 /// Drawers of up to 16 KiB.
 type DrawersSmall = Drawered<16384, false, false>;
 
-const TARGETS: [&str; 10] = [
+/// Drawers of up to 32 KiB.
+type DrawersMiddle = Drawered<32768, false, false>;
+
+const TARGETS: [&str; 11] = [
   "S0",
   "S1",
   "S2",
   "S2-map",
   "S2-held",
+  "S2-32k",
   "S2-16k",
   "S3",
   "S3-map",
@@ -69,6 +73,10 @@ trait Local {
   /// # Safety
   /// `ptr` is live with this layout, in the same allocator.
   unsafe fn free(&mut self, ptr: NonNull<u8>, layout: Layout);
+  /// The bytes of the blocks in its drawers, and the most that they can have.
+  fn held(&self) -> (usize, usize) {
+    (0, 0)
+  }
   /// The thread is done with it.
   fn leave(&mut self) {}
 }
@@ -88,6 +96,9 @@ impl Local for Direct<'_> {
 
 struct Handle<'a, W: Way>(ThreadHandle<'a, Hybrid, W>);
 impl<W: Way> Local for Handle<'_, W> {
+  fn held(&self) -> (usize, usize) {
+    self.0.held()
+  }
   #[inline(always)]
   fn alloc(&mut self, layout: Layout) -> NonNull<u8> {
     self.0.allocate(layout).unwrap().cast()
@@ -290,6 +301,7 @@ impl Barrier {
 
 trait Work {
   fn run(&mut self, steps: usize);
+  fn held(&self) -> (usize, usize);
   /// Frees the table.
   fn clear(&mut self);
   /// Frees what the other thread has sent, and leaves.
@@ -345,6 +357,10 @@ impl<L: Local> Work for Worker<'_, L> {
     }
   }
 
+  fn held(&self) -> (usize, usize) {
+    self.local.held()
+  }
+
   fn clear(&mut self) {
     for block in self.table.drain(..) {
       // SAFETY: Each block of the table is live once.
@@ -385,6 +401,10 @@ macro_rules! with_target {
       }
       "S2-held" => {
         let $local = Handle::<DrawersHeld>(ThreadHandle::new($arena).unwrap());
+        $run
+      }
+      "S2-32k" => {
+        let $local = Handle::<DrawersMiddle>(ThreadHandle::new($arena).unwrap());
         $run
       }
       "S2-16k" => {
@@ -475,6 +495,14 @@ fn steady(
           }
         }
         barrier.wait();
+        if me == 0 {
+          for (name, worker) in names.iter().zip(&workers) {
+            let (held, most) = worker.held();
+            if most != 0 {
+              println!("held,{threads},{table},{name},{held},{most}");
+            }
+          }
+        }
         workers.iter_mut().for_each(|worker| worker.clear());
         barrier.wait();
         workers.iter_mut().for_each(|worker| worker.leave());

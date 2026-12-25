@@ -262,6 +262,50 @@ impl<C: Config> W6Target for SyncArena<'static, C> {
   }
 }
 
+/// A spike: a shared arena with drawers behind thread-local storage.
+struct WithDrawers(
+  rarena_allocator::mem::threads::Threaded<
+    'static,
+    Hybrid,
+    rarena_allocator::mem::threads::Drawered<65536, true, false>,
+  >,
+);
+
+impl W6Target for WithDrawers {
+  #[inline(always)]
+  fn alloc(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    self.0.allocate(layout)
+  }
+
+  #[inline(always)]
+  unsafe fn dealloc(&self, ptr: NonNull<u8>, layout: Layout) {
+    // SAFETY: Forwarded unchanged under the `Allocator` contract.
+    unsafe { self.0.deallocate(ptr, layout) };
+  }
+
+  #[inline(always)]
+  unsafe fn grow_zeroed(
+    &self,
+    ptr: NonNull<u8>,
+    old: Layout,
+    new: Layout,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    // SAFETY: Forwarded unchanged under the `Allocator` contract.
+    unsafe { self.0.grow_zeroed(ptr, old, new) }
+  }
+
+  #[inline(always)]
+  unsafe fn shrink(
+    &self,
+    ptr: NonNull<u8>,
+    old: Layout,
+    new: Layout,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    // SAFETY: Forwarded unchanged under the `Allocator` contract.
+    unsafe { self.0.shrink(ptr, old, new) }
+  }
+}
+
 struct SystemTarget;
 
 impl W6Target for SystemTarget {
@@ -1804,6 +1848,12 @@ fn main() {
           assert_eq!(a.stats().region_live_allocs(), 0);
           assert_eq!(a.take_diagnostics().fallback_events(), 0);
         });
+      }
+      // The threads of the runner end without emptying their drawers, so this arena is never dropped.
+      "drawers" => {
+        let arena = Box::leak(Box::new(SyncHybridArena::try_new(w6_options()).unwrap()));
+        let target = WithDrawers(rarena_allocator::mem::threads::Threaded::new(arena));
+        run_abba_for(Arc::new(target), &contender, max_blocks, samples, |_| {});
       }
       other => panic!("unsupported W6 variant: {other}"),
     }
