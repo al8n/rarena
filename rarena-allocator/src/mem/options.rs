@@ -352,7 +352,8 @@ pub struct SyncOptions {
   /// Whether an allocation that finds no room, or that `EpochOptions::max_chunks` rules out, makes a
   /// pass over all shards and tries once more. The pass gives everything back that no block needs:
   /// what other threads have freed, the empty pages, spans and chunks that a shard keeps, and the
-  /// shards of threads that have ended.
+  /// shards of threads that have ended. A later version may let a running thread keep some free blocks
+  /// at hand, which a pass does not reach.
   ///
   /// A pass takes the lock of every shard. Without a fallback there is one for each refusal, so a
   /// cache that is always full, and drops an entry whenever it is refused a block, can be faster
