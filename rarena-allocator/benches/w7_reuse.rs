@@ -38,8 +38,8 @@ const ROWS: [&str; 9] = [
   "random-10000",
 ];
 
-/// Every sample has at least so many steps.
-const STEPS: usize = 10_000;
+/// Every sample has so many steps. That is a millisecond or two, so an interrupt does not weigh much.
+const STEPS: usize = 100_000;
 
 /// The blocks that somebody else has written to.
 static OVERWRITTEN: AtomicUsize = AtomicUsize::new(0);
@@ -193,7 +193,7 @@ fn overwritten() {
 }
 
 trait Row {
-  /// At least so many steps, and how many there were.
+  /// Takes `steps` steps, or a few more to end with a whole burst. Returns how many it were.
   fn run(&mut self, steps: usize) -> usize;
   /// Frees everything, and returns how many blocks are live then.
   fn finish(self: Box<Self>) -> usize;
