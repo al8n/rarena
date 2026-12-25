@@ -8,6 +8,9 @@ use super::{options::Options, region::RegionPlan};
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Footprint {
   /// What the arena takes from the system, or from the global allocator, for its memory.
+  ///
+  /// In a process that has as many mappings as its system allows, an arena also keeps the addresses that it
+  /// has reserved to begin at the right one. They have no RAM behind them.
   reserved_bytes: usize,
   /// The memory that the arena works with. The rest of `reserved_bytes` is lost to alignment, and only on
   /// Windows.

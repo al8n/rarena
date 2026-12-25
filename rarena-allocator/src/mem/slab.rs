@@ -1028,11 +1028,14 @@ impl<C: Config> SlabEngine<C> {
     meta_ptr: NonNull<u8>,
     used: u32,
   ) {
-    // SAFETY: The descriptor names the granule of its page, and so the page map names the descriptor.
-    let (cls, pid) = unsafe {
-      let meta = meta_ptr.cast::<SlabMeta>().as_ref();
-      let pid = pool.slab_id_at(meta.granule_start as usize);
-      (meta.class_idx as usize, pid)
+    let (cls, granule) = {
+      // SAFETY: As the caller promises.
+      let meta = unsafe { meta_ptr.cast::<SlabMeta>().as_ref() };
+      (meta.class_idx as usize, meta.granule_start)
+    };
+    // Every Live page is in the page map.
+    let Some(pid) = pool.slab_id_at(granule) else {
+      return;
     };
     if used == 0 {
       // SAFETY: `meta_ptr` uniquely refers to the Live `Partial` descriptor `pid`.

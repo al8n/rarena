@@ -594,16 +594,10 @@ impl<C: Config> GranulePool<C> {
     Some((g as u32, unsafe { self.pages.as_ptr().add(g).read() }))
   }
 
-  /// The descriptor of the slab page in a granule.
-  ///
-  /// # Safety
-  /// `granule` is a slab page of this pool.
-  #[inline(always)]
-  pub(crate) unsafe fn slab_id_at(&self, granule: usize) -> u32 {
-    // SAFETY: The page map has an entry for each granule of the pool.
-    let entry = unsafe { self.pages.as_ptr().add(granule).read() };
-    debug_assert!(entry.slab_id().is_some());
-    entry.0 & 0x3fff_ffff
+  /// The descriptor of the slab page in a granule, if it is one.
+  #[inline]
+  pub(crate) fn slab_id_at(&self, granule: u32) -> Option<u32> {
+    self.page(granule).slab_id()
   }
 
   /// Resolves a `SmallSlab` descriptor ID directly from an absolute byte address.
