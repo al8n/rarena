@@ -10,6 +10,7 @@ use core::mem::size_of;
 use core::{
   alloc::{AllocError, Layout},
   marker::PhantomData,
+  mem::MaybeUninit,
   num::NonZeroUsize,
   ptr::NonNull,
 };
@@ -157,6 +158,8 @@ pub struct Place {
   pub(crate) metadata_bytes: usize,
   pub(crate) num_data_granules: u32,
   pub(crate) pagemap: NonNull<AtomicU64>,
+  /// A byte for each granule: the class of its slots, or `LUT_NONE`.
+  pub(crate) class_map: NonNull<core::sync::atomic::AtomicU8>,
   #[cfg(rarena_asan_poison)]
   pub(crate) poison: bool,
 }
@@ -185,6 +188,7 @@ pub struct SyncSlabShard<C> {
   live_allocs: usize,
   owned_pages: usize,
   zero_on_free: bool,
+  class_map: NonNull<core::sync::atomic::AtomicU8>,
   #[cfg(rarena_asan_poison)]
   poison: bool,
   _config: PhantomData<C>,
@@ -212,6 +216,7 @@ impl<C: Config> SyncSlabShard<C> {
       live_allocs: 0,
       owned_pages: 0,
       zero_on_free,
+      class_map: at.class_map,
       #[cfg(rarena_asan_poison)]
       poison: at.poison,
       _config: PhantomData,
@@ -427,6 +432,47 @@ impl<C: Config> SyncSlabShard<C> {
     Ok(NonNull::slice_from_raw_parts(slot_ptr, slot_size))
   }
 
+  /// Takes slots of one class out of the partial and the empty pages, and returns how many.
+  pub(crate) fn take_many(&mut self, cls: usize, out: &mut [MaybeUninit<NonNull<u8>>]) -> usize {
+    let access = self.access();
+    let mut taken = 0;
+    while taken < out.len() {
+      let meta_raw = match self.partial_meta.get(cls).copied().flatten() {
+        Some(meta) => meta,
+        None => {
+          let empty_id = self.empty_head.get(cls).copied().unwrap_or(DESC_NONE);
+          if empty_id == DESC_NONE {
+            break;
+          }
+          self.reactivate_empty_page(cls, empty_id)
+        }
+      };
+      // SAFETY: `meta_raw` is a Live `Partial` descriptor exclusively owned by this shard.
+      let meta = unsafe { meta_raw.cast::<SlabMeta>().as_mut() };
+      let here = ((meta.slot_cap - meta.used) as usize).min(out.len() - taken);
+      let mut got = 0;
+      for slot in &mut out[taken..taken + here] {
+        // SAFETY: The page has this many free slots.
+        let Some(off) = (unsafe { access.tracker_alloc_slot::<C>(meta) }) else {
+          break;
+        };
+        // SAFETY: `off` lies inside this shard's live granule page.
+        slot.write(unsafe { meta.page_base.byte_add(off) });
+        got += 1;
+      }
+      meta.used += got as u32;
+      let full = meta.used == meta.slot_cap;
+      self.live_allocs += got;
+      taken += got;
+      if full {
+        self.move_partial_head_to_full(cls);
+      } else if got == 0 {
+        break;
+      }
+    }
+    taken
+  }
+
   /// Resolves the slab class for `layout`, returning `None` if `layout` is not slab-eligible.
   #[inline(always)]
   pub(crate) fn class_for(layout: Layout) -> Option<usize> {
@@ -528,6 +574,15 @@ impl<C: Config> SyncSlabShard<C> {
 
     // SAFETY: `pid` was just committed and belongs exclusively to this shard.
     let meta_ptr = unsafe { self.meta_ptr(pid) };
+    // SAFETY: The map has a byte for each granule.
+    unsafe {
+      let granule = meta_ptr.cast::<SlabMeta>().as_ref().granule_start;
+      self
+        .class_map
+        .add(granule as usize)
+        .as_ref()
+        .store(cls as u8, Ordering::Relaxed);
+    }
     if ClassTable::<C>::BITMAP {
       // SAFETY: Fresh page granule is currently unpoisoned and exclusively owned by this shard.
       unsafe { SlabEngine::<C>::init_fresh_bitmap_words(meta_ptr.cast::<SlabMeta>().as_ref()) };
@@ -571,6 +626,9 @@ impl<C: Config> SyncSlabShard<C> {
       meta.list_state = PageListState::Retired;
       (meta.granule_start, meta.page_base)
     };
+    // SAFETY: The map has a byte for each granule.
+    unsafe { self.class_map.add(granule_start as usize).as_ref() }
+      .store(LUT_NONE, Ordering::Relaxed);
     // Unpoison the entire retired granule BEFORE clearing `PageMap` and releasing it back to the
     // shared granule pool so cross-engine reuse never encounters stale ASan shadow state.
     #[cfg(rarena_asan_poison)]

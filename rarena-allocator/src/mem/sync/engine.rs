@@ -1,6 +1,6 @@
 //! The engines of one shard, each of them present or absent.
 
-use core::{alloc::Layout, ptr::NonNull};
+use core::{alloc::Layout, mem::MaybeUninit, ptr::NonNull};
 
 use super::{
   super::{
@@ -42,6 +42,12 @@ pub trait ShardEngine<C: Config>: Send + Sized {
   #[inline(always)]
   fn allocate_cached(&mut self, _layout: Layout, _zeroed: bool) -> Allocated {
     Err(ShardAllocErr::NotEligible)
+  }
+
+  /// Take slots of one class out of the pages that the shard holds already, and return how many.
+  #[inline(always)]
+  fn take_many(&mut self, _cls: usize, _out: &mut [MaybeUninit<NonNull<u8>>]) -> usize {
+    0
   }
 
   /// Allocate from a page or a span that the pool has just given.
@@ -213,6 +219,11 @@ impl<C: Config> ShardEngine<C> for SyncSlabShard<C> {
   #[inline(always)]
   fn allocate_cached(&mut self, layout: Layout, zeroed: bool) -> Allocated {
     self.try_allocate_cached(layout, zeroed)
+  }
+
+  #[inline(always)]
+  fn take_many(&mut self, cls: usize, out: &mut [MaybeUninit<NonNull<u8>>]) -> usize {
+    SyncSlabShard::take_many(self, cls, out)
   }
 
   #[inline(always)]

@@ -1,0 +1,127 @@
+name: spike
+
+on:
+  push:
+    branches: ['spike/threads-1']
+
+concurrency:
+  group: spike-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+
+jobs:
+  holds:
+    name: holds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          rustup toolchain install 1.100.0 --component clippy --no-self-update && rustup default 1.100.0
+          rustup toolchain install nightly --component rust-src --no-self-update
+      - name: It compiles
+        run: cargo clippy -p rarena-allocator --features std,mem --lib --bench threads
+      - name: Every block keeps its two words, and none is left at the end
+        run: |
+          cargo bench -p rarena-allocator --bench threads --profile dev -- --verify | tail -5
+          cargo bench -p rarena-allocator --bench threads -- --verify | tail -5
+      - name: The thread sanitizer on our own targets
+        env: { RUSTFLAGS: "-Zsanitizer=thread" }
+        run: cargo +nightly bench -Zbuild-std -p rarena-allocator --target x86_64-unknown-linux-gnu --bench threads -- --verify S0 S1 S2 S2-map S2-held S2-16k S3 S3-map | tail -5
+
+  numbers:
+    name: numbers (${{ matrix.os }}, ${{ matrix.n }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        n: [1, 2]
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C llvm-args=-align-all-functions=6 -C target-cpu=native
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C llvm-args=-align-all-functions=6 -C target-cpu=native
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.100.0 --no-self-update && rustup default 1.100.0
+      - name: Build
+        shell: bash
+        run: |
+          cargo bench -p rarena-allocator --bench threads --no-run --message-format=json 2> build.log > build.json || { tail -80 build.log; exit 1; }
+          bin="$(python3 -c 'import json; print([m["executable"] for l in open("build.json") if (m:=json.loads(l)).get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]=="threads"][-1])')"
+          echo "BIN=$bin" >> "$GITHUB_ENV"
+          bash ci/cpu_model.sh; nproc; free -g | head -2; cat /sys/kernel/mm/transparent_hugepage/enabled
+      - name: Warm and steady
+        shell: bash
+        run: |
+          set -o pipefail
+          "$BIN" --steady 600 4096 | tee steady.csv | grep -c steady
+      - name: Growing from empty
+        shell: bash
+        run: |
+          "$BIN" --grow S2 1 50000 | grep clock
+          for round in $(seq 15); do
+            for threads in 1 4; do
+              for target in $("$BIN" --targets); do "$BIN" --grow "$target" "$threads" 50000 | grep grow >> grow.csv; done
+            done
+          done
+          wc -l grow.csv
+      - name: The tables
+        if: success() || failure()
+        run: python3 ci/spike/threads_table.py steady.csv grow.csv | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: The lines themselves
+        if: success() || failure()
+        run: cat steady.csv
+
+  why:
+    name: why (${{ matrix.os }})
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, ubuntu-24.04-arm] } }
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_BENCH_DEBUG: "1"
+      CARGO_PROFILE_BENCH_STRIP: none
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          rustup toolchain install 1.100.0 --no-self-update && rustup default 1.100.0
+          sudo apt-get update -q && sudo apt-get install -y -q valgrind linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -q valgrind linux-tools-azure
+      - name: Build
+        shell: bash
+        run: |
+          cargo bench -p rarena-allocator --bench threads --no-run --message-format=json 2> build.log > build.json || { tail -80 build.log; exit 1; }
+          bin="$(python3 -c 'import json; print([m["executable"] for l in open("build.json") if (m:=json.loads(l)).get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]=="threads"][-1])')"
+          echo "BIN=$bin" >> "$GITHUB_ENV"; bash ci/cpu_model.sh
+      - name: Instructions for a step
+        shell: bash
+        run: |
+          count() { valgrind --tool=callgrind --callgrind-out-file=/dev/null "$BIN" --count "$1" "$2" "$3" 2>&1 | sed -n 's/.*Collected : \([0-9]*\).*/\1/p'; }
+          echo "| target | table 512 | table 4096 |"; echo "|---|---:|---:|"
+          for target in $("$BIN" --targets); do
+            row="| $target |"
+            for table in 512 4096; do
+              a="$(count "$target" $table 20000)"; b="$(count "$target" $table 60000)"
+              row="$row $(python3 -c "print(f'{($b - $a) / 40000:.1f}')") |"
+            done
+            echo "$row"
+          done | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Where the time goes
+        if: success() || failure()
+        shell: bash
+        run: |
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 > /dev/null
+          perf stat -e cycles,instructions true 2>&1 | tail -8 || true
+          for what in "S2 1 own" "S2 4 quarter" "jemalloc 1 own" "jemalloc 4 quarter" "S0 1 own" "mimalloc3 1 own"; do
+            set -- $what
+            echo "::group::$what"
+            perf record -q -F 4999 -e cpu-clock -o p.data "$BIN" --spin "$1" "$2" 4096 "$3" 3000 2> /dev/null || continue
+            perf report -i p.data --stdio --no-children --percent-limit 0.7 2> /dev/null | grep -v "^#\|^$" | head -30
+            echo "::endgroup::"
+          done
+      - name: The loop of S2, line by line
+        if: success() || failure()
+        shell: bash
+        run: |
+          perf record -q -F 4999 -e cpu-clock -o p.data "$BIN" --spin S2 1 512 own 3000 2> /dev/null
+          symbol="$(perf report -i p.data --stdio --no-children -F symbol 2> /dev/null | grep -v '^#\|^$' | head -1 | sed 's/^ *\[\.\] *//; s/ *$//')"
+          echo "$symbol"; perf annotate -i p.data --stdio -s "$symbol" 2> /dev/null | grep -E "^ +[0-9]+\.[0-9]+" | sort -rn | head -60

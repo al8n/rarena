@@ -105,6 +105,10 @@ pub use sync::{
 };
 pub use view::{EpochAccess, EpochView};
 
+#[cfg(all(feature = "std", target_has_atomic = "64", target_has_atomic = "ptr"))]
+#[doc(hidden)]
+pub use sync::threads;
+
 /// What [`static_arena!`](crate::static_arena) needs.
 #[cfg(all(
   any(feature = "std", feature = "alloc"),

@@ -4,6 +4,8 @@ mod engine;
 mod lock;
 mod pool;
 mod shards;
+#[doc(hidden)]
+pub mod threads;
 
 use core::{
   alloc::{AllocError, Allocator, Layout},
@@ -1502,6 +1504,7 @@ pub struct SyncCell<'a, C: Config> {
   zero_on_free: bool,
   huge_direct_threshold: usize,
   pagemap: NonNull<AtomicU64>,
+  class_map: std::boxed::Box<[core::sync::atomic::AtomicU8]>,
   epoch_dir: Option<NonNull<AtomicPtr<u8>>>,
   presence: PresenceRef,
   shards: OwnedShards<Shard<C>, StorageOf<C>>,
@@ -1607,8 +1610,14 @@ impl<'a, C: Config> SyncCell<'a, C> {
   }
 
   /// What every shard knows about the region.
-  fn place(region: &Region<'_>, layout: &SyncMetadataLayout, pool: &PoolState<C>) -> Place {
+  fn place(
+    region: &Region<'_>,
+    layout: &SyncMetadataLayout,
+    pool: &PoolState<C>,
+    class_map: &[core::sync::atomic::AtomicU8],
+  ) -> Place {
     Place {
+      class_map: NonNull::from(class_map).cast(),
       root: region.usable_base,
       usable_len: region.usable_len,
       metadata_bytes: layout.metadata_bytes,
@@ -1648,7 +1657,10 @@ impl<'a, C: Config> SyncCell<'a, C> {
     let Ok(pool) = pool else {
       unreachable!("the same steps have succeeded when the arena was made")
     };
-    let place = Self::place(&self.region, &layout, &pool);
+    for byte in self.class_map.iter() {
+      byte.store(super::config::LUT_NONE, Ordering::Relaxed);
+    }
+    let place = Self::place(&self.region, &layout, &pool, &self.class_map);
     for slot in self.shards.as_slice() {
       let Ok(engine) = Shard::new(&pool, place, &self.opts) else {
         unreachable!("the same steps have succeeded when the arena was made")
@@ -1689,7 +1701,10 @@ impl<'a, C: Config> SyncCell<'a, C> {
         return Err(err);
       }
     };
-    let place = Self::place(&region, &layout, &pool);
+    let class_map: std::boxed::Box<[_]> = (0..layout.num_data_granules())
+      .map(|_| core::sync::atomic::AtomicU8::new(super::config::LUT_NONE))
+      .collect();
+    let place = Self::place(&region, &layout, &pool, &class_map);
     let max_shards = opts.sync().max_shards();
     let parts = || -> Result<_, InitError> {
       Ok((
@@ -1731,6 +1746,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
       )
       .unwrap_or(usize::MAX),
       pagemap: place.pagemap,
+      class_map,
       epoch_dir: pool.epoch_descs.as_ref().map(SyncDescriptorPool::directory),
       presence,
       shards,
