@@ -971,11 +971,11 @@ fn a_thread_without_a_shard_rarely_looks_for_one() {
   }
 }
 
-/// A thread without a shard takes the one that another thread leaves behind.
-#[test]
-fn a_thread_without_a_shard_gets_one_later() {
-  let l64 = Layout::new::<[u64; 8]>();
-  let arena = SyncArena::<Pages4K<Slab>>::try_new(slab_options(16, 1)).unwrap();
+/// A thread without a shard takes the one that another thread leaves behind, after at most `BATCH`
+/// allocations. It keeps the blocks of these or frees them at once.
+fn takes_a_shard_later(size: usize, keep: bool) {
+  let layout = Layout::from_size_align(size, 8).unwrap();
+  let arena = SyncArena::<Pages4K<Slab>>::try_new(slab_options(64, 1)).unwrap();
   let step = Barrier::new(2);
   let shards = || {
     let sync = arena.stats().sync().unwrap();
@@ -983,28 +983,44 @@ fn a_thread_without_a_shard_gets_one_later() {
   };
   thread::scope(|s| {
     let owner = s.spawn(|| {
-      allocate_and_free(&arena, l64);
+      allocate_and_free(&arena, layout);
       step.wait();
       step.wait();
     });
     step.wait();
-    let first = arena.allocate(l64).unwrap();
-    allocate_and_free(&arena, l64);
+    let mut blocks = vec![arena.allocate(layout).unwrap()];
+    allocate_and_free(&arena, layout);
     assert_eq!(shards(), (1, 1));
     step.wait();
     owner.join().unwrap();
 
     for _ in 0..BATCH + 1 {
-      allocate_and_free(&arena, l64);
+      if keep {
+        blocks.push(arena.allocate(layout).unwrap());
+      } else {
+        allocate_and_free(&arena, layout);
+      }
     }
-    let second = arena.allocate(l64).unwrap();
-    assert_eq!(shards(), (1, 1));
-    for block in [first, second] {
-      // SAFETY: Both are live, with this layout.
-      unsafe { arena.deallocate(block.cast(), l64) };
+    let (_, in_overflow) = shards();
+    blocks.push(arena.allocate(layout).unwrap());
+    assert_eq!(shards(), (1, in_overflow));
+    for block in blocks {
+      // SAFETY: All of them are live, with this layout.
+      unsafe { arena.deallocate(block.cast(), layout) };
     }
   });
   assert!(arena.try_destroy().is_ok());
+}
+
+#[test]
+fn a_thread_without_a_shard_gets_one_later() {
+  takes_a_shard_later(64, false);
+}
+
+/// The same if every other block needs a new page, for which the shard empties its stack first.
+#[test]
+fn a_thread_that_only_grows_gets_a_shard_later() {
+  takes_a_shard_later(2048, true);
 }
 
 /// A full arena that has a way out does not look through its shards for each block, but the shard of a
