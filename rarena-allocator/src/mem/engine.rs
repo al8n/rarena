@@ -209,9 +209,12 @@ pub trait Engine<C: Config>: Sized {
   /// Whether the arena has this engine.
   const PRESENT: bool = false;
 
-  /// How many places the drawers of the engine have if none takes more blocks than the argument says. `None`
-  /// if it has no drawers. The region gets room for them, and for a map of the size classes.
-  const DRAWER_PLACES: Option<fn(u32) -> usize> = None;
+  /// How many places the drawers of the slab engine have if none takes more than `most` blocks. The region
+  /// gets room for them, and for a map of the slab pages.
+  #[inline(always)]
+  fn drawer_places(_most: u32) -> usize {
+    0
+  }
 
   /// The granules that the engine needs for its first block, without its descriptors.
   #[inline(always)]
@@ -462,7 +465,10 @@ impl<C: Config> Engine<C> for SlabEngine<C> {
 
   const PRESENT: bool = true;
 
-  const DRAWER_PLACES: Option<fn(u32) -> usize> = Some(Self::drawer_places);
+  #[inline(always)]
+  fn drawer_places(most: u32) -> usize {
+    SlabEngine::<C>::drawer_places(most)
+  }
 
   fn min_granules(_opts: &Options) -> Result<usize, InitError> {
     Ok(1)

@@ -2,41 +2,68 @@
 //!
 //! Each class has a drawer: a row of pointers in the region. A free puts its block into the drawer of its
 //! class, the next allocation of the class takes the last one out, and neither looks at a page. For its page,
-//! a block at hand is a used slot. So a page with such a block stays, and stays in the map.
+//! a block at hand is a used slot. So the page stays, and stays in the map.
 
 use core::{alloc::Layout, marker::PhantomData, ptr::NonNull};
 
-use super::super::{
-  config::{ClassTable, Config, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN},
-  granule::{DrawerLayout, GranulePool},
+use super::{
+  super::{
+    config::{ClassTable, Config, MIN_GUARANTEED_ALIGN},
+    granule::{DrawerLayout, GranulePool},
+  },
+  SlabMeta,
 };
 
-/// The number of a drawer. It is that of its size class and one, or 0 for what has no class.
+/// The number of a drawer: that of its size class and one.
 ///
-/// So the map of a fresh region, which is zero, names no class anywhere.
+/// It has six bits, because so many are free in the address of a descriptor. 0 is the drawer that never has
+/// room, for blocks without a class. The last one of 64 classes gets it too, and goes without a drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub(super) struct Drawer(u8);
 
-/// The numbers of all drawers. Nothing makes a [`Drawer`] beyond them.
-const DRAWERS: usize = MAX_SLAB_CLASSES + 1;
+/// The numbers of all drawers.
+const DRAWERS: usize = 1 << 6;
+
+const _: () = assert!(align_of::<SlabMeta>() >= DRAWERS);
 
 impl Drawer {
-  /// The one for what has no class. It never has room for a block.
-  pub(super) const NONE: Self = Self(0);
+  const NONE: Self = Self(0);
 
   #[inline(always)]
   pub(super) const fn of(cls: usize) -> Self {
-    if cls < MAX_SLAB_CLASSES {
-      Self(cls as u8 + 1)
-    } else {
-      Self::NONE
-    }
+    Self(((cls + 1) % DRAWERS) as u8)
+  }
+
+  /// Below `DRAWERS`, and the compiler sees that.
+  #[inline(always)]
+  pub(super) const fn index(self) -> usize {
+    self.0 as usize % DRAWERS
+  }
+}
+
+/// What the map says of a granule: the address of the descriptor if it is a slab page, with the number of its
+/// drawer in the low bits. Otherwise it is null, as in a region that has just been zeroed.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(super) struct PageRef(*mut u8);
+
+impl PageRef {
+  pub(super) const NONE: Self = Self(core::ptr::null_mut());
+
+  pub(super) fn new(meta: NonNull<u8>, drawer: Drawer) -> Self {
+    Self(meta.as_ptr().map_addr(|addr| addr | drawer.index()))
   }
 
   #[inline(always)]
-  pub(super) const fn class(self) -> Option<usize> {
-    (self.0 as usize).checked_sub(1)
+  pub(super) fn drawer(self) -> Drawer {
+    Drawer((self.0.addr() % DRAWERS) as u8)
+  }
+
+  /// The descriptor. `None` if the granule is no slab page.
+  #[inline(always)]
+  pub(super) fn meta(self) -> Option<NonNull<u8>> {
+    NonNull::new(self.0.map_addr(|addr| addr & !(DRAWERS - 1)))
   }
 }
 
@@ -49,22 +76,21 @@ const STEP: usize = MIN_GUARANTEED_ALIGN;
 /// A place in a drawer.
 type Place = NonNull<NonNull<u8>>;
 
-/// The drawers of an engine, and the map that knows the class of a block by its address.
+/// The drawers of an engine, and the map that knows the page of a block by its address.
 pub(super) struct Drawers<C> {
   /// The first byte behind the tables of the region.
   data: NonNull<u8>,
   granules: usize,
-  /// The drawer for the blocks in each granule.
-  map: NonNull<Drawer>,
-  /// The place for the next block of each class.
-  ///
-  /// It does not lie beside the limit: together, the two would be read at once, and a processor cannot forward
-  /// the store of one half to that.
+  /// An entry for each granule.
+  map: NonNull<PageRef>,
+  /// The place for the next block of each drawer.
   tops: [Place; DRAWERS],
   /// The place where a drawer is full. For a closed one, that is where it begins.
   limits: [Place; DRAWERS],
   /// Where each drawer begins, and the one before it ends.
   bottoms: [Place; DRAWERS + 1],
+  /// How many blocks each drawer takes.
+  lengths: [u32; DRAWERS],
   _config: PhantomData<C>,
 }
 
@@ -88,25 +114,29 @@ impl<C: Config> Drawers<C> {
   const SLOT_SIZES: [usize; DRAWERS] = {
     let mut table = [0; DRAWERS];
     let mut cls = 0;
-    while cls < C::SIZE_CLASSES.len() {
+    while cls < C::SIZE_CLASSES.len() && cls + 1 < DRAWERS {
       table[cls + 1] = C::SIZE_CLASSES[cls];
       cls += 1;
     }
     table
   };
 
-  /// How many blocks the drawer of a class takes if none takes more than `most`. It is no more than half of a
-  /// page, so no class has more than half of a granule at hand.
-  fn length(cls: usize, most: u32) -> usize {
+  /// How many blocks each drawer takes if none takes more than `most`. It is no more than half of a page, so
+  /// no class has more than half of a granule at hand.
+  fn lengths(most: u32) -> [u32; DRAWERS] {
+    let mut lengths = [0; DRAWERS];
     let table = &ClassTable::<C>::CLASS_GEOM;
-    let half = table.get(cls).map_or(0, |geom| geom.slot_cap / 2);
-    half.min(most) as usize
+    for (length, geom) in lengths.iter_mut().skip(1).zip(table) {
+      *length = most.min(geom.slot_cap / 2);
+    }
+    lengths
   }
 
   /// How many places all drawers have if none takes more than `most` blocks.
   pub(super) fn places(most: u32) -> usize {
-    (0..C::SIZE_CLASSES.len())
-      .map(|cls| Self::length(cls, most))
+    Self::lengths(most)
+      .iter()
+      .map(|&length| length as usize)
       .sum()
   }
 
@@ -123,12 +153,12 @@ impl<C: Config> Drawers<C> {
         pool.ptr_at(layout.places_off).cast::<NonNull<u8>>(),
       )
     };
-    // The drawer of the first class begins where `NONE` does, which has no place.
+    let lengths = Self::lengths(layout.most);
     let mut bottoms = [first; DRAWERS + 1];
     let mut end = first;
-    for (cls, bottom) in bottoms.iter_mut().skip(2).enumerate() {
+    for (bottom, &length) in bottoms.iter_mut().skip(1).zip(&lengths) {
       // SAFETY: The layout has room for as many places as all lengths together.
-      end = unsafe { end.add(Self::length(cls, layout.most)) };
+      end = unsafe { end.add(length as usize) };
       *bottom = end;
     }
     let mut tops = [first; DRAWERS];
@@ -142,6 +172,7 @@ impl<C: Config> Drawers<C> {
       tops,
       limits: tops,
       bottoms,
+      lengths,
       _config: PhantomData,
     }
   }
@@ -158,37 +189,31 @@ impl<C: Config> Drawers<C> {
       .copied()
   }
 
-  /// The size of the slots in a drawer.
+  /// The size of the slots in a drawer that has room for some.
   #[inline(always)]
   pub(super) fn slot_size(drawer: Drawer) -> usize {
     let table = &Self::SLOT_SIZES;
-    // SAFETY: No drawer has a number beyond the table.
-    unsafe { *table.get_unchecked(drawer.0 as usize) }
+    table[drawer.index()]
   }
 
-  /// The granule of an address, and how far behind the start of the data it is. Outside of the data, no
-  /// granule of the map is that one.
+  /// What the map says of the granule of `addr`, and how far `addr` is behind the start of the data.
   #[inline(always)]
-  pub(super) fn locate(&self, addr: usize) -> (usize, usize) {
+  pub(super) fn page_at(&self, addr: usize) -> (PageRef, usize) {
+    // Below the data, this is a large number.
     let off = addr.wrapping_sub(self.data.addr().get());
-    (off >> C::GRANULE_SHIFT, off)
-  }
-
-  /// The drawer for the blocks in a granule.
-  #[inline(always)]
-  pub(super) fn of_granule(&self, granule: usize) -> Drawer {
+    let granule = off >> C::GRANULE_SHIFT;
     if granule >= self.granules {
-      return Drawer::NONE;
+      return (PageRef::NONE, off);
     }
-    // SAFETY: The map has a byte for each granule. It was zero, and only `set` writes to it.
-    unsafe { self.map.add(granule).read() }
+    // SAFETY: The map has an entry for each granule.
+    (unsafe { self.map.add(granule).read() }, off)
   }
 
-  /// Says that a granule is a page of the class of `drawer`, or no page any more.
-  pub(super) fn set(&mut self, granule: u32, drawer: Drawer) {
+  /// Says that a granule is this page, or that it is none any more.
+  pub(super) fn set_page(&mut self, granule: u32, page: PageRef) {
     if (granule as usize) < self.granules {
       // SAFETY: As above.
-      unsafe { self.map.add(granule as usize).write(drawer) };
+      unsafe { self.map.add(granule as usize).write(page) };
     }
   }
 
@@ -207,14 +232,12 @@ impl<C: Config> Drawers<C> {
   /// Takes the block out that came last.
   #[inline(always)]
   pub(super) fn take(&mut self, drawer: Drawer) -> Option<NonNull<u8>> {
-    let at = drawer.0 as usize;
-    // SAFETY: No drawer has a number beyond the arrays. Between the bottom and the top of one, each place has
-    // a block.
+    let top = &mut self.tops[drawer.index()];
+    if *top == self.bottoms[drawer.index()] {
+      return None;
+    }
+    // SAFETY: Between the bottom and the top of a drawer, each place has a block.
     unsafe {
-      let top = self.tops.get_unchecked_mut(at);
-      if *top == *self.bottoms.get_unchecked(at) {
-        return None;
-      }
       *top = top.sub(1);
       Some(top.read())
     }
@@ -223,20 +246,19 @@ impl<C: Config> Drawers<C> {
   /// Puts the block at `off` into a drawer, and returns it. `None` if the drawer is full or closed.
   ///
   /// # Safety
-  /// `drawer` is that of the granule of `off`.
+  /// `drawer` is the one that the map names for the granule of `off`.
   #[inline(always)]
   pub(super) unsafe fn put(&mut self, drawer: Drawer, off: usize) -> Option<NonNull<u8>> {
-    let at = drawer.0 as usize;
-    // SAFETY: No drawer has a number beyond the arrays. Below its limit, a drawer has a place. That for
-    // everything without a class has none, so `off` is inside of the data.
+    let top = &mut self.tops[drawer.index()];
+    if *top == self.limits[drawer.index()] {
+      return None;
+    }
+    // SAFETY: Below its limit, a drawer has a place. And the map names one with room only for granules, so
+    // `off` is inside of the data.
     unsafe {
-      let top = *self.tops.get_unchecked(at);
-      if top == *self.limits.get_unchecked(at) {
-        return None;
-      }
-      let block = self.block(off);
+      let block = self.data.byte_add(off);
       top.write(block);
-      *self.tops.get_unchecked_mut(at) = top.add(1);
+      *top = top.add(1);
       Some(block)
     }
   }
@@ -244,33 +266,32 @@ impl<C: Config> Drawers<C> {
   /// Lets a drawer take blocks again.
   #[inline(always)]
   pub(super) fn open(&mut self, drawer: Drawer) {
-    let at = drawer.0 as usize;
-    // SAFETY: No drawer has a number beyond the arrays, and `bottoms` is longer by one.
-    unsafe { *self.limits.get_unchecked_mut(at) = *self.bottoms.get_unchecked(at + 1) };
+    self.limits[drawer.index()] = self.bottoms[drawer.index() + 1];
   }
 
   /// Lets an empty drawer take no block until it is opened.
   pub(super) fn close(&mut self, drawer: Drawer) {
-    let at = drawer.0 as usize;
-    if let (Some(limit), Some(bottom)) = (self.limits.get_mut(at), self.bottoms.get(at)) {
-      *limit = *bottom;
-    }
+    self.limits[drawer.index()] = self.bottoms[drawer.index()];
   }
 
   /// How many blocks lie in a drawer.
-  #[inline(always)]
   pub(super) fn len(&self, drawer: Drawer) -> usize {
-    let at = drawer.0 as usize;
-    // SAFETY: No drawer has a number beyond the arrays, and its top is never below its bottom.
-    unsafe {
-      let top = *self.tops.get_unchecked(at);
-      top.offset_from_unsigned(*self.bottoms.get_unchecked(at))
-    }
+    let (top, bottom) = (self.tops[drawer.index()], self.bottoms[drawer.index()]);
+    // SAFETY: The top of a drawer is never below its bottom.
+    unsafe { top.offset_from_unsigned(bottom) }
+  }
+
+  /// How many blocks a drawer takes.
+  #[inline(always)]
+  pub(super) fn length(&self, drawer: Drawer) -> u32 {
+    self.lengths[drawer.index()]
   }
 
   /// All drawers that can have a block.
   pub(super) fn all() -> impl Iterator<Item = Drawer> {
-    (0..C::SIZE_CLASSES.len()).map(Drawer::of)
+    (0..C::SIZE_CLASSES.len())
+      .map(Drawer::of)
+      .filter(|&drawer| drawer != Drawer::NONE)
   }
 
   /// How many blocks lie in all drawers, and the bytes of their slots.
@@ -290,7 +311,7 @@ impl<C: Config> Drawers<C> {
 impl<C: Config> Drawers<C> {
   /// The blocks in a drawer, the first one first.
   pub(super) fn blocks(&self, drawer: Drawer) -> Vec<NonNull<u8>> {
-    let bottom = self.bottoms[drawer.0 as usize];
+    let bottom = self.bottoms[drawer.index()];
     // SAFETY: Each place below the top has a block.
     (0..self.len(drawer))
       .map(|at| unsafe { bottom.add(at).read() })
@@ -298,9 +319,14 @@ impl<C: Config> Drawers<C> {
   }
 
   pub(super) fn verify(&self) {
-    assert_eq!(self.tops[0], self.limits[0]);
+    assert_eq!(self.lengths[0], 0);
     for at in 0..DRAWERS {
       let [bottom, end] = [self.bottoms[at], self.bottoms[at + 1]];
+      // SAFETY: Both are places of the same table, in this order.
+      assert_eq!(
+        unsafe { end.offset_from_unsigned(bottom) },
+        self.lengths[at] as usize
+      );
       assert!((bottom..=end).contains(&self.tops[at]));
       assert!(self.limits[at] == end || (self.limits[at], self.tops[at]) == (bottom, bottom));
     }

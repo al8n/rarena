@@ -1961,7 +1961,7 @@ impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
 pub fn measure_tlsf_vs_pagemap_ops(granules: u32) -> (usize, usize) {
   use super::{
     engine::Tlsf,
-    granule::MetadataLayout,
+    granule::{MetadataLayout, NO_DRAWERS},
     options::{BackingKind, MemoryOptions, NoMetrics},
     region::Region,
   };
@@ -2007,7 +2007,7 @@ pub fn measure_tlsf_vs_pagemap_ops(granules: u32) -> (usize, usize) {
       .with_backing(BackingKind::AlignedHeap)
       .with_virtual_capacity(granules_to_bytes(total, SHIFT)?);
     let mut region = Region::try_new(opts, granule_size(SHIFT)).ok()?;
-    let prefix = MetadataLayout::for_granules(SHIFT, region.usable_len, 1, None).ok()?;
+    let prefix = MetadataLayout::for_granules(SHIFT, region.usable_len, 1, NO_DRAWERS).ok()?;
     region.initialize(prefix.metadata_bytes, opts).ok()?;
     let root = region.usable_base;
     // SAFETY: The scratch region is private to this call, aligned, checked

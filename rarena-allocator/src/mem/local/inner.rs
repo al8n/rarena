@@ -80,7 +80,7 @@ impl<'a, C: Config> LocalInner<'a, C> {
   /// How a window of this length is divided, if it is long enough.
   fn layout(usable_len: usize, opts: &Options) -> Result<MetadataLayout, InitError> {
     let directories = Self::SLAB as usize + Self::SPANS as usize + Self::EPOCH as usize;
-    let places = <SlabOf<C> as Engine<C>>::DRAWER_PLACES;
+    let places = Self::SLAB.then_some(<SlabOf<C> as Engine<C>>::drawer_places);
     let layout = MetadataLayout::for_granules(C::GRANULE_SHIFT, usable_len, directories, places)?;
     if (layout.num_span_granules() as usize) < Self::min_granules(opts)? {
       return Err(InitError::CapacityTooSmall);

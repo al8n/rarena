@@ -34,7 +34,7 @@ use super::{
 
 mod drawers;
 
-use drawers::{Drawer, Drawers};
+use drawers::{Drawer, Drawers, PageRef};
 
 /// Sentinel page-relative offset indicating an empty intrusive freelist.
 pub(crate) const FREE_NONE: u32 = u32::MAX;
@@ -497,8 +497,9 @@ impl SlabAccess {
 #[repr(C)]
 pub struct SlabEngine<C> {
   drawers: Drawers<C>,
-  /// The descriptor of the first `Partial` page of each class.
-  partial_meta: [Option<NonNull<u8>>; MAX_SLAB_CLASSES],
+  /// The descriptor of the first `Partial` page of each class, behind an entry that is always `None`. So the
+  /// index of a class is the number of its drawer, if it has one.
+  partial_meta: [Option<NonNull<u8>>; MAX_SLAB_CLASSES + 1],
   /// The first granule of descriptors.
   first_meta_granule: NonNull<u8>,
   partial_head: [u32; MAX_SLAB_CLASSES],
@@ -540,7 +541,7 @@ impl<C: Config> SlabEngine<C> {
     let descriptors = unsafe { DescriptorPool::new(pool, directory, 1 << 30)? };
     Ok(Self {
       drawers,
-      partial_meta: [None; MAX_SLAB_CLASSES],
+      partial_meta: [None; MAX_SLAB_CLASSES + 1],
       // SAFETY: The pool has at least one granule of descriptors.
       first_meta_granule: unsafe { descriptors.slot_ptr_const::<C>(0) },
       partial_head: [DESC_NONE; MAX_SLAB_CLASSES],
@@ -623,15 +624,15 @@ impl<C: Config> SlabEngine<C> {
     }
   }
 
-  /// Writes `ptr` into `partial_meta[cls]`.
+  /// Writes `ptr` into the entry of `cls` in `partial_meta`.
   #[inline(always)]
   fn set_partial_cache_ptr(&mut self, cls: usize, ptr: Option<NonNull<u8>>) {
-    if let Some(slot) = self.partial_meta.get_mut(cls) {
+    if let Some(slot) = self.partial_meta.get_mut(cls + 1) {
       *slot = ptr;
     }
   }
 
-  /// Synchronizes `partial_meta[cls]` with `partial_head[cls]`.
+  /// Synchronizes `partial_meta` with `partial_head[cls]`.
   #[inline]
   fn sync_partial_cache(&mut self, cls: usize) {
     let head = self.partial_head.get(cls).copied().unwrap_or(DESC_NONE);
@@ -775,7 +776,7 @@ impl<C: Config> SlabEngine<C> {
     }
     #[cfg(not(rarena_asan_poison))]
     let _ = page_base;
-    self.drawers.set(granule_start, Drawer::NONE);
+    self.drawers.set_page(granule_start, PageRef::NONE);
     pool.release_span(granule_start, 1);
     // SAFETY: `pid` is unlinked from all lists and its PageMap entry has been cleared.
     unsafe { self.descriptors.retire_id(pid) };
@@ -870,7 +871,8 @@ impl<C: Config> SlabEngine<C> {
       let meta_ptr = self.meta_ptr_fast(pid);
       (meta_ptr, meta_ptr.cast::<SlabMeta>().as_ref().granule_start)
     };
-    self.drawers.set(granule, Drawer::of(cls));
+    let page = PageRef::new(meta_ptr, Drawer::of(cls));
+    self.drawers.set_page(granule, page);
     self.set_partial_cache_ptr(cls, Some(meta_ptr));
     Ok(meta_ptr)
   }
@@ -903,8 +905,9 @@ impl<C: Config> SlabEngine<C> {
     if let Some(block) = self.take_at_hand(drawer, zeroed) {
       return Some(block);
     }
-    let meta = self.partial_meta.get(drawer.class()?).copied()??;
-    self.allocate_in_page(meta, zeroed).ok()
+    self
+      .allocate_in_page(self.partial_meta[drawer.index()]?, zeroed)
+      .ok()
   }
 
   /// Whether a slot of some class can fit `layout`.
@@ -922,7 +925,7 @@ impl<C: Config> SlabEngine<C> {
     if let Some(block) = self.take_at_hand(Drawer::of(cls), zeroed) {
       return Some(block);
     }
-    let meta = match self.partial_meta.get(cls).copied()? {
+    let meta = match self.partial_meta.get(cls + 1).copied()? {
       Some(meta) => meta,
       None => {
         let empty_id = self.empty_head.get(cls).copied()?;
@@ -1013,10 +1016,23 @@ impl<C: Config> SlabEngine<C> {
     unsafe { self.meta_ptr_fast(pid).cast::<SlabMeta>().as_ref() }.slot_size as usize
   }
 
+  /// Moves a page to another list: it has no used slot any more, or a first free one.
+  ///
+  /// # Safety
+  /// `meta_ptr` is the descriptor of a Live page of `pool`.
   #[inline(never)]
-  fn transition_on_dealloc(&mut self, pool: &mut GranulePool<C>, cls: usize, pid: u32, used: u32) {
-    // SAFETY: `pid` is the Live descriptor undergoing occupancy transition.
-    let meta_ptr = unsafe { self.meta_ptr_fast(pid) };
+  unsafe fn transition_on_dealloc(
+    &mut self,
+    pool: &mut GranulePool<C>,
+    meta_ptr: NonNull<u8>,
+    used: u32,
+  ) {
+    // SAFETY: The descriptor names the granule of its page, and so the page map names the descriptor.
+    let (cls, pid) = unsafe {
+      let meta = meta_ptr.cast::<SlabMeta>().as_ref();
+      let pid = pool.slab_id_at(meta.granule_start as usize);
+      (meta.class_idx as usize, pid)
+    };
     if used == 0 {
       // SAFETY: `meta_ptr` uniquely refers to the Live `Partial` descriptor `pid`.
       let (prev, next) = unsafe {
@@ -1128,29 +1144,31 @@ impl<C: Config> SlabEngine<C> {
   /// the page has gone from one list to another.
   ///
   /// # Safety
-  /// `pid` names the page of the used slot at `addr`, and nobody has a claim to that slot any more.
+  /// `meta_ptr` is the descriptor of a Live page of `pool`. `addr` is that of a used slot there, and nobody has
+  /// a claim to that slot any more.
   #[inline(always)]
   unsafe fn return_slot(
     &mut self,
     pool: &mut GranulePool<C>,
-    pid: u32,
+    meta_ptr: NonNull<u8>,
     addr: usize,
   ) -> Option<u32> {
     let access = self.access();
-    let (used, cap, cls) = {
-      // SAFETY: `pid` names a Live page.
-      let meta = unsafe { self.meta_ptr_fast(pid).cast::<SlabMeta>().as_mut() };
+    let (used, cap) = {
+      // SAFETY: As the caller promises.
+      let meta = unsafe { meta_ptr.cast::<SlabMeta>().as_mut() };
       // SAFETY: The offset is that of a used slot in this page.
       unsafe {
         access.tracker_free_slot::<C>(meta, addr & (granule_size(C::GRANULE_SHIFT) - 1));
       }
       let used = meta.used.wrapping_sub(1);
       meta.used = used;
-      (used, meta.slot_cap, meta.class_idx as usize)
+      (used, meta.slot_cap)
     };
     // Since `cap >= 2`, `used == 0 || used == cap - 1` iff `used.wrapping_sub(1) >= cap - 2`.
     if used.wrapping_sub(1) >= cap.wrapping_sub(2) {
-      self.transition_on_dealloc(pool, cls, pid, used);
+      // SAFETY: Forwarded unchanged.
+      unsafe { self.transition_on_dealloc(pool, meta_ptr, used) };
       return None;
     }
     Some(used)
@@ -1170,51 +1188,60 @@ impl<C: Config> SlabEngine<C> {
     addr: usize,
     freed: impl FnOnce(usize),
   ) -> bool {
-    let (granule, off) = self.drawers.locate(addr);
-    let drawer = self.drawers.of_granule(granule);
-    let size = Drawers::<C>::slot_size(drawer);
-    // SAFETY: The drawer is that of this granule.
-    if let Some(block) = unsafe { self.drawers.put(drawer, off) } {
-      // SAFETY: This is the size of its slot, and the caller has given it up.
+    let (page, off) = self.drawers.page_at(addr);
+    // SAFETY: The map names this drawer for the granule of the block.
+    if let Some(block) = unsafe { self.drawers.put(page.drawer(), off) } {
+      let size = Drawers::<C>::slot_size(page.drawer());
+      // SAFETY: The caller has given the slot up.
       unsafe { self.wipe(block, size) };
       freed(size);
       return true;
     }
-    if drawer == Drawer::NONE {
+    let Some(meta_ptr) = page.meta() else {
       return false;
-    }
-    // SAFETY: Only the granule of a Live page has another drawer. So the block is a used slot of that page, and
-    // the caller has given it up.
-    let pid = unsafe {
-      self.wipe(self.drawers.block(off), size);
-      pool.slab_id_at(granule)
     };
-    freed(size);
-    // SAFETY: As above.
-    let used = unsafe { self.return_slot(pool, pid, addr) };
-    // A page with bits loses nothing when a drawer holds it back.
-    if !ClassTable::<C>::BITMAP
-      && used.is_some_and(|used| used as usize <= self.drawers.len(drawer))
-    {
-      self.close_drawer(pool, drawer, pid);
+    // SAFETY: Only Live pages are in the map. So the block is a used slot of this one, and the caller has given
+    // it up.
+    unsafe {
+      let size = meta_ptr.cast::<SlabMeta>().as_ref().slot_size as usize;
+      self.wipe(self.drawers.block(off), size);
+      freed(size);
+      let used = self.return_slot(pool, meta_ptr, addr);
+      if !ClassTable::<C>::BITMAP && used == Some(self.drawers.length(page.drawer())) {
+        self.close_drawer(pool, page.drawer(), meta_ptr);
+      }
     }
     true
   }
 
-  /// Gives a full drawer back to the pages and closes it, if it stands in the way of the page `pid`.
+  /// Gives a full drawer back to the pages and closes it, if it stands in the way of this page.
   ///
   /// A page that gets its last block back begins anew and hands out one slot behind the other, without a look
   /// at them. That makes it cheap to free very many blocks at once. But a block at hand is a used slot, so a
-  /// few of them from anywhere can keep every page of a class from getting there. The drawer is in the way if
-  /// the page has no more used slots than the drawer has blocks, and if at least as many of its slots have
-  /// come back: not every short burst is to close it. The next allocation that finds it empty opens it.
+  /// few of them from anywhere can keep every page of a class from getting there. A page with bits loses
+  /// nothing by that.
+  ///
+  /// A free that finds the drawer full comes here when its page has as many used slots left as the drawer has
+  /// blocks. If at least as many of its slots have come back, the drawer goes: not every short burst is to
+  /// close it. The next allocation that finds it empty opens it again.
+  ///
+  /// # Safety
+  /// `meta_ptr` is the descriptor of a Live page of `pool`.
   #[cold]
   #[inline(never)]
-  fn close_drawer(&mut self, pool: &mut GranulePool<C>, drawer: Drawer, pid: u32) {
-    let len = self.drawers.len(drawer);
-    // SAFETY: `pid` names a Live page.
-    let meta = unsafe { self.meta_ptr_fast(pid).cast::<SlabMeta>().as_ref() };
-    if meta.bump_cursor as usize >= (meta.used as usize + len) * meta.slot_size as usize {
+  unsafe fn close_drawer(
+    &mut self,
+    pool: &mut GranulePool<C>,
+    drawer: Drawer,
+    meta_ptr: NonNull<u8>,
+  ) {
+    // SAFETY: As the caller promises.
+    let meta = unsafe { meta_ptr.cast::<SlabMeta>().as_ref() };
+    let blocks = self.drawers.len(drawer);
+    // A drawer without a block is closed already.
+    if blocks != 0
+      && meta.bump_cursor as usize >= (meta.used as usize + blocks) * meta.slot_size as usize
+    {
       self.empty_drawer(pool, drawer);
       self.drawers.close(drawer);
     }
@@ -1224,11 +1251,11 @@ impl<C: Config> SlabEngine<C> {
   fn empty_drawer(&mut self, pool: &mut GranulePool<C>, drawer: Drawer) {
     while let Some(block) = self.drawers.take(drawer) {
       let addr = block.addr().get();
-      let (granule, _) = self.drawers.locate(addr);
-      // SAFETY: A block at hand is a used slot of a Live page, and nobody but the drawer had it.
-      unsafe {
-        let pid = pool.slab_id_at(granule);
-        self.return_slot(pool, pid, addr);
+      let (page, _) = self.drawers.page_at(addr);
+      debug_assert!(page.meta().is_some());
+      if let Some(meta_ptr) = page.meta() {
+        // SAFETY: A block at hand is a used slot of a Live page, and nobody but the drawer had it.
+        unsafe { self.return_slot(pool, meta_ptr, addr) };
       }
     }
   }
@@ -1381,7 +1408,7 @@ impl<C: Config> SlabEngine<C> {
 impl<C: Config> SlabEngine<C> {
   /// Validates bootstrap capacity for a standalone slab arena.
   pub(crate) fn layout(usable_len: usize) -> Result<MetadataLayout, InitError> {
-    let places = Some(Self::drawer_places as fn(u32) -> usize);
+    let places = Some(Self::drawer_places);
     let layout = MetadataLayout::for_granules(C::GRANULE_SHIFT, usable_len, 1, places)?;
     if layout.num_span_granules() == 0 {
       return Err(InitError::CapacityTooSmall);
@@ -1417,13 +1444,13 @@ impl<C: Config> SlabEngine<C> {
   /// # Safety
   /// `addr` identifies a live, exclusively owned slab slot in `pool`.
   pub(crate) unsafe fn deallocate_addr(&mut self, pool: &mut GranulePool<C>, addr: usize) {
-    let (granule, off) = self.drawers.locate(addr);
-    let size = Drawers::<C>::slot_size(self.drawers.of_granule(granule));
-    let pid = pool.slab_id_for_addr(addr).expect("a block of this engine");
-    // SAFETY: The page map names `pid` for this live slot, and the caller gives it up.
+    let (page, off) = self.drawers.page_at(addr);
+    let meta_ptr = page.meta().expect("a block of this engine");
+    // SAFETY: Only Live pages are in the map, and the caller gives this slot up.
     unsafe {
+      let size = meta_ptr.cast::<SlabMeta>().as_ref().slot_size as usize;
       self.wipe(self.drawers.block(off), size);
-      self.return_slot(pool, pid, addr);
+      self.return_slot(pool, meta_ptr, addr);
     }
   }
 
@@ -1431,7 +1458,7 @@ impl<C: Config> SlabEngine<C> {
   fn verify_drawers(&self, pool: &GranulePool<C>) -> BTreeMap<u32, BTreeSet<u32>> {
     self.drawers.verify();
     let mut pages: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-    for (cls, drawer) in Drawers::<C>::all().enumerate() {
+    for drawer in Drawers::<C>::all() {
       for block in self.drawers.blocks(drawer) {
         let addr = block.addr().get();
         let pid = pool
@@ -1439,7 +1466,7 @@ impl<C: Config> SlabEngine<C> {
           .expect("a block at hand lies in a slab page");
         // SAFETY: Only Live IDs are in the page map.
         let meta = unsafe { self.descriptors.get(pid) };
-        assert_eq!(meta.class_idx as usize, cls);
+        assert_eq!(Drawer::of(meta.class_idx as usize), drawer);
         let off = (addr - meta.page_base.addr().get()) as u32;
         let rel = off.checked_sub(meta.data_origin).expect("a slot");
         assert_eq!(rel % meta.slot_size, 0);
@@ -1450,12 +1477,20 @@ impl<C: Config> SlabEngine<C> {
         );
       }
     }
-    let page_size = granule_size(C::GRANULE_SHIFT);
+    let data = pool.root_addr() + pool.metadata_bytes();
     for granule in 0..pool.num_data_granules() as usize {
-      let page = pool.slab_id(pool.metadata_bytes() + granule * page_size);
+      let addr = data + (granule << C::GRANULE_SHIFT);
+      let (page, _) = self.drawers.page_at(addr);
       // SAFETY: As above.
-      let class = page.map(|pid| unsafe { self.descriptors.get(pid) }.class_idx as usize);
-      assert_eq!(self.drawers.of_granule(granule).class(), class);
+      let meta_ptr = pool
+        .slab_id_for_addr(addr)
+        .map(|pid| unsafe { self.meta_ptr_fast(pid) });
+      assert_eq!(page.meta(), meta_ptr);
+      if let Some(meta_ptr) = meta_ptr {
+        // SAFETY: As above.
+        let cls = unsafe { meta_ptr.cast::<SlabMeta>().as_ref() }.class_idx;
+        assert_eq!(page.drawer(), Drawer::of(cls as usize));
+      }
     }
     pages
   }
@@ -1489,6 +1524,7 @@ impl<C: Config> SlabEngine<C> {
       self.descriptors.slot_ptr_const::<C>(0)
     });
 
+    assert_eq!(self.partial_meta[0], None);
     for cls in 0..MAX_SLAB_CLASSES {
       let expected_partial = if self.partial_head[cls] != DESC_NONE {
         // SAFETY: `partial_head[cls]` is a Live descriptor.
@@ -1496,7 +1532,7 @@ impl<C: Config> SlabEngine<C> {
       } else {
         None
       };
-      assert_eq!(self.partial_meta[cls], expected_partial);
+      assert_eq!(self.partial_meta[cls + 1], expected_partial);
 
       if cls >= class_count {
         assert_eq!(self.partial_head[cls], DESC_NONE);
