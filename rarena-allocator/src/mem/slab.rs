@@ -17,7 +17,7 @@ use core::{
 use super::granule::MetadataLayout;
 use super::{
   config::{
-    BitmapTier, ClassGeom, ClassTable, Config, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN,
+    BitmapTier, ClassGeom, ClassTable, Config, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN, NO_CLASS,
     assert_config, bitmap_words,
   },
   error::InitError,
@@ -542,7 +542,7 @@ impl<C: Config> SlabEngine<C> {
       empty_head: [DESC_NONE; MAX_SLAB_CLASSES],
       empty_count: [0; MAX_SLAB_CLASSES],
       empty_pages: 0,
-      classes: std::vec![super::config::LUT_NONE; pool.num_data_granules() as usize],
+      classes: std::vec![NO_CLASS as u8; pool.num_data_granules() as usize],
       _config: PhantomData,
     })
   }
@@ -773,7 +773,7 @@ impl<C: Config> SlabEngine<C> {
     }
     #[cfg(not(rarena_asan_poison))]
     let _ = page_base;
-    self.classes[granule_start as usize] = super::config::LUT_NONE;
+    self.classes[granule_start as usize] = NO_CLASS as u8;
     pool.release_span(granule_start, 1);
     // SAFETY: `pid` is unlinked from all lists and its PageMap entry has been cleared.
     unsafe { self.descriptors.retire_id(pid) };
@@ -1104,6 +1104,80 @@ impl<C: Config> SlabEngine<C> {
     addr: usize,
     freed: impl FnOnce(usize),
   ) {
+    // SAFETY: Forwarded unchanged.
+    unsafe { self.free_slot(pool, pid, addr, freed) };
+  }
+
+  /// Frees a slot whose class has a full stack. `true` if its page is empty and the stack has to forget
+  /// its blocks.
+  ///
+  /// # Safety
+  /// As for [`Self::deallocate_with_id`]. `stack` has free slots of the same class that count as used.
+  #[inline(always)]
+  pub(crate) unsafe fn free_beside(
+    &mut self,
+    pool: &mut GranulePool<C>,
+    pid: u32,
+    addr: usize,
+    stack: &mut [NonNull<u8>],
+    freed: impl FnOnce(usize),
+  ) -> bool {
+    // SAFETY: Forwarded unchanged.
+    let used = unsafe { self.free_slot(pool, pid, addr, freed) };
+    if C::SPIKE_RULE != 0 && used == Some(stack.len() as u32) {
+      return self.begin_anew(pool, pid, stack);
+    }
+    false
+  }
+
+  /// Lets a page begin anew if all of its used slots lie in the stack: they become the first ones, and the
+  /// others are handed out one behind the other again.
+  #[cold]
+  #[inline(never)]
+  fn begin_anew(&mut self, pool: &mut GranulePool<C>, pid: u32, stack: &mut [NonNull<u8>]) -> bool {
+    // SAFETY: `pid` is the Live descriptor of a page with used slots.
+    let meta = unsafe { self.meta_ptr_fast(pid).cast::<SlabMeta>().as_mut() };
+    let page = meta.page_base.addr().get();
+    let mask = !(granule_size(C::GRANULE_SHIFT) - 1);
+    if !stack.iter().all(|block| block.addr().get() & mask == page) {
+      return false;
+    }
+    if C::SPIKE_RULE == 2 {
+      meta.used = 0;
+      self.transition_on_dealloc(pool, meta.class_idx as usize, pid, 0);
+      return true;
+    }
+    let mut at = 0;
+    for block in stack.iter_mut().rev() {
+      // SAFETY: The page has more slots than the stack.
+      *block = unsafe { meta.page_base.byte_add(at as usize) };
+      at += meta.slot_size;
+    }
+    meta.free_head_off = FREE_NONE;
+    meta.bump_cursor = at;
+    false
+  }
+
+  /// Allocates a slot in the page with free slots that the class has at hand.
+  #[inline(always)]
+  pub(crate) fn allocate_in_class(&mut self, cls: usize, zeroed: bool) -> Option<NonNull<[u8]>> {
+    let meta = self.partial_meta.get(cls).copied()??;
+    self.allocate_in_page(meta, zeroed).ok()
+  }
+
+  /// Gives a slot back to its page. Returns how many are still used there, or `None` if the page went from
+  /// one list to another.
+  ///
+  /// # Safety
+  /// As for [`Self::deallocate_with_id`].
+  #[inline(always)]
+  pub(crate) unsafe fn free_slot(
+    &mut self,
+    pool: &mut GranulePool<C>,
+    pid: u32,
+    addr: usize,
+    freed: impl FnOnce(usize),
+  ) -> Option<u32> {
     let ptr_off_in_page = addr & (granule_size(C::GRANULE_SHIFT) - 1);
     let access = self.access();
     let zero_on_free = self.zero_on_free;
@@ -1132,7 +1206,10 @@ impl<C: Config> SlabEngine<C> {
     // Since `cap >= 2`, `used == 0 || used == cap - 1` iff `used.wrapping_sub(1) >= cap - 2`.
     if used.wrapping_sub(1) >= cap.wrapping_sub(2) {
       self.transition_on_dealloc(pool, cls, pid, used);
+      return None;
     }
+    // Pages with bits have no list to get rid of.
+    (!ClassTable::<C>::BITMAP).then_some(used)
   }
 
   /// Attempts an in-place resize given an already-resolved descriptor ID `pid`.

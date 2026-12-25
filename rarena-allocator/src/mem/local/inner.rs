@@ -8,11 +8,12 @@ use core::{
 
 use super::{
   Accounting, Backend, OwnerToken, Resize, SliceBackend, build_pool_stats, finish_pool_purge,
+  front::{Front, LARGEST},
 };
 #[cfg(any(feature = "std", feature = "alloc"))]
 use crate::mem::footprint::Footprint;
 use crate::mem::{
-  config::{Config, TlsfProfile},
+  config::{Config, MIN_GUARANTEED_ALIGN, NO_CLASS, TlsfProfile},
   engine::{Engine, EpochOf, Hybrid, SlabOf, SpansOf},
   error::{Busy, InitError},
   granule::{GranulePool, MetadataLayout, PageMapEntry, PageOwner, has_exact_bin},
@@ -39,6 +40,7 @@ pub struct LocalInner<'a, C: Config> {
   epoch: EpochOf<C>,
   region: Region<'a>,
   counts: CountsOf<C>,
+  front: Front<C>,
   pool: GranulePool<C>,
   slab: SlabOf<C>,
   spans: SpansOf<C>,
@@ -58,6 +60,7 @@ impl<'a, C: Config> LocalInner<'a, C> {
   const SLAB: bool = <SlabOf<C> as Engine<C>>::PRESENT;
   const SPANS: bool = <SpansOf<C> as Engine<C>>::PRESENT;
   const EPOCH: bool = <EpochOf<C> as Engine<C>>::PRESENT;
+  const FRONT: bool = Self::SLAB && C::SPIKE_FRONT != 0;
 
   /// The granules that hold the first block of every engine, without the descriptors.
   fn min_granules(opts: &Options) -> Result<usize, InitError> {
@@ -113,6 +116,7 @@ impl<'a, C: Config> LocalInner<'a, C> {
     }
     Ok(Self {
       epoch,
+      front: Self::front(&region, &pool, &slab, &opts),
       region,
       counts,
       pool,
@@ -120,6 +124,35 @@ impl<'a, C: Config> LocalInner<'a, C> {
       spans,
       opts,
     })
+  }
+
+  fn front(
+    region: &Region<'a>,
+    pool: &GranulePool<C>,
+    slab: &SlabOf<C>,
+    opts: &Options,
+  ) -> Front<C> {
+    Front::new(
+      // SAFETY: The data begins behind the metadata.
+      unsafe { region.usable_base.byte_add(pool.metadata_bytes()) },
+      pool.num_data_granules() as usize,
+      slab.classes(),
+      opts.memory().zero_on_free(),
+      #[cfg(rarena_asan_poison)]
+      pool.poisons(),
+    )
+  }
+
+  /// Gives every block in front back to its page.
+  #[cold]
+  #[inline(never)]
+  fn flush_front(&mut self) {
+    for cls in 0..C::SIZE_CLASSES.len() {
+      while let Some(block) = self.front.pop(cls) {
+        // SAFETY: The block was a used slot of the slab engine, and it is nobody's now.
+        unsafe { self.slab.take_back(&mut self.pool, block.addr().get()) };
+      }
+    }
   }
 
   /// Makes the engines of a fresh pool, each with a descriptor directory of its own.
@@ -195,7 +228,11 @@ impl<'a, C: Config> LocalInner<'a, C> {
     let run = run
       .filter(|&run| run <= self.pool.num_span_granules())
       .ok_or(AllocError)?;
-    if self.slab.has_empty() || self.spans.has_empty() || self.epoch.has_empty() {
+    let kept = Self::FRONT && self.front.kept().0 != 0;
+    if kept || self.slab.has_empty() || self.spans.has_empty() || self.epoch.has_empty() {
+      if kept {
+        self.flush_front();
+      }
       self.slab.flush(&mut self.pool);
       self.spans.flush(&mut self.pool);
       self.epoch.flush(&mut self.pool);
@@ -429,6 +466,7 @@ impl<C: Config> Backend for LocalInner<'_, C> {
       .saturating_add(self.spans.live_allocs())
       .saturating_add(self.epoch.live_allocs())
       .saturating_add(self.counts.fallback_live_allocs)
+      - self.front.kept().0
   }
 
   #[inline]
@@ -454,12 +492,21 @@ impl<C: Config> Backend for LocalInner<'_, C> {
       ..ArenaStats::default()
     };
     self.slab.add_stats(&self.pool, &mut stats);
+    let (blocks, bytes) = self.front.kept();
+    stats.region_live_allocs -= blocks;
+    if let Some(slab) = &mut stats.slab {
+      slab.live_slots -= blocks;
+      slab.live_slot_bytes -= bytes;
+    }
     self.spans.add_stats(&self.pool, &mut stats);
     self.epoch.add_stats(&self.pool, &mut stats);
     stats
   }
 
   fn purge(&mut self, mode: PurgeMode) -> PurgeReport {
+    if Self::FRONT {
+      self.flush_front();
+    }
     let returned = self
       .slab
       .purge(&mut self.pool)
@@ -476,6 +523,20 @@ impl<C: Config> Backend for LocalInner<'_, C> {
 
   #[inline(always)]
   fn allocate_region(&mut self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
+    if Self::FRONT
+      && layout.size().wrapping_sub(1) < LARGEST
+      && layout.align() <= MIN_GUARANTEED_ALIGN
+    {
+      let cls = Front::<C>::class_of(layout.size());
+      // SAFETY: The table has nothing above `NO_CLASS`.
+      if let Some(block) = unsafe { self.front.take(cls, zeroed) } {
+        return Ok(block);
+      }
+      if let Some(block) = self.slab.allocate_in_class(cls, zeroed) {
+        return Ok(block);
+      }
+      return self.allocate_cached(layout, zeroed);
+    }
     if Self::SLAB {
       return match self.slab.allocate_at_hand(layout, zeroed) {
         Some(block) => Ok(block),
@@ -545,6 +606,33 @@ impl<C: Config> Backend for LocalInner<'_, C> {
       // SAFETY: Every region block belongs to the epoch engine. It asks its active chunk before the
       // page map, and does not look at the ID.
       return unsafe { self.epoch.deallocate(&mut self.pool, 0, addr, old, freed) };
+    }
+    if Self::FRONT {
+      let off = addr.wrapping_sub(self.front.data.addr().get());
+      let granule = off >> C::GRANULE_SHIFT;
+      if granule < self.front.granules {
+        // SAFETY: The map has a byte for each granule.
+        let cls = unsafe { *self.front.classes.add(granule) } as usize;
+        // SAFETY: The map names the class of the page. The caller gives the block up.
+        if unsafe { self.front.put(cls, off) } {
+          freed(&mut self.counts, Front::<C>::size_of(cls));
+          return false;
+        }
+        if cls != NO_CLASS {
+          let freed = |len| freed(&mut self.counts, len);
+          let stack = self.front.stack(cls);
+          // SAFETY: Only a slab page has a class. The slots in the stack are free and count as used.
+          let forget = unsafe {
+            self
+              .slab
+              .free_beside(&mut self.pool, granule as u32, addr, stack, freed)
+          };
+          if forget {
+            self.front.forget(cls);
+          }
+          return false;
+        }
+      }
     }
     let Some((granule, entry)) = self.pool.page_entry_for_addr(addr) else {
       self.pool.ignore_free();
@@ -663,6 +751,7 @@ impl<C: Config> Backend for LocalInner<'_, C> {
       unreachable!("the same steps have succeeded when the arena was made")
     };
     pool.ignored_frees = self.pool.ignored_frees;
+    self.front = Self::front(&self.region, &pool, &slab, &self.opts);
     (self.pool, self.slab, self.spans, self.epoch) = (pool, slab, spans, epoch);
     self.counts.metrics.record_reset();
   }

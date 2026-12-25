@@ -23,7 +23,7 @@ use std::boxed::Box;
 
 use super::{Backend, LocalArena};
 use crate::mem::{
-  config::{ClassTable, Config, LUT_NONE, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN},
+  config::{ClassTable, Config, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN, NO_CLASS},
   stats::ArenaStats,
 };
 
@@ -37,7 +37,7 @@ struct Tables<C, K>(PhantomData<(C, K)>);
 impl<C: Config, K: Keep> Tables<C, K> {
   /// The class of each size, in steps of 8 bytes.
   const CLASS: [u8; LARGEST / 8 + 1] = {
-    let mut table = [LUT_NONE; LARGEST / 8 + 1];
+    let mut table = [NO_CLASS as u8; LARGEST / 8 + 1];
     let mut k = 1;
     while k < table.len() {
       let mut cls = 0;
@@ -85,7 +85,7 @@ fn class_of<C: Config, K: Keep>(layout: Layout) -> Option<usize> {
   if layout.size().wrapping_sub(1) < LARGEST && layout.align() <= MIN_GUARANTEED_ALIGN {
     let table = &Tables::<C, K>::CLASS;
     let cls = table[(layout.size() + 7) >> 3];
-    return (cls != LUT_NONE).then_some(cls as usize);
+    return (cls as usize != NO_CLASS).then_some(cls as usize);
   }
   aligned_class_of::<C>(layout)
 }
@@ -320,7 +320,7 @@ unsafe impl<C: Config, K: Keep> Allocator for Keeping<'_, C, K> {
     if granule < self.granules {
       // SAFETY: The map has a byte for each granule.
       let cls = unsafe { *self.classes.add(granule) };
-      if cls != LUT_NONE && unsafe { (*self.keep.get()).put(cls as usize, block) } {
+      if cls as usize != NO_CLASS && unsafe { (*self.keep.get()).put(cls as usize, block) } {
         return;
       }
     }

@@ -36,6 +36,7 @@ use super::{
   view::{EpochAccess, EpochView, allocator_methods},
 };
 
+mod front;
 mod inner;
 pub mod keep;
 

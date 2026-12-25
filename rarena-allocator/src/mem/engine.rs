@@ -236,6 +236,34 @@ pub trait Engine<C: Config>: Sized {
     core::ptr::null()
   }
 
+  /// For a spike.
+  #[inline(always)]
+  fn allocate_in_class(&mut self, _cls: usize, _zeroed: bool) -> Option<NonNull<[u8]>> {
+    None
+  }
+
+  /// For a spike.
+  ///
+  /// # Safety
+  /// As for [`SlabEngine::free_beside`], in the slab page `granule`.
+  #[inline(always)]
+  unsafe fn free_beside(
+    &mut self,
+    _pool: &mut GranulePool<C>,
+    _granule: u32,
+    _addr: usize,
+    _stack: &mut [NonNull<u8>],
+    _freed: impl FnOnce(usize),
+  ) -> bool {
+    false
+  }
+
+  /// For a spike.
+  ///
+  /// # Safety
+  /// `addr` is a used slot that nobody has.
+  unsafe fn take_back(&mut self, _pool: &mut GranulePool<C>, _addr: usize) {}
+
   /// Whether the engine can have kept something for this block that `allocate_at_hand` does not see.
   #[inline(always)]
   fn may_fit(_layout: Layout) -> bool {
@@ -533,6 +561,33 @@ impl<C: Config> Engine<C> for SlabEngine<C> {
 
   fn classes(&self) -> *const u8 {
     SlabEngine::classes(self)
+  }
+
+  #[inline(always)]
+  fn allocate_in_class(&mut self, cls: usize, zeroed: bool) -> Option<NonNull<[u8]>> {
+    SlabEngine::allocate_in_class(self, cls, zeroed)
+  }
+
+  #[inline(always)]
+  unsafe fn free_beside(
+    &mut self,
+    pool: &mut GranulePool<C>,
+    granule: u32,
+    addr: usize,
+    stack: &mut [NonNull<u8>],
+    freed: impl FnOnce(usize),
+  ) -> bool {
+    let id = pool.slab_page_id(granule);
+    // SAFETY: The page map names `id` for this live slot.
+    unsafe { SlabEngine::free_beside(self, pool, id, addr, stack, freed) }
+  }
+
+  unsafe fn take_back(&mut self, pool: &mut GranulePool<C>, addr: usize) {
+    let id = pool
+      .page_entry_for_addr(addr)
+      .and_then(|(_, entry)| entry.slab_id());
+    // SAFETY: The page map names `id` for this used slot.
+    unsafe { self.free_slot(pool, id.unwrap(), addr, |_| ()) };
   }
 
   fn meta_bytes(&self) -> usize {

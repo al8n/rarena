@@ -114,6 +114,13 @@ pub trait Config: Sized + 'static {
   const EPOCH_TAIL_REUSE: bool = true;
   /// Whether the epoch engine uses a chunk again as soon as its last block is freed.
   const EPOCH_AUTO_RESET: bool = true;
+  /// A spike: how many freed blocks of each class a local arena keeps in front of its slab engine.
+  #[doc(hidden)]
+  const SPIKE_FRONT: usize = 0;
+  /// A spike: what becomes of a page whose used slots all lie in front. Nothing for 0, it begins anew for 1,
+  /// and it is empty for 2.
+  #[doc(hidden)]
+  const SPIKE_RULE: u8 = 1;
 }
 
 /// The sizes of the slots of an arena that does not choose its own: from 8 bytes to 8 KiB in 36 steps.
@@ -139,6 +146,9 @@ pub const DEFAULT_SIZE_CLASSES: &[usize] = &[
 
 /// The largest number of size classes.
 pub(crate) const MAX_SLAB_CLASSES: usize = 64;
+
+/// The class of a granule that is no page of the slab engine, in the map of the classes.
+pub(crate) const NO_CLASS: usize = MAX_SLAB_CLASSES;
 
 /// The alignment that every slot has at least.
 pub(crate) const MIN_GUARANTEED_ALIGN: usize = align_of::<usize>();
