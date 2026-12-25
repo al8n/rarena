@@ -464,14 +464,14 @@ fn slab_epoch_strict_isolation_and_cross_view_routing() {
     // SAFETY: slab_p is live over 0..64.
     unsafe { slab_p.cast::<u8>().as_ptr().write_bytes(0x41, 64) };
     assert_eq!(arena.stats().epoch().unwrap().epoch_region_live_allocs(), 0);
-    arena.try_reset_all().unwrap();
+    arena.try_reset_epochs().unwrap();
 
     // SAFETY: slab_p is live with l64.
     let moved_ep = unsafe { arena.epoch().grow_zeroed(slab_p.cast(), l64, l3000) }.unwrap();
     let st = arena.stats();
     assert_eq!(st.region_live_allocs(), 1);
     assert_eq!(st.epoch().unwrap().epoch_region_live_allocs(), 1);
-    let busy = arena.try_reset_all().unwrap_err();
+    let busy = arena.try_reset_epochs().unwrap_err();
     assert_eq!(busy.live_allocs(), 1);
     // SAFETY: 0..64 preserved and 64..3000 zeroed.
     unsafe {
@@ -492,7 +492,7 @@ fn slab_epoch_strict_isolation_and_cross_view_routing() {
     assert_eq!(st.region_live_allocs(), 1);
     assert_eq!(st.epoch().unwrap().epoch_region_live_allocs(), 0);
     assert_eq!(st.slab().unwrap().live_slots(), 1);
-    arena.try_reset_all().unwrap();
+    arena.try_reset_epochs().unwrap();
 
     // SAFETY: back_slab preserves 0..64 and is live with l64.
     unsafe {
@@ -765,7 +765,7 @@ fn cross_engine_phase_shift_anti_hoarding_and_rss_soak() {
         unsafe { arena.epoch().deallocate(ep.cast(), l4k_tlsf) };
         arena.advance_epoch();
       }
-      arena.reset_idle();
+      arena.reset_idle_epochs();
       let _ = arena.purge(PurgeMode::ToPool);
 
       let st = arena.stats();

@@ -167,8 +167,8 @@ pub trait Backend: Sized {
     0
   }
   fn advance_epoch(&mut self) {}
-  fn reset_idle(&mut self) {}
-  fn try_reset_all(&mut self) -> Result<(), Busy> {
+  fn reset_idle_epochs(&mut self) {}
+  fn try_reset_epochs(&mut self) -> Result<(), Busy> {
     Ok(())
   }
   #[cfg(test)]
@@ -829,19 +829,19 @@ impl<'a, C: Config> LocalArena<'a, C> {
   }
 
   /// Makes the chunks of past epochs that have no live block ready for new ones.
-  pub fn reset_idle(&self)
+  pub fn reset_idle_epochs(&self)
   where
     C::Engines: HasEpoch,
   {
-    self.access().backend().reset_idle();
+    self.access().backend().reset_idle_epochs();
   }
 
   /// Empties the epoch engine, if none of its blocks is live. Otherwise it stays as it is.
-  pub fn try_reset_all(&self) -> Result<(), Busy>
+  pub fn try_reset_epochs(&self) -> Result<(), Busy>
   where
     C::Engines: HasEpoch,
   {
-    self.access().backend().try_reset_all()
+    self.access().backend().try_reset_epochs()
   }
 }
 

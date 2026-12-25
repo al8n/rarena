@@ -2320,7 +2320,7 @@ impl<C: Config> SyncEpochShard<C> {
     }
   }
 
-  /// Resets all chunks after `try_reset_all` has verified zero live epoch allocations globally.
+  /// Resets all chunks after `try_reset_epochs` has verified zero live epoch allocations globally.
   pub(crate) fn commit_reset_all(&mut self, pool_lock: &SyncLock<PoolState<C>>, abandoned: bool) {
     if abandoned {
       let _ = self.scavenge_all(pool_lock);

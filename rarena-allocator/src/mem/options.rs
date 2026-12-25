@@ -176,9 +176,9 @@ pub struct EpochOptions {
 
 impl EpochOptions {
   pub(crate) const BAD_CHUNK_SIZE: InitError =
-    InitError::InvalidOptions(BadOption::new("epoch.chunk_size"));
+    InitError::InvalidOption(BadOption::new("epoch.chunk_size"));
   pub(crate) const BAD_MAX_CHUNKS: InitError =
-    InitError::InvalidOptions(BadOption::new("epoch.max_chunks"));
+    InitError::InvalidOption(BadOption::new("epoch.max_chunks"));
 
   /// Chunks of 1 MiB, one of them from the start, and no limit.
   #[inline]
@@ -250,10 +250,10 @@ impl TlsfOptions {
     page_shift: u32,
   ) -> Result<u32, InitError> {
     if self.span_size == 0 {
-      return Err(InitError::InvalidOptions(BadOption::new("tlsf.span_size")));
+      return Err(InitError::InvalidOption(BadOption::new("tlsf.span_size")));
     }
     if self.huge_direct_threshold == 0 {
-      return Err(InitError::InvalidOptions(BadOption::new(
+      return Err(InitError::InvalidOption(BadOption::new(
         "tlsf.huge_direct_threshold",
       )));
     }
@@ -363,7 +363,7 @@ pub struct SyncOptions {
 
 impl SyncOptions {
   /// The largest `max_shards`.
-  pub const MAX_DYNAMIC_SHARDS: u16 = 4095;
+  pub const MAX_SHARDS: u16 = 4095;
 
   /// 32 shards, which collect after 64 allocations, and a pass over all of them if there is no room.
   #[inline]
@@ -452,8 +452,8 @@ impl Options {
     target_has_atomic = "ptr"
   ))]
   pub(super) const fn validate_sync(&self) -> Result<(), InitError> {
-    if self.sync.max_shards == 0 || self.sync.max_shards > SyncOptions::MAX_DYNAMIC_SHARDS {
-      return Err(InitError::InvalidOptions(BadOption::new("sync.max_shards")));
+    if self.sync.max_shards == 0 || self.sync.max_shards > SyncOptions::MAX_SHARDS {
+      return Err(InitError::InvalidOption(BadOption::new("sync.max_shards")));
     }
     Ok(())
   }
@@ -509,7 +509,7 @@ impl Options {
       #[cfg(all(feature = "std", not(target_family = "wasm")))]
       BackingKind::AnonymousMmap => match self.memory.huge_pages {
         HugePagePolicy::ExplicitShift(shift) if !is_valid_explicit_shift(shift) => Err(
-          InitError::InvalidOptions(BadOption::new("memory.huge_pages")),
+          InitError::InvalidOption(BadOption::new("memory.huge_pages")),
         ),
         _ => Ok(()),
       },

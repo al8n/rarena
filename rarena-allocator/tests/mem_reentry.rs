@@ -201,8 +201,8 @@ test_nested_calls!(
     4 * 4096,
     |arena| {
       arena.advance_epoch();
-      arena.reset_idle();
-      assert_eq!(arena.try_reset_all().unwrap_err().live_allocs(), 1);
+      arena.reset_idle_epochs();
+      assert_eq!(arena.try_reset_epochs().unwrap_err().live_allocs(), 1);
     };
   nested_calls_use_a_tlsf_arena:
     LocalArena<'static, Detailed<Fallback<Tlsf>>>,
@@ -224,7 +224,7 @@ test_nested_calls!(
       arena.advance_epoch();
       // SAFETY: The block is live, and either view frees it.
       unsafe { arena.deallocate(block.cast(), SMALL) };
-      arena.try_reset_all().unwrap();
+      arena.try_reset_epochs().unwrap();
     };
 );
 

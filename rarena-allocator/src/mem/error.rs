@@ -61,7 +61,7 @@ impl fmt::Display for OsError {
 #[non_exhaustive]
 pub enum InitError {
   /// No arena can work with this value of the option.
-  InvalidOptions(BadOption),
+  InvalidOption(BadOption),
   /// What the option asks for does not exist on this target, or for memory of this kind.
   UnsupportedOption(BadOption),
   /// The capacity does not hold what the arena needs for itself and the first block of every engine.
@@ -73,8 +73,9 @@ pub enum InitError {
   ExceedsProfileLimit,
   /// There is no memory for the arena.
   AllocationFailed(OsError),
-  /// There are no explicit huge pages for the arena, and the options want no other ones.
-  HugePageUnsupported(OsError),
+  /// The system has no explicit huge pages of this size, or none that are free at the moment, and the
+  /// options want no other ones.
+  HugePagesUnavailable(OsError),
   /// The memory could not be locked in RAM. Most often, the limit for locked memory is lower.
   MlockFailed(OsError),
   /// The handle has an arena already.
@@ -86,7 +87,7 @@ pub enum InitError {
 impl fmt::Display for InitError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
-      Self::InvalidOptions(option) => write!(f, "invalid value for the option `{option}`"),
+      Self::InvalidOption(option) => write!(f, "invalid value for the option `{option}`"),
       Self::UnsupportedOption(option) => {
         write!(f, "the option `{option}` is not supported here")
       }
@@ -96,7 +97,7 @@ impl fmt::Display for InitError {
         f.write_str("the capacity or a span exceeds the limit of the TLSF profile")
       }
       Self::AllocationFailed(err) => write!(f, "no memory for the arena ({err})"),
-      Self::HugePageUnsupported(err) => write!(f, "no huge pages for the arena ({err})"),
+      Self::HugePagesUnavailable(err) => write!(f, "no huge pages for the arena ({err})"),
       Self::MlockFailed(err) => write!(f, "cannot lock the arena in RAM ({err})"),
       Self::AlreadyInitialized => f.write_str("the handle has an arena already"),
       Self::ThreadTeardown => f.write_str("the thread is ending"),
