@@ -114,18 +114,46 @@ fn aligned_class_of<C: Config>(layout: Layout) -> Option<usize> {
   ClassTable::<C>::class_for(layout.size(), layout.align())
 }
 
-#[repr(C)]
+/// How many blocks lie in a drawer, and how many it can take.
+#[derive(Clone, Copy)]
+struct Fill {
+  len: u32,
+  cap: u32,
+}
+
+#[repr(C, align(128))]
 pub struct Drawers {
-  len: [u32; MAX_SLAB_CLASSES],
+  // What a free has to know of the arena lies here too, so that it reads nothing else.
+  first_granule: usize,
+  granules: usize,
+  class_map: *const core::sync::atomic::AtomicU8,
+  zero_on_free: bool,
+  fill: [Fill; MAX_SLAB_CLASSES],
   slots: [[MaybeUninit<NonNull<u8>>; SLOTS]; MAX_SLAB_CLASSES],
 }
 
 impl Drawers {
-  const fn new() -> Self {
+  fn new<C: Config, W: Way>(cell: &SyncCell<'static, C>) -> Self {
     Self {
-      len: [0; MAX_SLAB_CLASSES],
+      first_granule: cell.region_root_addr + cell.metadata_bytes,
+      granules: cell.class_map.len(),
+      class_map: cell.class_map.as_ptr(),
+      zero_on_free: cell.zero_on_free,
+      fill: Tables::<C, W>::CAP.map(|cap| Fill { len: 0, cap }),
       slots: [[MaybeUninit::uninit(); SLOTS]; MAX_SLAB_CLASSES],
     }
+  }
+
+  /// The class of a live slot. The byte was written before the slot was handed out.
+  #[inline(always)]
+  fn class_in_map<C: Config>(&self, block: NonNull<u8>) -> Option<usize> {
+    let granule = block.addr().get().wrapping_sub(self.first_granule) >> C::GRANULE_SHIFT;
+    if granule >= self.granules {
+      return None;
+    }
+    // SAFETY: The map has a byte for each granule, and lives as long as the arena.
+    let cls = unsafe { &*self.class_map.add(granule) }.load(Ordering::Relaxed);
+    (cls != LUT_NONE).then_some(cls as usize)
   }
 
   /// Takes a block out of a drawer.
@@ -141,15 +169,16 @@ impl Drawers {
     };
     // SAFETY: Every class in the tables is below 64, and `len` says how many blocks lie in a drawer.
     unsafe {
-      let len = self.len.get_unchecked_mut(cls);
-      if *len == 0 {
+      let len = self.fill.get_unchecked(cls).len;
+      if len == 0 {
         return self.refill::<C, W>(cell, cls, shard());
       }
-      *len -= 1;
+      let len = len - 1;
+      self.fill.get_unchecked_mut(cls).len = len;
       let block = self
         .slots
         .get_unchecked(cls)
-        .get_unchecked(*len as usize)
+        .get_unchecked(len as usize)
         .assume_init();
       let sizes = &Tables::<C, W>::SIZE;
       Ok(NonNull::slice_from_raw_parts(
@@ -170,29 +199,29 @@ impl Drawers {
     shard: impl FnOnce() -> (u16, u32),
   ) {
     let cls = if W::BY_MAP {
-      cell.class_in_map(block)
+      self.class_in_map::<C>(block)
     } else {
       class_of::<C, W>(layout)
     };
     let Some(cls) = cls else {
       return unsafe { cell.deallocate_impl(block, layout) };
     };
-    if cell.zero_on_free {
+    if self.zero_on_free {
       unsafe { scrub(block, layout.size()) };
     }
-    let caps = &Tables::<C, W>::CAP;
     // SAFETY: As in `take`.
     unsafe {
-      if *self.len.get_unchecked(cls) == *caps.get_unchecked(cls) {
-        self.flush::<C, W>(cell, cls, *caps.get_unchecked(cls) as usize / 2, shard());
+      let Fill { mut len, cap } = *self.fill.get_unchecked(cls);
+      if len == cap {
+        len = cap / 2;
+        self.flush::<C, W>(cell, cls, len as usize, shard());
       }
-      let len = self.len.get_unchecked_mut(cls);
       self
         .slots
         .get_unchecked_mut(cls)
-        .get_unchecked_mut(*len as usize)
+        .get_unchecked_mut(len as usize)
         .write(block);
-      *len += 1;
+      self.fill.get_unchecked_mut(cls).len = len + 1;
     }
   }
 
@@ -246,7 +275,7 @@ impl Drawers {
         cell.allocate_impl::<false>(layout, false)
       };
     }
-    self.len[cls] = n as u32 - 1;
+    self.fill[cls].len = n as u32 - 1;
     let block = unsafe { self.slots[cls][n - 1].assume_init() };
     Ok(NonNull::slice_from_raw_parts(block, size))
   }
@@ -261,7 +290,7 @@ impl Drawers {
     keep: usize,
     (idx, pagemap_gen): (u16, u32),
   ) {
-    let len = self.len[cls] as usize;
+    let len = self.fill[cls].len as usize;
     let blocks = &mut self.slots[cls];
     let go = len - keep;
     let root = cell.region_root_addr;
@@ -337,24 +366,24 @@ impl Drawers {
       }
     }
     blocks.copy_within(go..len, 0);
-    self.len[cls] = keep as u32;
+    self.fill[cls].len = keep as u32;
   }
 
   /// The bytes of the blocks that lie in the drawers, and the most that can.
-  fn held<C: Config, W: Way>(&self) -> (usize, usize) {
-    let bytes = |blocks: &[u32]| {
+  fn held<C: Config>(&self) -> (usize, usize) {
+    let bytes = |blocks: fn(&Fill) -> u32| {
       C::SIZE_CLASSES
         .iter()
-        .zip(blocks)
-        .map(|(size, &n)| size * n as usize)
+        .zip(&self.fill)
+        .map(|(size, fill)| size * blocks(fill) as usize)
         .sum()
     };
-    (bytes(&self.len), bytes(&Tables::<C, W>::CAP))
+    (bytes(|fill| fill.len), bytes(|fill| fill.cap))
   }
 
   fn flush_all<C: Config, W: Way>(&mut self, cell: &SyncCell<'static, C>, shard: (u16, u32)) {
     for cls in 0..C::SIZE_CLASSES.len() {
-      if self.len[cls] != 0 {
+      if self.fill[cls].len != 0 {
         self.flush::<C, W>(cell, cls, 0, shard);
       }
     }
@@ -446,7 +475,7 @@ impl<'h, C: Config, W: Way> ThreadHandle<'h, C, W> {
         slot,
         shard: (idx, pagemap_gen),
         wrap_epoch,
-        drawers: UnsafeCell::new(Drawers::new()),
+        drawers: UnsafeCell::new(Drawers::new::<C, W>(cell)),
         _way: PhantomData,
       });
     }
@@ -456,7 +485,7 @@ impl<'h, C: Config, W: Way> ThreadHandle<'h, C, W> {
   /// The bytes of the blocks that lie in the drawers, and the most that can.
   pub fn held(&self) -> (usize, usize) {
     // SAFETY: The handle stays on one thread, and nobody else has a reference.
-    unsafe { &*self.drawers.get() }.held::<C, W>()
+    unsafe { &*self.drawers.get() }.held::<C>()
   }
 
   #[inline(always)]
@@ -602,7 +631,7 @@ impl<'h, C: Config, W: Way> Threaded<'h, C, W> {
       let at = match all.iter().find(|(its, _)| *its == id) {
         Some(&(_, at)) => at,
         None => {
-          let at = Box::into_raw(Box::new(Drawers::new()));
+          let at = Box::into_raw(Box::new(Drawers::new::<C, W>(self.cell)));
           all.push((id, at));
           at
         }

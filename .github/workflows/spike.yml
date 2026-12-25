@@ -2,7 +2,7 @@ name: spike
 
 on:
   push:
-    branches: ['spike/threads-2']
+    branches: ['spike/threads-3']
 
 concurrency:
   group: spike-${{ github.ref }}
@@ -37,7 +37,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm]
-        n: [1, 2]
+        n: [1, 2, 3]
     runs-on: ${{ matrix.os }}
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C llvm-args=-align-all-functions=6 -C target-cpu=native
@@ -62,24 +62,18 @@ jobs:
         shell: bash
         run: |
           "$BIN" --grow S2 1 50000 | grep clock
-          for round in $(seq 15); do
+          for round in $(seq 9); do
             for threads in 1 4; do
-              for target in $("$BIN" --targets); do "$BIN" --grow "$target" "$threads" 50000 | grep grow >> grow.csv; done
+              for target in S0 S2 S3 S3-map mimalloc3 jemalloc; do "$BIN" --grow "$target" "$threads" 50000 | grep grow >> grow.csv; done
             done
           done
           wc -l grow.csv
-      - name: Filling an arena
-        shell: bash
-        run: |
-          for threads in 1 4; do for mib in 16 64 256; do
-            for target in $("$BIN" --targets | tr ' ' '\n' | grep ^S); do "$BIN" --fill "$target" "$threads" "$mib"; done
-          done; done | tee fill.csv | wc -l
       - name: The tables
         if: success() || failure()
-        run: python3 ci/spike/threads_table.py steady.csv grow.csv fill.csv | tee -a "$GITHUB_STEP_SUMMARY"
+        run: python3 ci/spike/threads_table.py steady.csv grow.csv | tee -a "$GITHUB_STEP_SUMMARY"
       - name: The lines themselves
         if: success() || failure()
-        run: cat steady.csv grow.csv fill.csv
+        run: cat steady.csv grow.csv
 
   w6a:
     name: w6a (${{ matrix.os }})
