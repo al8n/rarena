@@ -440,6 +440,10 @@ impl SlabAccess {
     ptr_off_in_page: usize,
   ) {
     if !ClassTable::<C>::BITMAP {
+      if C::SPIKE_REWIND && ptr_off_in_page as u32 + meta.slot_size == meta.bump_cursor {
+        meta.bump_cursor = ptr_off_in_page as u32;
+        return;
+      }
       let prev_head = meta.free_head_off;
       // SAFETY: The relinquished slot starts at `page_base + ptr_off_in_page`.
       unsafe {
@@ -1124,7 +1128,7 @@ impl<C: Config> SlabEngine<C> {
   ) -> bool {
     // SAFETY: Forwarded unchanged.
     let used = unsafe { self.free_slot(pool, pid, addr, freed) };
-    if C::SPIKE_RULE != 0 && used == Some(stack.len() as u32) {
+    if matches!(C::SPIKE_RULE, 1 | 2) && used == Some(stack.len() as u32) {
       return self.begin_anew(pool, pid, stack);
     }
     false

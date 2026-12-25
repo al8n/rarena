@@ -618,6 +618,19 @@ impl<C: Config> Backend for LocalInner<'_, C> {
           freed(&mut self.counts, Front::<C>::size_of(cls));
           return false;
         }
+        if cls != NO_CLASS && Front::<C>::RING {
+          freed(&mut self.counts, Front::<C>::size_of(cls));
+          // SAFETY: The stack is full, and the caller gives the block up.
+          let old = unsafe { self.front.swap(cls, off) }.addr().get();
+          let granule = old.wrapping_sub(self.front.data.addr().get()) >> C::GRANULE_SHIFT;
+          // SAFETY: The slot is free, and counts as used.
+          unsafe {
+            self
+              .slab
+              .free_beside(&mut self.pool, granule as u32, old, &mut [], |_| ())
+          };
+          return false;
+        }
         if cls != NO_CLASS {
           let freed = |len| freed(&mut self.counts, len);
           let stack = self.front.stack(cls);

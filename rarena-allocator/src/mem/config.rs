@@ -118,9 +118,16 @@ pub trait Config: Sized + 'static {
   #[doc(hidden)]
   const SPIKE_FRONT: usize = 0;
   /// A spike: what becomes of a page whose used slots all lie in front. Nothing for 0, it begins anew for 1,
-  /// and it is empty for 2.
+  /// and it is empty for 2. For 3 there is no such rule, but a full stack gives its oldest block to the engine and
+  /// not the one that comes.
   #[doc(hidden)]
   const SPIKE_RULE: u8 = 1;
+  /// A spike: whether a page takes a slot at the end of the ones that it has handed out back without its list.
+  #[doc(hidden)]
+  const SPIKE_REWIND: bool = false;
+  /// A spike: whether a stack may have as many blocks as a page has slots, and not half of them.
+  #[doc(hidden)]
+  const SPIKE_PAGE: bool = false;
 }
 
 /// The sizes of the slots of an arena that does not choose its own: from 8 bytes to 8 KiB in 36 steps.

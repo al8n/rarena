@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use rarena_allocator::mem::{
   BackingKind, Config, EpochOptions, Hybrid, LocalArena, MemoryOptions, NoMetrics, Options,
-  PreFault, SlotTracker, TlsfOptions,
+  PreFault, TlsfOptions,
 };
 
 /// Stacks of `N` blocks in front of the engines, and a rule for a page whose used slots all lie in one:
@@ -28,30 +28,41 @@ impl<const N: usize, const RULE: u8> Config for Front<N, RULE> {
   const SPIKE_RULE: u8 = RULE;
 }
 
-/// The same with pages that know their free slots by bits, and without stacks if `N` is 0. No rule: there is no
-/// list to get rid of.
-struct Bits<const N: usize>;
+/// No stacks. A page takes a slot at the end of the ones that it has handed out back without its list.
+struct Rewind;
 
-impl<const N: usize> Config for Bits<N> {
+impl Config for Rewind {
   type Engines = Hybrid;
   type Metrics = NoMetrics;
-  const SLOT_TRACKER: SlotTracker = SlotTracker::Bitmap;
+  const SPIKE_REWIND: bool = true;
+}
+
+/// Stacks of `N` blocks that give their oldest one away when they are full, over such pages. They have up to a
+/// whole page of slots if `PAGE`, otherwise half of one.
+struct Ring<const N: usize, const PAGE: bool>;
+
+impl<const N: usize, const PAGE: bool> Config for Ring<N, PAGE> {
+  type Engines = Hybrid;
+  type Metrics = NoMetrics;
   const SPIKE_FRONT: usize = N;
+  const SPIKE_RULE: u8 = 3;
+  const SPIKE_REWIND: bool = true;
+  const SPIKE_PAGE: bool = PAGE;
 }
 
 const TARGETS: [&str; 9] = [
   "today",
-  "today-bits",
+  "rewind",
   "front-64",
-  "front-64-bits",
-  "front-32",
-  "front-32-bits",
   "front-64-keep",
+  "ring-64",
+  "ring-64-page",
+  "ring-32",
   "mimalloc3",
   "jemalloc",
 ];
 
-const ROWS: [&str; 7] = [
+const ROWS: [&str; 9] = [
   "own-512",
   "own-4096",
   "small-4096",
@@ -59,6 +70,8 @@ const ROWS: [&str; 7] = [
   "burst-32",
   "burst-1000",
   "deep-10000",
+  "fifo-10000",
+  "random-10000",
 ];
 
 fn arena<C: Config>(bytes: usize) -> LocalArena<'static, C> {
@@ -270,15 +283,24 @@ impl<T: Target, const QUEUE: bool, const SMALL: bool> Work for Table<T, QUEUE, S
   }
 }
 
-/// Allocates so many blocks, and frees them all: the last one first, or in the order of allocation if `FIFO`.
-struct Burst<T, const FIFO: bool, const POWERS: bool> {
+/// Allocates so many blocks, and frees them all.
+struct Burst<T, const ORDER: u8, const POWERS: bool> {
   target: T,
   blocks: Vec<Block>,
+  /// A random order.
+  order: Vec<u32>,
   rng: SplitMix64,
   len: usize,
 }
 
-impl<T: Target, const FIFO: bool, const POWERS: bool> Work for Burst<T, FIFO, POWERS> {
+/// The last one first.
+const REVERSE: u8 = 0;
+/// In the order of allocation.
+const SAME: u8 = 1;
+/// In a random order, the same one each time.
+const RANDOM: u8 = 2;
+
+impl<T: Target, const ORDER: u8, const POWERS: bool> Work for Burst<T, ORDER, POWERS> {
   #[inline(never)]
   fn run(&mut self, pairs: usize) {
     for _ in 0..pairs.div_ceil(self.len) {
@@ -290,10 +312,15 @@ impl<T: Target, const FIFO: bool, const POWERS: bool> Work for Burst<T, FIFO, PO
         };
         self.blocks.push(block);
       }
-      if FIFO {
+      if ORDER == SAME {
         for block in &self.blocks {
           // SAFETY: Each block is freed once, and the list is cleared below.
           unsafe { block.free(&mut self.target) };
+        }
+      } else if ORDER == RANDOM {
+        for &at in &self.order {
+          // SAFETY: As above. The order has each place once.
+          unsafe { self.blocks[at as usize].free(&mut self.target) };
         }
       } else {
         for block in self.blocks.iter().rev() {
@@ -310,13 +337,19 @@ impl<T: Target, const FIFO: bool, const POWERS: bool> Work for Burst<T, FIFO, PO
   }
 }
 
-fn burst<T: Target, const FIFO: bool, const POWERS: bool>(
+fn burst<T: Target, const ORDER: u8, const POWERS: bool>(
   target: T,
   len: usize,
-) -> Burst<T, FIFO, POWERS> {
+) -> Burst<T, ORDER, POWERS> {
+  let mut rng = SplitMix64(0x5241_5245_4E41_0011);
+  let mut order: Vec<u32> = (0..len as u32).collect();
+  for at in (1..len).rev() {
+    order.swap(at, rng.next() as usize % (at + 1));
+  }
   Burst {
     target,
     blocks: Vec::with_capacity(len),
+    order,
     rng: SplitMix64(0x5241_5245_4E41_0007),
     len,
   }
@@ -328,9 +361,11 @@ fn work<T: Target + 'static>(row: &str, target: T) -> Box<dyn Work> {
     "own-4096" => Box::new(Table::<T, false, false>::new(target, 4096)),
     "small-4096" => Box::new(Table::<T, false, true>::new(target, 4096)),
     "queue-1024" => Box::new(Table::<T, true, false>::new(target, 1024)),
-    "burst-32" => Box::new(burst::<T, false, false>(target, 32)),
-    "burst-1000" => Box::new(burst::<T, true, false>(target, 1000)),
-    "deep-10000" => Box::new(burst::<T, false, true>(target, 10_000)),
+    "burst-32" => Box::new(burst::<T, REVERSE, false>(target, 32)),
+    "burst-1000" => Box::new(burst::<T, SAME, false>(target, 1000)),
+    "deep-10000" => Box::new(burst::<T, REVERSE, true>(target, 10_000)),
+    "fifo-10000" => Box::new(burst::<T, SAME, true>(target, 10_000)),
+    "random-10000" => Box::new(burst::<T, RANDOM, true>(target, 10_000)),
     other => panic!("no row {other}"),
   }
 }
@@ -350,20 +385,20 @@ macro_rules! with_target {
         let $target = arena::<Front<64, 0>>($bytes);
         $run
       }
-      "front-32" => {
-        let $target = arena::<Front<32, 1>>($bytes);
+      "rewind" => {
+        let $target = arena::<Rewind>($bytes);
         $run
       }
-      "today-bits" => {
-        let $target = arena::<Bits<0>>($bytes);
+      "ring-64" => {
+        let $target = arena::<Ring<64, false>>($bytes);
         $run
       }
-      "front-64-bits" => {
-        let $target = arena::<Bits<64>>($bytes);
+      "ring-64-page" => {
+        let $target = arena::<Ring<64, true>>($bytes);
         $run
       }
-      "front-32-bits" => {
-        let $target = arena::<Bits<32>>($bytes);
+      "ring-32" => {
+        let $target = arena::<Ring<32, false>>($bytes);
         $run
       }
       "mimalloc3" => {
