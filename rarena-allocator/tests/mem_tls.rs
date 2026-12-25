@@ -419,7 +419,8 @@ fn tls_slab_lifecycle_reinit_cache_limit_and_detailed_metrics() {
     assert_eq!(m.dealloc_count(), 1);
     assert_eq!(m.realloc_count(), 2);
     assert_eq!(m.in_place_grow_hits(), 1);
-    assert_eq!(st.slab().unwrap().empty_cached_pages(), 2);
+    assert_eq!(st.slab().unwrap().cached_slots(), 2);
+    assert_eq!(st.slab().unwrap().partial_pages(), 2);
 
     TlsSlabFl
       .with(|arena| arena.set_slab_empty_page_cache_limit(0))
