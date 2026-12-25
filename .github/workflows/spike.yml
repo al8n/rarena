@@ -2,7 +2,7 @@ name: spike
 
 on:
   push:
-    branches: ['spike/threads-3']
+    branches: ['spike/threads-4']
 
 concurrency:
   group: spike-${{ github.ref }}
@@ -14,25 +14,18 @@ env:
 
 jobs:
   holds:
-    name: holds
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - run: |
-          rustup toolchain install 1.100.0 --component clippy --no-self-update && rustup default 1.100.0
-          rustup toolchain install nightly --component rust-src --no-self-update
-      - name: It compiles
-        run: cargo clippy -p rarena-allocator --features std,mem --lib --bench threads
-      - name: Every block keeps its two words, and none is left at the end
-        run: |
-          cargo bench -p rarena-allocator --bench threads --profile dev -- --verify | tail -5
-          cargo bench -p rarena-allocator --bench threads -- --verify | tail -5
-      - name: The thread sanitizer on our own targets
+          rustup toolchain install 1.100.0 --no-self-update --profile minimal && rustup default 1.100.0
+          rustup toolchain install nightly --no-self-update --profile minimal --component rust-src
+      - run: cargo bench -p rarena-allocator --bench bursts -- --verify | tail -5
+      - name: The thread sanitizer
         env: { RUSTFLAGS: "-Zsanitizer=thread" }
-        run: cargo +nightly bench -Zbuild-std -p rarena-allocator --target x86_64-unknown-linux-gnu --bench threads -- --verify S0 S1 S2 S2-map S2-held S2-32k S2-16k S3 S3-map | tail -5
+        run: cargo +nightly bench -Zbuild-std -p rarena-allocator --target x86_64-unknown-linux-gnu --bench bursts -- --verify 2>&1 | tail -30
 
   numbers:
-    name: numbers (${{ matrix.os }}, ${{ matrix.n }})
     strategy:
       fail-fast: false
       matrix:
@@ -40,62 +33,23 @@ jobs:
         n: [1, 2, 3]
     runs-on: ${{ matrix.os }}
     env:
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C llvm-args=-align-all-functions=6 -C target-cpu=native
-      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C llvm-args=-align-all-functions=6 -C target-cpu=native
+      RUSTFLAGS: -C llvm-args=-align-all-functions=6 -C target-cpu=native
     steps:
       - uses: actions/checkout@v7
-      - run: rustup toolchain install 1.100.0 --no-self-update && rustup default 1.100.0
+      - run: rustup toolchain install 1.100.0 --no-self-update --profile minimal && rustup default 1.100.0
       - name: Build
         shell: bash
         run: |
-          cargo bench -p rarena-allocator --bench threads --no-run --message-format=json 2> build.log > build.json || { tail -80 build.log; exit 1; }
-          bin="$(python3 -c 'import json; print([m["executable"] for l in open("build.json") if (m:=json.loads(l)).get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]=="threads"][-1])')"
+          set -euo pipefail
+          bin="$(cargo bench -p rarena-allocator --bench bursts --no-run --message-format=json \
+            | python3 -c 'import json,sys; print([m["executable"] for l in sys.stdin if (m:=json.loads(l)).get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]=="bursts"][-1])')"
           echo "BIN=$bin" >> "$GITHUB_ENV"
-          bash ci/cpu_model.sh; nproc; free -g | head -2; cat /sys/kernel/mm/transparent_hugepage/enabled
-      - name: Warm and steady
+          bash ci/cpu_model.sh
+      - name: The rows
         shell: bash
         run: |
-          set -o pipefail
-          # Long enough that each block of the larger table is replaced 16 times in a turn.
-          "$BIN" --steady 150 65536 | tee steady.csv | grep -c steady
-      - name: Growing from empty
-        shell: bash
-        run: |
-          "$BIN" --grow S2 1 50000 | grep clock
-          for round in $(seq 9); do
-            for threads in 1 4; do
-              for target in S0 S2 S3 S3-map mimalloc3 jemalloc; do "$BIN" --grow "$target" "$threads" 50000 | grep grow >> grow.csv; done
-            done
-          done
-          wc -l grow.csv
-      - name: The tables
-        if: success() || failure()
-        run: python3 ci/spike/threads_table.py steady.csv grow.csv | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: The lines themselves
-        if: success() || failure()
-        run: cat steady.csv grow.csv
-
-  w6a:
-    name: w6a (${{ matrix.os }})
-    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, ubuntu-24.04-arm] } }
-    runs-on: ${{ matrix.os }}
-    env:
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C llvm-args=-align-all-functions=6 -C target-cpu=native
-      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C llvm-args=-align-all-functions=6 -C target-cpu=native
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install 1.100.0 --no-self-update && rustup default 1.100.0
-      - name: Build
-        shell: bash
-        run: |
-          cargo bench -p rarena-allocator --bench w6_concurrent --no-run --message-format=json 2> build.log > build.json || { tail -80 build.log; exit 1; }
-          bin="$(python3 -c 'import json; print([m["executable"] for l in open("build.json") if (m:=json.loads(l)).get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]=="w6_concurrent"][-1])')"
-          echo "BIN=$bin" >> "$GITHUB_ENV"; bash ci/cpu_model.sh
-      - name: W6a as in the benchmarks, today's arena and the one with drawers
-        shell: bash
-        run: |
-          for variant in sync_hybrid drawers; do
-            for contender in mimalloc3 jemalloc; do
-              python3 ci/abba_w3.py --bench-bin "$BIN" --workload W6a_concurrent_mix --max-cv inf --label "W6a[$variant]" --variant $variant --contender $contender --blocks 14 --samples 50 --json-out "$variant-$contender.json" | tee -a "$GITHUB_STEP_SUMMARY"
-            done
-          done
+          set -euo pipefail
+          bash ci/cpu_model.sh
+          "$BIN" --steady 200 65536 > steady.csv
+          python3 ci/spike/threads_table.py steady.csv | tee -a "$GITHUB_STEP_SUMMARY"
+          cat steady.csv

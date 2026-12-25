@@ -111,6 +111,11 @@ harness = false
 required-features = ["std", "mem"]
 
 [[bench]]
+name = "bursts"
+harness = false
+required-features = ["std", "mem"]
+
+[[bench]]
 name = "w1_slab"
 harness = false
 required-features = ["std", "mem"]
