@@ -484,6 +484,73 @@ impl SlabAccess {
   }
 }
 
+/// The blocks of a class that were freed last.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Stack {
+  base: *mut NonNull<u8>,
+  len: u32,
+  cap: u32,
+}
+
+/// The largest block that has a stack.
+const STACK_LARGEST: usize = 8192;
+
+struct StackTables<C>(PhantomData<C>);
+
+impl<C: Config> StackTables<C> {
+  /// The class of each size, in steps of 8 bytes.
+  const CLASS: [u8; STACK_LARGEST / 8 + 1] = {
+    let mut table = [super::config::LUT_NONE; STACK_LARGEST / 8 + 1];
+    let mut k = 1;
+    while k < table.len() {
+      let mut cls = 0;
+      while cls < C::SIZE_CLASSES.len() {
+        if C::SIZE_CLASSES[cls] >= 8 * k {
+          table[k] = cls as u8;
+          break;
+        }
+        cls += 1;
+      }
+      k += 1;
+    }
+    table
+  };
+
+  const SIZE: [usize; MAX_SLAB_CLASSES] = {
+    let mut table = [0; MAX_SLAB_CLASSES];
+    let mut cls = 0;
+    while cls < C::SIZE_CLASSES.len() {
+      table[cls] = C::SIZE_CLASSES[cls];
+      cls += 1;
+    }
+    table
+  };
+
+  /// The stacks, and their memory.
+  fn stacks() -> ([Stack; MAX_SLAB_CLASSES], std::vec::Vec<NonNull<u8>>) {
+    let mut stacks = [Stack {
+      base: core::ptr::null_mut(),
+      len: 0,
+      cap: 0,
+    }; MAX_SLAB_CLASSES];
+    if C::SPIKE_STACK == 0 {
+      return (stacks, std::vec::Vec::new());
+    }
+    let mut slots = std::vec![NonNull::dangling(); C::SPIKE_STACK * C::SIZE_CLASSES.len()];
+    let base = slots.as_mut_ptr();
+    for (cls, stack) in stacks.iter_mut().enumerate().take(C::SIZE_CLASSES.len()) {
+      // A stack takes at most half of the slots of a page. So a page that has only blocks in the stack
+      // left always comes down to the length of the stack first.
+      let half = ClassTable::<C>::CLASS_GEOM[cls].slot_cap as usize / 2;
+      // SAFETY: The memory has room for this many blocks of each class.
+      stack.base = unsafe { base.add(cls * C::SPIKE_STACK) };
+      stack.cap = C::SPIKE_STACK.min(half) as u32;
+    }
+    (stacks, slots)
+  }
+}
+
 /// Small-object slab engine maintaining exact `Partial` / `Full` / `EmptyCached` page-list
 /// membership bijection per size class.
 #[repr(C)]
@@ -505,6 +572,9 @@ pub struct SlabEngine<C> {
   empty_pages: u32,
   /// The class of the page in each granule.
   classes: std::vec::Vec<u8>,
+  stacks: [Stack; MAX_SLAB_CLASSES],
+  /// The memory of the stacks.
+  _slots: std::vec::Vec<NonNull<u8>>,
   _config: PhantomData<C>,
 }
 
@@ -527,6 +597,7 @@ impl<C: Config> SlabEngine<C> {
     }
     // SAFETY: The caller exclusively claims `directory` in `pool`.
     let descriptors = unsafe { DescriptorPool::new(pool, directory, 1 << 30)? };
+    let (stacks, slots) = StackTables::<C>::stacks();
     Ok(Self {
       direct_meta: [None; 257],
       partial_meta: [None; MAX_SLAB_CLASSES],
@@ -543,6 +614,8 @@ impl<C: Config> SlabEngine<C> {
       empty_count: [0; MAX_SLAB_CLASSES],
       empty_pages: 0,
       classes: std::vec![super::config::LUT_NONE; pool.num_data_granules() as usize],
+      stacks,
+      _slots: slots,
       _config: PhantomData,
     })
   }
@@ -579,7 +652,68 @@ impl<C: Config> SlabEngine<C> {
         cur = meta.next;
       }
     }
-    live
+    live - self.kept().0
+  }
+
+  /// How many blocks are in the stacks, and their bytes.
+  fn kept(&self) -> (usize, usize) {
+    let mut kept = (0, 0);
+    for (stack, &size) in self.stacks.iter().zip(C::SIZE_CLASSES) {
+      kept.0 += stack.len as usize;
+      kept.1 += stack.len as usize * size;
+    }
+    kept
+  }
+
+  /// Gives every block in a stack back to its page.
+  #[cold]
+  #[inline(never)]
+  fn flush_stacks(&mut self, pool: &mut GranulePool<C>) {
+    for cls in 0..C::SIZE_CLASSES.len() {
+      self.flush_stack(pool, cls);
+    }
+  }
+
+  fn flush_stack(&mut self, pool: &mut GranulePool<C>, cls: usize) {
+    while self.stacks[cls].len != 0 {
+      self.stacks[cls].len -= 1;
+      let stack = self.stacks[cls];
+      // SAFETY: `len` says how many blocks are in the stack.
+      let addr = unsafe { stack.base.add(stack.len as usize).read() }
+        .addr()
+        .get();
+      let id = pool
+        .page_entry_for_addr(addr)
+        .and_then(|(_, entry)| entry.slab_id());
+      // SAFETY: The block is a used slot of the page that the page map names.
+      unsafe { self.free_slot(pool, id.unwrap(), addr, |_| ()) };
+    }
+  }
+
+  /// Makes the page `pid` empty, if its used slots are the blocks in the stack of its class.
+  #[cold]
+  #[inline(never)]
+  fn drop_stack(&mut self, pool: &mut GranulePool<C>, cls: usize, pid: u32) {
+    // SAFETY: `pid` is the Live descriptor of a page with used slots.
+    let meta_ptr = unsafe { self.meta_ptr_fast(pid) }.cast::<SlabMeta>();
+    // SAFETY: As above.
+    let page = unsafe { meta_ptr.as_ref() }.page_base.addr().get();
+    let stack = &mut self.stacks[cls];
+    for at in 0..stack.len as usize {
+      // SAFETY: `len` says how many blocks are in the stack.
+      let block = unsafe { stack.base.add(at).read() }.addr().get();
+      if block & !(granule_size(C::GRANULE_SHIFT) - 1) != page {
+        return;
+      }
+    }
+    if ClassTable::<C>::BITMAP {
+      self.flush_stack(pool, cls);
+      return;
+    }
+    stack.len = 0;
+    // SAFETY: As above.
+    unsafe { (*meta_ptr.as_ptr()).used = 0 };
+    self.transition_on_dealloc(pool, cls, pid, 0);
   }
 
   #[cfg(any(feature = "std", feature = "alloc"))]
@@ -885,6 +1019,37 @@ impl<C: Config> SlabEngine<C> {
   /// else.
   #[inline(always)]
   pub(crate) fn allocate_at_hand(&mut self, layout: Layout, zeroed: bool) -> Option<NonNull<[u8]>> {
+    if C::SPIKE_STACK != 0 {
+      if layout.size().wrapping_sub(1) >= STACK_LARGEST || layout.align() > MIN_GUARANTEED_ALIGN {
+        return None;
+      }
+      let classes = &StackTables::<C>::CLASS;
+      let cls = classes[(layout.size() + 7) >> 3] as usize;
+      if cls >= MAX_SLAB_CLASSES {
+        return None;
+      }
+      let stack = &mut self.stacks[cls];
+      if stack.len != 0 {
+        let len = stack.len - 1;
+        stack.len = len;
+        // SAFETY: `len` says how many blocks are in the stack.
+        let block = unsafe { stack.base.add(len as usize).read() };
+        let sizes = &StackTables::<C>::SIZE;
+        let size = sizes[cls];
+        #[cfg(rarena_asan_poison)]
+        if self.poison {
+          // SAFETY: The block belongs to the caller from here on.
+          unsafe { unpoison_slot(block, size) };
+        }
+        if zeroed {
+          // SAFETY: The block is a free slot of this size.
+          unsafe { block.as_ptr().write_bytes(0, size) };
+        }
+        return Some(NonNull::slice_from_raw_parts(block, size));
+      }
+      let meta = self.partial_meta[cls]?;
+      return self.allocate_in_page(meta, zeroed).ok();
+    }
     let meta = self
       .direct_meta
       .get(Self::direct_index(layout)?)
@@ -998,6 +1163,17 @@ impl<C: Config> SlabEngine<C> {
   fn transition_on_dealloc(&mut self, pool: &mut GranulePool<C>, cls: usize, pid: u32, used: u32) {
     // SAFETY: `pid` is the Live descriptor undergoing occupancy transition.
     let meta_ptr = unsafe { self.meta_ptr_fast(pid) };
+    if C::SPIKE_LAZY && used == 0 {
+      // SAFETY: `meta_ptr` uniquely refers to the Live `Partial` descriptor `pid`.
+      let meta = unsafe { meta_ptr.cast::<SlabMeta>().as_mut() };
+      if meta.prev == DESC_NONE && meta.next == DESC_NONE {
+        if !ClassTable::<C>::BITMAP {
+          meta.free_head_off = FREE_NONE;
+          meta.bump_cursor = 0;
+        }
+        return;
+      }
+    }
     if used == 0 {
       // SAFETY: `meta_ptr` uniquely refers to the Live `Partial` descriptor `pid`.
       let (prev, next) = unsafe {
@@ -1104,6 +1280,55 @@ impl<C: Config> SlabEngine<C> {
     addr: usize,
     freed: impl FnOnce(usize),
   ) {
+    if C::SPIKE_STACK == 0 {
+      // SAFETY: Forwarded unchanged.
+      unsafe { self.free_slot(pool, pid, addr, freed) };
+      return;
+    }
+    // SAFETY: `pid` came from `PageMapEntry::SmallSlab(pid)` for this live slot.
+    let meta = unsafe { self.meta_ptr_fast(pid).cast::<SlabMeta>().as_ref() };
+    let cls = meta.class_idx as usize & (MAX_SLAB_CLASSES - 1);
+    let stack = &mut self.stacks[cls];
+    if stack.len != stack.cap {
+      let off = addr & (granule_size(C::GRANULE_SHIFT) - 1);
+      let size = meta.slot_size as usize;
+      // SAFETY: The slot lies in this page.
+      let block = unsafe { meta.page_base.byte_add(off) };
+      if self.zero_on_free {
+        // SAFETY: The caller has given up the slot.
+        unsafe { scrub(block, size) };
+      }
+      #[cfg(rarena_asan_poison)]
+      if self.poison {
+        // SAFETY: As above.
+        unsafe { poison_slot(block, size) };
+      }
+      // SAFETY: The stack has room.
+      unsafe { stack.base.add(stack.len as usize).write(block) };
+      stack.len += 1;
+      freed(size);
+      return;
+    }
+    let full = stack.cap;
+    // SAFETY: Forwarded unchanged.
+    let used = unsafe { self.free_slot(pool, pid, addr, freed) };
+    if C::SPIKE_DROP && used == full && used != 0 {
+      self.drop_stack(pool, cls, pid);
+    }
+  }
+
+  /// Gives a slot back to its page, and returns how many are still used there.
+  ///
+  /// # Safety
+  /// As for [`Self::deallocate_with_id`].
+  #[inline(always)]
+  unsafe fn free_slot(
+    &mut self,
+    pool: &mut GranulePool<C>,
+    pid: u32,
+    addr: usize,
+    freed: impl FnOnce(usize),
+  ) -> u32 {
     let ptr_off_in_page = addr & (granule_size(C::GRANULE_SHIFT) - 1);
     let access = self.access();
     let zero_on_free = self.zero_on_free;
@@ -1133,6 +1358,7 @@ impl<C: Config> SlabEngine<C> {
     if used.wrapping_sub(1) >= cap.wrapping_sub(2) {
       self.transition_on_dealloc(pool, cls, pid, used);
     }
+    used
   }
 
   /// Attempts an in-place resize given an already-resolved descriptor ID `pid`.
@@ -1203,11 +1429,14 @@ impl<C: Config> SlabEngine<C> {
   /// Whether a purge would give a page back.
   #[inline]
   pub(crate) fn has_empty_pages(&self) -> bool {
-    self.empty_pages != 0
+    self.empty_pages != 0 || (C::SPIKE_STACK != 0 && self.kept().0 != 0)
   }
 
   /// Flushes all `EmptyCached` slab pages back to `GranulePool`, returning flushed bytes.
   pub(crate) fn purge_to_pool(&mut self, pool: &mut GranulePool<C>) -> usize {
+    if C::SPIKE_STACK != 0 {
+      self.flush_stacks(pool);
+    }
     self.trim_empty_cache(pool, 0)
   }
 
@@ -1261,6 +1490,9 @@ impl<C: Config> SlabEngine<C> {
 
       empty_cached_pages += self.empty_count.get(cls).copied().unwrap_or(0) as usize;
     }
+    let kept = self.kept();
+    live_slots -= kept.0;
+    live_slot_bytes -= kept.1;
 
     SlabStats {
       class_count,

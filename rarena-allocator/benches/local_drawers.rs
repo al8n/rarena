@@ -13,19 +13,38 @@ use core::{
 use std::time::Instant;
 
 use rarena_allocator::mem::{
-  BackingKind, EpochOptions, Hybrid, LocalHybridArena, MemoryOptions, Options, PreFault,
-  TlsfOptions,
-  keep::{Arrays, Away, Keep, Keeping, Lists},
+  BackingKind, Config, EpochOptions, Hybrid, LocalArena, MemoryOptions, NoMetrics, Options,
+  PreFault, TlsfOptions,
+  keep::{Arrays, Keep, Keeping},
 };
+
+/// Stacks of `N` blocks inside the slab engine. If `DROP`, a page is empty when all its used slots are in one.
+struct Inside<const N: usize, const DROP: bool>;
+
+impl<const N: usize, const DROP: bool> Config for Inside<N, DROP> {
+  type Engines = Hybrid;
+  type Metrics = NoMetrics;
+  const SPIKE_STACK: usize = N;
+  const SPIKE_DROP: bool = DROP;
+}
+
+/// No stacks. The only page of a class with free slots stays where it is when it is empty.
+struct Lazy;
+
+impl Config for Lazy {
+  type Engines = Hybrid;
+  type Metrics = NoMetrics;
+  const SPIKE_LAZY: bool = true;
+}
 
 const TARGETS: [&str; 9] = [
   "today",
+  "lazy",
   "arrays-64",
-  "arrays-32",
-  "arrays-16",
-  "arrays-8",
-  "arrays-64-away",
-  "lists-64",
+  "inside-64",
+  "inside-64-keep",
+  "inside-32",
+  "inside-16",
   "mimalloc3",
   "jemalloc",
 ];
@@ -40,7 +59,7 @@ const ROWS: [&str; 7] = [
   "deep-10000",
 ];
 
-fn arena(bytes: usize) -> LocalHybridArena<'static> {
+fn arena<C: Config>(bytes: usize) -> LocalArena<'static, C> {
   let opts = Options::new()
     .with_memory(
       MemoryOptions::new()
@@ -50,7 +69,7 @@ fn arena(bytes: usize) -> LocalHybridArena<'static> {
     )
     .with_epoch(EpochOptions::new().with_chunk_size(1 << 20))
     .with_tlsf(TlsfOptions::new().with_span_size(1 << 20));
-  LocalHybridArena::try_new(opts).unwrap()
+  LocalArena::try_new(opts).unwrap()
 }
 
 /// A way to an allocator.
@@ -72,7 +91,7 @@ trait Target {
   }
 }
 
-impl Target for LocalHybridArena<'static> {
+impl<C: Config> Target for LocalArena<'static, C> {
   #[inline(always)]
   fn try_alloc(&mut self, layout: Layout) -> Option<NonNull<u8>> {
     self.allocate(layout).ok().map(NonNull::cast)
@@ -336,31 +355,31 @@ macro_rules! with_target {
   ($name:expr, $bytes:expr, |$target:ident| $run:expr) => {
     match $name {
       "today" => {
-        let $target = arena($bytes);
+        let $target = arena::<Hybrid>($bytes);
         $run
       }
       "arrays-64" => {
         let $target = Keeping::<Hybrid, Arrays<64>>::new(arena($bytes));
         $run
       }
-      "arrays-32" => {
-        let $target = Keeping::<Hybrid, Arrays<32>>::new(arena($bytes));
+      "lazy" => {
+        let $target = arena::<Lazy>($bytes);
         $run
       }
-      "arrays-16" => {
-        let $target = Keeping::<Hybrid, Arrays<16>>::new(arena($bytes));
+      "inside-64" => {
+        let $target = arena::<Inside<64, true>>($bytes);
         $run
       }
-      "arrays-8" => {
-        let $target = Keeping::<Hybrid, Arrays<8>>::new(arena($bytes));
+      "inside-64-keep" => {
+        let $target = arena::<Inside<64, false>>($bytes);
         $run
       }
-      "arrays-64-away" => {
-        let $target = Keeping::<Hybrid, Away<Arrays<64>>>::new(arena($bytes));
+      "inside-32" => {
+        let $target = arena::<Inside<32, true>>($bytes);
         $run
       }
-      "lists-64" => {
-        let $target = Keeping::<Hybrid, Lists<64>>::new(arena($bytes));
+      "inside-16" => {
+        let $target = arena::<Inside<16, true>>($bytes);
         $run
       }
       "mimalloc3" => {
@@ -489,7 +508,7 @@ fn main() {
       } else {
         TARGETS.to_vec()
       };
-      run_steady(&names, 150, 65_536);
+      run_steady(&names, 300, 65_536);
     }
     Some("--count") => {
       let mut work = start(arg(1).unwrap(), arg(2).unwrap());

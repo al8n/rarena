@@ -114,6 +114,16 @@ pub trait Config: Sized + 'static {
   const EPOCH_TAIL_REUSE: bool = true;
   /// Whether the epoch engine uses a chunk again as soon as its last block is freed.
   const EPOCH_AUTO_RESET: bool = true;
+  /// A spike: how many freed blocks of each class the slab engine of a local arena keeps at hand.
+  #[doc(hidden)]
+  const SPIKE_STACK: usize = 0;
+  /// A spike: whether a page is empty if all of its used slots are at hand.
+  #[doc(hidden)]
+  const SPIKE_DROP: bool = true;
+  /// A spike without stacks: whether the only page of a class with free slots stays where it is when it
+  /// is empty.
+  #[doc(hidden)]
+  const SPIKE_LAZY: bool = false;
 }
 
 /// The sizes of the slots of an arena that does not choose its own: from 8 bytes to 8 KiB in 36 steps.

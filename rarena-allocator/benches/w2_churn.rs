@@ -729,6 +729,26 @@ fn run_abba_for_tracker<const BITMAP: bool>(contender: &str, max_blocks: usize, 
   );
 }
 
+/// Stacks of `N` blocks inside the slab engine.
+struct Inside<const N: usize>;
+
+impl<const N: usize> Config for Inside<N> {
+  type Engines = Hybrid;
+  type Metrics = rarena_allocator::mem::NoMetrics;
+  const SPIKE_STACK: usize = N;
+}
+
+fn run_abba_inside<const N: usize>(contender: &str, max_blocks: usize, samples: usize) {
+  run_abba_target(
+    &mut LocalArena::<Inside<N>>::try_new(make_hybrid_opts()).expect("rarena hybrid init"),
+    Trace::Whole,
+    |a| assert_eq!(a.stats().region_live_allocs(), 0),
+    contender,
+    max_blocks,
+    samples,
+  );
+}
+
 fn run_abba_for_keeping<K: Keep>(contender: &str, max_blocks: usize, samples: usize) {
   let arena = LocalHybridArena::try_new(make_hybrid_opts()).expect("rarena hybrid init");
   run_abba_target(
@@ -981,6 +1001,9 @@ fn main() {
       "bitmap" => run_abba_for_tracker::<true>(&contender, max_blocks, samples),
       "hybrid" => run_abba_for_hybrid::<false>(&contender, max_blocks, samples),
       "arrays-64" => run_abba_for_keeping::<Arrays<64>>(&contender, max_blocks, samples),
+      "inside-64" => run_abba_inside::<64>(&contender, max_blocks, samples),
+      "inside-32" => run_abba_inside::<32>(&contender, max_blocks, samples),
+      "inside-16" => run_abba_inside::<16>(&contender, max_blocks, samples),
       "arrays-16" => run_abba_for_keeping::<Arrays<16>>(&contender, max_blocks, samples),
       "lists-64" => run_abba_for_keeping::<Lists<64>>(&contender, max_blocks, samples),
       "hybrid-bitmap" => run_abba_for_hybrid::<true>(&contender, max_blocks, samples),
