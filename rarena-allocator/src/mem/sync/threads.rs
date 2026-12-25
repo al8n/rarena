@@ -238,6 +238,8 @@ impl Drawers {
       slot.lock.with(fill)
     };
     if n == 0 {
+      // Nobody is refused because of what lies in the own drawers.
+      self.flush_all::<C, W>(cell, (idx, pagemap_gen));
       return if W::HELD {
         Err(AllocError)
       } else {

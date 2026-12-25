@@ -68,12 +68,18 @@ jobs:
             done
           done
           wc -l grow.csv
+      - name: Filling an arena
+        shell: bash
+        run: |
+          for threads in 1 4; do for mib in 16 64 256; do
+            for target in $("$BIN" --targets | tr ' ' '\n' | grep ^S); do "$BIN" --fill "$target" "$threads" "$mib"; done
+          done; done | tee fill.csv | wc -l
       - name: The tables
         if: success() || failure()
-        run: python3 ci/spike/threads_table.py steady.csv grow.csv | tee -a "$GITHUB_STEP_SUMMARY"
+        run: python3 ci/spike/threads_table.py steady.csv grow.csv fill.csv | tee -a "$GITHUB_STEP_SUMMARY"
       - name: The lines themselves
         if: success() || failure()
-        run: cat steady.csv grow.csv
+        run: cat steady.csv grow.csv fill.csv
 
   w6a:
     name: w6a (${{ matrix.os }})

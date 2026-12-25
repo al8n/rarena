@@ -5,6 +5,7 @@
 //! - `--grow <target> <threads>`: from empty, every single allocation is timed. One target for a process.
 //! - `--count <target> <table> <steps>`: one thread, for Callgrind.
 //! - `--spin <target> <threads> <table> <own|quarter> <ms>`: one target alone, for a profile.
+//! - `--fill <target> <threads> <MiB>`: how much of an arena the program has when it is first refused.
 //! - `--verify [targets]`: a short run of everything.
 
 use core::{
@@ -70,6 +71,10 @@ fn arena(bytes: usize) -> Arena {
 /// One thread's way to an allocator.
 trait Local {
   fn alloc(&mut self, layout: Layout) -> NonNull<u8>;
+  /// `None` if the arena refuses.
+  fn try_alloc(&mut self, layout: Layout) -> Option<NonNull<u8>> {
+    Some(self.alloc(layout))
+  }
   /// # Safety
   /// `ptr` is live with this layout, in the same allocator.
   unsafe fn free(&mut self, ptr: NonNull<u8>, layout: Layout);
@@ -83,6 +88,9 @@ trait Local {
 
 struct Direct<'a>(&'a Arena);
 impl Local for Direct<'_> {
+  fn try_alloc(&mut self, layout: Layout) -> Option<NonNull<u8>> {
+    self.0.allocate(layout).ok().map(NonNull::cast)
+  }
   #[inline(always)]
   fn alloc(&mut self, layout: Layout) -> NonNull<u8> {
     self.0.allocate(layout).unwrap().cast()
@@ -96,6 +104,9 @@ impl Local for Direct<'_> {
 
 struct Handle<'a, W: Way>(ThreadHandle<'a, Hybrid, W>);
 impl<W: Way> Local for Handle<'_, W> {
+  fn try_alloc(&mut self, layout: Layout) -> Option<NonNull<u8>> {
+    self.0.allocate(layout).ok().map(NonNull::cast)
+  }
   fn held(&self) -> (usize, usize) {
     self.0.held()
   }
@@ -112,6 +123,9 @@ impl<W: Way> Local for Handle<'_, W> {
 
 struct Tls<'a, W: Way>(Threaded<'a, Hybrid, W>);
 impl<W: Way> Local for Tls<'_, W> {
+  fn try_alloc(&mut self, layout: Layout) -> Option<NonNull<u8>> {
+    self.0.allocate(layout).ok().map(NonNull::cast)
+  }
   #[inline(always)]
   fn alloc(&mut self, layout: Layout) -> NonNull<u8> {
     self.0.allocate(layout).unwrap().cast()
@@ -673,6 +687,70 @@ fn run_grow(name: &str, threads: usize, count: usize) {
   }
 }
 
+/// Fills an arena until it refuses the first thread, and returns the bytes that the program has then. One
+/// block of four is freed again.
+fn fill(local: &mut impl Local, thread: usize, full: &AtomicBool, barrier: &Barrier) -> usize {
+  let mut rng = SplitMix64(0x5241_5245_4E41_0009 ^ (thread as u64).wrapping_mul(0x9E37_79B9));
+  let mut blocks: Vec<(NonNull<u8>, usize)> = Vec::with_capacity(1 << 20);
+  let mut live = 0;
+  barrier.wait();
+  for step in 0.. {
+    if full.load(Ordering::Relaxed) {
+      break;
+    }
+    let size = size(rng.next());
+    // SAFETY: The size is a multiple of 8, and small.
+    let layout = unsafe { Layout::from_size_align_unchecked(size, 8) };
+    let Some(ptr) = local.try_alloc(layout) else {
+      full.store(true, Ordering::Relaxed);
+      break;
+    };
+    blocks.push((ptr, size));
+    live += size;
+    if step & 3 == 3 {
+      let at = rng.next() as usize % blocks.len();
+      let (ptr, size) = blocks.swap_remove(at);
+      live -= size;
+      // SAFETY: Each block is live once.
+      unsafe { local.free(ptr, Layout::from_size_align_unchecked(size, 8)) };
+    }
+  }
+  barrier.wait();
+  for (ptr, size) in blocks {
+    // SAFETY: Each block is live once.
+    unsafe { local.free(ptr, Layout::from_size_align_unchecked(size, 8)) };
+  }
+  barrier.wait();
+  local.leave();
+  live
+}
+
+/// Prints `fill,threads,MiB,target,share`: the bytes that the program has, of those that are there for blocks.
+fn run_fill(name: &str, threads: usize, mib: usize) {
+  let arena = arena(mib << 20);
+  let (barrier, full, live) = (
+    Barrier::new(threads),
+    AtomicBool::new(false),
+    AtomicUsize::new(0),
+  );
+  thread::scope(|scope| {
+    for me in 0..threads {
+      let (arena, barrier, full, live) = (&arena, &barrier, &full, &live);
+      scope.spawn(move || {
+        let mine = with_target!(name, arena, |local| {
+          let mut local = local;
+          fill(&mut local, me, full, barrier)
+        });
+        live.fetch_add(mine, Ordering::Relaxed);
+      });
+    }
+  });
+  let stats = arena.stats();
+  assert_eq!(stats.region_live_allocs(), 0, "{name}");
+  let share = live.into_inner() as f64 / stats.pool().data_bytes() as f64;
+  println!("fill,{threads},{mib},{name},{share:.4}");
+}
+
 fn run_spin(name: &str, threads: usize, table: usize, quarter: bool, time: Duration) {
   let arena = arena(128 << 20);
   let rings: Vec<Ring> = (0..threads).map(|_| Ring::new()).collect();
@@ -734,6 +812,7 @@ fn main() {
       frees == "quarter",
       Duration::from_millis(number(ms) as u64),
     ),
+    ["--fill", name, threads, mib] => run_fill(name, number(threads), number(mib)),
     ["--targets"] => println!("{}", TARGETS.join(" ")),
     // The targets that are named, or all.
     ["--verify", ref names @ ..] => {
@@ -745,6 +824,9 @@ fn main() {
       run_steady(names, 3, 2048);
       for name in names {
         run_grow(name, 2, 2000);
+        if name.starts_with('S') {
+          run_fill(name, 2, 16);
+        }
       }
       println!("everything holds");
     }
