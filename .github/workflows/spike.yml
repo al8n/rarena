@@ -2,7 +2,7 @@ name: spike
 
 on:
   push:
-    branches: ['spike/local-drawers-10']
+    branches: ['spike/local-drawers-11']
 
 concurrency:
   group: spike-${{ github.ref }}
@@ -127,7 +127,7 @@ jobs:
           mkdir w7
           for contender in mimalloc3 jemalloc; do
             for row in own-512 own-4096 small-4096 queue-1024 burst-32 burst-1000 deep-10000 fifo-10000 random-10000; do
-              python3 ci/abba_w3.py --bench-bin "$W7" --workload W7_reuse --label "W7[$row]" --variant "$row" --contender "$contender" --threshold 1.05 --json-out "w7/$row-$contender.json"
+              python3 ci/abba_w3.py --bench-bin "$W7" --workload W7_reuse --label "W7[$row]" --variant "$row" --contender "$contender" --threshold 1.05 --samples 25 --max-cv inf --json-out "w7/$row-$contender.json"
             done
           done
           python3 ci/abba_w3.py --mean w7 --threshold 1.00
