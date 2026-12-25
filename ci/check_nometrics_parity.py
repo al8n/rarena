@@ -4,7 +4,8 @@
 Three trees are built: this one, a copy whose metrics are stripped from the sources, and the merge
 base. Each row of `ROWS` must
 - take the same number of instructions as the stripped copy (`NoMetrics` costs nothing),
-- take at most 1.02 times the instructions of the merge base, without and with metrics,
+- take at most 1.02 times the instructions of the merge base, without and with metrics, unless this tree has
+  another ceiling for it than the merge base,
 - stay below its ceiling.
 With metrics, the bench also has to say how many allocations they have counted.
 """
@@ -13,13 +14,14 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import importlib.util
 import json
 import pathlib
 import re
 import shutil
 import subprocess
 import sys
-from typing import Mapping, Sequence
+from typing import Collection, Mapping, Sequence
 
 
 @dataclasses.dataclass(frozen=True)
@@ -43,22 +45,25 @@ class Row:
 
 # A ceiling is the count on `main`, plus 1%, rounded up to a thousand. The merge base lets 2% pass, so
 # without ceilings a row could rise with every pull request. The 1% is for glibc, which picks its
-# `memcpy` by the processor. Raising one is a decision: it gets a commit that says what it buys.
+# `memcpy` by the processor. A new one is a decision: it gets a commit that says what it buys, and in that
+# pull request the ceiling alone holds the row.
 ROWS = (
-    Row("W1[Freelist]", "w1_slab", "rarena_w1_freelist_hot", "--callgrind", 146_000, 196_000),
-    Row("W1[Bitmap]", "w1_slab", "rarena_w1_bitmap_hot", "--callgrind-bitmap", 205_000, 213_000),
-    Row("W1[Hybrid]", "w1_slab", "rarena_w1_hybrid_hot", "--callgrind-hybrid", 178_000, 207_000),
+    Row("W1[Freelist]", "w1_slab", "rarena_w1_freelist_hot", "--callgrind", 142_000, 157_000),
+    Row("W1[Bitmap]", "w1_slab", "rarena_w1_bitmap_hot", "--callgrind-bitmap", 153_000, 164_000),
+    Row("W1[Hybrid]", "w1_slab", "rarena_w1_hybrid_hot", "--callgrind-hybrid", 144_000, 159_000),
     # The bench has this one without metrics only, and it is not compared with the stripped copy.
-    Row("W1[Hybrid, TLS handle]", "w1_slab", "rarena_w1_tls_hybrid_hot", "--callgrind-tls", 186_000, None),
-    Row("W2[Freelist]", "w2_churn", "rarena_w2_freelist_hot", "--callgrind", 493_000, 664_000),
-    Row("W2[Bitmap]", "w2_churn", "rarena_w2_bitmap_hot", "--callgrind-bitmap", 659_000, 721_000),
-    Row("W2[Hybrid]", "w2_churn", "rarena_w2_hybrid_hot", "--callgrind-hybrid", 591_000, 685_000),
+    Row("W1[Hybrid, TLS handle]", "w1_slab", "rarena_w1_tls_hybrid_hot", "--callgrind-tls", 179_000, None),
+    Row("W2[Freelist]", "w2_churn", "rarena_w2_freelist_hot", "--callgrind", 358_000, 399_000),
+    Row("W2[Bitmap]", "w2_churn", "rarena_w2_bitmap_hot", "--callgrind-bitmap", 387_000, 418_000),
+    Row("W2[Hybrid]", "w2_churn", "rarena_w2_hybrid_hot", "--callgrind-hybrid", 380_000, 410_000),
+    # An arena that is full, as a cache has it: it refuses again and again.
+    Row("W2[Hybrid, full]", "w2_churn", "rarena_w2_full_hot", "--callgrind-full", 21_707_000, 23_444_000),
     Row("W3", "w3_epoch", "rarena_w3_hot", "--callgrind", 112_000, 148_000),
     Row("W3[Hybrid::epoch]", "w3_epoch", "rarena_w3_hybrid_hot", "--callgrind-hybrid", 112_000, 207_000),
     Row("W4", "w4_tlsf", "rarena_w4_hot", "--callgrind", 172_000, 185_000),
-    Row("W4[Hybrid]", "w4_tlsf", "rarena_w4_hybrid_hot", "--callgrind-hybrid", 132_000, 152_000),
+    Row("W4[Hybrid]", "w4_tlsf", "rarena_w4_hybrid_hot", "--callgrind-hybrid", 103_000, 109_000),
     Row("W5", "w5_overaligned", "rarena_w5_hot", "--callgrind", 1_183_000, 1_282_000),
-    Row("W5[Hybrid]", "w5_overaligned", "rarena_w5_hybrid_hot", "--callgrind-hybrid", 1_106_000, 1_252_000),
+    Row("W5[Hybrid]", "w5_overaligned", "rarena_w5_hybrid_hot", "--callgrind-hybrid", 681_000, 768_000),
     Row("W6[SyncHybrid 1T]", "w6_concurrent", "rarena_w6_sync_hybrid_hot", "--callgrind", 407_000, 420_000),
 )
 
@@ -544,10 +549,32 @@ def counted_allocations(output: str) -> int:
     return int(found[1]) if found else 0
 
 
+def ceilings(rows: Sequence[Row]) -> dict[tuple[str, str], int]:
+    return {(row.label, variant): ceiling for row in rows for variant, ceiling in row.ceilings().items()}
+
+
+def ceilings_of_tree(root: pathlib.Path) -> dict[tuple[str, str], int]:
+    """The ceilings in the script of another tree."""
+    path = root / "ci" / pathlib.Path(__file__).name
+    spec = importlib.util.spec_from_file_location("parity_of_another_tree", path)
+    module = importlib.util.module_from_spec(spec)
+    # `dataclasses` looks a class up by its module.
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return ceilings(module.ROWS)
+
+
+def decided(ours: Mapping[tuple[str, str], int], theirs: Mapping[tuple[str, str], int]) -> set[tuple[str, str]]:
+    """The rows and variants that have another ceiling here than in the merge base."""
+    return {key for key, ceiling in ours.items() if ceiling != theirs.get(key, ceiling)}
+
+
 def judge(
-    rows: Sequence[Row], head: Counts, stripped: Counts, base: Counts, counted: Mapping[str, int]
+    rows: Sequence[Row], head: Counts, stripped: Counts, base: Counts, counted: Mapping[str, int],
+    new_ceilings: Collection[tuple[str, str]] = (),
 ) -> list[Failure]:
-    """Every reason to fail. A count that `stripped` or `base` lacks has nothing to be compared with.
+    """Every reason to fail. A count that `stripped` or `base` lacks has nothing to be compared with, and
+    one of `new_ceilings` is not compared with `base`.
 
     `counted` has the allocations that the metrics of a row have counted. The instructions do not tell
     whether metrics are on: they can make the compiler inline less, and that can outweigh them.
@@ -569,7 +596,7 @@ def judge(
                 fail(None, f"above the ceiling of {ceiling}")
             if key in stripped and count != stripped[key]:
                 fail("stripped", f"{count - stripped[key]:+d} against the stripped copy")
-            if key in base and count > base[key] * MAX_BASE_RATIO:
+            if key in base and key not in new_ceilings and count > base[key] * MAX_BASE_RATIO:
                 fail("base", f"{count / base[key]:.6f} times the {base[key]} of the merge base")
             if variant == "detailed" and counted.get(row.label, 0) < MIN_COUNTED:
                 fail(None, f"but its metrics have counted {counted.get(row.label, 0)} allocations, so they are not on")
@@ -921,9 +948,9 @@ def run_judge_selftest(repo_root: pathlib.Path) -> None:
 
     def failures(
         changes: Counts = {}, *, stripped: Counts = stripped, base: Counts = head,
-        counted: Mapping[str, int] = everything,
+        counted: Mapping[str, int] = everything, new_ceilings: Collection[tuple[str, str]] = (),
     ) -> list[tuple[str, str, str | None]]:
-        found = judge(ROWS, {**head, **changes}, stripped, base, counted)
+        found = judge(ROWS, {**head, **changes}, stripped, base, counted, new_ceilings)
         return [(failure.label, failure.variant, failure.other) for failure in found]
 
     assert failures() == []
@@ -933,6 +960,14 @@ def run_judge_selftest(repo_root: pathlib.Path) -> None:
     slower = {hybrid: head[hybrid] * 1021 // 1000}
     assert slower[hybrid] < ROWS[2].ceiling
     assert failures(slower, stripped=stripped | slower) == [(*hybrid, "base")]
+    # Unless it has a new ceiling. That says nothing about the other rows, or about the ceiling itself.
+    ours = ceilings_of_tree(repo_root)
+    assert ours == ceilings(ROWS) and decided(ours, ours) == set() == decided(ours, {})
+    for other in (ours[hybrid] - 1, ours[hybrid] + 1):
+        assert decided(ours, ours | {hybrid: other}) == {hybrid}
+    assert failures(slower, stripped=stripped | slower, new_ceilings={hybrid}) == []
+    above = {hybrid: ours[hybrid] + 1}
+    assert failures(above, stripped=stripped | above, new_ceilings={hybrid}) == [(*hybrid, None)]
     # Equal without metrics, and 5% dearer with them.
     slab = ("W1[Freelist]", "detailed")
     assert failures(base=head | {slab: head[slab] * 100 // 105}) == [(*slab, "base")]
@@ -1052,7 +1087,10 @@ def main(argv: Sequence[str]) -> int:
         for label, (ours, theirs) in sizes.items() if ours != theirs
     ]
     rows = {row.label: row for row in ROWS}
-    for failure in judge(ROWS, counts["head"], counts["stripped"], counts["base"], counted):
+    new_ceilings = decided(ceilings(ROWS), ceilings_of_tree(trees["base"])) if "base" in trees else set()
+    for label, variant in sorted(new_ceilings):
+        print(f"{label} {variant}: it has a new ceiling, so the merge base does not judge it")
+    for failure in judge(ROWS, counts["head"], counts["stripped"], counts["base"], counted, new_ceilings):
         errors.append(failure.text)
         if failure.other:
             row = rows[failure.label]

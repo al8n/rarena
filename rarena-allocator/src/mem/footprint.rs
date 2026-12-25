@@ -8,11 +8,15 @@ use super::{options::Options, region::RegionPlan};
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Footprint {
   /// What the arena takes from the system, or from the global allocator, for its memory.
+  ///
+  /// In a process that has as many mappings as its system allows, an arena also keeps the addresses that it
+  /// has reserved to begin at the right one. They have no RAM behind them.
   reserved_bytes: usize,
   /// The memory that the arena works with. The rest of `reserved_bytes` is lost to alignment, and only on
   /// Windows.
   usable_bytes: usize,
-  /// The page map and the lists of the free granules, at the start of the usable memory.
+  /// The page map, the lists of the free granules, and in a local arena the places for the blocks at hand. All
+  /// of it lies at the start of the usable memory.
   metadata_bytes: usize,
   /// The descriptors that the engines keep of their pages, spans and chunks.
   descriptor_bytes: usize,

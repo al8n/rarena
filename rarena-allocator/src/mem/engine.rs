@@ -74,6 +74,11 @@ pub trait HasTlsf: Engines {}
 pub trait HasEpoch: Engines {}
 
 /// Slots of fixed sizes, for small objects.
+///
+/// A [`LocalArena`](super::LocalArena) keeps the blocks that were freed last at hand, up to 64 of each size
+/// class, and gives them out again first. It refuses nothing for them: they go back to their pages before, and
+/// for a while no others stay at hand. [`SlabStats`](super::SlabStats) counts them, and `purge` takes them
+/// back at once.
 pub struct Slab;
 
 impl sealed::Sealed for Slab {}
@@ -209,6 +214,13 @@ pub trait Engine<C: Config>: Sized {
   /// Whether the arena has this engine.
   const PRESENT: bool = false;
 
+  /// How many places the drawers of the slab engine have if none takes more than `most` blocks. The region
+  /// gets room for them, and for a map of the slab pages.
+  #[inline(always)]
+  fn drawer_places(_most: u32) -> usize {
+    0
+  }
+
   /// The granules that the engine needs for its first block, without its descriptors.
   #[inline(always)]
   fn min_granules(_opts: &Options) -> Result<usize, InitError> {
@@ -270,6 +282,21 @@ pub trait Engine<C: Config>: Sized {
   #[inline(always)]
   fn run_for(&self, _layout: Layout) -> Option<u32> {
     None
+  }
+
+  /// `deallocate` for the engine that knows its blocks by their addresses, without a look into the page map.
+  /// `false` if the block belongs to another engine, and then nothing has happened.
+  ///
+  /// # Safety
+  /// `addr` identifies a live, exclusively owned block of the arena.
+  #[inline(always)]
+  unsafe fn try_deallocate(
+    &mut self,
+    _pool: &mut GranulePool<C>,
+    _addr: usize,
+    _freed: impl FnOnce(usize),
+  ) -> bool {
+    false
   }
 
   /// Return whether releasing the block rewound the active tail of the epoch engine. `freed` gets the
@@ -370,19 +397,22 @@ pub trait Engine<C: Config>: Sized {
     false
   }
 
-  /// Give the cached pages, spans or chunks back to the pool, and return their bytes.
+  /// Give the blocks at hand back to their pages, and the cached pages, spans or chunks to the pool. Return the
+  /// bytes that the pool has got.
   #[inline(always)]
   fn purge(&mut self, _pool: &mut GranulePool<C>) -> usize {
     0
   }
 
-  /// Whether `flush` would give anything back.
+  /// Whether `flush` can give anything back. It says so for every block at hand, because only the flush finds
+  /// out whether such blocks hold a page on their own.
   #[inline(always)]
-  fn has_empty(&self) -> bool {
+  fn has_cache(&self) -> bool {
     false
   }
 
-  /// `purge`, and the chunks as well that the epoch engine wants to keep.
+  /// `purge` for an arena that would have to refuse a block otherwise. The epoch engine gives back the chunks
+  /// as well that it wants to keep, and the slab engine keeps no blocks at hand for a while.
   #[inline(always)]
   fn flush(&mut self, pool: &mut GranulePool<C>) {
     self.purge(pool);
@@ -441,6 +471,11 @@ impl<C: Config> Engine<C> for SlabEngine<C> {
 
   const PRESENT: bool = true;
 
+  #[inline(always)]
+  fn drawer_places(most: u32) -> usize {
+    SlabEngine::<C>::drawer_places(most)
+  }
+
   fn min_granules(_opts: &Options) -> Result<usize, InitError> {
     Ok(1)
   }
@@ -489,17 +524,14 @@ impl<C: Config> Engine<C> for SlabEngine<C> {
   }
 
   #[inline(always)]
-  unsafe fn deallocate(
+  unsafe fn try_deallocate(
     &mut self,
     pool: &mut GranulePool<C>,
-    id: u32,
     addr: usize,
-    _old: Layout,
     freed: impl FnOnce(usize),
   ) -> bool {
-    // SAFETY: The page map names `id` for this live slot.
-    unsafe { self.deallocate_with_id(pool, id, addr, freed) };
-    false
+    // SAFETY: Forwarded unchanged.
+    unsafe { SlabEngine::try_deallocate(self, pool, addr, freed) }
   }
 
   #[inline(always)]
@@ -547,8 +579,12 @@ impl<C: Config> Engine<C> for SlabEngine<C> {
   }
 
   #[inline]
-  fn has_empty(&self) -> bool {
-    self.has_empty_pages()
+  fn has_cache(&self) -> bool {
+    SlabEngine::has_cache(self)
+  }
+
+  fn flush(&mut self, pool: &mut GranulePool<C>) {
+    SlabEngine::flush(self, pool);
   }
 
   fn run_for(&self, layout: Layout) -> Option<u32> {
@@ -643,7 +679,7 @@ impl<P: TlsfProfile, C: Config> Engine<C> for Spans<P, C> {
   }
 
   #[inline]
-  fn has_empty(&self) -> bool {
+  fn has_cache(&self) -> bool {
     self.tlsf.has_empty_spans()
   }
 
@@ -862,7 +898,7 @@ impl<C: Config> Engine<C> for EpochEngine<C> {
   }
 
   #[inline]
-  fn has_empty(&self) -> bool {
+  fn has_cache(&self) -> bool {
     self.has_empty_chunks()
   }
 

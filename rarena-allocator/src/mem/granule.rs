@@ -158,7 +158,56 @@ impl TagMode {
   }
 }
 
-/// Both tables reserve space for *all* granules. This makes the prefix size
+/// For [`MetadataLayout::for_granules`], if there is no slab engine.
+#[cfg(any(feature = "std", test))]
+pub(crate) const NO_DRAWERS: Option<fn(u32) -> usize> = None;
+
+/// Where the slab engine has its map of the slab pages, and its drawers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DrawerLayout {
+  /// A pointer for each granule.
+  pub(crate) map_off: usize,
+  /// The pointers of all drawers, one drawer behind the other.
+  pub(crate) places_off: usize,
+  /// The most blocks that a drawer takes.
+  pub(crate) most: u32,
+}
+
+impl DrawerLayout {
+  const MOST: u32 = 64;
+
+  /// Puts both behind the other tables, which end at `tables`, and returns the new end.
+  ///
+  /// The drawers cost no granule, or at most a 64th of the region. For that they get shorter, down to
+  /// nothing. `places` says how many pointers they are if none takes more blocks than its argument.
+  fn behind(
+    tables: usize,
+    total: usize,
+    page_shift: u32,
+    usable_len: usize,
+    places: impl Fn(u32) -> usize,
+  ) -> Option<(Self, usize)> {
+    let map_off = checked_align_up(tables, align_of::<NonNull<u8>>())?;
+    let places_off = map_off.checked_add(total.checked_mul(size_of::<NonNull<u8>>())?)?;
+    let without = bytes_to_granules_ceil(places_off, page_shift)?;
+    let mut most = Self::MOST;
+    loop {
+      let bytes = places(most).checked_mul(size_of::<NonNull<u8>>())?;
+      let end = places_off.checked_add(bytes)?;
+      if bytes <= usable_len / 64 || bytes_to_granules_ceil(end, page_shift)? == without {
+        let layout = Self {
+          map_off,
+          places_off,
+          most,
+        };
+        return Some((layout, end));
+      }
+      most /= 2;
+    }
+  }
+}
+
+/// All tables reserve space for *all* granules. This makes the prefix size
 /// independent of the number of data granules left after subtracting it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MetadataLayout {
@@ -166,6 +215,8 @@ pub(crate) struct MetadataLayout {
   directories: usize,
   links_off: usize,
   pagemap_off: usize,
+  /// Only an arena with a slab engine has these.
+  pub(crate) drawers: Option<DrawerLayout>,
   pub(crate) metadata_bytes: usize,
   num_data_granules: u32,
   /// The data granules that hold the descriptors of each engine.
@@ -173,10 +224,12 @@ pub(crate) struct MetadataLayout {
 }
 
 impl MetadataLayout {
+  /// `places` is that of [`DrawerLayout::behind`], for an arena with a slab engine.
   pub(crate) fn for_granules(
     page_shift: u32,
     usable_len: usize,
     directories: usize,
+    places: Option<impl Fn(u32) -> usize>,
   ) -> Result<Self, InitError> {
     // Every configuration has a valid shift and one to three engines.
     if !is_valid_page_shift(page_shift) || !(1..=3).contains(&directories) {
@@ -198,13 +251,20 @@ impl MetadataLayout {
       .checked_add(total.checked_mul(size_of::<SpanLink>()).ok_or(overflow)?)
       .ok_or(overflow)?;
     let pagemap_off = checked_align_up(links_end, align_of::<PageMapEntry>()).ok_or(overflow)?;
-    let end = pagemap_off
+    let mut end = pagemap_off
       .checked_add(
         total
           .checked_mul(size_of::<PageMapEntry>())
           .ok_or(overflow)?,
       )
       .ok_or(overflow)?;
+    let mut drawers = None;
+    if let Some(places) = places {
+      let (layout, behind) =
+        DrawerLayout::behind(end, total, page_shift, usable_len, places).ok_or(overflow)?;
+      drawers = Some(layout);
+      end = behind;
+    }
     let reserved = bytes_to_granules_ceil(end, page_shift).ok_or(overflow)?;
     if reserved as usize >= total {
       return Err(InitError::CapacityTooSmall);
@@ -217,6 +277,7 @@ impl MetadataLayout {
       directories,
       links_off,
       pagemap_off,
+      drawers,
       metadata_bytes: granules_to_bytes(reserved, page_shift).ok_or(overflow)?,
       num_data_granules,
       descriptor_granules,
@@ -531,6 +592,12 @@ impl<C: Config> GranulePool<C> {
     }
     // SAFETY: `g < num_data_granules` lies within the initialized operational PageMap table.
     Some((g as u32, unsafe { self.pages.as_ptr().add(g).read() }))
+  }
+
+  /// The descriptor of the slab page in a granule, if it is one.
+  #[inline]
+  pub(crate) fn slab_id_at(&self, granule: u32) -> Option<u32> {
+    self.page(granule).slab_id()
   }
 
   /// Resolves a `SmallSlab` descriptor ID directly from an absolute byte address.
@@ -1325,7 +1392,7 @@ impl MetadataLayout {
     usable_len: usize,
     directories: usize,
   ) -> Result<Self, InitError> {
-    Self::for_granules(PAGE_SHIFT, usable_len, directories)
+    Self::for_granules(PAGE_SHIFT, usable_len, directories, NO_DRAWERS)
   }
 
   pub(crate) fn table_offsets(&self) -> (usize, usize, usize, usize) {
