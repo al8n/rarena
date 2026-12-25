@@ -207,7 +207,7 @@ pub struct DiagnosticsSnapshot {
   /// How often `purge` was called.
   pub(crate) purge_calls: u64,
   /// How often the arena has emptied its caches because it could not serve a request with them. For a
-  /// shared arena, that is a pass over all shards. For a local one, it counts if it gave anything back.
+  /// shared arena, that is a pass over all shards. For a local one, it counts if there was anything in them.
   pub(crate) scavenge_calls: u64,
   /// How often a thread has looked for a shard and found none.
   pub(crate) shard_overflow_events: u64,

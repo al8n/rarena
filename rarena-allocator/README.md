@@ -224,22 +224,22 @@ rarena-allocator = "0.7"
 
 ### `mem`: Blocks That Are Used Again
 
-One thread frees blocks and allocates others. The numbers are the time that a `LocalHybridArena` with the default options takes, divided by the time of another allocator, so 0.50 is half of it. They are the least and the greatest of RUNNERS runners of GitHub with KINDS kinds of processors.
+One thread frees blocks and allocates others. The numbers are the time that a `LocalHybridArena` with the default options takes, divided by the time of another allocator, so 0.50 is half of it. They are the least and the greatest of 22 runners of GitHub with seven kinds of processors.
 
 | Row            | What it does                                                          | mimalloc 3   | jemalloc     | mimalloc 3, EPYC 9V74 | jemalloc, EPYC 9V74 |
 |----------------|-----------------------------------------------------------------------|--------------|--------------|-----------------------|---------------------|
-| `own-512`      | replaces random blocks in a table of 512, 16 bytes to 4 KiB each      | 0.43 to 0.52 | 0.65 to 0.78 | 0.52 to 0.52          | 0.78 to 0.78        |
-| `own-4096`     | the same with a table of 4,096                                        | 0.43 to 0.51 | 0.59 to 0.89 | 0.53 to 0.53          | 0.68 to 0.68        |
-| `small-4096`   | the same with 8 to 32 bytes for each block                            | 0.83 to 0.87 | 0.80 to 0.84 | 0.97 to 0.97          | 0.93 to 0.93        |
-| `queue-1024`   | replaces the oldest one of 1,024 blocks, 16 bytes to 4 KiB each       | 0.38 to 0.46 | 0.63 to 0.77 | 0.48 to 0.48          | 1.12 to 1.12        |
-| `burst-32`     | allocates 32 such blocks, then frees them, the last one first         | 0.26 to 0.36 | 0.63 to 0.79 | 0.42 to 0.42          | 0.73 to 0.73        |
-| `burst-1000`   | the same with 1,000 blocks, the first one first                       | 0.47 to 0.53 | 0.34 to 0.90 | 0.57 to 0.57          | 0.37 to 0.37        |
-| `deep-10000`   | the same with 10,000 blocks, 16 to 512 bytes each, the last one first | 0.79 to 0.87 | 0.36 to 0.44 | 1.47 to 1.47          | 0.66 to 0.66        |
-| `fifo-10000`   | the same, the first one first                                         | 0.76 to 0.85 | 0.34 to 0.44 | 1.18 to 1.18          | 0.65 to 0.65        |
-| `random-10000` | the same in a random order                                            | 0.88 to 0.97 | 0.39 to 0.60 | 1.34 to 1.34          | 0.64 to 0.64        |
-| all nine       | geometric mean                                                        | 0.55 to 0.62 | 0.52 to 0.67 | 0.75 to 0.75          | 0.70 to 0.70        |
+| `own-512`      | replaces random blocks in a table of 512, 16 bytes to 4 KiB each      | 0.41 to 0.52 | 0.65 to 0.78 | 0.51 to 0.54          | 0.70 to 0.78        |
+| `own-4096`     | the same with a table of 4,096                                        | 0.38 to 0.53 | 0.59 to 0.89 | 0.51 to 0.53          | 0.66 to 0.82        |
+| `small-4096`   | the same with 8 to 32 bytes for each block                            | 0.83 to 0.88 | 0.76 to 0.87 | 0.91 to 0.97          | 0.87 to 0.96        |
+| `queue-1024`   | replaces the oldest one of 1,024 blocks, 16 bytes to 4 KiB each       | 0.38 to 0.47 | 0.61 to 0.77 | 0.47 to 0.48          | 0.67 to 1.12        |
+| `burst-32`     | allocates 32 such blocks, then frees them, the last one first         | 0.26 to 0.36 | 0.63 to 0.79 | 0.32 to 0.42          | 0.73 to 1.09        |
+| `burst-1000`   | the same with 1,000 blocks, the first one first                       | 0.47 to 0.55 | 0.34 to 0.90 | 0.56 to 0.58          | 0.36 to 0.38        |
+| `deep-10000`   | the same with 10,000 blocks, 16 to 512 bytes each, the last one first | 0.79 to 0.87 | 0.35 to 0.44 | 1.29 to 1.47          | 0.59 to 0.66        |
+| `fifo-10000`   | the same, the first one first                                         | 0.75 to 0.87 | 0.33 to 0.44 | 0.99 to 1.24          | 0.47 to 0.65        |
+| `random-10000` | the same in a random order                                            | 0.87 to 0.99 | 0.38 to 0.61 | 1.24 to 1.34          | 0.55 to 0.64        |
+| all nine       | geometric mean                                                        | 0.53 to 0.62 | 0.52 to 0.67 | 0.70 to 0.75          | 0.63 to 0.70        |
 
-EXCEPTION
+**On an AMD EPYC 9V74 the rows with 10,000 blocks are slower than with mimalloc 3.** So this processor has columns of its own, from five of the runners. The time of one and the same program also changes there from process to process, by up to 40%.
 
 The benchmark is [`w7_reuse`](https://github.com/al8n/rarena/blob/main/rarena-allocator/benches/w7_reuse.rs), and the CI repeats it for every pull request.
 
