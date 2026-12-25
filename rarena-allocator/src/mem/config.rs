@@ -124,6 +124,9 @@ pub trait Config: Sized + 'static {
   /// then until the next allocation of the class.
   #[doc(hidden)]
   const SPIKE_RULE: u8 = 1;
+  /// A spike, for the rules 4 and 5: how many times as many frees as a stack has blocks go by it before it closes.
+  #[doc(hidden)]
+  const SPIKE_LATE: u32 = 0;
   /// A spike: whether a page takes a slot at the end of the ones that it has handed out back without its list.
   #[doc(hidden)]
   const SPIKE_REWIND: bool = false;

@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use rarena_allocator::mem::{
   BackingKind, Config, EpochOptions, Hybrid, LocalArena, MemoryOptions, NoMetrics, Options,
-  PreFault, TlsfOptions,
+  PreFault, SlabOptions, TlsfOptions,
 };
 
 /// Stacks of `N` blocks in front of the engines, and a rule for a page whose used slots all lie in one:
@@ -28,13 +28,26 @@ impl<const N: usize, const RULE: u8> Config for Front<N, RULE> {
   const SPIKE_RULE: u8 = RULE;
 }
 
-const TARGETS: [&str; 8] = [
+/// The stack closes only after `LATE` times as many frees beside it as it has blocks.
+struct Late<const N: usize, const LATE: u32>;
+
+impl<const N: usize, const LATE: u32> Config for Late<N, LATE> {
+  type Engines = Hybrid;
+  type Metrics = NoMetrics;
+  const SPIKE_FRONT: usize = N;
+  const SPIKE_RULE: u8 = 4;
+  const SPIKE_LATE: u32 = LATE;
+}
+
+/// The number behind the name says how many empty pages of a class stay with the arena, otherwise 2.
+const TARGETS: [&str; 9] = [
   "today",
-  "front-64",
-  "front-64-keep",
+  "today-8",
   "close-64",
-  "close-64-at",
-  "close-32",
+  "close-64-8",
+  "late-64",
+  "late-64-8",
+  "late-64-1",
   "mimalloc3",
   "jemalloc",
 ];
@@ -52,7 +65,12 @@ const ROWS: [&str; 9] = [
 ];
 
 fn arena<C: Config>(bytes: usize) -> LocalArena<'static, C> {
+  arena_with(bytes, 2)
+}
+
+fn arena_with<C: Config>(bytes: usize, pages: usize) -> LocalArena<'static, C> {
   let opts = Options::new()
+    .with_slab(SlabOptions::new().with_empty_page_cache_limit(pages))
     .with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AnonymousMmap)
@@ -354,24 +372,28 @@ macro_rules! with_target {
         let $target = arena::<Hybrid>($bytes);
         $run
       }
-      "front-64" => {
-        let $target = arena::<Front<64, 1>>($bytes);
-        $run
-      }
-      "front-64-keep" => {
-        let $target = arena::<Front<64, 0>>($bytes);
+      "today-8" => {
+        let $target = arena_with::<Hybrid>($bytes, 8);
         $run
       }
       "close-64" => {
         let $target = arena::<Front<64, 4>>($bytes);
         $run
       }
-      "close-64-at" => {
-        let $target = arena::<Front<64, 5>>($bytes);
+      "close-64-8" => {
+        let $target = arena_with::<Front<64, 4>>($bytes, 8);
         $run
       }
-      "close-32" => {
-        let $target = arena::<Front<32, 4>>($bytes);
+      "late-64" => {
+        let $target = arena::<Late<64, 2>>($bytes);
+        $run
+      }
+      "late-64-8" => {
+        let $target = arena_with::<Late<64, 2>>($bytes, 8);
+        $run
+      }
+      "late-64-1" => {
+        let $target = arena::<Late<64, 1>>($bytes);
         $run
       }
       "mimalloc3" => {
@@ -511,7 +533,7 @@ fn main() {
     Some("--fill") => run_fill(arg(1).unwrap(), arg(2).unwrap().parse().unwrap()),
     _ => {
       run_steady(&TARGETS, 3, 2_000);
-      for name in &TARGETS[..6] {
+      for name in &TARGETS[..7] {
         run_fill(name, 4);
       }
       println!("everything holds");

@@ -19,7 +19,7 @@ pub(super) const LARGEST: usize = 8192;
 struct Stack {
   len: u16,
   cap: u16,
-  /// Where the next block goes, if the stack is a ring.
+  /// Where the next block goes, if the stack is a ring. Otherwise how many frees went by since it was empty.
   top: u32,
 }
 
@@ -262,7 +262,23 @@ impl<C: Config> Front<C> {
   #[inline(always)]
   pub(super) unsafe fn open(&mut self, cls: usize) {
     // SAFETY: As the caller promises.
-    unsafe { self.stacks.get_unchecked_mut(cls).cap = *(&Self::CAP).get_unchecked(cls) };
+    let stack = unsafe { self.stacks.get_unchecked_mut(cls) };
+    // SAFETY: As the caller promises.
+    stack.cap = unsafe { *(&Self::CAP).get_unchecked(cls) };
+    if C::SPIKE_LATE != 0 {
+      stack.top = 0;
+    }
+  }
+
+  /// Counts a free that goes by a full stack, and says whether it can close by now.
+  #[inline(always)]
+  pub(super) fn went_by(&mut self, cls: usize) -> bool {
+    if C::SPIKE_LATE == 0 {
+      return true;
+    }
+    let stack = &mut self.stacks[cls];
+    stack.top += 1;
+    stack.top > C::SPIKE_LATE * stack.len as u32
   }
 
   /// Puts the blocks of an empty stack nowhere until it is opened.

@@ -729,23 +729,24 @@ fn run_abba_for_tracker<const BITMAP: bool>(contender: &str, max_blocks: usize, 
   );
 }
 
-/// Stacks of `N` blocks in front of the engines. If `CLOSES`, one that stands in the way is given back.
-struct Front<const N: usize, const CLOSES: bool>;
+/// Stacks of `N` blocks in front of the engines. One that stands in the way is given back, if `LATE` only after many frees.
+struct Front<const N: usize, const LATE: bool>;
 
-impl<const N: usize, const CLOSES: bool> Config for Front<N, CLOSES> {
+impl<const N: usize, const LATE: bool> Config for Front<N, LATE> {
   type Engines = Hybrid;
   type Metrics = rarena_allocator::mem::NoMetrics;
   const SPIKE_FRONT: usize = N;
-  const SPIKE_RULE: u8 = if CLOSES { 4 } else { 1 };
+  const SPIKE_RULE: u8 = 4;
+  const SPIKE_LATE: u32 = if LATE { 2 } else { 0 };
 }
 
-fn run_abba_with_front<const N: usize, const CLOSES: bool>(
+fn run_abba_with_front<const N: usize, const LATE: bool>(
   contender: &str,
   max_blocks: usize,
   samples: usize,
 ) {
   run_abba_target(
-    &mut LocalArena::<Front<N, CLOSES>>::try_new(make_hybrid_opts()).expect("rarena hybrid init"),
+    &mut LocalArena::<Front<N, LATE>>::try_new(make_hybrid_opts()).expect("rarena hybrid init"),
     Trace::Whole,
     |a| assert_eq!(a.stats().region_live_allocs(), 0),
     contender,
@@ -1006,10 +1007,10 @@ fn main() {
       "bitmap" => run_abba_for_tracker::<true>(&contender, max_blocks, samples),
       "hybrid" => run_abba_for_hybrid::<false>(&contender, max_blocks, samples),
       "arrays-64" => run_abba_for_keeping::<Arrays<64>>(&contender, max_blocks, samples),
-      "front-64" => run_abba_with_front::<64, false>(&contender, max_blocks, samples),
-      "close-64" => run_abba_with_front::<64, true>(&contender, max_blocks, samples),
-      "front-32" => run_abba_with_front::<32, false>(&contender, max_blocks, samples),
-      "close-32" => run_abba_with_front::<32, true>(&contender, max_blocks, samples),
+      "close-64" => run_abba_with_front::<64, false>(&contender, max_blocks, samples),
+      "late-64" => run_abba_with_front::<64, true>(&contender, max_blocks, samples),
+      "close-32" => run_abba_with_front::<32, false>(&contender, max_blocks, samples),
+      "late-32" => run_abba_with_front::<32, true>(&contender, max_blocks, samples),
       "arrays-16" => run_abba_for_keeping::<Arrays<16>>(&contender, max_blocks, samples),
       "lists-64" => run_abba_for_keeping::<Lists<64>>(&contender, max_blocks, samples),
       "hybrid-bitmap" => run_abba_for_hybrid::<true>(&contender, max_blocks, samples),

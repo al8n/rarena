@@ -648,6 +648,7 @@ impl<C: Config> Backend for LocalInner<'_, C> {
         }
         if cls != NO_CLASS {
           let freed = |len| freed(&mut self.counts, len);
+          let late = self.front.went_by(cls);
           let stack = self.front.stack(cls);
           // SAFETY: Only a slab page has a class. The slots in the stack are free and count as used.
           let forget = unsafe {
@@ -656,7 +657,9 @@ impl<C: Config> Backend for LocalInner<'_, C> {
               .free_beside(&mut self.pool, granule as u32, addr, stack, freed)
           };
           if forget && Front::<C>::CLOSES {
-            self.close_front(cls);
+            if late {
+              self.close_front(cls);
+            }
           } else if forget {
             self.front.forget(cls);
           }
