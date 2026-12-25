@@ -36,6 +36,18 @@ pub trait Way: 'static {
   const BY_MAP: bool;
   /// Whether the handle holds the lock of its shard for its whole life.
   const HELD: bool;
+  /// Whether slots that lie in one page, one behind the other in the drawer, go back together.
+  const RUNS: bool = false;
+}
+
+/// Drawers of up to 64 KiB with the map, and with runs.
+pub struct InRuns;
+
+impl Way for InRuns {
+  const BYTES: usize = 65536;
+  const BY_MAP: bool = true;
+  const HELD: bool = false;
+  const RUNS: bool = true;
 }
 
 pub struct Drawered<const BYTES: usize, const BY_MAP: bool, const HELD: bool>;
@@ -241,10 +253,10 @@ impl Drawers {
     let out = &mut self.slots[cls][..want];
     let mut fill = |inner: &mut InnerOf<C>| {
       cell.drain_remote(slot, inner, cell.remote_drain_batch as usize);
-      let mut n = inner.engine.slab.take_many(cls, out);
+      let mut n = inner.engine.slab.take_many(W::RUNS, cls, out);
       if n == 0 {
         cell.drain_remote(slot, inner, usize::MAX);
-        n = inner.engine.slab.take_many(cls, out);
+        n = inner.engine.slab.take_many(W::RUNS, cls, out);
       }
       if n == 0
         && let Ok(block) =
@@ -254,7 +266,7 @@ impl Drawers {
             .allocate_fresh(&cell.pool.0, pagemap_gen, idx, layout, false)
       {
         out[0].write(block.cast());
-        n = 1 + inner.engine.slab.take_many(cls, &mut out[1..]);
+        n = 1 + inner.engine.slab.take_many(W::RUNS, cls, &mut out[1..]);
       }
       // The drawer hands out its last block first, so the lowest addresses come first.
       out[..n].reverse();
@@ -297,6 +309,53 @@ impl Drawers {
     // The own ones all at once. The others move to the front.
     let mut others = 0;
     let mut own = |inner: &mut InnerOf<C>| {
+      if W::RUNS {
+        let first = self.first_granule;
+        let granule_of = |block: MaybeUninit<NonNull<u8>>| {
+          unsafe { block.assume_init() }
+            .addr()
+            .get()
+            .wrapping_sub(first)
+            >> C::GRANULE_SHIFT
+        };
+        let mut i = 0;
+        while i < go {
+          let granule = granule_of(blocks[i]);
+          let mut end = i + 1;
+          while end < go && granule_of(blocks[end]) == granule {
+            end += 1;
+          }
+          let off = unsafe { blocks[i].assume_init() }
+            .addr()
+            .get()
+            .wrapping_sub(root);
+          let entry = cell
+            .load_pagemap_for_off(off)
+            .and_then(|(g, entry)| entry.decode(g));
+          match entry {
+            Some(SyncPageOwner::SmallSlab {
+              pagemap_gen: its_gen,
+              owner_shard,
+              desc_id,
+            }) if owner_shard == idx && its_gen == pagemap_gen => {
+              unsafe {
+                inner.engine.slab.free_run(
+                  &cell.pool.0,
+                  &cell.slab_empty_page_cache_limit,
+                  desc_id,
+                  &blocks[i..end],
+                )
+              };
+            }
+            _ => {
+              blocks.copy_within(i..end, others);
+              others += end - i;
+            }
+          }
+          i = end;
+        }
+        return;
+      }
       for i in 0..go {
         let block = unsafe { blocks[i].assume_init() };
         let addr = block.addr().get();

@@ -21,7 +21,7 @@ use super::super::region::run_physical_purge_with_advisor;
 use super::super::stats::PurgeReport;
 use super::super::{
   config::{
-    ClassTable, Config, LUT_NONE, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN, TlsfProfile,
+    BitmapTier, ClassTable, Config, LUT_NONE, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN, TlsfProfile,
     assert_config,
   },
   engine::{Engine, EpochOf, SlabOf, SpansOf},
@@ -433,7 +433,12 @@ impl<C: Config> SyncSlabShard<C> {
   }
 
   /// Takes slots of one class out of the partial and the empty pages, and returns how many.
-  pub(crate) fn take_many(&mut self, cls: usize, out: &mut [MaybeUninit<NonNull<u8>>]) -> usize {
+  pub(crate) fn take_many(
+    &mut self,
+    words: bool,
+    cls: usize,
+    out: &mut [MaybeUninit<NonNull<u8>>],
+  ) -> usize {
     let access = self.access();
     let mut taken = 0;
     while taken < out.len() {
@@ -451,14 +456,19 @@ impl<C: Config> SyncSlabShard<C> {
       let meta = unsafe { meta_raw.cast::<SlabMeta>().as_mut() };
       let here = ((meta.slot_cap - meta.used) as usize).min(out.len() - taken);
       let mut got = 0;
-      for slot in &mut out[taken..taken + here] {
-        // SAFETY: The page has this many free slots.
-        let Some(off) = (unsafe { access.tracker_alloc_slot::<C>(meta) }) else {
-          break;
-        };
-        // SAFETY: `off` lies inside this shard's live granule page.
-        slot.write(unsafe { meta.page_base.byte_add(off) });
-        got += 1;
+      if words && ClassTable::<C>::BITMAP && meta.tier != BitmapTier::TierC {
+        // SAFETY: The page is Live and has its bits in one or two levels.
+        got = unsafe { access.take_bits(meta, &mut out[taken..taken + here]) };
+      } else {
+        for slot in &mut out[taken..taken + here] {
+          // SAFETY: The page has this many free slots.
+          let Some(off) = (unsafe { access.tracker_alloc_slot::<C>(meta) }) else {
+            break;
+          };
+          // SAFETY: `off` lies inside this shard's live granule page.
+          slot.write(unsafe { meta.page_base.byte_add(off) });
+          got += 1;
+        }
       }
       meta.used += got as u32;
       let full = meta.used == meta.slot_cap;
@@ -795,6 +805,35 @@ impl<C: Config> SyncSlabShard<C> {
       self.transition_on_dealloc(pool_lock, cache_limit, cls, pid, used);
     }
     slot_size
+  }
+
+  /// Frees slots of one page. For a spike: whoever calls has overwritten them, if the arena does that.
+  ///
+  /// # Safety
+  /// `pid` names the live slab page owned by this shard that has all these used slots, and nobody has them.
+  #[inline(always)]
+  pub(crate) unsafe fn free_run(
+    &mut self,
+    pool_lock: &SyncLock<PoolState<C>>,
+    cache_limit: &AtomicUsize,
+    pid: u32,
+    blocks: &[MaybeUninit<NonNull<u8>>],
+  ) {
+    let access = self.access();
+    // SAFETY: `pid` is exclusively owned by this shard under `shard.lock`.
+    let meta = unsafe { self.meta_ptr(pid).cast::<SlabMeta>().as_mut() };
+    // SAFETY: As the caller promises.
+    unsafe { access.free_many::<C>(meta, blocks) };
+    let (before, cap, cls) = (meta.used, meta.slot_cap, meta.class_idx as usize);
+    let used = before - blocks.len() as u32;
+    meta.used = used;
+    self.live_allocs -= blocks.len();
+    if before == cap {
+      self.transition_on_dealloc(pool_lock, cache_limit, cls, pid, cap - 1);
+    }
+    if used == 0 {
+      self.transition_on_dealloc(pool_lock, cache_limit, cls, pid, 0);
+    }
   }
 
   /// Attempts an in-place resize on a live slab slot owned by this shard.

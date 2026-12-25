@@ -13,8 +13,8 @@ use std::{sync::Mutex, thread, time::Instant};
 
 use rarena_allocator::mem::{
   BackingKind, Config, EpochOptions, Hybrid, MemoryOptions, NoMetrics, Options, PreFault,
-  SlotTracker, SyncArena, SyncOptions, TlsfOptions,
-  threads::{Drawered, ThreadHandle, Threaded},
+  SlabOptions, SlotTracker, SyncArena, SyncOptions, TlsfOptions,
+  threads::{Drawered, InRuns, Threaded, Way},
 };
 
 /// Drawers of up to 64 blocks and 64 KiB. A free looks the class up.
@@ -29,13 +29,16 @@ impl Config for Bits {
   const SLOT_TRACKER: SlotTracker = SlotTracker::Bitmap;
 }
 
-const TARGETS: [&str; 8] = [
+/// `-runs`: slots of one page go back together, and slots with bits come a word at a time. `-keep`: a shard keeps
+/// up to 16 empty pages of each class instead of 2.
+const TARGETS: [&str; 9] = [
   "S0",
-  "S0-bits",
-  "S2-map",
-  "S2-map-bits",
   "S3-map",
   "S3-map-bits",
+  "S3-runs",
+  "S3-runs-bits",
+  "S3-runs-keep",
+  "S3-runs-bits-keep",
   "mimalloc3",
   "jemalloc",
 ];
@@ -53,8 +56,9 @@ const ROWS: [(&str, usize); 9] = [
   ("deep-10000", 4),
 ];
 
-fn arena<C: Config>(bytes: usize) -> SyncArena<'static, C> {
+fn arena<C: Config>(bytes: usize, pages: usize) -> SyncArena<'static, C> {
   let opts = Options::new()
+    .with_slab(SlabOptions::new().with_empty_page_cache_limit(pages))
     .with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AnonymousMmap)
@@ -78,14 +82,19 @@ impl Home {
   fn of(name: &str) -> Self {
     match name {
       "mimalloc3" | "jemalloc" => Self::default(),
-      name if name.ends_with("-bits") => Self {
-        bits: Some(arena(128 << 20)),
-        ..Self::default()
-      },
-      _ => Self {
-        list: Some(arena(128 << 20)),
-        ..Self::default()
-      },
+      name => {
+        let pages = if name.ends_with("-keep") { 16 } else { 2 };
+        if name.contains("-bits") {
+          return Self {
+            bits: Some(arena(128 << 20, pages)),
+            ..Self::default()
+          };
+        }
+        Self {
+          list: Some(arena(128 << 20, pages)),
+          ..Self::default()
+        }
+      }
     }
   }
 
@@ -125,21 +134,8 @@ impl<C: Config> Target for Direct<'_, C> {
   }
 }
 
-struct Handle<'a, C: Config>(ThreadHandle<'a, C, Drawers>);
-impl<C: Config> Target for Handle<'_, C> {
-  #[inline(always)]
-  fn alloc(&mut self, layout: Layout) -> NonNull<u8> {
-    self.0.allocate(layout).unwrap().cast()
-  }
-  #[inline(always)]
-  unsafe fn free(&mut self, ptr: NonNull<u8>, layout: Layout) {
-    // SAFETY: The caller promises the same.
-    unsafe { self.0.deallocate(ptr, layout) }
-  }
-}
-
-struct Tls<'a, C: Config>(Threaded<'a, C, Drawers>);
-impl<C: Config> Target for Tls<'_, C> {
+struct Tls<'a, C: Config, W: Way>(Threaded<'a, C, W>);
+impl<C: Config, W: Way> Target for Tls<'_, C, W> {
   #[inline(always)]
   fn alloc(&mut self, layout: Layout) -> NonNull<u8> {
     self.0.allocate(layout).unwrap().cast()
@@ -381,11 +377,10 @@ fn start<'a>(name: &str, row: &str, home: &'a Home) -> Box<dyn Work + 'a> {
   let bits = || home.bits.as_ref().unwrap();
   match name {
     "S0" => work(row, Direct(list())),
-    "S0-bits" => work(row, Direct(bits())),
-    "S2-map" => work(row, Handle(ThreadHandle::new(list()).unwrap())),
-    "S2-map-bits" => work(row, Handle(ThreadHandle::new(bits()).unwrap())),
-    "S3-map" => work(row, Tls(Threaded::new(list()))),
-    "S3-map-bits" => work(row, Tls(Threaded::new(bits()))),
+    "S3-map" => work(row, Tls(Threaded::<_, Drawers>::new(list()))),
+    "S3-map-bits" => work(row, Tls(Threaded::<_, Drawers>::new(bits()))),
+    "S3-runs" | "S3-runs-keep" => work(row, Tls(Threaded::<_, InRuns>::new(list()))),
+    "S3-runs-bits" | "S3-runs-bits-keep" => work(row, Tls(Threaded::<_, InRuns>::new(bits()))),
     "mimalloc3" => work(row, Foreign(mimalloc::MiMalloc)),
     "jemalloc" => work(row, Foreign(tikv_jemallocator::Jemalloc)),
     other => panic!("no target {other}"),

@@ -46,8 +46,27 @@ pub trait ShardEngine<C: Config>: Send + Sized {
 
   /// Take slots of one class out of the pages that the shard holds already, and return how many.
   #[inline(always)]
-  fn take_many(&mut self, _cls: usize, _out: &mut [MaybeUninit<NonNull<u8>>]) -> usize {
+  fn take_many(
+    &mut self,
+    _words: bool,
+    _cls: usize,
+    _out: &mut [MaybeUninit<NonNull<u8>>],
+  ) -> usize {
     0
+  }
+
+  /// For a spike.
+  ///
+  /// # Safety
+  /// As for `SyncSlabShard::free_run`.
+  #[inline(always)]
+  unsafe fn free_run(
+    &mut self,
+    _pool: &SyncLock<PoolState<C>>,
+    _cache_limit: &AtomicUsize,
+    _id: u32,
+    _blocks: &[MaybeUninit<NonNull<u8>>],
+  ) {
   }
 
   /// Allocate from a page or a span that the pool has just given.
@@ -222,8 +241,20 @@ impl<C: Config> ShardEngine<C> for SyncSlabShard<C> {
   }
 
   #[inline(always)]
-  fn take_many(&mut self, cls: usize, out: &mut [MaybeUninit<NonNull<u8>>]) -> usize {
-    SyncSlabShard::take_many(self, cls, out)
+  fn take_many(&mut self, words: bool, cls: usize, out: &mut [MaybeUninit<NonNull<u8>>]) -> usize {
+    SyncSlabShard::take_many(self, words, cls, out)
+  }
+
+  #[inline(always)]
+  unsafe fn free_run(
+    &mut self,
+    pool: &SyncLock<PoolState<C>>,
+    cache_limit: &AtomicUsize,
+    id: u32,
+    blocks: &[MaybeUninit<NonNull<u8>>],
+  ) {
+    // SAFETY: Forwarded unchanged.
+    unsafe { SyncSlabShard::free_run(self, pool, cache_limit, id, blocks) }
   }
 
   #[inline(always)]

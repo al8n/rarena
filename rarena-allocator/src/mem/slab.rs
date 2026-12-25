@@ -366,6 +366,109 @@ impl SlabAccess {
     }
   }
 
+  /// Takes slots out of a page with bits, a word at a time. For a spike.
+  ///
+  /// # Safety
+  /// `meta` is a Live descriptor of a page with bits in the descriptor (`TierA`) or in two levels (`TierB`).
+  #[inline(always)]
+  pub(crate) unsafe fn take_bits(
+    self,
+    meta: &mut SlabMeta,
+    out: &mut [core::mem::MaybeUninit<NonNull<u8>>],
+  ) -> usize {
+    let size = meta.slot_size as usize;
+    let mut n = 0;
+    let mut word = |mut bits: u64, first: usize, n: &mut usize| {
+      while *n < out.len() && bits != 0 {
+        let bit = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        // SAFETY: The slot of a bit lies in the page.
+        out[*n].write(unsafe { meta.page_base.byte_add(first + bit * size) });
+        *n += 1;
+      }
+      bits
+    };
+    if meta.tier == BitmapTier::TierA {
+      meta.inline_bits = word(meta.inline_bits, 0, &mut n);
+      return n;
+    }
+    while meta.inline_bits != 0 {
+      let w = meta.inline_bits.trailing_zeros() as usize;
+      // SAFETY: `w` is a leaf word with free slots.
+      let bits = unsafe { self.read_bitmap_u64(meta.page_base, w * 8) };
+      let before = n;
+      let left = word(bits, meta.data_origin as usize + w * 64 * size, &mut n);
+      if n == before {
+        break;
+      }
+      // SAFETY: As above.
+      unsafe { self.write_bitmap_u64(meta.page_base, w * 8, left) };
+      if left != 0 {
+        break;
+      }
+      meta.inline_bits &= meta.inline_bits - 1;
+    }
+    n
+  }
+
+  /// Frees slots of one page. For a spike.
+  ///
+  /// # Safety
+  /// `blocks` are used slots of the page that nobody has.
+  #[inline(always)]
+  pub(crate) unsafe fn free_many<C: Config>(
+    self,
+    meta: &mut SlabMeta,
+    blocks: &[core::mem::MaybeUninit<NonNull<u8>>],
+  ) {
+    // SAFETY: Every entry is a block.
+    let offs = blocks.iter().map(|block| {
+      unsafe { block.assume_init() }.addr().get() & (granule_size(C::GRANULE_SHIFT) - 1)
+    });
+    if !ClassTable::<C>::BITMAP {
+      let mut head = meta.free_head_off;
+      for off in offs {
+        // SAFETY: The slot is free now.
+        unsafe { self.write_free_link(meta.page_base, off, meta.slot_size as usize, head) };
+        head = off as u32;
+      }
+      meta.free_head_off = head;
+      return;
+    }
+    if meta.tier == BitmapTier::TierC {
+      for off in offs {
+        // SAFETY: As the caller promises.
+        unsafe { self.tracker_free_slot::<C>(meta, off) };
+      }
+      return;
+    }
+    let (origin, magic) = (meta.data_origin as usize, meta.magic_mul);
+    let mut set = |w: usize, bits: u64| {
+      if meta.tier == BitmapTier::TierA {
+        meta.inline_bits |= bits;
+        return;
+      }
+      // SAFETY: `w` is a leaf word of this page.
+      unsafe {
+        let old = self.read_bitmap_u64(meta.page_base, w * 8);
+        self.write_bitmap_u64(meta.page_base, w * 8, old | bits);
+      }
+      meta.inline_bits |= 1 << (w & 63);
+    };
+    let (mut at, mut bits) = (0, 0u64);
+    for off in offs {
+      let slot = (((off - origin) as u64 * magic) >> 40) as usize;
+      if slot >> 6 != at {
+        if bits != 0 {
+          set(at, bits);
+        }
+        (at, bits) = (slot >> 6, 0);
+      }
+      bits |= 1 << (slot & 63);
+    }
+    set(at, bits);
+  }
+
   /// Allocates one free slot from `meta`'s tracker and returns its page-relative byte offset.
   ///
   /// # Safety
