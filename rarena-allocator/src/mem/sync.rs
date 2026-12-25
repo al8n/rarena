@@ -1844,7 +1844,6 @@ impl<'a, C: Config> SyncCell<'a, C> {
     if !(Self::SLAB || Self::SPANS) {
       return;
     }
-    inner.drain_countdown = self.remote_drain_batch.saturating_sub(1);
     for _ in 0..limit {
       let Some(raw_off) = pop_remote(slot, inner, self.usable_base) else {
         return;
@@ -2084,6 +2083,9 @@ impl<'a, C: Config> SyncCell<'a, C> {
   ) -> Result<NonNull<[u8]>, ShardAllocErr> {
     if self.drains_by_count() {
       if inner.drain_countdown == 0 {
+        // A drain after a miss leaves the count alone. Otherwise a thread that only grows would never
+        // forget the overflow shard.
+        inner.drain_countdown = self.remote_drain_batch.saturating_sub(1);
         self.drain_remote(slot, inner, self.remote_drain_batch as usize);
         if shard_idx == self.max_shards {
           tls_binding::forget_overflow(self.arena_id);
