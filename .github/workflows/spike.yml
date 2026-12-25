@@ -2,7 +2,7 @@ name: spike
 
 on:
   push:
-    branches: ['spike/local-drawers-14']
+    branches: ['spike/local-drawers-16']
 
 concurrency:
   group: spike-${{ github.ref }}
@@ -13,38 +13,49 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  hunt:
-    runs-on: ubuntu-latest
+  prefetch:
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-    env:
-      RUSTFLAGS: -C llvm-args=-align-all-functions=6 -C target-cpu=native
+        os: [ubuntu-latest]
+        n: [1, 2, 3, 4, 5, 6, 7, 8]
+        include: [{os: ubuntu-24.04-arm, n: 1}]
     steps:
-      - name: Is it a processor of AMD?
-        run: |
-          model="$(lscpu | sed -n 's/^ *Model name: *//p')"; echo "$model"
-          case "$model" in *EPYC*) echo "HIT=1" >> "$GITHUB_ENV";; esac
       - uses: actions/checkout@v7
-        if: env.HIT
       - run: rustup toolchain install 1.100.0 --no-self-update --profile minimal && rustup default 1.100.0
-        if: env.HIT
       - name: Build
-        if: env.HIT
         run: |
           set -euo pipefail
           bash ci/cpu_model.sh
-          echo "NEW=$(cargo bench -p rarena-allocator --bench local_drawers --no-run --message-format=json | python3 -c 'import json,sys; exes=[m["executable"] for l in sys.stdin if (m:=json.loads(l)).get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]=="local_drawers"]; print(exes[-1])')" >> "$GITHUB_ENV"
-          cat /sys/kernel/mm/transparent_hugepage/enabled
-      - name: Where the memory lies
-        if: env.HIT
+          for how in none next both far; do
+            export RUSTFLAGS="-C llvm-args=-align-all-functions=6 -C target-cpu=native --cfg rarena_prefetch=\"$how\""
+            for bench in local_drawers w7_reuse; do
+              bin="$(cargo bench -p rarena-allocator --bench $bench --no-run --message-format=json | python3 -c 'import json,sys; exes=[m["executable"] for l in sys.stdin if (m:=json.loads(l)).get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]==sys.argv[1]]; print(exes[-1])' $bench)"
+              cp "$bin" "$RUNNER_TEMP/$bench-$how"
+            done
+          done
+      - name: The nine rows with each way, in turns
         run: |
           set -euo pipefail
-          for row in own-512 queue-1024 deep-10000 random-10000; do
-            for n in $(seq 30); do "$NEW" --once $row random new; done
-            for n in $(seq 12); do "$NEW" --once $row random new-thp; "$NEW" --once $row random mimalloc3; "$NEW" --once $row random jemalloc; done
-            for n in $(seq 15); do setarch -R "$NEW" --once $row fixed new; done
-            for n in $(seq 0 64 4032); do PAD="$(printf '%*s' "$n" '')" setarch -R "$NEW" --once $row "stack-$n" new; done
-            for n in 0 64 128 1024 2048; do for m in 1 2 3; do PAD="$(printf '%*s' "$n" '')" setarch -R "$NEW" --once $row "again-$n" new; done; done
+          bash ci/cpu_model.sh
+          for n in 1 2 3 4 5; do
+            for how in none next both far; do
+              for row in own-512 own-4096 small-4096 queue-1024 burst-32 burst-1000 deep-10000 fifo-10000 random-10000; do
+                "$RUNNER_TEMP/local_drawers-$how" --once $row $how new
+              done
+            done
+            for row in own-512 own-4096 small-4096 queue-1024 burst-32 burst-1000 deep-10000 fifo-10000 random-10000; do
+              "$RUNNER_TEMP/local_drawers-none" --once $row others mimalloc3 jemalloc
+            done
+          done
+      - name: The deep rows as in the benchmarks
+        run: |
+          set -euo pipefail
+          for n in 1 2 3; do
+            for how in none next both; do
+              for row in deep-10000 fifo-10000 random-10000; do
+                python3 ci/abba_w3.py --bench-bin "$RUNNER_TEMP/w7_reuse-$how" --workload W7_reuse --label "W7[$row, $how]" --variant $row --contender mimalloc3 --samples 25 --max-cv inf --json-out w7.json
+              done
+            done
           done

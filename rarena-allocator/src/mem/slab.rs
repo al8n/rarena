@@ -36,6 +36,25 @@ mod drawers;
 
 use drawers::{Drawer, Drawers, PageRef};
 
+#[cfg(all(
+  not(miri),
+  any(
+    rarena_prefetch = "next",
+    rarena_prefetch = "both",
+    rarena_prefetch = "far"
+  )
+))]
+#[inline(always)]
+unsafe fn prefetch(at: *mut u8) {
+  // SAFETY: A prefetch touches no memory and never faults.
+  unsafe {
+    #[cfg(target_arch = "x86_64")]
+    core::arch::asm!("prefetchw [{}]", in(reg) at, options(nostack, preserves_flags));
+    #[cfg(target_arch = "aarch64")]
+    core::arch::asm!("prfm pstl1keep, [{}]", in(reg) at, options(nostack, preserves_flags));
+  }
+}
+
 /// Sentinel page-relative offset indicating an empty intrusive freelist.
 pub(crate) const FREE_NONE: u32 = u32::MAX;
 
@@ -396,6 +415,32 @@ impl SlabAccess {
         return None;
       }
       meta.bump_cursor = next_cursor;
+      // SAFETY: At most one past the end of the page.
+      #[cfg(all(
+        not(miri),
+        any(
+          rarena_prefetch = "next",
+          rarena_prefetch = "both",
+          rarena_prefetch = "far"
+        )
+      ))]
+      unsafe {
+        #[cfg(rarena_prefetch = "far")]
+        let next_cursor = next_cursor + meta.slot_size;
+        prefetch(
+          meta
+            .page_base
+            .as_ptr()
+            .wrapping_byte_add(next_cursor as usize),
+        );
+        #[cfg(rarena_prefetch = "both")]
+        prefetch(
+          meta
+            .page_base
+            .as_ptr()
+            .wrapping_byte_add((next_cursor + meta.slot_size - 8) as usize),
+        );
+      }
       return Some(cursor as usize);
     }
 
