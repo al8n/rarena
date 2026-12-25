@@ -68,9 +68,10 @@ impl TryFrom<u8> for Freelist {
 #[repr(u16)]
 #[non_exhaustive]
 pub enum FormatVersion {
-  /// Legacy v0.7 format (24-byte header, sorted singly-linked freelist).
+  /// The format of 0.4 to 0.6: a header of 24 bytes, and one sorted free list.
   V0 = 0,
-  /// Modernized v0.8 format (48-byte header, `O(1)` segregated freelist, endianness and crash flags).
+  /// The format since 0.7: a header of 48 bytes with the byte order and a flag for a crash, and free
+  /// lists by size that find a span in `O(1)`.
   #[default]
   V1 = 1,
 }

@@ -155,11 +155,11 @@ def main(argv: Sequence[str]) -> int:
     )
 
     pairs = [
-        ("O1 (v0.8 sub_bump vs v0.7 zeroed)", "o1_v08", "callgrind_o1_v08", "o1_v07", "callgrind_o1_v07", 0.50, None),
-        ("O2-insert (v0.8 contiguous vs v0.7 3-way)", "o2_insert_v08", "callgrind_o2_insert_v08", "o2_insert_v07", "callgrind_o2_insert_v07", 0.45, None),
-        ("O2-combined (insert + 16k reads locality)", "o2_v08", "callgrind_o2_v08", "o2_v07", "callgrind_o2_v07", 0.62, 0.75),
-        ("O4 Optimistic (v1 O(1) vs v0 O(N))", "o4_opt_v08", "callgrind_o4_opt_v08", "o4_opt_v07", "callgrind_o4_opt_v07", 0.10, None),
-        ("O4 Pessimistic (v1 O(1) vs v0 O(N))", "o4_pess_v08", "callgrind_o4_pess_v08", "o4_pess_v07", "callgrind_o4_pess_v07", 0.10, None),
+        ("O1 (v1 sub_bump vs v0 zeroed)", "o1_v1", "callgrind_o1_v1", "o1_v0", "callgrind_o1_v0", 0.50, None),
+        ("O2-insert (v1 contiguous vs v0 3-way)", "o2_insert_v1", "callgrind_o2_insert_v1", "o2_insert_v0", "callgrind_o2_insert_v0", 0.45, None),
+        ("O2-combined (insert + 16k reads locality)", "o2_v1", "callgrind_o2_v1", "o2_v0", "callgrind_o2_v0", 0.62, 0.75),
+        ("O4 Optimistic (v1 O(1) vs v0 O(N))", "o4_opt_v1", "callgrind_o4_opt_v1", "o4_opt_v0", "callgrind_o4_opt_v0", 0.10, None),
+        ("O4 Pessimistic (v1 O(1) vs v0 O(N))", "o4_pess_v1", "callgrind_o4_pess_v1", "o4_pess_v0", "callgrind_o4_pess_v0", 0.10, None),
     ]
 
     lines = [

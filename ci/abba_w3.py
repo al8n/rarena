@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Statistical ABBA benchmark gate evaluator for rarena v0.8 (Revision 8 §7.2).
+"""Statistical ABBA benchmark gate evaluator for rarena.
 
 Implements:
 - Paired ABBA block ratio: R_i = ((A1 + A2) / 2) / ((B1 + B2) / 2)
@@ -145,7 +145,7 @@ def eval_single_run(
 
 
 def resolve_rerun_verdicts(initial: str, reruns: Sequence[str]) -> str:
-    """Fail-closed conflicting-rerun tie-break (Revision 8 §7.2)."""
+    """Fail-closed conflicting-rerun tie-break."""
     if initial in ("PASS", "FAIL", "INFORMATIONAL"):
         return initial
     if initial != "INCONCLUSIVE":
