@@ -56,7 +56,8 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          "$BIN" --steady 600 4096 | tee steady.csv | grep -c steady
+          # Long enough that each block of the larger table is replaced 16 times in a turn.
+          "$BIN" --steady 150 65536 | tee steady.csv | grep -c steady
       - name: Growing from empty
         shell: bash
         run: |
