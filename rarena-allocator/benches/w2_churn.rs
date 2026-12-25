@@ -922,7 +922,7 @@ fn run_callgrind_hybrid(detailed: bool) {
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn rarena_w2_full_hot_nometrics(arena: &mut LocalHybridArena<'_>, cache: &mut Cache) {
-  cache.run(arena, 2_048);
+  cache.run(arena, W2_STEPS);
 }
 
 #[unsafe(no_mangle)]
@@ -931,10 +931,11 @@ pub fn rarena_w2_full_hot_detailed(
   arena: &mut LocalArena<'_, Detailed<Hybrid>>,
   cache: &mut Cache,
 ) {
-  cache.run(arena, 2_048);
+  cache.run(arena, W2_STEPS);
 }
 
-/// The trace that evicts, once the arena is full.
+/// The trace that evicts, once the arena is full. How often it refuses changes from one thousand steps to the
+/// next, so this needs many.
 fn run_callgrind_full(detailed: bool) {
   let mut cache = Cache::new(W2_TABLE_LEN);
   if detailed {
