@@ -186,6 +186,23 @@ jobs:
               echo "count,$row,$t,$(awk '/^summary:/{print $2/20000}' out)"
             done
           done
+      - name: The code of two rows
+        if: always()
+        run: |
+          bin="$(ls -t target/release/deps/local_drawers-* | grep -v '\.d$' | sed -n 1p)"
+          objdump -d --no-show-raw-insn --demangle=rust "$bin" > all.s
+          grep -E '^[0-9a-f]+ <.*::run>:' all.s | cut -c1-200
+          python3 - <<'EOP'
+          import re
+          text=open('all.s').read().split('\n\n')
+          for block in text:
+              head=block.strip().split('\n')[0]
+              if re.search(r'LocalArena', head) and head.endswith('::run>:') and re.search(r'(Table|Burst)', head):
+                  lines=block.strip().split('\n')
+                  print('ASM', head[:260], len(lines))
+                  if 'Table' in head and 'false, false' in head or 'Burst' in head and '0, true' in head or '0u8, true' in head:
+                      print('\n'.join(line.split('\t',1)[-1] if '\t' in line else line for line in lines))
+          EOP
       - name: The rows of the benchmarks, against main
         if: always()
         run: |
