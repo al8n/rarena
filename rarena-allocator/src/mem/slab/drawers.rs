@@ -45,7 +45,6 @@ impl Drawer {
 /// What the map says of a granule: the address of the descriptor if it is a slab page, with the number of its
 /// drawer in the low bits. Otherwise it is null, as in a region that has just been zeroed.
 #[derive(Clone, Copy)]
-#[repr(transparent)]
 pub(super) struct PageRef(*mut u8);
 
 impl PageRef {
@@ -73,16 +72,16 @@ const LARGEST: usize = 8192;
 /// How far the sizes in `Drawers::BY_SIZE` are apart: by the alignment that every slot has.
 const STEP: usize = MIN_GUARANTEED_ALIGN;
 
-/// A place in a drawer.
-type Place = NonNull<NonNull<u8>>;
+/// A place in a drawer. It has a block if it lies below the top.
+type Place = NonNull<*mut u8>;
 
 /// The drawers of an engine, and the map that knows the page of a block by its address.
 pub(super) struct Drawers<C> {
   /// The first byte behind the tables of the region.
   data: NonNull<u8>,
   granules: usize,
-  /// An entry for each granule.
-  map: NonNull<PageRef>,
+  /// A [`PageRef`] for each granule.
+  map: NonNull<*mut u8>,
   /// The place for the next block of each drawer.
   tops: [Place; DRAWERS],
   /// The place where a drawer is full. For a closed one, that is where it begins.
@@ -150,7 +149,7 @@ impl<C: Config> Drawers<C> {
       (
         pool.ptr_at(pool.metadata_bytes()),
         pool.ptr_at(layout.map_off).cast(),
-        pool.ptr_at(layout.places_off).cast::<NonNull<u8>>(),
+        pool.ptr_at(layout.places_off).cast::<*mut u8>(),
       )
     };
     let lengths = Self::lengths(layout.most);
@@ -206,14 +205,15 @@ impl<C: Config> Drawers<C> {
       return (PageRef::NONE, off);
     }
     // SAFETY: The map has an entry for each granule.
-    (unsafe { self.map.add(granule).read() }, off)
+    let page = unsafe { self.map.add(granule).read() };
+    (PageRef(page), off)
   }
 
   /// Says that a granule is this page, or that it is none any more.
   pub(super) fn set_page(&mut self, granule: u32, page: PageRef) {
     if (granule as usize) < self.granules {
       // SAFETY: As above.
-      unsafe { self.map.add(granule as usize).write(page) };
+      unsafe { self.map.add(granule as usize).write(page.0) };
     }
   }
 
@@ -239,7 +239,7 @@ impl<C: Config> Drawers<C> {
     // SAFETY: Between the bottom and the top of a drawer, each place has a block.
     unsafe {
       *top = top.sub(1);
-      Some(top.read())
+      Some(NonNull::new_unchecked(top.read()))
     }
   }
 
@@ -257,7 +257,7 @@ impl<C: Config> Drawers<C> {
     // `off` is inside of the data.
     unsafe {
       let block = self.data.byte_add(off);
-      top.write(block);
+      top.write(block.as_ptr());
       *top = top.add(1);
       Some(block)
     }
@@ -314,7 +314,7 @@ impl<C: Config> Drawers<C> {
     let bottom = self.bottoms[drawer.index()];
     // SAFETY: Each place below the top has a block.
     (0..self.len(drawer))
-      .map(|at| unsafe { bottom.add(at).read() })
+      .map(|at| NonNull::new(unsafe { bottom.add(at).read() }).unwrap())
       .collect()
   }
 

@@ -106,7 +106,9 @@ fn the_last_block_comes_back_first() {
 
       let again = [(); 2].map(|()| arena.allocate(asked).unwrap());
       assert_eq!(again, [second, first]);
-      again.map(|block| free(&arena, block.cast(), asked));
+      for block in again {
+        free(&arena, block.cast(), asked);
+      }
       arena.purge(PurgeMode::ToPool);
       assert_eq!(slab(&arena).cached_slots(), 0);
     }
