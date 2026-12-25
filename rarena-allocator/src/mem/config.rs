@@ -118,7 +118,8 @@ pub trait Config: Sized + 'static {
   #[doc(hidden)]
   const SPIKE_FRONT: usize = 0;
   /// A spike: a free beside a full stack, in a page with at most as many used slots as the stack has blocks,
-  /// gives the stack back. At once for 4, and for 6 only if twice as many frees have gone by it as it has blocks.
+  /// gives the stack back. At once for 4, for 6 only if twice as many frees have gone by it as it has blocks, and
+  /// for 7 only if at least as many slots of the page as the stack has blocks have come back.
   #[doc(hidden)]
   const SPIKE_RULE: u8 = 6;
 }

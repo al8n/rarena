@@ -257,6 +257,11 @@ pub trait Engine<C: Config>: Sized {
     None
   }
 
+  /// How many slots of a page have come back since it began, for a spike.
+  fn slots_back(&self, _pool: &GranulePool<C>, _granule: u32) -> u32 {
+    0
+  }
+
   /// For a spike.
   ///
   /// # Safety
@@ -578,6 +583,12 @@ impl<C: Config> Engine<C> for SlabEngine<C> {
     let id = pool.slab_page_id(granule);
     // SAFETY: The page map names `id` for this live slot.
     unsafe { self.free_slot(pool, id, addr, freed) }
+  }
+
+  fn slots_back(&self, pool: &GranulePool<C>, granule: u32) -> u32 {
+    let id = pool.slab_page_id(granule);
+    // SAFETY: The page map names `id` for this live page.
+    unsafe { SlabEngine::slots_back(self, id) }
   }
 
   unsafe fn take_back(&mut self, pool: &mut GranulePool<C>, addr: usize) {

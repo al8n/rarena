@@ -531,7 +531,7 @@ impl<const N: usize, const LATE: bool> Config for Front<N, LATE> {
   type Engines = Hybrid;
   type Metrics = rarena_allocator::mem::NoMetrics;
   const SPIKE_FRONT: usize = N;
-  const SPIKE_RULE: u8 = if LATE { 6 } else { 4 };
+  const SPIKE_RULE: u8 = if LATE { 7 } else { 4 };
 }
 
 fn run_abba_with_front<const N: usize, const LATE: bool>(
@@ -849,9 +849,9 @@ fn main() {
       "hybrid" => run_abba_for_hybrid::<false>(&contender, max_blocks, samples),
       "arrays-64" => run_abba_for_keeping::<Arrays<64>>(&contender, max_blocks, samples),
       "close-64" => run_abba_with_front::<64, false>(&contender, max_blocks, samples),
-      "final-64" => run_abba_with_front::<64, true>(&contender, max_blocks, samples),
+      "last-64" => run_abba_with_front::<64, true>(&contender, max_blocks, samples),
       "close-32" => run_abba_with_front::<32, false>(&contender, max_blocks, samples),
-      "final-32" => run_abba_with_front::<32, true>(&contender, max_blocks, samples),
+      "last-32" => run_abba_with_front::<32, true>(&contender, max_blocks, samples),
       "arrays-16" => run_abba_for_keeping::<Arrays<16>>(&contender, max_blocks, samples),
       "lists-64" => run_abba_for_keeping::<Lists<64>>(&contender, max_blocks, samples),
       "hybrid-bitmap" => run_abba_for_hybrid::<true>(&contender, max_blocks, samples),

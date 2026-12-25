@@ -49,7 +49,8 @@ pub(super) struct Front<C> {
 }
 
 impl<C: Config> Front<C> {
-  const APART: bool = C::SPIKE_RULE == 6;
+  const APART: bool = C::SPIKE_RULE >= 6;
+  const COUNTS: bool = C::SPIKE_RULE == 6;
 
   /// How many blocks a stack takes when it is open: at most half of a page.
   const CAP: [u32; CLASSES] = {
@@ -238,7 +239,9 @@ impl<C: Config> Front<C> {
       let cap = *(&Self::CAP).get_unchecked(cls);
       if Self::APART {
         *self.caps.get_unchecked_mut(cls) = cap;
-        *self.by.get_unchecked_mut(cls) = 0;
+        if Self::COUNTS {
+          *self.by.get_unchecked_mut(cls) = 0;
+        }
       } else {
         self.pairs.get_unchecked_mut(cls).cap = cap as u16;
       }
@@ -248,15 +251,19 @@ impl<C: Config> Front<C> {
   /// Counts a free that goes by a stack.
   #[inline(always)]
   pub(super) unsafe fn went_by(&mut self, cls: usize) {
-    if Self::APART {
+    if Self::COUNTS {
       // SAFETY: As the caller promises.
       unsafe { *self.by.get_unchecked_mut(cls) += 1 };
     }
   }
 
   /// Whether a stack that stands in the way may close.
-  pub(super) fn may_close(&self, cls: usize) -> bool {
-    !Self::APART || self.by[cls] > 2 * self.lens[cls]
+  pub(super) fn may_close(&self, cls: usize, back: u32) -> bool {
+    match C::SPIKE_RULE {
+      6 => self.by[cls] > 2 * self.lens[cls],
+      7 => back >= self.lens[cls],
+      _ => true,
+    }
   }
 
   /// Closes an empty stack.

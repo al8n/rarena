@@ -1108,6 +1108,16 @@ impl<C: Config> SlabEngine<C> {
     unsafe { self.free_slot(pool, pid, addr, freed) };
   }
 
+  /// How many slots of a page with a list have come back since it began.
+  ///
+  /// # Safety
+  /// `pid` names a Live page.
+  pub(crate) unsafe fn slots_back(&self, pid: u32) -> u32 {
+    // SAFETY: As the caller promises.
+    let meta = unsafe { self.meta_ptr_fast(pid).cast::<SlabMeta>().as_ref() };
+    meta.bump_cursor / meta.slot_size - meta.used
+  }
+
   /// Allocates a slot in the page with free slots that the class has at hand.
   #[inline(always)]
   pub(crate) fn allocate_in_class(&mut self, cls: usize, zeroed: bool) -> Option<NonNull<[u8]>> {

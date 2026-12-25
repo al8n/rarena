@@ -161,8 +161,11 @@ impl<'a, C: Config> LocalInner<'a, C> {
 
   #[cold]
   #[inline(never)]
-  fn close_front(&mut self, cls: usize) {
-    if self.front.may_close(cls) {
+  fn close_front(&mut self, cls: usize, granule: u32) {
+    if self
+      .front
+      .may_close(cls, self.slab.slots_back(&self.pool, granule))
+    {
       self.flush_class(cls);
       self.front.close(cls);
     }
@@ -644,7 +647,7 @@ impl<C: Config> Backend for LocalInner<'_, C> {
           };
           // SAFETY: As above.
           if used.is_some_and(|used| used <= unsafe { self.front.len(cls) }) {
-            self.close_front(cls);
+            self.close_front(cls, granule as u32);
           }
           return false;
         }

@@ -17,7 +17,7 @@ use rarena_allocator::mem::{
   PreFault, SlabOptions, TlsfOptions,
 };
 
-/// Stacks of `N` blocks in front of the engines. One that stands in the way is given back at once (4) or late (6).
+/// Stacks of `N` blocks in front of the engines. One that stands in the way is given back late, by a count (6) or by what the page knows (7).
 struct Front<const N: usize, const RULE: u8>;
 
 impl<const N: usize, const RULE: u8> Config for Front<N, RULE> {
@@ -28,12 +28,11 @@ impl<const N: usize, const RULE: u8> Config for Front<N, RULE> {
 }
 
 /// The number behind the name says how many empty pages of a class stay with the arena, otherwise 2.
-const TARGETS: [&str; 7] = [
+const TARGETS: [&str; 6] = [
   "today",
-  "close-64",
   "final-64",
-  "final-64-8",
-  "final-32",
+  "last-64",
+  "last-64-8",
   "mimalloc3",
   "jemalloc",
 ];
@@ -358,20 +357,16 @@ macro_rules! with_target {
         let $target = arena::<Hybrid>($bytes);
         $run
       }
-      "close-64" => {
-        let $target = arena::<Front<64, 4>>($bytes);
-        $run
-      }
       "final-64" => {
         let $target = arena::<Front<64, 6>>($bytes);
         $run
       }
-      "final-64-8" => {
-        let $target = arena_with::<Front<64, 6>>($bytes, 8);
+      "last-64" => {
+        let $target = arena::<Front<64, 7>>($bytes);
         $run
       }
-      "final-32" => {
-        let $target = arena::<Front<32, 6>>($bytes);
+      "last-64-8" => {
+        let $target = arena_with::<Front<64, 7>>($bytes, 8);
         $run
       }
       "mimalloc3" => {
@@ -511,7 +506,7 @@ fn main() {
     Some("--fill") => run_fill(arg(1).unwrap(), arg(2).unwrap().parse().unwrap()),
     _ => {
       run_steady(&TARGETS, 3, 2_000);
-      for name in &TARGETS[..5] {
+      for name in &TARGETS[..4] {
         run_fill(name, 4);
       }
       println!("everything holds");
