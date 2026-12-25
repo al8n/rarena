@@ -76,10 +76,8 @@ fn every_size_finds_the_drawer_of_its_class() {
   check::<Classes<Slab, Sparse>>();
   // The last one of 64 classes has no drawer.
   assert_eq!(Drawer::of(DRAWERS - 1), Drawer::NONE);
-  assert_eq!(
-    Drawers::<Classes<Pages4K<Slab>, EveryWord>>::all().count(),
-    63
-  );
+  let capacities = Drawers::<Classes<Pages4K<Slab>, EveryWord>>::capacities(64);
+  assert_eq!((capacities[0], capacities[1..].contains(&0)), (0, false));
 }
 
 /// The tables of an arena fill whole granules. The drawers fit into the rest of the last one, or they take

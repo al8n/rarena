@@ -52,6 +52,7 @@ An arena has up to three engines over the same memory. The seven combinations ar
 | `Tlsf`  | Blocks of any size, each of which is freed on its own                           |
 | `Epoch` | Blocks that go at about the same time. `arena.epoch()` is the way to this engine |
 
+- **Blocks at hand**: a `LocalArena` keeps up to 64 freed blocks of each size class, and the next allocations of the class take them. They go back to their pages before the arena refuses anything, and `SlabStats` counts them.
 - **`Config`** is where a type of yours fixes the size classes, the length of a granule, the metrics, and whether a full arena asks the global allocator.
 - **`Options`** say the rest when an arena is made: capacity, huge pages, `mlock`, and the limits of each engine. `Options::strict` is for an arena that never waits for memory later, and `footprint` tells beforehand how much memory one takes.
 - **`thread_local_arena!`** and **`static_arena!`** make an allocator without a size, for collections that should not carry a pointer.

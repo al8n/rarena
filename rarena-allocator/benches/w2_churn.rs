@@ -896,6 +896,35 @@ fn run_callgrind_hybrid(detailed: bool) {
   }
 }
 
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn rarena_w2_full_hot_nometrics(arena: &mut LocalHybridArena<'_>) {
+  run_w2_evicting(arena, W2_TABLE_LEN, W2_STEPS);
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn rarena_w2_full_hot_detailed(arena: &mut LocalArena<'_, Detailed<Hybrid>>) {
+  run_w2_evicting(arena, W2_TABLE_LEN, W2_STEPS);
+}
+
+/// The trace that evicts, in an arena that is full.
+fn run_callgrind_full(detailed: bool) {
+  if detailed {
+    let mut arena = make_full_hybrid::<Detailed<Hybrid>>();
+    rarena_w2_full_hot_detailed(&mut arena);
+    println!(
+      "counted {} allocations",
+      arena.stats().metrics().unwrap().alloc_count()
+    );
+    check_full_hybrid(&arena);
+  } else {
+    let mut arena = make_full_hybrid::<Hybrid>();
+    rarena_w2_full_hot_nometrics(&mut arena);
+    check_full_hybrid(&arena);
+  }
+}
+
 fn main() {
   let args: Vec<String> = std::env::args().skip(1).collect();
   if args.iter().any(|a| a == "--callgrind-nometrics") {
@@ -920,6 +949,14 @@ fn main() {
   }
   if args.iter().any(|a| a == "--callgrind-hybrid-detailed") {
     run_callgrind_hybrid(true);
+    return;
+  }
+  if args.iter().any(|a| a == "--callgrind-full-nometrics") {
+    run_callgrind_full(false);
+    return;
+  }
+  if args.iter().any(|a| a == "--callgrind-full-detailed") {
+    run_callgrind_full(true);
     return;
   }
   if args.iter().any(|a| a == "--abba-json") {

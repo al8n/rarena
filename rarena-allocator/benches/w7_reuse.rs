@@ -1,4 +1,5 @@
-//! W7: blocks that are freed and allocated again, in nine patterns on one thread.
+//! W7: blocks that are freed and allocated again, in nine patterns on one thread. The arena has the default
+//! options.
 //!
 //! - `own-512`, `own-4096`: a table of so many blocks. Each step frees a random one and allocates another.
 //!   The sizes are those of W2, 16 bytes to 4 KiB with each power of two equally often.
@@ -22,9 +23,7 @@ use std::{
   time::Instant,
 };
 
-use rarena_allocator::mem::{
-  BackingKind, EpochOptions, LocalHybridArena, MemoryOptions, Options, TlsfOptions,
-};
+use rarena_allocator::mem::{LocalHybridArena, Options};
 
 const ROWS: [&str; 9] = [
   "own-512",
@@ -59,15 +58,7 @@ struct Arena(LocalHybridArena<'static>);
 
 impl Arena {
   fn new() -> Self {
-    let opts = Options::new()
-      .with_memory(
-        MemoryOptions::new()
-          .with_backing(BackingKind::AnonymousMmap)
-          .with_virtual_capacity(64 << 20),
-      )
-      .with_epoch(EpochOptions::new().with_chunk_size(64 << 10))
-      .with_tlsf(TlsfOptions::new().with_span_size(1 << 20));
-    Self(LocalHybridArena::try_new(opts).expect("an arena of 64 MiB"))
+    Self(LocalHybridArena::try_new(Options::new()).expect("an arena of 64 MiB"))
   }
 }
 
