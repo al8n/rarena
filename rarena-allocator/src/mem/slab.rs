@@ -440,10 +440,6 @@ impl SlabAccess {
     ptr_off_in_page: usize,
   ) {
     if !ClassTable::<C>::BITMAP {
-      if C::SPIKE_REWIND && ptr_off_in_page as u32 + meta.slot_size == meta.bump_cursor {
-        meta.bump_cursor = ptr_off_in_page as u32;
-        return;
-      }
       let prev_head = meta.free_head_off;
       // SAFETY: The relinquished slot starts at `page_base + ptr_off_in_page`.
       unsafe {
@@ -1110,60 +1106,6 @@ impl<C: Config> SlabEngine<C> {
   ) {
     // SAFETY: Forwarded unchanged.
     unsafe { self.free_slot(pool, pid, addr, freed) };
-  }
-
-  /// Frees a slot whose class has a full stack. `true` if its page is empty and the stack has to forget
-  /// its blocks.
-  ///
-  /// # Safety
-  /// As for [`Self::deallocate_with_id`]. `stack` has free slots of the same class that count as used.
-  #[inline(always)]
-  pub(crate) unsafe fn free_beside(
-    &mut self,
-    pool: &mut GranulePool<C>,
-    pid: u32,
-    addr: usize,
-    stack: &mut [NonNull<u8>],
-    freed: impl FnOnce(usize),
-  ) -> bool {
-    // SAFETY: Forwarded unchanged.
-    let used = unsafe { self.free_slot(pool, pid, addr, freed) };
-    if matches!(C::SPIKE_RULE, 1 | 2) && used == Some(stack.len() as u32) {
-      return self.begin_anew(pool, pid, stack);
-    }
-    match C::SPIKE_RULE {
-      4 => used.is_some_and(|used| used as usize <= stack.len()),
-      5 => used == Some(stack.len() as u32) && !stack.is_empty(),
-      _ => false,
-    }
-  }
-
-  /// Lets a page begin anew if all of its used slots lie in the stack: they become the first ones, and the
-  /// others are handed out one behind the other again.
-  #[cold]
-  #[inline(never)]
-  fn begin_anew(&mut self, pool: &mut GranulePool<C>, pid: u32, stack: &mut [NonNull<u8>]) -> bool {
-    // SAFETY: `pid` is the Live descriptor of a page with used slots.
-    let meta = unsafe { self.meta_ptr_fast(pid).cast::<SlabMeta>().as_mut() };
-    let page = meta.page_base.addr().get();
-    let mask = !(granule_size(C::GRANULE_SHIFT) - 1);
-    if !stack.iter().all(|block| block.addr().get() & mask == page) {
-      return false;
-    }
-    if C::SPIKE_RULE == 2 {
-      meta.used = 0;
-      self.transition_on_dealloc(pool, meta.class_idx as usize, pid, 0);
-      return true;
-    }
-    let mut at = 0;
-    for block in stack.iter_mut().rev() {
-      // SAFETY: The page has more slots than the stack.
-      *block = unsafe { meta.page_base.byte_add(at as usize) };
-      at += meta.slot_size;
-    }
-    meta.free_head_off = FREE_NONE;
-    meta.bump_cursor = at;
-    false
   }
 
   /// Allocates a slot in the page with free slots that the class has at hand.

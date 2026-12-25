@@ -245,17 +245,16 @@ pub trait Engine<C: Config>: Sized {
   /// For a spike.
   ///
   /// # Safety
-  /// As for [`SlabEngine::free_beside`], in the slab page `granule`.
+  /// As for `SlabEngine::free_slot`, in the slab page `granule`.
   #[inline(always)]
   unsafe fn free_beside(
     &mut self,
     _pool: &mut GranulePool<C>,
     _granule: u32,
     _addr: usize,
-    _stack: &mut [NonNull<u8>],
     _freed: impl FnOnce(usize),
-  ) -> bool {
-    false
+  ) -> Option<u32> {
+    None
   }
 
   /// For a spike.
@@ -574,12 +573,11 @@ impl<C: Config> Engine<C> for SlabEngine<C> {
     pool: &mut GranulePool<C>,
     granule: u32,
     addr: usize,
-    stack: &mut [NonNull<u8>],
     freed: impl FnOnce(usize),
-  ) -> bool {
+  ) -> Option<u32> {
     let id = pool.slab_page_id(granule);
     // SAFETY: The page map names `id` for this live slot.
-    unsafe { SlabEngine::free_beside(self, pool, id, addr, stack, freed) }
+    unsafe { self.free_slot(pool, id, addr, freed) }
   }
 
   unsafe fn take_back(&mut self, pool: &mut GranulePool<C>, addr: usize) {

@@ -2,7 +2,7 @@ name: spike
 
 on:
   push:
-    branches: ['spike/local-drawers-7']
+    branches: ['spike/local-drawers-8']
 
 concurrency:
   group: spike-${{ github.ref }}
@@ -22,7 +22,7 @@ jobs:
       - run: 'cargo test -p rarena-allocator --lib mem::'
       - name: The tests of today with the stacks, to see which expectations change
         run: |
-          sed -i 's/  const SPIKE_FRONT: usize = 0;/  const SPIKE_FRONT: usize = 64;/; s/  const SPIKE_RULE: u8 = 1;/  const SPIKE_RULE: u8 = 4;/; s/  const SPIKE_LATE: u32 = 0;/  const SPIKE_LATE: u32 = 2;/' rarena-allocator/src/mem/config.rs
+          sed -i 's/  const SPIKE_FRONT: usize = 0;/  const SPIKE_FRONT: usize = 64;/' rarena-allocator/src/mem/config.rs
           cargo test --no-fail-fast -p rarena-allocator > tests.txt 2>&1 || true
           grep -E '^test .*FAILED|^test result|panicked at|^error' tests.txt | head -80
           git checkout rarena-allocator/src/mem/config.rs
@@ -56,17 +56,17 @@ jobs:
       - name: The rows of the spike
         run: |
           bash ci/cpu_model.sh
-          "$BIN_local_drawers" --steady | tee steady.csv
+          for n in 1 2 3 4 5; do "$BIN_local_drawers" --steady; done | tee steady.csv
       - name: Filling an arena
         run: |
-          for mib in 4 16 64; do for t in today close-64 late-64-8; do "$BIN_local_drawers" --fill $t $mib; done; done
+          for mib in 4 16 64; do for t in today final-64; do "$BIN_local_drawers" --fill $t $mib; done; done
       - name: W1 and W2
         if: always()
         run: |
           set -uo pipefail
           for w in "W1 $BIN_w1_slab" "W2 $BIN_w2_churn"; do
             set -- $w
-            for variant in hybrid close-64 late-64; do
+            for variant in hybrid final-64; do
               for other in jemalloc mimalloc3; do
                 python3 ci/abba_w3.py --bench-bin "$2" --workload "$1" --label "$1[$variant]" --variant $variant --contender $other --blocks 10 --samples 100 --max-cv inf --json-out "$1-$variant-$other.json"
               done
@@ -85,7 +85,7 @@ jobs:
             | python3 -c 'import json,sys; exes=[m["executable"] for l in sys.stdin if (m:=json.loads(l)).get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]=="local_drawers"]; print(exes[-1])')"
           echo "BIN=$bin" >> "$GITHUB_ENV"
           for row in own-512 own-4096 small-4096 queue-1024 burst-32 burst-1000 deep-10000 fifo-10000 random-10000; do
-            for t in today today-8 close-64 close-64-8 late-64 late-64-8 late-64-1 mimalloc3 jemalloc; do
+            for t in today close-64 final-64 final-64-8 final-32 mimalloc3 jemalloc; do
               valgrind --tool=callgrind --collect-atstart=no --toggle-collect=counted --callgrind-out-file=out "$bin" --count $t $row 20000 > /dev/null 2> err || { cat err; exit 1; }
               echo "count,$row,$t,$(awk '/^summary:/{print $2/20000}' out)"
             done
@@ -94,7 +94,7 @@ jobs:
         run: |
           set -euo pipefail
           for row in burst-1000 deep-10000 random-10000; do
-            for t in today close-64 late-64; do
+            for t in today close-64 final-64; do
               valgrind --tool=callgrind --branch-sim=yes --cache-sim=yes --collect-atstart=no --toggle-collect=counted --callgrind-out-file=out "$BIN" --count $t $row 20000 > /dev/null 2> err || { cat err; exit 1; }
               echo "events,$row,$t,$(awk '/^events:/{$1="";print}' out),$(awk '/^summary:/{for(i=2;i<=NF;i++)printf "%.3f ",$i/20000}' out)"
             done

@@ -1,7 +1,8 @@
 //! A spike, not for a release: the blocks that were freed last lie at hand, in front of the slab engine.
 //!
 //! A free puts its block on the stack of its size class, and the next allocation of that class takes the
-//! last one. A stack that is full or empty leaves this one block to the engine.
+//! last one. A stack that is full or empty leaves this one block to the engine. A stack that keeps a page
+//! from getting empty is given back, and stays closed until the next allocation of its class.
 
 use core::{marker::PhantomData, ptr::NonNull};
 
@@ -15,12 +16,13 @@ use crate::mem::{
 /// The largest block that has a stack.
 pub(super) const LARGEST: usize = 8192;
 
+/// The classes, and one more for everything that has none. That one has no room and is never filled.
+const CLASSES: usize = MAX_SLAB_CLASSES + 1;
+
 #[derive(Clone, Copy)]
-struct Stack {
+struct Pair {
   len: u16,
   cap: u16,
-  /// Where the next block goes, if the stack is a ring. Otherwise how many frees went by since it was empty.
-  top: u32,
 }
 
 pub(super) struct Front<C> {
@@ -33,34 +35,34 @@ pub(super) struct Front<C> {
   zero_on_free: bool,
   #[cfg(rarena_asan_poison)]
   poison: bool,
-  /// The last one stands for everything that has no class. It has no room and is never filled.
-  stacks: [Stack; MAX_SLAB_CLASSES + 1],
+  /// For rule 4: how many blocks lie in a stack and how many it takes, side by side.
+  pairs: [Pair; CLASSES],
+  /// For rule 6: how many blocks lie in a stack. Apart from the rest, because a processor cannot forward a
+  /// store to a load that is wider.
+  lens: [u32; CLASSES],
+  /// How many blocks a stack takes. 0 if it is closed.
+  caps: [u32; CLASSES],
+  /// How many frees went by a full stack since it was empty.
+  by: [u32; CLASSES],
   _memory: std::vec::Vec<NonNull<u8>>,
   _config: PhantomData<C>,
 }
 
 impl<C: Config> Front<C> {
-  /// Whether a stack closes.
-  pub(super) const CLOSES: bool = C::SPIKE_RULE >= 4;
+  const APART: bool = C::SPIKE_RULE == 6;
 
-  /// How many blocks a stack takes when it is open.
-  const CAP: [u16; MAX_SLAB_CLASSES + 1] = {
-    let mut table = [0; MAX_SLAB_CLASSES + 1];
+  /// How many blocks a stack takes when it is open: at most half of a page.
+  const CAP: [u32; CLASSES] = {
+    let mut table = [0; CLASSES];
     let mut cls = 0;
     while cls < C::SIZE_CLASSES.len() {
-      let half = ClassTable::<C>::CLASS_GEOM[cls].slot_cap as usize / 2;
-      table[cls] = if half < C::SPIKE_FRONT {
-        half
-      } else {
-        C::SPIKE_FRONT
-      } as u16;
+      let half = ClassTable::<C>::CLASS_GEOM[cls].slot_cap / 2;
+      let most = C::SPIKE_FRONT as u32;
+      table[cls] = if half < most { half } else { most };
       cls += 1;
     }
     table
   };
-
-  /// Whether a full stack gives its oldest block away.
-  pub(super) const RING: bool = C::SPIKE_RULE == 3;
 
   /// The class of each size, in steps of 8 bytes.
   const CLASS: [u8; LARGEST / 8 + 1] = {
@@ -80,8 +82,8 @@ impl<C: Config> Front<C> {
     table
   };
 
-  const SIZE: [usize; MAX_SLAB_CLASSES + 1] = {
-    let mut table = [0; MAX_SLAB_CLASSES + 1];
+  const SIZE: [usize; CLASSES] = {
+    let mut table = [0; CLASSES];
     let mut cls = 0;
     while cls < C::SIZE_CLASSES.len() {
       table[cls] = C::SIZE_CLASSES[cls];
@@ -97,21 +99,6 @@ impl<C: Config> Front<C> {
     zero_on_free: bool,
     #[cfg(rarena_asan_poison)] poison: bool,
   ) -> Self {
-    let mut stacks = [Stack {
-      len: 0,
-      cap: 0,
-      top: 0,
-    }; MAX_SLAB_CLASSES + 1];
-    if C::SPIKE_FRONT != 0 {
-      for (cls, stack) in stacks.iter_mut().enumerate().take(C::SIZE_CLASSES.len()) {
-        // At most half of a page. So a page has more slots than the stack, and one that has only blocks of
-        // the stack left has come down to the length of the stack.
-        let slots = ClassTable::<C>::CLASS_GEOM[cls].slot_cap as usize;
-        let cap = C::SPIKE_FRONT.min(if C::SPIKE_PAGE { slots } else { slots / 2 });
-        // A ring has a power of two.
-        stack.cap = if Self::RING { 1 << cap.ilog2() } else { cap } as u16;
-      }
-    }
     let mut memory = std::vec![NonNull::dangling(); C::SPIKE_FRONT * C::SIZE_CLASSES.len()];
     Self {
       data,
@@ -121,7 +108,13 @@ impl<C: Config> Front<C> {
       zero_on_free,
       #[cfg(rarena_asan_poison)]
       poison,
-      stacks,
+      pairs: Self::CAP.map(|cap| Pair {
+        len: 0,
+        cap: cap as u16,
+      }),
+      lens: [0; CLASSES],
+      caps: Self::CAP,
+      by: [0; CLASSES],
       _memory: memory,
       _config: PhantomData,
     }
@@ -141,26 +134,49 @@ impl<C: Config> Front<C> {
   }
 
   /// # Safety
-  /// `cls` is at most [`NO_CLASS`].
+  /// `cls` is at most [`NO_CLASS`]. The same holds for all methods with a class below.
+  #[inline(always)]
+  pub(super) unsafe fn len(&self, cls: usize) -> u32 {
+    // SAFETY: As the caller promises.
+    unsafe {
+      if Self::APART {
+        *self.lens.get_unchecked(cls)
+      } else {
+        self.pairs.get_unchecked(cls).len as u32
+      }
+    }
+  }
+
+  #[inline(always)]
+  unsafe fn set_len(&mut self, cls: usize, len: u32) {
+    // SAFETY: As the caller promises.
+    unsafe {
+      if Self::APART {
+        *self.lens.get_unchecked_mut(cls) = len;
+      } else {
+        self.pairs.get_unchecked_mut(cls).len = len as u16;
+      }
+    }
+  }
+
+  #[inline(always)]
+  unsafe fn place(&self, cls: usize, at: u32) -> *mut NonNull<u8> {
+    // SAFETY: Each class has room for this many blocks.
+    unsafe { self.blocks.add(cls * C::SPIKE_FRONT + at as usize) }
+  }
+
   #[inline(always)]
   pub(super) unsafe fn take(&mut self, cls: usize, zeroed: bool) -> Option<NonNull<[u8]>> {
     // SAFETY: As the caller promises.
-    let stack = unsafe { self.stacks.get_unchecked_mut(cls) };
-    if stack.len == 0 {
+    let len = unsafe { self.len(cls) };
+    if len == 0 {
       return None;
     }
-    let len = stack.len - 1;
-    stack.len = len;
-    let at = if Self::RING {
-      stack.top = stack.top.wrapping_sub(1);
-      stack.top & (stack.cap as u32 - 1)
-    } else {
-      len as u32
-    };
     // SAFETY: `len` says how many blocks are in the stack, so this class is one of the slab engine.
     let (block, size) = unsafe {
+      self.set_len(cls, len - 1);
       (
-        self.blocks.add(cls * C::SPIKE_FRONT + at as usize).read(),
+        self.place(cls, len - 1).read(),
         *(&Self::SIZE).get_unchecked(cls),
       )
     };
@@ -184,16 +200,17 @@ impl<C: Config> Front<C> {
   #[inline(always)]
   pub(super) unsafe fn put(&mut self, cls: usize, off: usize) -> bool {
     // SAFETY: As the caller promises.
-    let stack = unsafe { self.stacks.get_unchecked_mut(cls) };
-    let Stack { len, cap, top } = *stack;
+    let (len, cap) = unsafe {
+      if Self::APART {
+        (self.len(cls), *self.caps.get_unchecked(cls))
+      } else {
+        let Pair { len, cap } = *self.pairs.get_unchecked(cls);
+        (len as u32, cap as u32)
+      }
+    };
     if len == cap {
       return false;
     }
-    let at = if Self::RING {
-      top & (cap as u32 - 1)
-    } else {
-      len as u32
-    };
     // SAFETY: The slot lies in the region.
     let block = unsafe { self.data.byte_add(off) };
     if self.zero_on_free {
@@ -207,114 +224,68 @@ impl<C: Config> Front<C> {
     }
     // SAFETY: There is room for one more.
     unsafe {
-      self
-        .blocks
-        .add(cls * C::SPIKE_FRONT + at as usize)
-        .write(block);
-    }
-    stack.len = len + 1;
-    if Self::RING {
-      stack.top = top.wrapping_add(1);
+      self.place(cls, len).write(block);
+      self.set_len(cls, len + 1);
     }
     true
   }
 
-  /// Puts a block in the place of the oldest one, and returns that.
-  ///
-  /// # Safety
-  /// As for [`Self::put`], and the stack of the class is full.
-  #[inline(always)]
-  pub(super) unsafe fn swap(&mut self, cls: usize, off: usize) -> NonNull<u8> {
-    // SAFETY: As the caller promises.
-    let stack = unsafe { self.stacks.get_unchecked_mut(cls) };
-    let at = stack.top & (stack.cap as u32 - 1);
-    stack.top = stack.top.wrapping_add(1);
-    // SAFETY: The slot lies in the region.
-    let block = unsafe { self.data.byte_add(off) };
-    if self.zero_on_free {
-      // SAFETY: The caller has given up the slot.
-      unsafe { scrub(block, Self::size_of(cls)) };
-    }
-    #[cfg(rarena_asan_poison)]
-    if self.poison {
-      // SAFETY: As above.
-      unsafe { poison_slot(block, Self::size_of(cls)) };
-    }
-    // SAFETY: A full stack has a block here.
-    unsafe {
-      self
-        .blocks
-        .add(cls * C::SPIKE_FRONT + at as usize)
-        .replace(block)
-    }
-  }
-
-  /// The blocks in the stack of a class.
-  #[inline(always)]
-  pub(super) fn stack(&mut self, cls: usize) -> &mut [NonNull<u8>] {
-    let len = self.stacks[cls].len as usize;
-    // SAFETY: The stack has so many blocks.
-    unsafe { core::slice::from_raw_parts_mut(self.blocks.add(cls * C::SPIKE_FRONT), len) }
-  }
-
-  /// # Safety
-  /// `cls` is at most [`NO_CLASS`].
+  /// Opens the stack of a class that has nothing.
   #[inline(always)]
   pub(super) unsafe fn open(&mut self, cls: usize) {
     // SAFETY: As the caller promises.
-    let stack = unsafe { self.stacks.get_unchecked_mut(cls) };
-    // SAFETY: As the caller promises.
-    stack.cap = unsafe { *(&Self::CAP).get_unchecked(cls) };
-    if C::SPIKE_LATE != 0 {
-      stack.top = 0;
+    unsafe {
+      let cap = *(&Self::CAP).get_unchecked(cls);
+      if Self::APART {
+        *self.caps.get_unchecked_mut(cls) = cap;
+        *self.by.get_unchecked_mut(cls) = 0;
+      } else {
+        self.pairs.get_unchecked_mut(cls).cap = cap as u16;
+      }
     }
   }
 
-  /// Counts a free that goes by a full stack, and says whether it can close by now.
+  /// Counts a free that goes by a stack.
   #[inline(always)]
-  pub(super) fn went_by(&mut self, cls: usize) -> bool {
-    if C::SPIKE_LATE == 0 {
-      return true;
+  pub(super) unsafe fn went_by(&mut self, cls: usize) {
+    if Self::APART {
+      // SAFETY: As the caller promises.
+      unsafe { *self.by.get_unchecked_mut(cls) += 1 };
     }
-    let stack = &mut self.stacks[cls];
-    stack.top += 1;
-    stack.top > C::SPIKE_LATE * stack.len as u32
   }
 
-  /// Puts the blocks of an empty stack nowhere until it is opened.
+  /// Whether a stack that stands in the way may close.
+  pub(super) fn may_close(&self, cls: usize) -> bool {
+    !Self::APART || self.by[cls] > 2 * self.lens[cls]
+  }
+
+  /// Closes an empty stack.
   pub(super) fn close(&mut self, cls: usize) {
-    self.stacks[cls].cap = 0;
-  }
-
-  /// Forgets the blocks of a class.
-  pub(super) fn forget(&mut self, cls: usize) {
-    self.stacks[cls].len = 0;
+    self.pairs[cls].cap = 0;
+    self.caps[cls] = 0;
   }
 
   /// Takes a block out for the engine.
   pub(super) fn pop(&mut self, cls: usize) -> Option<NonNull<u8>> {
-    if Self::RING {
-      let stack = &mut self.stacks[cls];
-      if stack.len == 0 {
+    // SAFETY: The loop of the caller goes over the classes of the configuration.
+    unsafe {
+      let len = self.len(cls);
+      if len == 0 {
         return None;
       }
-      stack.len -= 1;
-      stack.top = stack.top.wrapping_sub(1);
-      let at = stack.top & (stack.cap as u32 - 1);
-      // SAFETY: The stack had a block here.
-      return Some(unsafe { self.blocks.add(cls * C::SPIKE_FRONT + at as usize).read() });
+      self.set_len(cls, len - 1);
+      Some(self.place(cls, len - 1).read())
     }
-    let last = self.stack(cls).last().copied()?;
-    self.stacks[cls].len -= 1;
-    Some(last)
   }
 
   /// How many blocks lie here, and their bytes.
   pub(super) fn kept(&self) -> (usize, usize) {
     let mut kept = (0, 0);
-    for (stack, &size) in self.stacks.iter().zip(C::SIZE_CLASSES) {
-      kept.0 += stack.len as usize;
-      kept.1 += stack.len as usize * size;
+    for (cls, &size) in C::SIZE_CLASSES.iter().enumerate() {
+      // SAFETY: A class of the configuration.
+      let len = unsafe { self.len(cls) } as usize;
+      kept.0 += len;
+      kept.1 += len * size;
     }
     kept
   }

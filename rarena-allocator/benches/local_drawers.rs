@@ -17,8 +17,7 @@ use rarena_allocator::mem::{
   PreFault, SlabOptions, TlsfOptions,
 };
 
-/// Stacks of `N` blocks in front of the engines, and a rule for a page whose used slots all lie in one:
-/// nothing (0), it begins anew (1), it is empty (2), or the stack closes (4, 5).
+/// Stacks of `N` blocks in front of the engines. One that stands in the way is given back at once (4) or late (6).
 struct Front<const N: usize, const RULE: u8>;
 
 impl<const N: usize, const RULE: u8> Config for Front<N, RULE> {
@@ -28,26 +27,13 @@ impl<const N: usize, const RULE: u8> Config for Front<N, RULE> {
   const SPIKE_RULE: u8 = RULE;
 }
 
-/// The stack closes only after `LATE` times as many frees beside it as it has blocks.
-struct Late<const N: usize, const LATE: u32>;
-
-impl<const N: usize, const LATE: u32> Config for Late<N, LATE> {
-  type Engines = Hybrid;
-  type Metrics = NoMetrics;
-  const SPIKE_FRONT: usize = N;
-  const SPIKE_RULE: u8 = 4;
-  const SPIKE_LATE: u32 = LATE;
-}
-
 /// The number behind the name says how many empty pages of a class stay with the arena, otherwise 2.
-const TARGETS: [&str; 9] = [
+const TARGETS: [&str; 7] = [
   "today",
-  "today-8",
   "close-64",
-  "close-64-8",
-  "late-64",
-  "late-64-8",
-  "late-64-1",
+  "final-64",
+  "final-64-8",
+  "final-32",
   "mimalloc3",
   "jemalloc",
 ];
@@ -372,28 +358,20 @@ macro_rules! with_target {
         let $target = arena::<Hybrid>($bytes);
         $run
       }
-      "today-8" => {
-        let $target = arena_with::<Hybrid>($bytes, 8);
-        $run
-      }
       "close-64" => {
         let $target = arena::<Front<64, 4>>($bytes);
         $run
       }
-      "close-64-8" => {
-        let $target = arena_with::<Front<64, 4>>($bytes, 8);
+      "final-64" => {
+        let $target = arena::<Front<64, 6>>($bytes);
         $run
       }
-      "late-64" => {
-        let $target = arena::<Late<64, 2>>($bytes);
+      "final-64-8" => {
+        let $target = arena_with::<Front<64, 6>>($bytes, 8);
         $run
       }
-      "late-64-8" => {
-        let $target = arena_with::<Late<64, 2>>($bytes, 8);
-        $run
-      }
-      "late-64-1" => {
-        let $target = arena::<Late<64, 1>>($bytes);
+      "final-32" => {
+        let $target = arena::<Front<32, 6>>($bytes);
         $run
       }
       "mimalloc3" => {
@@ -522,7 +500,7 @@ fn main() {
       } else {
         TARGETS.to_vec()
       };
-      run_steady(&names, 300, 65_536);
+      run_steady(&names, 80, 65_536);
     }
     Some("--count") => {
       let mut work = start(arg(1).unwrap(), arg(2).unwrap());
@@ -533,7 +511,7 @@ fn main() {
     Some("--fill") => run_fill(arg(1).unwrap(), arg(2).unwrap().parse().unwrap()),
     _ => {
       run_steady(&TARGETS, 3, 2_000);
-      for name in &TARGETS[..7] {
+      for name in &TARGETS[..5] {
         run_fill(name, 4);
       }
       println!("everything holds");

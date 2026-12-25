@@ -162,8 +162,10 @@ impl<'a, C: Config> LocalInner<'a, C> {
   #[cold]
   #[inline(never)]
   fn close_front(&mut self, cls: usize) {
-    self.flush_class(cls);
-    self.front.close(cls);
+    if self.front.may_close(cls) {
+      self.flush_class(cls);
+      self.front.close(cls);
+    }
   }
 
   /// Makes the engines of a fresh pool, each with a descriptor directory of its own.
@@ -543,10 +545,8 @@ impl<C: Config> Backend for LocalInner<'_, C> {
       if let Some(block) = unsafe { self.front.take(cls, zeroed) } {
         return Ok(block);
       }
-      if Front::<C>::CLOSES {
-        // SAFETY: As above.
-        unsafe { self.front.open(cls) };
-      }
+      // SAFETY: As above.
+      unsafe { self.front.open(cls) };
       if let Some(block) = self.slab.allocate_in_class(cls, zeroed) {
         return Ok(block);
       }
@@ -633,35 +633,18 @@ impl<C: Config> Backend for LocalInner<'_, C> {
           freed(&mut self.counts, Front::<C>::size_of(cls));
           return false;
         }
-        if cls != NO_CLASS && Front::<C>::RING {
-          freed(&mut self.counts, Front::<C>::size_of(cls));
-          // SAFETY: The stack is full, and the caller gives the block up.
-          let old = unsafe { self.front.swap(cls, off) }.addr().get();
-          let granule = old.wrapping_sub(self.front.data.addr().get()) >> C::GRANULE_SHIFT;
-          // SAFETY: The slot is free, and counts as used.
-          unsafe {
-            self
-              .slab
-              .free_beside(&mut self.pool, granule as u32, old, &mut [], |_| ())
-          };
-          return false;
-        }
         if cls != NO_CLASS {
           let freed = |len| freed(&mut self.counts, len);
-          let late = self.front.went_by(cls);
-          let stack = self.front.stack(cls);
-          // SAFETY: Only a slab page has a class. The slots in the stack are free and count as used.
-          let forget = unsafe {
+          // SAFETY: Only a slab page has a class. The block is a live slot of it.
+          let used = unsafe {
+            self.front.went_by(cls);
             self
               .slab
-              .free_beside(&mut self.pool, granule as u32, addr, stack, freed)
+              .free_beside(&mut self.pool, granule as u32, addr, freed)
           };
-          if forget && Front::<C>::CLOSES {
-            if late {
-              self.close_front(cls);
-            }
-          } else if forget {
-            self.front.forget(cls);
+          // SAFETY: As above.
+          if used.is_some_and(|used| used <= unsafe { self.front.len(cls) }) {
+            self.close_front(cls);
           }
           return false;
         }

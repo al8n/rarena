@@ -117,22 +117,10 @@ pub trait Config: Sized + 'static {
   /// A spike: how many freed blocks of each class a local arena keeps in front of its slab engine.
   #[doc(hidden)]
   const SPIKE_FRONT: usize = 0;
-  /// A spike: what becomes of a page whose used slots all lie in front. Nothing for 0, it begins anew for 1,
-  /// and it is empty for 2. For 3 there is no such rule, but a full stack gives its oldest block to the engine and
-  /// not the one that comes. For 4 and 5 the engine gets the whole stack back when a free beside it is in a page
-  /// with at most as many used slots as the stack has blocks (4), or with just as many (5). The stack is closed
-  /// then until the next allocation of the class.
+  /// A spike: a free beside a full stack, in a page with at most as many used slots as the stack has blocks,
+  /// gives the stack back. At once for 4, and for 6 only if twice as many frees have gone by it as it has blocks.
   #[doc(hidden)]
-  const SPIKE_RULE: u8 = 1;
-  /// A spike, for the rules 4 and 5: how many times as many frees as a stack has blocks go by it before it closes.
-  #[doc(hidden)]
-  const SPIKE_LATE: u32 = 0;
-  /// A spike: whether a page takes a slot at the end of the ones that it has handed out back without its list.
-  #[doc(hidden)]
-  const SPIKE_REWIND: bool = false;
-  /// A spike: whether a stack may have as many blocks as a page has slots, and not half of them.
-  #[doc(hidden)]
-  const SPIKE_PAGE: bool = false;
+  const SPIKE_RULE: u8 = 6;
 }
 
 /// The sizes of the slots of an arena that does not choose its own: from 8 bytes to 8 KiB in 36 steps.
