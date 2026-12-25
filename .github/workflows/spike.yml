@@ -1,0 +1,181 @@
+name: spike
+concurrency:
+  group: spike-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+  MSRV: 1.100.0
+  ENFORCE: ''
+jobs:
+  clippy:
+    name: clippy (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+        - ubuntu-latest
+    runs-on: "${{ matrix.os }}"
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust
+      run: rustup toolchain install ${{ env.MSRV }} --component clippy --no-self-update && rustup default ${{ env.MSRV }}
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: "${{ runner.os }}-clippy-${{ hashFiles('**/Cargo.toml') }}"
+        restore-keys: "${{ runner.os }}-clippy-\n"
+    - name: Workspace clippy (--all-targets --all-features)
+      run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+    - name: Per-tier library clippy on rarena-allocator and rarena
+      shell: bash
+      run: |
+        set -euo pipefail
+        for pkg in rarena-allocator rarena; do
+          for flags in \
+            "--no-default-features" \
+            "--no-default-features --features alloc" \
+            "--no-default-features --features mem" \
+            "--no-default-features --features mem,serde" \
+            "--no-default-features --features mem,alloc" \
+            "--no-default-features --features mem,alloc,tracing" \
+            "--no-default-features --features mem,std" \
+            "--no-default-features --features offset,alloc" \
+            "--no-default-features --features offset,alloc,serde" \
+            "--no-default-features --features offset,alloc,tracing" \
+            "--no-default-features --features offset,std" \
+            "--no-default-features --features offset,std,memmap" \
+            "--no-default-features --features offset,std,allocator_api2" \
+            "--all-features"
+          do
+            echo "=== clippy -p $pkg --lib $flags ==="
+            cargo clippy -p "$pkg" --lib $flags -- -D warnings
+          done
+        done
+  sanitizer:
+    name: sanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v7
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ubuntu-sanitizer-${{ hashFiles('**/Cargo.toml') }}
+        restore-keys: 'ubuntu-sanitizer-
+
+'
+    - name: Install Rust nightly + rust-src
+      run: |
+        rustup toolchain install nightly --component rust-src --no-self-update
+        rustup default nightly
+    - name: Run ASan / LSan / MSan / TSan
+      run: bash ci/sanitizer.sh
+  docs:
+    name: docs
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust nightly
+      run: rustup toolchain install nightly --no-self-update && rustup default nightly
+    - name: Build docs with -Dwarnings
+      run: cargo doc --workspace --exclude no-panic-shims --lib --no-deps --all-features
+      env:
+        RUSTDOCFLAGS: "--cfg docsrs -Dwarnings"
+  bench-check:
+    name: bench-check (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - os: ubuntu-latest
+          label: ubuntu-x86_64
+    runs-on: "${{ matrix.os }}"
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust MSRV
+      run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: "${{ runner.os }}-${{ runner.arch }}-bench-check-${{ hashFiles('**/Cargo.toml') }}"
+        restore-keys: "${{ runner.os }}-${{ runner.arch }}-bench-check-\n"
+    - name: Compile all benchmarks
+      run: cargo bench -p rarena-allocator --all-features --benches --no-run
+    - name: Verify W1-W7 and O1-O4 portable checksums, op-counters, and negative controls
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo bench -p rarena-allocator --bench w1_slab -- --verify
+        cargo bench -p rarena-allocator --bench w2_churn -- --verify
+        cargo bench -p rarena-allocator --bench w3_epoch -- --verify
+        cargo bench -p rarena-allocator --bench w4_tlsf -- --verify
+        cargo bench -p rarena-allocator --bench w5_overaligned -- --verify
+        cargo bench -p rarena-allocator --bench w6_concurrent -- --verify
+        cargo bench -p rarena-allocator --bench w7_reuse -- --verify
+        cargo bench -p rarena-allocator --no-default-features --features offset,std --bench offset_perf -- --verify
+    - name: Selftest benchmark Python evaluators
+      if: matrix.label == 'ubuntu-x86_64'
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -m py_compile ci/abba_w3.py ci/check_nometrics_parity.py ci/check_offset_callgrind.py
+        python3 ci/abba_w3.py --selftest
+        python3 ci/check_nometrics_parity.py --selftest
+        python3 ci/check_offset_callgrind.py --selftest
+  nometrics-callgrind-parity:
+    name: nometrics-callgrind-parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+    - name: Install Rust MSRV and valgrind
+      shell: bash
+      run: |
+        set -euo pipefail
+        rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
+        sudo apt-get update && sudo apt-get install -y valgrind
+    - name: Cache cargo registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+        key: ubuntu-callgrind-reg-${{ hashFiles('**/Cargo.toml') }}
+        restore-keys: 'ubuntu-callgrind-reg-
+
+'
+    - name: Compare the instructions of W1 to W6 with the stripped copy, the merge base and the ceilings
+      shell: bash
+      run: |
+        set -euo pipefail
+        base_arg=()
+        if [ -n "$(git rev-parse origin/main)" ]; then
+          base_dir="$RUNNER_TEMP/merge-base"
+          rm -rf "$base_dir"
+          git worktree add --detach "$base_dir" "$(git rev-parse origin/main)"
+          base_arg=(--base-dir "$base_dir")
+        fi
+        python3 ci/check_nometrics_parity.py --repo-root . "${base_arg[@]}" --work-dir "$RUNNER_TEMP/nometrics-parity" --summary-out "$GITHUB_STEP_SUMMARY"
+        if [ -n "$(git rev-parse origin/main)" ]; then
+          git worktree remove --force "$RUNNER_TEMP/merge-base"
+        fi
+on:
+  push:
+    branches:
+    - spike/local-drawers-17
