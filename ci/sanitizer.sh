@@ -59,9 +59,11 @@ fi
 echo "MSan negative control aborted with use-of-uninitialized-value as required."
 
 echo "=== ThreadSanitizer ==="
-RUSTFLAGS="-Zsanitizer=thread" \
+# It forgets an address when it sees the C library map or unmap it. `rustix` calls the system itself, and then
+# two threads whose arenas lay at the same address, one after the other, look like a race.
+RUSTFLAGS="-Zsanitizer=thread --cfg rustix_use_libc" \
   cargo test -Zbuild-std -p rarena-allocator --all-features --target "$TARGET" --lib
-RUSTFLAGS="-Zsanitizer=thread" \
+RUSTFLAGS="-Zsanitizer=thread --cfg rustix_use_libc" \
   cargo test -Zbuild-std -p rarena-allocator --all-features --target "$TARGET" \
   --test mem_local --test mem_tlsf --test mem_slab --test mem_composite --test mem_room --test mem_footprint --test mem_zero_on_free --test mem_at_hand --test mem_sync --test mem_reentry --test mem_tls --test mem_tracing \
   --test offset_uninit_msan --test offset_freelist --test offset_tracing --test offset_out_of_memory --test offset_pages --test offset_persistence --test offset_v0_compat
