@@ -18,7 +18,7 @@ use rarena_allocator::mem::{
 };
 
 /// The number behind the name says how many empty pages of a class stay with the arena, otherwise 2.
-const TARGETS: [&str; 3] = ["new", "mimalloc3", "jemalloc"];
+const TARGETS: [&str; 4] = ["new", "new-8", "mimalloc3", "jemalloc"];
 
 const ROWS: [&str; 9] = [
   "own-512",
@@ -338,6 +338,10 @@ macro_rules! with_target {
     match $name {
       "new" => {
         let $target = arena::<Hybrid>($bytes);
+        $run
+      }
+      "new-8" => {
+        let $target = arena_with::<Hybrid>($bytes, 8);
         $run
       }
       "mimalloc3" => {

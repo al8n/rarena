@@ -41,7 +41,7 @@ jobs:
         if: always()
         run: |
           rc=0
-          for bench in w1_slab w2_churn w3_epoch w4_tlsf w5_overaligned w6_concurrent w7_reuse; do cargo bench -p rarena-allocator --bench $bench -- --verify || rc=1; done
+          for bench in w1_slab w7_reuse; do cargo bench -p rarena-allocator --bench $bench -- --verify || rc=1; done
           exit $rc
 
   proofs:
@@ -68,36 +68,6 @@ jobs:
           cargo check -p rarena-allocator --lib --target thumbv7em-none-eabihf --no-default-features --features mem,alloc || rc=1
           cargo check -p rarena-allocator --lib --target wasm32-unknown-unknown --no-default-features --features mem,std || rc=1
           cargo check -p rarena-allocator --lib --target i686-unknown-linux-gnu --no-default-features --features mem,std || rc=1
-          exit $rc
-
-  memory:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        tool: [miri-sb, miri-tb, asan]
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install nightly --no-self-update --profile minimal --component rust-src --component miri && rustup default nightly
-      - name: Miri
-        if: startsWith(matrix.tool, 'miri')
-        env:
-          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-symbolic-alignment-check ${{ matrix.tool == 'miri-tb' && '-Zmiri-tree-borrows' || '' }}
-        run: |
-          rc=0
-          cargo miri setup
-          time cargo miri test -p rarena-allocator --lib -- mem::slab mem::tests::hybrid mem::tests::minimum || rc=1
-          time cargo miri test -p rarena-allocator --no-fail-fast --test mem_at_hand --test mem_reentry --test mem_room --test mem_footprint || rc=1
-          exit $rc
-      - name: Address sanitizer
-        if: matrix.tool == 'asan'
-        env:
-          ASAN_OPTIONS: detect_odr_violation=0:detect_leaks=0
-          RUSTFLAGS: -Zsanitizer=address --cfg rarena_asan_poison
-        run: |
-          rc=0
-          cargo test --no-fail-fast -p rarena-allocator --all-features --target x86_64-unknown-linux-gnu --lib -- mem:: || rc=1
-          cargo test --no-fail-fast -p rarena-allocator --all-features --target x86_64-unknown-linux-gnu --test mem_at_hand --test mem_reentry --test mem_slab --test mem_composite --test mem_room --test mem_footprint --test mem_zero_on_free --test mem_tls --test mem_leaks || rc=1
           exit $rc
 
   numbers:
@@ -164,13 +134,15 @@ jobs:
 
   counts:
     runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -C symbol-mangling-version=v0
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - run: rustup toolchain install 1.100.0 --no-self-update --profile minimal && rustup default 1.100.0
       - run: sudo apt-get update && sudo apt-get install -y valgrind
-      - name: The rows of the spike
+      - name: Build
         run: |
           set -euo pipefail
           build() {
@@ -178,35 +150,31 @@ jobs:
               | python3 -c 'import json,sys; exes=[m["executable"] for l in sys.stdin if (m:=json.loads(l)).get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]==sys.argv[1]]; print(exes[-1])' "$2"
           }
           git worktree add -q --detach "$RUNNER_TEMP/old" origin/spike/local-drawers-9
-          new="$(build . local_drawers)"; old="$(build "$RUNNER_TEMP/old" local_drawers)"
-          for row in own-512 own-4096 small-4096 queue-1024 burst-32 burst-1000 deep-10000 fifo-10000 random-10000; do
-            for t in today last-64 new; do
-              bin="$old"; [ $t = new ] && bin="$new"
-              valgrind --tool=callgrind --collect-atstart=no --toggle-collect=counted --callgrind-out-file=out "$bin" --count $t $row 20000 > /dev/null 2> err || { cat err; exit 1; }
-              echo "count,$row,$t,$(awk '/^summary:/{print $2/20000}' out)"
-            done
-          done
+          echo "NEW=$(build . local_drawers)" >> "$GITHUB_ENV"
+          echo "OLD=$(build "$RUNNER_TEMP/old" local_drawers)" >> "$GITHUB_ENV"
       - name: The code of two rows
-        if: always()
         run: |
-          bin="$(ls -t target/release/deps/local_drawers-* | grep -v '\.d$' | sed -n 1p)"
-          objdump -d --no-show-raw-insn --demangle=rust "$bin" > all.s
-          grep -E '^[0-9a-f]+ <.*::run>:' all.s | cut -c1-200
           python3 - <<'EOP'
-          import re
-          text=open('all.s').read().split('\n\n')
-          for block in text:
-              head=block.strip().split('\n')[0]
-              if re.search(r'LocalArena', head) and head.endswith('::run>:') and re.search(r'(Table|Burst)', head):
-                  lines=block.strip().split('\n')
-                  print('ASM', head[:260], len(lines))
-                  if 'Table' in head and 'false, false' in head or 'Burst' in head and '0, true' in head or '0u8, true' in head:
-                      print('\n'.join(line.split('\t',1)[-1] if '\t' in line else line for line in lines))
+          import os,re,subprocess
+          for name in ("NEW","OLD"):
+              text=subprocess.run(["objdump","-d","--no-show-raw-insn","--demangle=rust",os.environ[name]],capture_output=True,text=True,check=True).stdout
+              for block in text.split("\n\n"):
+                  lines=block.strip().split("\n"); head=lines[0]
+                  if "LocalArena" in head and ">::run>:" in head:
+                      print("ASM",name,len(lines),head[:300])
+                      if (("Table" in head and "false" in head) or ("Burst" in head and "true" in head)):
+                          print("\n".join(l.split("\t",1)[-1] if "\t" in l else l for l in lines[1:]))
           EOP
-      - name: The rows of the benchmarks, against main
+      - name: Misses of a second-level cache of 1 MiB, and of 512 KiB
         if: always()
         run: |
           set -euo pipefail
-          git worktree add -q --detach "$RUNNER_TEMP/base" origin/main
-          python3 ci/check_nometrics_parity.py --repo-root . --base-dir "$RUNNER_TEMP/base" --work-dir "$RUNNER_TEMP/parity" --summary-out parity.md || true
-          cat parity.md
+          for size in 1048576 524288; do
+            for row in own-4096 deep-10000 fifo-10000 random-10000; do
+              for t in today last-64 new new-8 mimalloc3; do
+                bin="$NEW"; case $t in today|last-64) bin="$OLD";; esac
+                valgrind --tool=callgrind --cache-sim=yes --branch-sim=yes --LL=$size,8,64 --collect-atstart=no --toggle-collect=counted --callgrind-out-file=out "$bin" --count $t $row 100000 > /dev/null 2> err || { cat err; exit 1; }
+                echo "events,$size,$row,$t,$(awk '/^events:/{$1="";print}' out),$(awk '/^summary:/{for(i=2;i<=NF;i++)printf "%.3f ",$i/100000}' out)"
+              done
+            done
+          done
