@@ -2,7 +2,7 @@ name: spike
 
 on:
   push:
-    branches: ['spike/local-drawers-13']
+    branches: ['spike/local-drawers-14']
 
 concurrency:
   group: spike-${{ github.ref }}
@@ -13,92 +13,38 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  full:
-    runs-on: ${{ matrix.os }}
+  hunt:
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include: [{os: ubuntu-24.04-arm, n: 1}, {os: ubuntu-latest, n: 1}, {os: ubuntu-latest, n: 2}]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     env:
       RUSTFLAGS: -C llvm-args=-align-all-functions=6 -C target-cpu=native
     steps:
+      - name: Is it a processor of AMD?
+        run: |
+          model="$(lscpu | sed -n 's/^ *Model name: *//p')"; echo "$model"
+          case "$model" in *EPYC*) echo "HIT=1" >> "$GITHUB_ENV";; esac
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
+        if: env.HIT
       - run: rustup toolchain install 1.100.0 --no-self-update --profile minimal && rustup default 1.100.0
+        if: env.HIT
       - name: Build
+        if: env.HIT
         run: |
           set -euo pipefail
           bash ci/cpu_model.sh
-          build() {
-            (cd "$1" && cargo bench -p rarena-allocator --bench "$2" --no-run --message-format=json) \
-              | python3 -c 'import json,sys; exes=[m["executable"] for l in sys.stdin if (m:=json.loads(l)).get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]==sys.argv[1]]; print(exes[-1])' "$2"
-          }
-          git worktree add -q --detach "$RUNNER_TEMP/before" origin/spike/local-drawers-11
-          git worktree add -q --detach "$RUNNER_TEMP/base" origin/main
-          for tree in before base; do cp rarena-allocator/benches/w2_churn.rs "$RUNNER_TEMP/$tree/rarena-allocator/benches/"; done
-          echo "W2=$(build . w2_churn)" >> "$GITHUB_ENV"
-          echo "W2_BEFORE=$(build "$RUNNER_TEMP/before" w2_churn)" >> "$GITHUB_ENV"
-          echo "W2_BASE=$(build "$RUNNER_TEMP/base" w2_churn)" >> "$GITHUB_ENV"
-          echo "W7=$(build . w7_reuse)" >> "$GITHUB_ENV"
-      - name: A full arena
-        run: |
-          bash ci/cpu_model.sh
-          for n in 1 2; do
-            for tree in W2 W2_BEFORE; do
-              python3 ci/abba_w3.py --bench-bin "${!tree}" --base-bin "$W2_BASE" --workload W2 --label "$tree[full, fallback]" --variant hybrid-full-fallback --blocks 10 --samples 20 --max-cv inf --json-out w2.json
-            done
-            for tree in W2 W2_BEFORE W2_BASE; do
-              python3 ci/abba_w3.py --bench-bin "${!tree}" --workload W2 --label "$tree[full, evicting]" --variant hybrid-full-evicting --contender rlsf --blocks 10 --samples 20 --max-cv inf --json-out w2.json
-            done
-          done
-          python3 ci/abba_w3.py --bench-bin "$W2" --workload W2 --label "W2[full, fallback]" --variant hybrid-full-fallback --contender system --blocks 10 --samples 20 --max-cv inf --json-out w2.json
-          for variant in freelist hybrid; do
-            python3 ci/abba_w3.py --bench-bin "$W2" --base-bin "$W2_BASE" --workload W2 --label "W2[$variant]" --variant $variant --blocks 10 --samples 100 --max-cv inf --json-out w2.json
-          done
-      - name: W7 as in the benchmarks
-        if: always()
+          echo "NEW=$(cargo bench -p rarena-allocator --bench local_drawers --no-run --message-format=json | python3 -c 'import json,sys; exes=[m["executable"] for l in sys.stdin if (m:=json.loads(l)).get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]=="local_drawers"]; print(exes[-1])')" >> "$GITHUB_ENV"
+          cat /sys/kernel/mm/transparent_hugepage/enabled
+      - name: Where the memory lies
+        if: env.HIT
         run: |
           set -euo pipefail
-          bash ci/cpu_model.sh
-          mkdir w7
-          for contender in mimalloc3 jemalloc; do
-            for row in own-512 own-4096 small-4096 queue-1024 burst-32 burst-1000 deep-10000 fifo-10000 random-10000; do
-              python3 ci/abba_w3.py --bench-bin "$W7" --workload W7_reuse --label "W7[$row]" --variant "$row" --contender "$contender" --threshold 1.05 --samples 25 --max-cv inf --json-out "w7/$row-$contender.json"
-            done
-          done
-          python3 ci/abba_w3.py --mean w7 --threshold 1.00
-
-  counts:
-    runs-on: ubuntu-latest
-    env:
-      RUSTFLAGS: -C symbol-mangling-version=v0
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - run: rustup toolchain install 1.100.0 --no-self-update --profile minimal && rustup default 1.100.0
-      - run: sudo apt-get update && sudo apt-get install -y valgrind
-      - name: Build
-        run: |
-          set -euo pipefail
-          build() {
-            (cd "$1" && cargo bench -p rarena-allocator --bench "$2" --no-run --message-format=json) \
-              | python3 -c 'import json,sys; exes=[m["executable"] for l in sys.stdin if (m:=json.loads(l)).get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]==sys.argv[1]]; print(exes[-1])' "$2"
-          }
-          git worktree add -q --detach "$RUNNER_TEMP/before" origin/spike/local-drawers-11
-          git worktree add -q --detach "$RUNNER_TEMP/base" origin/main
-          for tree in before base; do cp rarena-allocator/benches/w2_churn.rs "$RUNNER_TEMP/$tree/rarena-allocator/benches/"; done
-          echo "W2=$(build . w2_churn)" >> "$GITHUB_ENV"
-          echo "W2_BEFORE=$(build "$RUNNER_TEMP/before" w2_churn)" >> "$GITHUB_ENV"
-          echo "W2_BASE=$(build "$RUNNER_TEMP/base" w2_churn)" >> "$GITHUB_ENV"
-      - name: A full arena
-        run: |
-          set -euo pipefail
-          for tree in W2 W2_BEFORE W2_BASE; do
-            for variant in nometrics detailed; do
-              valgrind --tool=callgrind --collect-atstart=no --toggle-collect="rarena_w2_full_hot_$variant*" --callgrind-out-file=out "${!tree}" --callgrind-full-$variant > said 2> err || { cat err; exit 1; }
-              echo "full,$tree,$variant,$(awk '/^summary:/{print $2/50000}' out) $(cat said)"
-              if [ $variant = nometrics ]; then callgrind_annotate out | head -45 | cut -c1-230; fi
-            done
+          for row in own-512 queue-1024 deep-10000 random-10000; do
+            for n in $(seq 30); do "$NEW" --once $row random new; done
+            for n in $(seq 12); do "$NEW" --once $row random new-thp; "$NEW" --once $row random mimalloc3; "$NEW" --once $row random jemalloc; done
+            for n in $(seq 15); do setarch -R "$NEW" --once $row fixed new; done
+            for n in $(seq 0 64 4032); do PAD="$(printf '%*s' "$n" '')" setarch -R "$NEW" --once $row "stack-$n" new; done
+            for n in 0 64 128 1024 2048; do for m in 1 2 3; do PAD="$(printf '%*s' "$n" '')" setarch -R "$NEW" --once $row "again-$n" new; done; done
           done

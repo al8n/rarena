@@ -13,8 +13,8 @@ use core::{
 use std::time::Instant;
 
 use rarena_allocator::mem::{
-  BackingKind, Config, EpochOptions, Hybrid, LocalArena, MemoryOptions, Options, PreFault,
-  SlabOptions, TlsfOptions,
+  BackingKind, Config, EpochOptions, HugePagePolicy, Hybrid, LocalArena, MemoryOptions, Options,
+  PreFault, SlabOptions, TlsfOptions,
 };
 
 /// The number behind the name says how many empty pages of a class stay with the arena, otherwise 2.
@@ -43,6 +43,20 @@ fn arena_with<C: Config>(bytes: usize, pages: usize) -> LocalArena<'static, C> {
       MemoryOptions::new()
         .with_backing(BackingKind::AnonymousMmap)
         .with_virtual_capacity(bytes)
+        .with_prefault(PreFault::All),
+    )
+    .with_epoch(EpochOptions::new().with_chunk_size(1 << 20))
+    .with_tlsf(TlsfOptions::new().with_span_size(1 << 20));
+  LocalArena::try_new(opts).unwrap()
+}
+
+fn arena_thp<C: Config>(bytes: usize) -> LocalArena<'static, C> {
+  let opts = Options::new()
+    .with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AnonymousMmap)
+        .with_virtual_capacity(bytes)
+        .with_huge_pages(HugePagePolicy::Transparent)
         .with_prefault(PreFault::All),
     )
     .with_epoch(EpochOptions::new().with_chunk_size(1 << 20))
@@ -344,6 +358,10 @@ macro_rules! with_target {
         let $target = arena_with::<Hybrid>($bytes, 8);
         $run
       }
+      "new-thp" => {
+        let $target = arena_thp::<Hybrid>($bytes);
+        $run
+      }
       "mimalloc3" => {
         let $target = Foreign(mimalloc::MiMalloc);
         $run
@@ -477,6 +495,14 @@ fn main() {
       work.run(20_000);
       counted(&mut *work, arg(3).unwrap().parse().unwrap());
       assert_eq!(work.finish(), 0);
+    }
+    // --once <row> <label> <targets>: one line with the median of each target.
+    Some("--once") => {
+      let (row, label) = (arg(1).unwrap(), arg(2).unwrap());
+      for name in &args[3..] {
+        let times = steady(&[name.as_str()], row, 24, 65_536);
+        println!("once,{row},{label},{name},{:.2}", quantile(&times[0], 0.5));
+      }
     }
     Some("--fill") => run_fill(arg(1).unwrap(), arg(2).unwrap().parse().unwrap()),
     _ => {
