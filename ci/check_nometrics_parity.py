@@ -57,7 +57,7 @@ ROWS = (
     Row("W2[Bitmap]", "w2_churn", "rarena_w2_bitmap_hot", "--callgrind-bitmap", 659_000, 721_000),
     Row("W2[Hybrid]", "w2_churn", "rarena_w2_hybrid_hot", "--callgrind-hybrid", 591_000, 685_000),
     # An arena that is full, as a cache has it: it refuses again and again.
-    Row("W2[Hybrid, full]", "w2_churn", "rarena_w2_full_hot", "--callgrind-full", 99_000_000, 99_000_000),
+    Row("W2[Hybrid, full]", "w2_churn", "rarena_w2_full_hot", "--callgrind-full", 9_000_000, 9_000_000),
     Row("W3", "w3_epoch", "rarena_w3_hot", "--callgrind", 112_000, 148_000),
     Row("W3[Hybrid::epoch]", "w3_epoch", "rarena_w3_hybrid_hot", "--callgrind-hybrid", 112_000, 207_000),
     Row("W4", "w4_tlsf", "rarena_w4_hot", "--callgrind", 172_000, 185_000),
