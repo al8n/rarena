@@ -40,6 +40,25 @@ pub(super) struct Front<C> {
 }
 
 impl<C: Config> Front<C> {
+  /// Whether a stack closes.
+  pub(super) const CLOSES: bool = C::SPIKE_RULE >= 4;
+
+  /// How many blocks a stack takes when it is open.
+  const CAP: [u16; MAX_SLAB_CLASSES + 1] = {
+    let mut table = [0; MAX_SLAB_CLASSES + 1];
+    let mut cls = 0;
+    while cls < C::SIZE_CLASSES.len() {
+      let half = ClassTable::<C>::CLASS_GEOM[cls].slot_cap as usize / 2;
+      table[cls] = if half < C::SPIKE_FRONT {
+        half
+      } else {
+        C::SPIKE_FRONT
+      } as u16;
+      cls += 1;
+    }
+    table
+  };
+
   /// Whether a full stack gives its oldest block away.
   pub(super) const RING: bool = C::SPIKE_RULE == 3;
 
@@ -236,6 +255,19 @@ impl<C: Config> Front<C> {
     let len = self.stacks[cls].len as usize;
     // SAFETY: The stack has so many blocks.
     unsafe { core::slice::from_raw_parts_mut(self.blocks.add(cls * C::SPIKE_FRONT), len) }
+  }
+
+  /// # Safety
+  /// `cls` is at most [`NO_CLASS`].
+  #[inline(always)]
+  pub(super) unsafe fn open(&mut self, cls: usize) {
+    // SAFETY: As the caller promises.
+    unsafe { self.stacks.get_unchecked_mut(cls).cap = *(&Self::CAP).get_unchecked(cls) };
+  }
+
+  /// Puts the blocks of an empty stack nowhere until it is opened.
+  pub(super) fn close(&mut self, cls: usize) {
+    self.stacks[cls].cap = 0;
   }
 
   /// Forgets the blocks of a class.

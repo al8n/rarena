@@ -18,7 +18,7 @@ use rarena_allocator::mem::{
 };
 
 /// Stacks of `N` blocks in front of the engines, and a rule for a page whose used slots all lie in one:
-/// nothing (0), it begins anew (1), it is empty (2).
+/// nothing (0), it begins anew (1), it is empty (2), or the stack closes (4, 5).
 struct Front<const N: usize, const RULE: u8>;
 
 impl<const N: usize, const RULE: u8> Config for Front<N, RULE> {
@@ -28,36 +28,13 @@ impl<const N: usize, const RULE: u8> Config for Front<N, RULE> {
   const SPIKE_RULE: u8 = RULE;
 }
 
-/// No stacks. A page takes a slot at the end of the ones that it has handed out back without its list.
-struct Rewind;
-
-impl Config for Rewind {
-  type Engines = Hybrid;
-  type Metrics = NoMetrics;
-  const SPIKE_REWIND: bool = true;
-}
-
-/// Stacks of `N` blocks that give their oldest one away when they are full, over such pages. They have up to a
-/// whole page of slots if `PAGE`, otherwise half of one.
-struct Ring<const N: usize, const PAGE: bool>;
-
-impl<const N: usize, const PAGE: bool> Config for Ring<N, PAGE> {
-  type Engines = Hybrid;
-  type Metrics = NoMetrics;
-  const SPIKE_FRONT: usize = N;
-  const SPIKE_RULE: u8 = 3;
-  const SPIKE_REWIND: bool = true;
-  const SPIKE_PAGE: bool = PAGE;
-}
-
-const TARGETS: [&str; 9] = [
+const TARGETS: [&str; 8] = [
   "today",
-  "rewind",
   "front-64",
   "front-64-keep",
-  "ring-64",
-  "ring-64-page",
-  "ring-32",
+  "close-64",
+  "close-64-at",
+  "close-32",
   "mimalloc3",
   "jemalloc",
 ];
@@ -385,20 +362,16 @@ macro_rules! with_target {
         let $target = arena::<Front<64, 0>>($bytes);
         $run
       }
-      "rewind" => {
-        let $target = arena::<Rewind>($bytes);
+      "close-64" => {
+        let $target = arena::<Front<64, 4>>($bytes);
         $run
       }
-      "ring-64" => {
-        let $target = arena::<Ring<64, false>>($bytes);
+      "close-64-at" => {
+        let $target = arena::<Front<64, 5>>($bytes);
         $run
       }
-      "ring-64-page" => {
-        let $target = arena::<Ring<64, true>>($bytes);
-        $run
-      }
-      "ring-32" => {
-        let $target = arena::<Ring<32, false>>($bytes);
+      "close-32" => {
+        let $target = arena::<Front<32, 4>>($bytes);
         $run
       }
       "mimalloc3" => {
@@ -538,7 +511,7 @@ fn main() {
     Some("--fill") => run_fill(arg(1).unwrap(), arg(2).unwrap().parse().unwrap()),
     _ => {
       run_steady(&TARGETS, 3, 2_000);
-      for name in &TARGETS[..7] {
+      for name in &TARGETS[..6] {
         run_fill(name, 4);
       }
       println!("everything holds");

@@ -148,11 +148,22 @@ impl<'a, C: Config> LocalInner<'a, C> {
   #[inline(never)]
   fn flush_front(&mut self) {
     for cls in 0..C::SIZE_CLASSES.len() {
-      while let Some(block) = self.front.pop(cls) {
-        // SAFETY: The block was a used slot of the slab engine, and it is nobody's now.
-        unsafe { self.slab.take_back(&mut self.pool, block.addr().get()) };
-      }
+      self.flush_class(cls);
     }
+  }
+
+  fn flush_class(&mut self, cls: usize) {
+    while let Some(block) = self.front.pop(cls) {
+      // SAFETY: The block was a used slot of the slab engine, and it is nobody's now.
+      unsafe { self.slab.take_back(&mut self.pool, block.addr().get()) };
+    }
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn close_front(&mut self, cls: usize) {
+    self.flush_class(cls);
+    self.front.close(cls);
   }
 
   /// Makes the engines of a fresh pool, each with a descriptor directory of its own.
@@ -532,6 +543,10 @@ impl<C: Config> Backend for LocalInner<'_, C> {
       if let Some(block) = unsafe { self.front.take(cls, zeroed) } {
         return Ok(block);
       }
+      if Front::<C>::CLOSES {
+        // SAFETY: As above.
+        unsafe { self.front.open(cls) };
+      }
       if let Some(block) = self.slab.allocate_in_class(cls, zeroed) {
         return Ok(block);
       }
@@ -640,7 +655,9 @@ impl<C: Config> Backend for LocalInner<'_, C> {
               .slab
               .free_beside(&mut self.pool, granule as u32, addr, stack, freed)
           };
-          if forget {
+          if forget && Front::<C>::CLOSES {
+            self.close_front(cls);
+          } else if forget {
             self.front.forget(cls);
           }
           return false;

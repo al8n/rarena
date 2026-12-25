@@ -1131,7 +1131,11 @@ impl<C: Config> SlabEngine<C> {
     if matches!(C::SPIKE_RULE, 1 | 2) && used == Some(stack.len() as u32) {
       return self.begin_anew(pool, pid, stack);
     }
-    false
+    match C::SPIKE_RULE {
+      4 => used.is_some_and(|used| used as usize <= stack.len()),
+      5 => used == Some(stack.len() as u32) && !stack.is_empty(),
+      _ => false,
+    }
   }
 
   /// Lets a page begin anew if all of its used slots lie in the stack: they become the first ones, and the
