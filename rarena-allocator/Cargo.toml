@@ -136,6 +136,11 @@ harness = false
 required-features = ["std", "mem"]
 
 [[bench]]
+name = "local_drawers"
+harness = false
+required-features = ["std", "mem"]
+
+[[bench]]
 name = "w7_reuse"
 harness = false
 required-features = ["std", "mem"]

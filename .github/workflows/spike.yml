@@ -1,0 +1,195 @@
+name: spike
+
+on:
+  push:
+    branches: ['spike/local-drawers-10']
+
+concurrency:
+  group: spike-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.100.0 --no-self-update --profile minimal --component clippy && rustup default 1.100.0
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Clippy, tiers
+        if: always()
+        run: |
+          rc=0
+          for flags in "--no-default-features --features mem" "--no-default-features --features mem,serde" "--no-default-features --features mem,alloc" "--no-default-features --features mem,std" "--no-default-features --features mem,alloc,tracing"; do
+            echo "=== $flags"; cargo clippy -p rarena-allocator --lib $flags -- -D warnings || rc=1
+          done
+          exit $rc
+      - name: Tests
+        if: always()
+        run: |
+          rc=0
+          for flags in "" "--no-default-features --features mem" "--no-default-features --features mem,alloc" "--all-features"; do
+            echo "=== $flags"; cargo test --no-fail-fast -p rarena-allocator $flags > tests.txt 2>&1 || rc=1
+            grep -E '^test .*FAILED|^test result|panicked at|^error|^  (left|right)|assertion' tests.txt | head -80
+          done
+          exit $rc
+      - name: Benches
+        if: always()
+        run: |
+          rc=0
+          for bench in w1_slab w2_churn w3_epoch w4_tlsf w5_overaligned w6_concurrent w7_reuse; do cargo bench -p rarena-allocator --bench $bench -- --verify || rc=1; done
+          exit $rc
+
+  proofs:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_RELEASE_LTO: fat
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+      CARGO_PROFILE_RELEASE_PANIC: unwind
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.100.0 --no-self-update --profile minimal && rustup default 1.100.0 && rustup target add thumbv6m-none-eabi thumbv7em-none-eabihf wasm32-unknown-unknown i686-unknown-linux-gnu
+      - run: cargo build --release -p no-panic-shims --bin shim_ok
+      - run: cargo build --release -p no-panic-shims --bin shim_ok --features tracing
+        if: always()
+      - run: cargo test --release -p rarena-allocator --features std,mem --test mem_zero_on_free --test mem_at_hand
+        if: always()
+      - name: Other targets
+        if: always()
+        run: |
+          rc=0
+          export RUSTFLAGS="-D warnings"
+          cargo check -p rarena-allocator --lib --target thumbv6m-none-eabi --no-default-features --features mem || rc=1
+          cargo build --manifest-path ci/thumbv6m-link-test/Cargo.toml --target thumbv6m-none-eabi --release || rc=1
+          cargo check -p rarena-allocator --lib --target thumbv7em-none-eabihf --no-default-features --features mem,alloc || rc=1
+          cargo check -p rarena-allocator --lib --target wasm32-unknown-unknown --no-default-features --features mem,std || rc=1
+          cargo check -p rarena-allocator --lib --target i686-unknown-linux-gnu --no-default-features --features mem,std || rc=1
+          exit $rc
+
+  memory:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [miri-sb, miri-tb, asan]
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install nightly --no-self-update --profile minimal --component rust-src --component miri && rustup default nightly
+      - name: Miri
+        if: startsWith(matrix.tool, 'miri')
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-symbolic-alignment-check ${{ matrix.tool == 'miri-tb' && '-Zmiri-tree-borrows' || '' }}
+        run: |
+          rc=0
+          cargo miri setup
+          time cargo miri test -p rarena-allocator --lib -- mem::slab mem::tests::hybrid mem::tests::minimum || rc=1
+          time cargo miri test -p rarena-allocator --no-fail-fast --test mem_at_hand --test mem_reentry --test mem_room --test mem_footprint || rc=1
+          exit $rc
+      - name: Address sanitizer
+        if: matrix.tool == 'asan'
+        env:
+          ASAN_OPTIONS: detect_odr_violation=0:detect_leaks=0
+          RUSTFLAGS: -Zsanitizer=address --cfg rarena_asan_poison
+        run: |
+          rc=0
+          cargo test --no-fail-fast -p rarena-allocator --all-features --target x86_64-unknown-linux-gnu --lib -- mem:: || rc=1
+          cargo test --no-fail-fast -p rarena-allocator --all-features --target x86_64-unknown-linux-gnu --test mem_at_hand --test mem_reentry --test mem_slab --test mem_composite --test mem_room --test mem_footprint --test mem_zero_on_free --test mem_tls --test mem_leaks || rc=1
+          exit $rc
+
+  numbers:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        n: [1, 2, 3]
+    env:
+      RUSTFLAGS: -C llvm-args=-align-all-functions=6 -C target-cpu=native
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install 1.100.0 --no-self-update --profile minimal && rustup default 1.100.0
+      - name: Build
+        run: |
+          set -euo pipefail
+          bash ci/cpu_model.sh
+          build() {
+            (cd "$1" && cargo bench -p rarena-allocator --bench "$2" --no-run --message-format=json) \
+              | python3 -c 'import json,sys; exes=[m["executable"] for l in sys.stdin if (m:=json.loads(l)).get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]==sys.argv[1]]; print(exes[-1])' "$2"
+          }
+          git worktree add -q --detach "$RUNNER_TEMP/old" origin/spike/local-drawers-9
+          git worktree add -q --detach "$RUNNER_TEMP/base" origin/main
+          echo "NEW=$(build . local_drawers)" >> "$GITHUB_ENV"
+          echo "OLD=$(build "$RUNNER_TEMP/old" local_drawers)" >> "$GITHUB_ENV"
+          echo "W1=$(build . w1_slab)" >> "$GITHUB_ENV"
+          echo "W2=$(build . w2_churn)" >> "$GITHUB_ENV"
+          echo "W7=$(build . w7_reuse)" >> "$GITHUB_ENV"
+          echo "W1_BASE=$(build "$RUNNER_TEMP/base" w1_slab)" >> "$GITHUB_ENV"
+          echo "W2_BASE=$(build "$RUNNER_TEMP/base" w2_churn)" >> "$GITHUB_ENV"
+      - name: The rows, in turns with the binary of the last spike
+        run: |
+          bash ci/cpu_model.sh
+          for n in 1 2 3 4 5; do "$OLD" --steady today last-64 mimalloc3 jemalloc; "$NEW" --steady; done | tee steady.csv
+      - name: Filling an arena
+        run: |
+          for mib in 4 16 64; do "$OLD" --fill today $mib; "$OLD" --fill last-64 $mib; "$NEW" --fill new $mib; done
+      - name: W1 and W2
+        if: always()
+        run: |
+          for variant in freelist hybrid; do
+            python3 ci/abba_w3.py --bench-bin "$W1" --base-bin "$W1_BASE" --workload W1 --label "W1[$variant]" --variant $variant --blocks 10 --samples 100 --max-cv inf --json-out w1.json
+            python3 ci/abba_w3.py --bench-bin "$W2" --base-bin "$W2_BASE" --workload W2 --label "W2[$variant]" --variant $variant --blocks 10 --samples 100 --max-cv inf --json-out w2.json
+          done
+          for other in jemalloc mimalloc3; do
+            python3 ci/abba_w3.py --bench-bin "$W1" --workload W1 --label "W1[hybrid]" --variant hybrid --contender $other --blocks 10 --samples 100 --max-cv inf --json-out w1.json
+            python3 ci/abba_w3.py --bench-bin "$W2" --workload W2 --label "W2[hybrid]" --variant hybrid --contender $other --blocks 10 --samples 100 --max-cv inf --json-out w2.json
+          done
+      - name: W7 as in the benchmarks
+        if: always()
+        run: |
+          set -euo pipefail
+          bash ci/cpu_model.sh
+          mkdir w7
+          for contender in mimalloc3 jemalloc; do
+            for row in own-512 own-4096 small-4096 queue-1024 burst-32 burst-1000 deep-10000 fifo-10000 random-10000; do
+              python3 ci/abba_w3.py --bench-bin "$W7" --workload W7_reuse --label "W7[$row]" --variant "$row" --contender "$contender" --threshold 1.05 --json-out "w7/$row-$contender.json"
+            done
+          done
+          python3 ci/abba_w3.py --mean w7 --threshold 1.00
+
+  counts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install 1.100.0 --no-self-update --profile minimal && rustup default 1.100.0
+      - run: sudo apt-get update && sudo apt-get install -y valgrind
+      - name: The rows of the spike
+        run: |
+          set -euo pipefail
+          build() {
+            (cd "$1" && cargo bench -p rarena-allocator --bench "$2" --no-run --message-format=json) \
+              | python3 -c 'import json,sys; exes=[m["executable"] for l in sys.stdin if (m:=json.loads(l)).get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]==sys.argv[1]]; print(exes[-1])' "$2"
+          }
+          git worktree add -q --detach "$RUNNER_TEMP/old" origin/spike/local-drawers-9
+          new="$(build . local_drawers)"; old="$(build "$RUNNER_TEMP/old" local_drawers)"
+          for row in own-512 own-4096 small-4096 queue-1024 burst-32 burst-1000 deep-10000 fifo-10000 random-10000; do
+            for t in today last-64 new; do
+              bin="$old"; [ $t = new ] && bin="$new"
+              valgrind --tool=callgrind --collect-atstart=no --toggle-collect=counted --callgrind-out-file=out "$bin" --count $t $row 20000 > /dev/null 2> err || { cat err; exit 1; }
+              echo "count,$row,$t,$(awk '/^summary:/{print $2/20000}' out)"
+            done
+          done
+      - name: The rows of the benchmarks, against main
+        if: always()
+        run: |
+          set -euo pipefail
+          git worktree add -q --detach "$RUNNER_TEMP/base" origin/main
+          python3 ci/check_nometrics_parity.py --repo-root . --base-dir "$RUNNER_TEMP/base" --work-dir "$RUNNER_TEMP/parity" --summary-out parity.md || true
+          cat parity.md
