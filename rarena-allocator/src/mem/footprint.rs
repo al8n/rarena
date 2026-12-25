@@ -12,7 +12,8 @@ pub struct Footprint {
   /// The memory that the arena works with. The rest of `reserved_bytes` is lost to alignment, and only on
   /// Windows.
   usable_bytes: usize,
-  /// The page map and the lists of the free granules, at the start of the usable memory.
+  /// The page map, the lists of the free granules, and in a local arena the places for the blocks at hand. All
+  /// of it lies at the start of the usable memory.
   metadata_bytes: usize,
   /// The descriptors that the engines keep of their pages, spans and chunks.
   descriptor_bytes: usize,

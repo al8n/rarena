@@ -84,6 +84,8 @@ takes an allocator can live in one. The feature `mem` is on by default.
 - There are three engines: `Slab` for small objects of a few sizes, `Tlsf` for blocks of any size, and `Epoch`
   for blocks that go at about the same time. An arena has one, two or all three of them over the same memory,
   and each of the seven combinations has a name, `LocalHybridArena` for example.
+- A `LocalArena` keeps the small blocks that were freed last at hand and gives them out again first. They go
+  back to their pages before it refuses anything, and `SlabStats` counts them.
 - A type of yours that implements `Config` fixes the rest at compile time: size classes, the length of a
   granule, metrics, and whether a full arena asks the global allocator.
 - `Options` say how an arena is made: capacity, huge pages, pages that are in RAM beforehand, `mlock`, memory
