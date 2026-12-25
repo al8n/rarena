@@ -63,8 +63,8 @@ pub enum BackingKind {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum PurgeMode {
-  /// The empty pages, spans and chunks that the engines keep. They become free granules, which every
-  /// engine of the arena can take. The system gets nothing.
+  /// The blocks that a local arena keeps at hand, and the empty pages, spans and chunks that the engines
+  /// keep. They become free granules, which every engine of the arena can take. The system gets nothing.
   ToPool,
   /// The same, and then the RAM behind all free granules. The arena keeps the addresses, and the system
   /// brings pages in again when they are used. Locked memory stays, and only Linux and Windows take any.

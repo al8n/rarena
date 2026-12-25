@@ -40,7 +40,8 @@ pub struct PoolStats {
   pub(crate) committed_bytes: usize,
   /// The memory that the arena works with. The rest of `reserved_bytes` is lost to alignment.
   pub(crate) usable_bytes: usize,
-  /// The page map and the lists of the free granules, at the start of the usable memory.
+  /// The page map, the lists of the free granules, and in a local arena the places for the blocks at hand. All
+  /// of it lies at the start of the usable memory.
   pub(crate) metadata_bytes: usize,
   /// The descriptors that the engines keep of their pages, spans and chunks.
   pub(crate) descriptor_bytes: usize,
@@ -114,9 +115,9 @@ pub struct TlsfStats {
 pub struct SlabStats {
   /// The number of [`SIZE_CLASSES`](super::Config::SIZE_CLASSES).
   pub(crate) class_count: usize,
-  /// How many pages have a live block and a free slot.
+  /// How many pages have a free slot, and a block that is live or at hand.
   pub(crate) partial_pages: usize,
-  /// How many pages have no free slot.
+  /// How many pages have no free slot. A block at hand keeps its slot.
   pub(crate) full_pages: usize,
   /// How many pages without a block the engine keeps for later.
   pub(crate) empty_cached_pages: usize,
@@ -127,7 +128,13 @@ pub struct SlabStats {
   pub(crate) live_slots: usize,
   /// The bytes of the slots that these blocks have.
   pub(crate) live_slot_bytes: usize,
-  /// How many slots are free in pages that have a live block.
+  /// How many blocks lie at hand. They are free, and wait for the next allocations of their size class. Their
+  /// pages keep them until `purge` takes them back, or until the arena needs the memory. A shared arena has
+  /// none.
+  pub(crate) cached_slots: usize,
+  /// The bytes of the slots that these blocks have.
+  pub(crate) cached_slot_bytes: usize,
+  /// How many slots are free in the `partial_pages`.
   pub(crate) free_slots_in_partial_pages: usize,
 }
 
@@ -200,7 +207,7 @@ pub struct DiagnosticsSnapshot {
   /// How often `purge` was called.
   pub(crate) purge_calls: u64,
   /// How often the arena has emptied its caches because it could not serve a request with them. For a
-  /// shared arena, that is a pass over all shards. For a local one, it counts if it gave anything back.
+  /// shared arena, that is a pass over all shards. For a local one, it counts if there was anything in them.
   pub(crate) scavenge_calls: u64,
   /// How often a thread has looked for a shard and found none.
   pub(crate) shard_overflow_events: u64,

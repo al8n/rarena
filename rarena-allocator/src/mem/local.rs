@@ -115,7 +115,7 @@ pub trait Backend: Sized {
     &mut self,
     addr: usize,
     old: Layout,
-    freed: impl FnOnce(&mut Accounting<Self::Tracker>, usize),
+    freed: impl FnOnce(&mut Accounting<Self::Tracker>, usize) + Copy,
   ) -> bool;
   /// Epoch-view entry point for releasing any live region block.
   ///
@@ -126,7 +126,7 @@ pub trait Backend: Sized {
     &mut self,
     addr: usize,
     old: Layout,
-    freed: impl FnOnce(&mut Accounting<Self::Tracker>, usize),
+    freed: impl FnOnce(&mut Accounting<Self::Tracker>, usize) + Copy,
   ) -> bool {
     // SAFETY: forwarded to the backend's unified deallocation routine.
     unsafe { self.deallocate_region(addr, old, freed) }

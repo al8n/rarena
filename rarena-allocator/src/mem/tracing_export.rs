@@ -26,6 +26,8 @@ pub fn emit_stats(stats: &ArenaStats) {
   let slab_empty_cached_pages = stats.slab().map_or(0, |s| s.empty_cached_pages());
   let slab_live_slots = stats.slab().map_or(0, |s| s.live_slots());
   let slab_live_slot_bytes = stats.slab().map_or(0, |s| s.live_slot_bytes());
+  let slab_cached_slots = stats.slab().map_or(0, |s| s.cached_slots());
+  let slab_cached_slot_bytes = stats.slab().map_or(0, |s| s.cached_slot_bytes());
   let sync = stats.sync().unwrap_or_default();
   let is_sync = stats.sync().is_some();
   tracing::info!(
@@ -59,6 +61,8 @@ pub fn emit_stats(stats: &ArenaStats) {
     slab_empty_cached_pages = slab_empty_cached_pages,
     slab_live_slots = slab_live_slots,
     slab_live_slot_bytes = slab_live_slot_bytes,
+    slab_cached_slots = slab_cached_slots,
+    slab_cached_slot_bytes = slab_cached_slot_bytes,
     sync_arena = is_sync,
     sync_max_shards = sync.max_shards(),
     sync_active_shards = sync.active_shards(),
