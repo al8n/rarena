@@ -72,7 +72,7 @@ let offset = record.commit().offset();
 
 ```toml
 [dependencies]
-rarena = "0.8"
+rarena = "0.7"
 ```
 
 ### Features

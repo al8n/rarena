@@ -200,7 +200,7 @@ Remaining segments are reinserted only if they are larger than `Options::minimum
 
 ```toml
 [dependencies]
-rarena-allocator = "0.8"
+rarena-allocator = "0.7"
 ```
 
 ### Feature Flags
@@ -220,14 +220,14 @@ rarena-allocator = "0.8"
 
   ```toml
   [dependencies]
-  rarena-allocator = { version = "0.8", default-features = false, features = ["mem"] }
+  rarena-allocator = { version = "0.7", default-features = false, features = ["mem"] }
   ```
 
 - `offset` with `std` and memory-mapped files:
 
   ```toml
   [dependencies]
-  rarena-allocator = { version = "0.8", features = ["offset", "memmap"] }
+  rarena-allocator = { version = "0.7", features = ["offset", "memmap"] }
   ```
 
 ## Benchmarks

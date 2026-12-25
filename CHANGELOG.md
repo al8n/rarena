@@ -1,4 +1,4 @@
-# UNRELEASED
+# 0.7.0 (UNRELEASED)
 
 `offset`, BREAKING CHANGES
 
@@ -51,6 +51,9 @@
 - A loss of power while a file is created no longer leaves one that is refused for ever. The header
   of a new arena is on disk when the constructor returns. With `with_create(true)` and a capacity, a
   file that has nothing but zeros where the arena goes is treated as a new one.
+
+`mem` is new, no release had it before. What has changed in it is for those who have used it from the
+repository.
 
 `mem`, BREAKING CHANGES
 
