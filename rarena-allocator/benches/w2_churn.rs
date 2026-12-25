@@ -341,47 +341,70 @@ enum Trace {
   Evicting,
 }
 
-/// Executes the trace on an allocator that is full, and returns the time of its second half.
-fn run_w2_evicting<T: W2Target>(target: &mut T, table_len: usize, steps: usize) -> u128 {
-  debug_assert!(table_len.is_power_of_two());
-  let mask = table_len - 1;
-  let mut rng = SplitMix64::new(W2_SEED);
-  let mut table: Vec<Option<W2Entry>> = (0..table_len).map(|_| None).collect();
-  let mut hand = 0;
-  let mut start = Instant::now();
-  for step in 0..2 * steps {
-    if step == steps {
-      start = Instant::now();
+/// The trace on an allocator that has too little memory for its table.
+pub struct Cache {
+  table: Vec<Option<W2Entry>>,
+  rng: SplitMix64,
+  hand: usize,
+}
+
+impl Cache {
+  fn new(table_len: usize) -> Self {
+    debug_assert!(table_len.is_power_of_two());
+    Self {
+      table: (0..table_len).map(|_| None).collect(),
+      rng: SplitMix64::new(W2_SEED),
+      hand: 0,
     }
-    let i = (rng.next() as usize) & mask;
-    if let Some(old) = table[i].take() {
+  }
+
+  fn run<T: W2Target>(&mut self, target: &mut T, steps: usize) {
+    let Self { table, rng, hand } = self;
+    let table_len = table.len();
+    let mask = table_len - 1;
+    for _ in 0..steps {
+      let i = (rng.next() as usize) & mask;
+      if let Some(old) = table[i].take() {
+        drop_object(target, old);
+      }
+      let size = log_uniform(rng.next(), 4);
+      let layout = Layout::from_size_align(size, 8).unwrap();
+      let tag = rng.next();
+      let ptr = loop {
+        if let Ok(ptr) = target.alloc(layout) {
+          break ptr;
+        }
+        let victim = (0..table_len)
+          .map(|n| (*hand + n) & mask)
+          .find(|&n| table[n].is_some())
+          .expect("an empty allocator serves an object");
+        *hand = victim + 1;
+        drop_object(target, table[victim].take().unwrap());
+      };
+      // SAFETY: `ptr` is live with `size >= 16` bytes and aligned to 8.
+      unsafe {
+        write_u64(ptr, 0, tag);
+        write_u64(ptr, size - 8, tag.rotate_left(13));
+      }
+      table[i] = Some(W2Entry { ptr, layout, tag });
+    }
+  }
+
+  fn finish<T: W2Target>(self, target: &mut T) {
+    for old in self.table.into_iter().flatten() {
       drop_object(target, old);
     }
-    let size = log_uniform(rng.next(), 4);
-    let layout = Layout::from_size_align(size, 8).unwrap();
-    let tag = rng.next();
-    let ptr = loop {
-      if let Ok(ptr) = target.alloc(layout) {
-        break ptr;
-      }
-      let victim = (0..table_len)
-        .map(|n| (hand + n) & mask)
-        .find(|&n| table[n].is_some())
-        .expect("an empty allocator serves an object");
-      hand = victim + 1;
-      drop_object(target, table[victim].take().unwrap());
-    };
-    // SAFETY: `ptr` is live with `size >= 16` bytes and aligned to 8.
-    unsafe {
-      write_u64(ptr, 0, tag);
-      write_u64(ptr, size - 8, tag.rotate_left(13));
-    }
-    table[i] = Some(W2Entry { ptr, layout, tag });
   }
+}
+
+/// Executes the trace on an allocator that is full, and returns the time of its second half.
+fn run_w2_evicting<T: W2Target>(target: &mut T, table_len: usize, steps: usize) -> u128 {
+  let mut cache = Cache::new(table_len);
+  cache.run(target, steps);
+  let start = Instant::now();
+  cache.run(target, steps);
   let nanos = start.elapsed().as_nanos();
-  for old in table.into_iter().flatten() {
-    drop_object(target, old);
-  }
+  cache.finish(target);
   nanos
 }
 
@@ -896,6 +919,43 @@ fn run_callgrind_hybrid(detailed: bool) {
   }
 }
 
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn rarena_w2_full_hot_nometrics(arena: &mut LocalHybridArena<'_>, cache: &mut Cache) {
+  cache.run(arena, 2_048);
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn rarena_w2_full_hot_detailed(
+  arena: &mut LocalArena<'_, Detailed<Hybrid>>,
+  cache: &mut Cache,
+) {
+  cache.run(arena, 2_048);
+}
+
+/// The trace that evicts, once the arena is full.
+fn run_callgrind_full(detailed: bool) {
+  let mut cache = Cache::new(W2_TABLE_LEN);
+  if detailed {
+    let mut arena = make_full_hybrid::<Detailed<Hybrid>>();
+    cache.run(&mut arena, W2_STEPS);
+    rarena_w2_full_hot_detailed(&mut arena, &mut cache);
+    println!(
+      "counted {} allocations",
+      arena.stats().metrics().unwrap().alloc_count()
+    );
+    cache.finish(&mut arena);
+    check_full_hybrid(&arena);
+  } else {
+    let mut arena = make_full_hybrid::<Hybrid>();
+    cache.run(&mut arena, W2_STEPS);
+    rarena_w2_full_hot_nometrics(&mut arena, &mut cache);
+    cache.finish(&mut arena);
+    check_full_hybrid(&arena);
+  }
+}
+
 fn main() {
   let args: Vec<String> = std::env::args().skip(1).collect();
   if args.iter().any(|a| a == "--callgrind-nometrics") {
@@ -920,6 +980,14 @@ fn main() {
   }
   if args.iter().any(|a| a == "--callgrind-hybrid-detailed") {
     run_callgrind_hybrid(true);
+    return;
+  }
+  if args.iter().any(|a| a == "--callgrind-full-nometrics") {
+    run_callgrind_full(false);
+    return;
+  }
+  if args.iter().any(|a| a == "--callgrind-full-detailed") {
+    run_callgrind_full(true);
     return;
   }
   if args.iter().any(|a| a == "--abba-json") {

@@ -223,6 +223,11 @@ def mean_of_rows(reports: Sequence[Mapping[str, object]], threshold: float) -> T
     return lines, holds
 
 
+def reports_in(directory: str) -> List[Dict[str, object]]:
+    paths = sorted(pathlib.Path(directory).glob("*.json"))
+    return [json.loads(path.read_text(encoding="utf-8")) for path in paths]
+
+
 def run_selftest() -> int:
     # 1. Clean PASS
     good_blocks = [
@@ -397,10 +402,6 @@ def main(argv: Sequence[str]) -> int:
 
     if args.selftest:
         return run_selftest()
-    def reports_in(directory: str) -> List[Dict[str, object]]:
-        paths = sorted(pathlib.Path(directory).glob("*.json"))
-        return [json.loads(path.read_text(encoding="utf-8")) for path in paths]
-
     if args.tally:
         print(f"\n{tally(reports_in(args.tally))}")
         return 0

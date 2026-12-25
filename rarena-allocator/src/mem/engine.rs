@@ -76,8 +76,9 @@ pub trait HasEpoch: Engines {}
 /// Slots of fixed sizes, for small objects.
 ///
 /// A [`LocalArena`](super::LocalArena) keeps the blocks that were freed last at hand, up to 64 of each size
-/// class, and gives them out again first. It refuses nothing for them, because they go back to their pages
-/// before. [`SlabStats`](super::SlabStats) counts them, and `purge` takes them back at once.
+/// class, and gives them out again first. It refuses nothing for them: they go back to their pages before, and
+/// for a while no others stay at hand. [`SlabStats`](super::SlabStats) counts them, and `purge` takes them
+/// back at once.
 pub struct Slab;
 
 impl sealed::Sealed for Slab {}
@@ -410,7 +411,8 @@ pub trait Engine<C: Config>: Sized {
     false
   }
 
-  /// `purge`, and the chunks as well that the epoch engine wants to keep.
+  /// `purge` for an arena that would have to refuse a block otherwise. The epoch engine gives back the chunks
+  /// as well that it wants to keep, and the slab engine keeps no blocks at hand for a while.
   #[inline(always)]
   fn flush(&mut self, pool: &mut GranulePool<C>) {
     self.purge(pool);
@@ -579,6 +581,10 @@ impl<C: Config> Engine<C> for SlabEngine<C> {
   #[inline]
   fn has_cache(&self) -> bool {
     SlabEngine::has_cache(self)
+  }
+
+  fn flush(&mut self, pool: &mut GranulePool<C>) {
+    SlabEngine::flush(self, pool);
   }
 
   fn run_for(&self, layout: Layout) -> Option<u32> {

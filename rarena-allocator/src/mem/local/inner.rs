@@ -197,12 +197,15 @@ impl<'a, C: Config> LocalInner<'a, C> {
       .filter(|&run| run <= self.pool.num_span_granules())
       .ok_or(AllocError)?;
     // What one engine keeps can be all that a request of another one needs.
+    let free = self.pool.free_granule_count();
     if self.slab.has_cache() || self.spans.has_cache() || self.epoch.has_cache() {
       self.slab.flush(&mut self.pool);
       self.spans.flush(&mut self.pool);
       self.epoch.flush(&mut self.pool);
       self.counts.diagnostics.record_scavenge();
-    } else if has_exact_bin(run) {
+    }
+    // Without a new granule, only a longer search can find something that was not there before.
+    if self.pool.free_granule_count() == free && has_exact_bin(run) {
       return Err(AllocError);
     }
     let Self {

@@ -306,6 +306,27 @@ fn blocks_at_hand_keep_no_page_from_another_request() {
   check::<Pages4K<Hybrid>>("the epoch view", epoch_block);
 }
 
+/// A full arena that takes blocks back from its drawers with every request would do little else. So after it
+/// has done that, the drawers stay closed for the next 64 allocations.
+#[test]
+fn an_arena_that_was_full_keeps_nothing_at_hand_for_a_while() {
+  let arena = full_of_blocks_at_hand::<Pages4K<Slab>>();
+  let other = arena.allocate(layout(1024)).unwrap();
+  assert_eq!(arena.take_diagnostics().scavenge_calls(), 1);
+  for size in [128, 256].repeat(32) {
+    let block = arena.allocate(layout(size)).unwrap();
+    free(&arena, block.cast(), layout(size));
+    assert_eq!(slab(&arena).cached_slots(), 0);
+  }
+  for (size, count) in [(128, 1), (256, 2), (128, 2)] {
+    let block = arena.allocate(layout(size)).unwrap();
+    free(&arena, block.cast(), layout(size));
+    assert_eq!(slab(&arena).cached_slots(), count);
+  }
+  free(&arena, other.cast(), layout(1024));
+  assert_eq!(arena.take_diagnostics().scavenge_calls(), 0);
+}
+
 #[test]
 fn a_reset_forgets_what_lies_at_hand() {
   fn check<C: Config>() {

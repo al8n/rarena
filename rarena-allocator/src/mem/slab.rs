@@ -878,7 +878,7 @@ impl<C: Config> SlabEngine<C> {
     Ok(meta_ptr)
   }
 
-  /// Takes the block out of a drawer that came last. If there is none, the drawer is open from then on.
+  /// Takes the block out of a drawer that came last. If there is none, the drawer opens, unless it has to rest.
   #[inline(always)]
   fn take_at_hand(&mut self, drawer: Drawer, zeroed: bool) -> Option<NonNull<[u8]>> {
     let Some(block) = self.drawers.take(drawer) else {
@@ -923,7 +923,9 @@ impl<C: Config> SlabEngine<C> {
   pub(crate) fn allocate_cached(&mut self, layout: Layout, zeroed: bool) -> Option<NonNull<[u8]>> {
     let cls = ClassTable::<C>::class_for(layout.size(), layout.align())?;
     // A block that needs a search for its class has not been at the drawer yet.
-    if let Some(block) = self.take_at_hand(Drawer::of(cls), zeroed) {
+    if Drawers::<C>::for_layout(layout).is_none()
+      && let Some(block) = self.take_at_hand(Drawer::of(cls), zeroed)
+    {
       return Some(block);
     }
     let meta = match self.partial_meta.get(cls + 1).copied()? {
@@ -1028,11 +1030,14 @@ impl<C: Config> SlabEngine<C> {
     meta_ptr: NonNull<u8>,
     used: u32,
   ) {
-    // SAFETY: The descriptor names the granule of its page, and so the page map names the descriptor.
-    let (cls, pid) = unsafe {
-      let meta = meta_ptr.cast::<SlabMeta>().as_ref();
-      let pid = pool.slab_id_at(meta.granule_start as usize);
-      (meta.class_idx as usize, pid)
+    let (cls, granule) = {
+      // SAFETY: As the caller promises.
+      let meta = unsafe { meta_ptr.cast::<SlabMeta>().as_ref() };
+      (meta.class_idx as usize, meta.granule_start)
+    };
+    // Every Live page is in the page map.
+    let Some(pid) = pool.slab_id_at(granule) else {
+      return;
     };
     if used == 0 {
       // SAFETY: `meta_ptr` uniquely refers to the Live `Partial` descriptor `pid`.
@@ -1212,8 +1217,8 @@ impl<C: Config> SlabEngine<C> {
       self.wipe(self.drawers.block(off), size);
       freed(size);
       let used = self.return_slot(pool, meta_ptr, addr);
-      if !ClassTable::<C>::BITMAP && used == Some(self.drawers.length(drawer)) {
-        self.close_drawer(pool, drawer, meta_ptr);
+      if !ClassTable::<C>::BITMAP && used == Some(self.drawers.capacity(drawer)) {
+        self.close_drawer_in_the_way(pool, drawer, meta_ptr);
       }
     }
     true
@@ -1234,7 +1239,7 @@ impl<C: Config> SlabEngine<C> {
   /// `meta_ptr` is the descriptor of a Live page of `pool`.
   #[cold]
   #[inline(never)]
-  unsafe fn close_drawer(
+  unsafe fn close_drawer_in_the_way(
     &mut self,
     pool: &mut GranulePool<C>,
     drawer: Drawer,
@@ -1247,13 +1252,12 @@ impl<C: Config> SlabEngine<C> {
     if blocks != 0
       && meta.bump_cursor as usize >= (meta.used as usize + blocks) * meta.slot_size as usize
     {
-      self.empty_drawer(pool, drawer);
-      self.drawers.close(drawer);
+      self.close_drawer(pool, drawer);
     }
   }
 
-  /// Gives the blocks of a drawer back to their pages.
-  fn empty_drawer(&mut self, pool: &mut GranulePool<C>, drawer: Drawer) {
+  /// Gives the blocks of a drawer back to their pages, and closes it.
+  fn close_drawer(&mut self, pool: &mut GranulePool<C>, drawer: Drawer) {
     while let Some(block) = self.drawers.take(drawer) {
       let addr = block.addr().get();
       let page = self.drawers.page_at(addr);
@@ -1264,6 +1268,7 @@ impl<C: Config> SlabEngine<C> {
         unsafe { self.return_slot(pool, meta_ptr, addr) };
       }
     }
+    self.drawers.close(drawer);
   }
 
   /// Attempts an in-place resize given an already-resolved descriptor ID `pid`.
@@ -1334,13 +1339,21 @@ impl<C: Config> SlabEngine<C> {
   /// pages.
   pub(crate) fn purge_to_pool(&mut self, pool: &mut GranulePool<C>) -> usize {
     let before = pool.free_granule_count();
-    for drawer in Drawers::<C>::all() {
-      self.empty_drawer(pool, drawer);
+    for drawer in self.drawers.opened() {
+      self.close_drawer(pool, drawer);
     }
-    self.trim_empty_cache(pool, 0);
+    if self.empty_pages != 0 {
+      self.trim_empty_cache(pool, 0);
+    }
     // The drawers can have given pages back as well, if the engine had enough empty ones.
     let pages = pool.free_granule_count().saturating_sub(before);
     granules_to_bytes(pages, C::GRANULE_SHIFT).unwrap_or(0)
+  }
+
+  /// `purge_to_pool` for an arena that has run out of memory. Its drawers stay closed for a while.
+  pub(crate) fn flush(&mut self, pool: &mut GranulePool<C>) {
+    self.purge_to_pool(pool);
+    self.drawers.rest();
   }
 
   /// Updates the per-class cached empty-page limit and immediately retires any excess cached pages.
@@ -1464,7 +1477,7 @@ impl<C: Config> SlabEngine<C> {
   fn verify_drawers(&self, pool: &GranulePool<C>) -> BTreeMap<u32, BTreeSet<u32>> {
     self.drawers.verify();
     let mut pages: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-    for drawer in Drawers::<C>::all() {
+    for drawer in self.drawers.opened() {
       for block in self.drawers.blocks(drawer) {
         let addr = block.addr().get();
         let pid = pool
