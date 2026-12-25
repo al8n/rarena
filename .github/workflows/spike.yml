@@ -73,7 +73,7 @@ jobs:
         run: python3 ci/spike/threads_table.py steady.csv grow.csv | tee -a "$GITHUB_STEP_SUMMARY"
       - name: The lines themselves
         if: success() || failure()
-        run: cat steady.csv
+        run: cat steady.csv grow.csv
 
   w6a:
     name: w6a (${{ matrix.os }})
