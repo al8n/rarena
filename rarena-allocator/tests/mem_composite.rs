@@ -641,7 +641,7 @@ fn composite_tlsf_span_cache_and_cross_engine_purge() {
   hybrid.advance_epoch();
 
   let st = hybrid.stats();
-  assert_eq!(st.slab().unwrap().empty_cached_pages(), 1);
+  assert_eq!(st.slab().unwrap().cached_slots(), 1);
   assert!(st.tlsf().unwrap().empty_cached_spans() >= 1);
 
   // Reactivating a cached TLSF span leaves empty_cached_spans reduced without allocating a new span.
@@ -669,6 +669,8 @@ fn composite_tlsf_span_cache_and_cross_engine_purge() {
   let r2 = hybrid.purge(PurgeMode::ToPool);
   assert_eq!(r2.returned_to_pool_bytes(), 0);
   let st_post = hybrid.stats();
+  assert_eq!(st_post.slab().unwrap().cached_slots(), 0);
+  assert_eq!(st_post.slab().unwrap().partial_pages(), 0);
   assert_eq!(st_post.slab().unwrap().empty_cached_pages(), 0);
   assert_eq!(st_post.tlsf().unwrap().empty_cached_spans(), 0);
   assert_eq!(hybrid.take_diagnostics().purge_calls(), 2);

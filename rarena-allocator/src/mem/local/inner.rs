@@ -80,7 +80,8 @@ impl<'a, C: Config> LocalInner<'a, C> {
   /// How a window of this length is divided, if it is long enough.
   fn layout(usable_len: usize, opts: &Options) -> Result<MetadataLayout, InitError> {
     let directories = Self::SLAB as usize + Self::SPANS as usize + Self::EPOCH as usize;
-    let layout = MetadataLayout::for_granules(C::GRANULE_SHIFT, usable_len, directories)?;
+    let places = <SlabOf<C> as Engine<C>>::DRAWER_PLACES;
+    let layout = MetadataLayout::for_granules(C::GRANULE_SHIFT, usable_len, directories, places)?;
     if (layout.num_span_granules() as usize) < Self::min_granules(opts)? {
       return Err(InitError::CapacityTooSmall);
     }
@@ -195,7 +196,8 @@ impl<'a, C: Config> LocalInner<'a, C> {
     let run = run
       .filter(|&run| run <= self.pool.num_span_granules())
       .ok_or(AllocError)?;
-    if self.slab.has_empty() || self.spans.has_empty() || self.epoch.has_empty() {
+    // What one engine keeps can be all that a request of another one needs.
+    if self.slab.has_cache() || self.spans.has_cache() || self.epoch.has_cache() {
       self.slab.flush(&mut self.pool);
       self.spans.flush(&mut self.pool);
       self.epoch.flush(&mut self.pool);
@@ -225,12 +227,14 @@ impl<'a, C: Config> LocalInner<'a, C> {
   #[inline(always)]
   unsafe fn deallocate_other(
     &mut self,
-    granule: u32,
-    entry: PageMapEntry,
     addr: usize,
     old: Layout,
     freed: impl FnOnce(&mut CountsOf<C>, usize),
   ) -> bool {
+    let Some((granule, entry)) = self.pool.page_entry_for_addr(addr) else {
+      self.pool.ignore_free();
+      return false;
+    };
     let counts = &mut self.counts;
     let freed = |len| freed(counts, len);
     match entry.owner(granule) {
@@ -259,14 +263,12 @@ impl<'a, C: Config> LocalInner<'a, C> {
   #[inline(never)]
   unsafe fn deallocate_other_cold(
     &mut self,
-    granule: u32,
-    entry: PageMapEntry,
     addr: usize,
     old: Layout,
     freed: impl FnOnce(&mut CountsOf<C>, usize),
   ) -> bool {
     // SAFETY: Forwarded unchanged.
-    unsafe { self.deallocate_other(granule, entry, addr, old, freed) }
+    unsafe { self.deallocate_other(addr, old, freed) }
   }
 
   #[cold]
@@ -275,7 +277,7 @@ impl<'a, C: Config> LocalInner<'a, C> {
     &mut self,
     addr: usize,
     old: Layout,
-    freed: impl FnOnce(&mut CountsOf<C>, usize),
+    freed: impl FnOnce(&mut CountsOf<C>, usize) + Copy,
   ) -> bool {
     // SAFETY: Caller guarantees `addr` and `old` identify a live region block outside active epoch.
     unsafe { self.deallocate_region(addr, old, freed) }
@@ -530,7 +532,7 @@ impl<C: Config> Backend for LocalInner<'_, C> {
     &mut self,
     addr: usize,
     old: Layout,
-    freed: impl FnOnce(&mut CountsOf<C>, usize),
+    freed: impl FnOnce(&mut CountsOf<C>, usize) + Copy,
   ) -> bool {
     if !Self::SLAB && !Self::SPANS {
       let freed = |len| freed(&mut self.counts, len);
@@ -538,21 +540,17 @@ impl<C: Config> Backend for LocalInner<'_, C> {
       // page map, and does not look at the ID.
       return unsafe { self.epoch.deallocate(&mut self.pool, 0, addr, old, freed) };
     }
-    let Some((granule, entry)) = self.pool.page_entry_for_addr(addr) else {
-      self.pool.ignore_free();
-      return false;
-    };
     if Self::SLAB {
-      if let Some(id) = entry.slab_id() {
-        let freed = |len| freed(&mut self.counts, len);
-        // SAFETY: The page map names `id` for this live slot.
-        return unsafe { self.slab.deallocate(&mut self.pool, id, addr, old, freed) };
+      let count = |len| freed(&mut self.counts, len);
+      // SAFETY: Forwarded unchanged.
+      if unsafe { self.slab.try_deallocate(&mut self.pool, addr, count) } {
+        return false;
       }
-      // SAFETY: `entry` is the page map entry at `granule` for the live block at `addr`.
-      return unsafe { self.deallocate_other_cold(granule, entry, addr, old, freed) };
+      // SAFETY: Forwarded unchanged.
+      return unsafe { self.deallocate_other_cold(addr, old, freed) };
     }
-    // SAFETY: `entry` is the page map entry at `granule` for the live block at `addr`.
-    unsafe { self.deallocate_other(granule, entry, addr, old, freed) }
+    // SAFETY: Forwarded unchanged.
+    unsafe { self.deallocate_other(addr, old, freed) }
   }
 
   #[inline(always)]
@@ -560,7 +558,7 @@ impl<C: Config> Backend for LocalInner<'_, C> {
     &mut self,
     addr: usize,
     old: Layout,
-    freed: impl FnOnce(&mut CountsOf<C>, usize),
+    freed: impl FnOnce(&mut CountsOf<C>, usize) + Copy,
   ) -> bool {
     if !Self::SLAB && !Self::SPANS {
       // SAFETY: Forwarded unchanged.
@@ -890,7 +888,7 @@ impl<P: TlsfProfile, C: Config> Backend for LocalTlsf<'_, P, C> {
     &mut self,
     addr: usize,
     _old: Layout,
-    freed: impl FnOnce(&mut CountsOf<C>, usize),
+    freed: impl FnOnce(&mut CountsOf<C>, usize) + Copy,
   ) -> bool {
     let root = self.region.usable_base;
     // SAFETY: The caller relinquishes the entire live block in this span.

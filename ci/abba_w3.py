@@ -198,6 +198,31 @@ def tally(reports: Sequence[Mapping[str, object]]) -> str:
     )
 
 
+def mean_of_rows(reports: Sequence[Mapping[str, object]], threshold: float) -> Tuple[List[str], bool]:
+    """The geometric mean of all rows against each contender, as rows of the summary, and whether all of
+    them are at most `threshold`.
+
+    A mean without all of its rows would say something else. So it is inconclusive, and does not fail.
+    """
+    lines = []
+    holds = True
+    for contender in sorted({str(report["contender"]) for report in reports}):
+        rows = {
+            str(report["variant"]): report["runs"][-1]["geom_mean"]
+            for report in reports if report["contender"] == contender
+        }
+        if None in rows.values():
+            mean, worst, verdict = "n/a", "n/a", "INCONCLUSIVE"
+        else:
+            value = math.exp(statistics.fmean(math.log(row) for row in rows.values()))
+            name = max(rows, key=rows.__getitem__)
+            mean, worst = f"{value:.4f}", f"the worst is {name}, {rows[name]:.4f}"
+            verdict = "PASS" if value <= threshold else "FAIL"
+            holds = holds and value <= threshold
+        lines.append(f"| All {len(rows)} rows vs {contender} | {mean} | {worst} | <= {threshold:.2f} | {verdict} |")
+    return lines, holds
+
+
 def run_selftest() -> int:
     # 1. Clean PASS
     good_blocks = [
@@ -281,6 +306,21 @@ def run_selftest() -> int:
     res_turns = eval_single_run(in_turns, threshold=1.10, resamples=500)
     assert res_turns["verdict"] == "PASS" and abs(float(res_turns["geom_mean"]) - 0.25) < 1e-9
 
+    # 8. The mean of several rows
+    def row(name: str, contender: str, geom_mean: float | None) -> Dict[str, object]:
+        return {"variant": name, "contender": contender, "runs": [{"geom_mean": None}, {"geom_mean": geom_mean}]}
+
+    rows = [row("a", "x", 0.5), row("b", "x", 1.28), row("a", "y", 0.8), row("b", "y", 0.7)]
+    lines, holds = mean_of_rows(rows, 0.9)
+    assert holds and lines == [
+        "| All 2 rows vs x | 0.8000 | the worst is b, 1.2800 | <= 0.90 | PASS |",
+        "| All 2 rows vs y | 0.7483 | the worst is a, 0.8000 | <= 0.90 | PASS |",
+    ]
+    lines, holds = mean_of_rows([*rows, row("c", "y", 1.5)], 0.9)
+    assert not holds and lines[0].endswith("| PASS |") and lines[1].endswith("| FAIL |")
+    lines, holds = mean_of_rows([row("a", "x", None), row("b", "x", 2.0)], 1.0)
+    assert holds and lines == ["| All 2 rows vs x | n/a | n/a | <= 1.00 | INCONCLUSIVE |"]
+
     print("abba_w3.py selftest: OK")
     return 0
 
@@ -349,14 +389,29 @@ def main(argv: Sequence[str]) -> int:
     ap.add_argument("--json-out", help="Optional path to write JSON evaluation report")
     ap.add_argument("--enforce", action="store_true", help="Exit non-zero if final verdict is FAIL")
     ap.add_argument("--tally", metavar="DIR", help="Only count the verdicts in the JSON reports of a directory")
+    ap.add_argument(
+        "--mean", metavar="DIR",
+        help="Only judge the geometric mean of all rows in a directory against --threshold, for each contender",
+    )
     args = ap.parse_args(argv)
 
     if args.selftest:
         return run_selftest()
+    def reports_in(directory: str) -> List[Dict[str, object]]:
+        paths = sorted(pathlib.Path(directory).glob("*.json"))
+        return [json.loads(path.read_text(encoding="utf-8")) for path in paths]
+
     if args.tally:
-        reports = [json.loads(path.read_text(encoding="utf-8")) for path in pathlib.Path(args.tally).glob("*.json")]
-        print(f"\n{tally(reports)}")
+        print(f"\n{tally(reports_in(args.tally))}")
         return 0
+    if args.mean:
+        if args.threshold is None:
+            ap.error("--mean needs --threshold")
+        lines, holds = mean_of_rows(reports_in(args.mean), args.threshold)
+        print("\n".join(lines))
+        if not holds:
+            print(f"::warning title=The mean of all rows is above its threshold::{' '.join(lines)}", file=sys.stderr)
+        return 1 if args.enforce and not holds else 0
 
     if not args.bench_bin or bool(args.contender) == bool(args.base_bin):
         ap.error("--bench-bin and either --contender or --base-bin are required unless --selftest is set")

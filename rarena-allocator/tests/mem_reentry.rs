@@ -8,9 +8,9 @@ use core::{
 use std::{alloc::System, rc::Rc};
 
 use rarena_allocator::mem::{
-  BackingKind, DestroyError, Epoch, EpochOptions, Hybrid, InitError, LocalArena, LocalEpochArena,
-  LocalHybridArena, LocalSlabArena, LocalTlsfArena, MemoryOptions, Options, PurgeMode, Slab,
-  SlabEpoch, SlabTlsf, SyncArena, Tlsf, TlsfEpoch, TlsfOptions,
+  BackingKind, Config, DestroyError, Epoch, EpochOptions, Hybrid, InitError, LocalArena,
+  LocalEpochArena, LocalHybridArena, LocalSlabArena, LocalTlsfArena, MemoryOptions, Options,
+  PurgeMode, Slab, SlabEpoch, SlabTlsf, SyncArena, Tlsf, TlsfEpoch, TlsfOptions,
 };
 
 mod support;
@@ -227,6 +227,102 @@ test_nested_calls!(
       arena.try_reset_epochs().unwrap();
     };
 );
+
+/// Allocates small blocks and fills each one with its number.
+fn small_blocks(arena: &impl Allocator, numbers: core::ops::Range<u64>) -> Vec<NonNull<u64>> {
+  numbers
+    .map(|number| {
+      let block = arena.allocate(SMALL).unwrap().cast::<u64>();
+      // SAFETY: The block is new, and `SMALL` has eight words.
+      unsafe { block.cast::<[u64; 8]>().write([number; 8]) };
+      block
+    })
+    .collect()
+}
+
+/// While an operation waits for `Global`, code that `Global` calls takes blocks out of the drawers of the
+/// same arena, puts others in, and empties them. The operation finds the drawers as they are then.
+#[test]
+fn a_nested_call_changes_what_lies_at_hand() {
+  trait Stir {
+    fn stir(&self);
+  }
+
+  impl<C: Config> Stir for LocalArena<'static, C> {
+    fn stir(&self) {
+      // More than lie at hand, and in between the drawers go back to the pages.
+      let blocks = small_blocks(self, 100..120);
+      for (number, block) in (100..).zip(blocks) {
+        if number == 110 {
+          self.purge(PurgeMode::ToPool);
+        }
+        // SAFETY: The block is live and has its number in it.
+        unsafe {
+          assert_eq!(block.cast::<[u64; 8]>().read(), [number; 8]);
+          self.deallocate(block.cast(), SMALL);
+        }
+      }
+    }
+  }
+
+  thread_local! {
+    static STIRRED: RefCell<Option<Rc<dyn Stir>>> = const { RefCell::new(None) };
+  }
+
+  fn hook() {
+    STIRRED.with_borrow(|arena| arena.as_ref().unwrap().stir());
+  }
+
+  fn check<C: Config>(capacity: usize) {
+    let arena = Rc::new(LocalArena::<C>::try_new(options(capacity)).unwrap());
+    STIRRED.set(Some(Rc::clone(&arena) as Rc<dyn Stir>));
+    let mut live = small_blocks(&*arena, 0..10);
+    let grown = small_blocks(&*arena, 10..11).remove(0);
+    for block in small_blocks(&*arena, 11..16) {
+      // SAFETY: The block is live, and nobody else frees it.
+      unsafe { arena.deallocate(block.cast(), SMALL) };
+    }
+    assert_eq!(arena.stats().slab().unwrap().cached_slots(), 5);
+
+    ON_ALLOC_HOOK.set(Some(hook));
+    let large = arena.allocate(LARGE).unwrap().cast::<u8>();
+    assert!(ON_ALLOC_HOOK.get().is_none(), "nobody has called the hook");
+    // This block leaves the arena, and its slot comes back after the nested call.
+    ON_ALLOC_HOOK.set(Some(hook));
+    // SAFETY: The block is live with the old layout.
+    let grown = unsafe { arena.grow(grown.cast(), SMALL, LARGE) }.unwrap();
+    assert!(ON_ALLOC_HOOK.get().is_none(), "nobody has called the hook");
+    // SAFETY: Both blocks are live with this layout. The first bytes of the second have come along.
+    unsafe {
+      assert_eq!(grown.cast::<[u64; 8]>().read(), [10; 8]);
+      for block in [large, grown.cast()] {
+        ON_DEALLOC_HOOK.set(Some(hook));
+        arena.deallocate(block, LARGE);
+        assert!(
+          ON_DEALLOC_HOOK.get().is_none(),
+          "nobody has called the hook"
+        );
+      }
+    }
+    assert_eq!(arena.stats().total_live_allocs(), 10);
+
+    // A block that lay at hand twice would have two numbers now.
+    live.extend(small_blocks(&*arena, 10..60));
+    for (number, block) in (0..).zip(live) {
+      // SAFETY: The block is live and has its number in it.
+      unsafe {
+        assert_eq!(block.cast::<[u64; 8]>().read(), [number; 8]);
+        arena.deallocate(block.cast(), SMALL);
+      }
+    }
+    STIRRED.take();
+    assert!(Rc::into_inner(arena).unwrap().try_destroy().is_ok());
+  }
+
+  check::<Fallback<Slab>>(256 * 1024);
+  check::<Fallback<Classes<Pages4K<Hybrid>, Small4K>>>(12 * 4096);
+  check::<Fallback<Bits<Slab>>>(256 * 1024);
+}
 
 #[test]
 fn r64_global_to_global_realloc_failure_increments_failed_and_oom() {

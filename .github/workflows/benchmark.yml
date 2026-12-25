@@ -71,7 +71,7 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-bench-check-
       - name: Compile all benchmarks
         run: cargo bench -p rarena-allocator --all-features --benches --no-run
-      - name: Verify W1-W6 and O1-O4 portable checksums, op-counters, and negative controls
+      - name: Verify W1-W7 and O1-O4 portable checksums, op-counters, and negative controls
         shell: bash
         run: |
           set -euo pipefail
@@ -81,6 +81,7 @@ jobs:
           cargo bench -p rarena-allocator --bench w4_tlsf -- --verify
           cargo bench -p rarena-allocator --bench w5_overaligned -- --verify
           cargo bench -p rarena-allocator --bench w6_concurrent -- --verify
+          cargo bench -p rarena-allocator --bench w7_reuse -- --verify
           cargo bench -p rarena-allocator --no-default-features --features offset,std --bench offset_perf -- --verify
       - name: Selftest benchmark Python evaluators
         if: matrix.label == 'ubuntu-x86_64'
@@ -92,8 +93,8 @@ jobs:
           python3 ci/check_nometrics_parity.py --selftest
           python3 ci/check_offset_callgrind.py --selftest
 
-  w1-w2-abba:
-    name: w1-w2-abba (${{ matrix.label }})
+  w1-w2-w7-abba:
+    name: w1-w2-w7-abba (${{ matrix.label }})
     strategy:
       fail-fast: false
       matrix:
@@ -122,7 +123,7 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-w1-w2-reg-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-w1-w2-reg-
-      - name: Build W1 and W2 benchmark binaries
+      - name: Build W1, W2 and W7 benchmark binaries
         shell: bash
         run: |
           set -euo pipefail
@@ -130,8 +131,11 @@ jobs:
             | python3 -c 'import json,sys; exes=[m["executable"] for line in sys.stdin if (m:=json.loads(line)).get("reason")=="compiler-artifact" and m.get("executable") and m.get("target",{}).get("name")=="w1_slab"]; assert exes, "w1_slab binary not found"; print(exes[-1])')"
           w2_bin="$(cargo bench -p rarena-allocator --bench w2_churn --target "${{ matrix.target }}" --no-run --message-format=json \
             | python3 -c 'import json,sys; exes=[m["executable"] for line in sys.stdin if (m:=json.loads(line)).get("reason")=="compiler-artifact" and m.get("executable") and m.get("target",{}).get("name")=="w2_churn"]; assert exes, "w2_churn binary not found"; print(exes[-1])')"
+          w7_bin="$(cargo bench -p rarena-allocator --bench w7_reuse --target "${{ matrix.target }}" --no-run --message-format=json \
+            | python3 -c 'import json,sys; exes=[m["executable"] for line in sys.stdin if (m:=json.loads(line)).get("reason")=="compiler-artifact" and m.get("executable") and m.get("target",{}).get("name")=="w7_reuse"]; assert exes, "w7_reuse binary not found"; print(exes[-1])')"
           echo "W1_BIN=$w1_bin" >> "$GITHUB_ENV"
           echo "W2_BIN=$w2_bin" >> "$GITHUB_ENV"
+          echo "W7_BIN=$w7_bin" >> "$GITHUB_ENV"
       - name: Run W1 and W2 ABBA contender gates (mimalloc3, jemalloc + informational rlsf, system, bitmap)
         shell: bash
         env:
@@ -174,12 +178,42 @@ jobs:
           python3 ci/abba_w3.py --tally "$RUNNER_TEMP/w1-w2" | tee -a "$RUNNER_TEMP/w1-w2/summary.md"
           cat "$RUNNER_TEMP/w1-w2/summary.md" >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
-      - name: Upload W1 and W2 ABBA artifacts
+      # No row may be above 1.05, and all of them together not above 1.00.
+      - name: Run the nine rows of W7 against mimalloc3 and jemalloc
+        if: ${{ !cancelled() && env.W7_BIN != '' }}
+        shell: bash
+        env:
+          BLOCKS: ${{ inputs.blocks || '10' }}
+          SAMPLES: ${{ inputs.samples || '100' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/w7"
+          {
+            echo "## W7 ABBA Results: blocks that are used again (${{ matrix.label }})"
+            echo ""
+            echo "CPU: $(bash ci/cpu_model.sh)"
+            echo ""
+            echo "| Comparison | Geom Mean | 95% CI | Gate | Verdict |"
+            echo "| :--- | :---: | :---: | :---: | :---: |"
+          } | tee "$RUNNER_TEMP/w7/summary.md"
+          rc=0
+          for contender in mimalloc3 jemalloc; do
+            for row in own-512 own-4096 small-4096 queue-1024 burst-32 burst-1000 deep-10000 fifo-10000 random-10000; do
+              python3 ci/abba_w3.py --bench-bin "$W7_BIN" --workload W7_reuse --label "W7[$row]" --variant "$row" --contender "$contender" --threshold 1.05 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w7/$row-$contender.json" $ENFORCE | tee -a "$RUNNER_TEMP/w7/summary.md" || rc=1
+            done
+          done
+          python3 ci/abba_w3.py --mean "$RUNNER_TEMP/w7" --threshold 1.00 $ENFORCE | tee -a "$RUNNER_TEMP/w7/summary.md" || rc=1
+          python3 ci/abba_w3.py --tally "$RUNNER_TEMP/w7" | tee -a "$RUNNER_TEMP/w7/summary.md"
+          cat "$RUNNER_TEMP/w7/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+      - name: Upload W1, W2 and W7 ABBA artifacts
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
-          name: w1-w2-abba-${{ matrix.label }}
-          path: ${{ runner.temp }}/w1-w2/
+          name: w1-w2-w7-abba-${{ matrix.label }}
+          path: |
+            ${{ runner.temp }}/w1-w2/
+            ${{ runner.temp }}/w7/
           retention-days: 30
 
   w3-abba:

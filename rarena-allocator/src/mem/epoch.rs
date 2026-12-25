@@ -810,7 +810,7 @@ impl<C: Config> EpochEngine<C> {
 impl<C: Config> EpochEngine<C> {
   /// Validate the full bootstrap. A lazy arena must still be able to create one chunk.
   pub(crate) fn layout(usable_len: usize, opts: EpochOptions) -> Result<MetadataLayout, InitError> {
-    let layout = MetadataLayout::for_granules(C::GRANULE_SHIFT, usable_len, 1)?;
+    let layout = MetadataLayout::for_granules(C::GRANULE_SHIFT, usable_len, 1, None)?;
     if Self::min_span_granules(opts)? > layout.num_span_granules() as usize {
       return Err(InitError::CapacityTooSmall);
     }

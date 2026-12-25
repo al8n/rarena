@@ -335,7 +335,6 @@ pub(crate) const fn check_config<C: Config>() -> Result<(), ConfigError> {
   if !<SlabOf<C> as Engine<C>>::PRESENT {
     return Ok(());
   }
-  let bitmap = C::SLOT_TRACKER.is_bitmap();
   let slots = C::SIZE_CLASSES;
   if slots.is_empty() || slots.len() > MAX_SLAB_CLASSES {
     return Err(ConfigError::ClassCount);
@@ -353,13 +352,9 @@ pub(crate) const fn check_config<C: Config>() -> Result<(), ConfigError> {
     if i > 0 && s <= slots[i - 1] {
       return Err(ConfigError::ClassesNotIncreasing);
     }
+    // A page can have bits in front of its slots or not, whatever tracker this configuration names.
     let align = slot_align(s, page_size);
-    let cap = if bitmap {
-      max_bitmap_slots(page_size, s, align)
-    } else {
-      page_size / s
-    };
-    if cap < 2 {
+    if page_size / s < 2 || max_bitmap_slots(page_size, s, align) < 2 {
       return Err(ConfigError::ClassAboveHalfGranule);
     }
     i += 1;
@@ -402,7 +397,13 @@ pub(crate) struct ClassGeom {
   pub(crate) slot_cap: u32,
   pub(crate) data_origin: u32,
   pub(crate) magic_mul: u64,
+  /// The part of the table by size that is for this class.
+  #[allow(
+    dead_code,
+    reason = "only the shards of a shared arena have such a table"
+  )]
   pub(crate) lut_start: u16,
+  #[allow(dead_code, reason = "as above")]
   pub(crate) lut_end: u16,
   pub(crate) l1_words: u8,
   pub(crate) tier: BitmapTier,
