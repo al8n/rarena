@@ -74,6 +74,10 @@ pub trait HasTlsf: Engines {}
 pub trait HasEpoch: Engines {}
 
 /// Slots of fixed sizes, for small objects.
+///
+/// A [`LocalArena`](super::LocalArena) keeps the blocks that were freed last at hand, up to 64 of each size
+/// class, and gives them out again first. It refuses nothing for them, because they go back to their pages
+/// before. [`SlabStats`](super::SlabStats) counts them, and `purge` takes them back at once.
 pub struct Slab;
 
 impl sealed::Sealed for Slab {}

@@ -5,7 +5,7 @@ Three trees are built: this one, a copy whose metrics are stripped from the sour
 base. Each row of `ROWS` must
 - take the same number of instructions as the stripped copy (`NoMetrics` costs nothing),
 - take at most 1.02 times the instructions of the merge base, without and with metrics, unless this tree has
-  a higher ceiling for it than the merge base has,
+  another ceiling for it than the merge base,
 - stay below its ceiling.
 With metrics, the bench also has to say how many allocations they have counted.
 """
@@ -45,8 +45,8 @@ class Row:
 
 # A ceiling is the count on `main`, plus 1%, rounded up to a thousand. The merge base lets 2% pass, so
 # without ceilings a row could rise with every pull request. The 1% is for glibc, which picks its
-# `memcpy` by the processor. Raising one is a decision: it gets a commit that says what it buys, and in that
-# pull request the new ceiling alone holds the row.
+# `memcpy` by the processor. A new one is a decision: it gets a commit that says what it buys, and in that
+# pull request the ceiling alone holds the row.
 ROWS = (
     Row("W1[Freelist]", "w1_slab", "rarena_w1_freelist_hot", "--callgrind", 146_000, 196_000),
     Row("W1[Bitmap]", "w1_slab", "rarena_w1_bitmap_hot", "--callgrind-bitmap", 205_000, 213_000),
@@ -562,17 +562,17 @@ def ceilings_of_tree(root: pathlib.Path) -> dict[tuple[str, str], int]:
     return ceilings(module.ROWS)
 
 
-def raised(ours: Mapping[tuple[str, str], int], theirs: Mapping[tuple[str, str], int]) -> set[tuple[str, str]]:
-    """The rows and variants that have a higher ceiling here than in the merge base."""
-    return {key for key, ceiling in ours.items() if ceiling > theirs.get(key, ceiling)}
+def decided(ours: Mapping[tuple[str, str], int], theirs: Mapping[tuple[str, str], int]) -> set[tuple[str, str]]:
+    """The rows and variants that have another ceiling here than in the merge base."""
+    return {key for key, ceiling in ours.items() if ceiling != theirs.get(key, ceiling)}
 
 
 def judge(
     rows: Sequence[Row], head: Counts, stripped: Counts, base: Counts, counted: Mapping[str, int],
-    raised: Collection[tuple[str, str]] = (),
+    new_ceilings: Collection[tuple[str, str]] = (),
 ) -> list[Failure]:
     """Every reason to fail. A count that `stripped` or `base` lacks has nothing to be compared with, and
-    one whose ceiling is `raised` is not compared with `base`.
+    one of `new_ceilings` is not compared with `base`.
 
     `counted` has the allocations that the metrics of a row have counted. The instructions do not tell
     whether metrics are on: they can make the compiler inline less, and that can outweigh them.
@@ -594,7 +594,7 @@ def judge(
                 fail(None, f"above the ceiling of {ceiling}")
             if key in stripped and count != stripped[key]:
                 fail("stripped", f"{count - stripped[key]:+d} against the stripped copy")
-            if key in base and key not in raised and count > base[key] * MAX_BASE_RATIO:
+            if key in base and key not in new_ceilings and count > base[key] * MAX_BASE_RATIO:
                 fail("base", f"{count / base[key]:.6f} times the {base[key]} of the merge base")
             if variant == "detailed" and counted.get(row.label, 0) < MIN_COUNTED:
                 fail(None, f"but its metrics have counted {counted.get(row.label, 0)} allocations, so they are not on")
@@ -946,9 +946,9 @@ def run_judge_selftest(repo_root: pathlib.Path) -> None:
 
     def failures(
         changes: Counts = {}, *, stripped: Counts = stripped, base: Counts = head,
-        counted: Mapping[str, int] = everything, raised: Collection[tuple[str, str]] = (),
+        counted: Mapping[str, int] = everything, new_ceilings: Collection[tuple[str, str]] = (),
     ) -> list[tuple[str, str, str | None]]:
-        found = judge(ROWS, {**head, **changes}, stripped, base, counted, raised)
+        found = judge(ROWS, {**head, **changes}, stripped, base, counted, new_ceilings)
         return [(failure.label, failure.variant, failure.other) for failure in found]
 
     assert failures() == []
@@ -958,14 +958,14 @@ def run_judge_selftest(repo_root: pathlib.Path) -> None:
     slower = {hybrid: head[hybrid] * 1021 // 1000}
     assert slower[hybrid] < ROWS[2].ceiling
     assert failures(slower, stripped=stripped | slower) == [(*hybrid, "base")]
-    # Unless its ceiling is raised. That says nothing about the other rows, or about the ceiling itself.
+    # Unless it has a new ceiling. That says nothing about the other rows, or about the ceiling itself.
     ours = ceilings_of_tree(repo_root)
-    assert ours == ceilings(ROWS) and raised(ours, ours) == set() == raised(ours, {})
-    assert raised(ours, ours | {hybrid: ours[hybrid] - 1}) == {hybrid}
-    assert raised(ours, ours | {hybrid: ours[hybrid] + 1}) == set()
-    assert failures(slower, stripped=stripped | slower, raised={hybrid}) == []
+    assert ours == ceilings(ROWS) and decided(ours, ours) == set() == decided(ours, {})
+    for other in (ours[hybrid] - 1, ours[hybrid] + 1):
+        assert decided(ours, ours | {hybrid: other}) == {hybrid}
+    assert failures(slower, stripped=stripped | slower, new_ceilings={hybrid}) == []
     above = {hybrid: ours[hybrid] + 1}
-    assert failures(above, stripped=stripped | above, raised={hybrid}) == [(*hybrid, None)]
+    assert failures(above, stripped=stripped | above, new_ceilings={hybrid}) == [(*hybrid, None)]
     # Equal without metrics, and 5% dearer with them.
     slab = ("W1[Freelist]", "detailed")
     assert failures(base=head | {slab: head[slab] * 100 // 105}) == [(*slab, "base")]
@@ -1085,10 +1085,10 @@ def main(argv: Sequence[str]) -> int:
         for label, (ours, theirs) in sizes.items() if ours != theirs
     ]
     rows = {row.label: row for row in ROWS}
-    decided = raised(ceilings(ROWS), ceilings_of_tree(trees["base"])) if "base" in trees else set()
-    for label, variant in sorted(decided):
-        print(f"{label} {variant}: its ceiling is raised, so it is not compared with the merge base")
-    for failure in judge(ROWS, counts["head"], counts["stripped"], counts["base"], counted, decided):
+    new_ceilings = decided(ceilings(ROWS), ceilings_of_tree(trees["base"])) if "base" in trees else set()
+    for label, variant in sorted(new_ceilings):
+        print(f"{label} {variant}: it has a new ceiling, so the merge base does not judge it")
+    for failure in judge(ROWS, counts["head"], counts["stripped"], counts["base"], counted, new_ceilings):
         errors.append(failure.text)
         if failure.other:
             row = rows[failure.label]
