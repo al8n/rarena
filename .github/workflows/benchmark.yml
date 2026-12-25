@@ -178,9 +178,10 @@ jobs:
           python3 ci/abba_w3.py --tally "$RUNNER_TEMP/w1-w2" | tee -a "$RUNNER_TEMP/w1-w2/summary.md"
           cat "$RUNNER_TEMP/w1-w2/summary.md" >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
-      # No row may be above 1.05, and all of them together not above 1.00. A sample has 100,000 steps, so 25 are
-      # enough. They may vary: some rows go through more memory than the caches hold, which the runner shares
-      # with others, and the medians of the blocks ignore a slow sample.
+      # No row should be above 1.05, and all of them together not above 1.00. On an EPYC 9V74 the rows with
+      # 10,000 blocks can be above it, as the README says. A sample has 100,000 steps, so 25 are enough. They
+      # may vary: some rows go through more memory than the caches hold, which the runner shares with others,
+      # and the medians of the blocks ignore a slow sample.
       - name: Run the nine rows of W7 against mimalloc3 and jemalloc
         if: ${{ !cancelled() && env.W7_BIN != '' }}
         shell: bash

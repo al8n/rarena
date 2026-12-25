@@ -358,8 +358,11 @@ impl Cache {
     }
   }
 
-  fn run<T: W2Target>(&mut self, target: &mut T, steps: usize) {
+  /// Takes so many steps, and returns how often the allocator has refused an object.
+  #[inline(never)]
+  fn run<T: W2Target>(&mut self, target: &mut T, steps: usize) -> usize {
     let Self { table, rng, hand } = self;
+    let mut refused = 0;
     let table_len = table.len();
     let mask = table_len - 1;
     for _ in 0..steps {
@@ -374,6 +377,7 @@ impl Cache {
         if let Ok(ptr) = target.alloc(layout) {
           break ptr;
         }
+        refused += 1;
         let victim = (0..table_len)
           .map(|n| (*hand + n) & mask)
           .find(|&n| table[n].is_some())
@@ -388,6 +392,7 @@ impl Cache {
       }
       table[i] = Some(W2Entry { ptr, layout, tag });
     }
+    refused
   }
 
   fn finish<T: W2Target>(self, target: &mut T) {
@@ -922,7 +927,8 @@ fn run_callgrind_hybrid(detailed: bool) {
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn rarena_w2_full_hot_nometrics(arena: &mut LocalHybridArena<'_>, cache: &mut Cache) {
-  cache.run(arena, W2_STEPS);
+  let refused = cache.run(arena, W2_STEPS);
+  assert_ne!(refused, 0, "callgrind nometrics W2 full");
 }
 
 #[unsafe(no_mangle)]
@@ -931,7 +937,8 @@ pub fn rarena_w2_full_hot_detailed(
   arena: &mut LocalArena<'_, Detailed<Hybrid>>,
   cache: &mut Cache,
 ) {
-  cache.run(arena, W2_STEPS);
+  let refused = cache.run(arena, W2_STEPS);
+  assert_ne!(refused, 0, "callgrind detailed W2 full");
 }
 
 /// The trace that evicts, once the arena is full. How often it refuses changes from one thousand steps to the
