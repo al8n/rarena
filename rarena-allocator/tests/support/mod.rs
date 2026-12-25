@@ -9,7 +9,7 @@ pub mod config;
 #[track_caller]
 pub fn bad_option<A>(made: Result<A, InitError>) -> &'static str {
   match made.err() {
-    Some(InitError::InvalidOptions(option) | InitError::UnsupportedOption(option)) => option.name(),
+    Some(InitError::InvalidOption(option) | InitError::UnsupportedOption(option)) => option.name(),
     other => panic!("no option is wrong: {other:?}"),
   }
 }

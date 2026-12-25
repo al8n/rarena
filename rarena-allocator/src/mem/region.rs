@@ -30,7 +30,7 @@ use crate::page_policy::{HugePageFallback, HugePagePolicy, is_valid_explicit_shi
 const TOO_LONG: InitError = InitError::AllocationFailed(OsError::UNKNOWN);
 
 #[cfg(all(feature = "std", not(target_family = "wasm"), any(unix, windows)))]
-const NO_SUCH_HUGE_PAGE: InitError = InitError::HugePageUnsupported(OsError::UNKNOWN);
+const NO_SUCH_HUGE_PAGE: InitError = InitError::HugePagesUnavailable(OsError::UNKNOWN);
 
 enum RegionBacking {
   ExternalSlice,
@@ -203,7 +203,7 @@ impl Region<'static> {
             Ok(region) => return Ok(region),
             Err(err) if opts.huge_page_fallback() == HugePageFallback::Error => {
               return Err(match err {
-                InitError::AllocationFailed(reason) => InitError::HugePageUnsupported(reason),
+                InitError::AllocationFailed(reason) => InitError::HugePagesUnavailable(reason),
                 err => err,
               });
             }

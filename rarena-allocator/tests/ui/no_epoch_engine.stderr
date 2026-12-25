@@ -32,8 +32,8 @@ note: required by a bound in `LocalArena::<'a, C>::epoch`
 error[E0277]: `Slab` has no epoch engine
   --> tests/ui/no_epoch_engine.rs:15:9
    |
-15 |   local.try_reset_all().unwrap();
-   |         ^^^^^^^^^^^^^ this needs `Epoch`, `TlsfEpoch`, `SlabEpoch` or `Hybrid`
+15 |   local.try_reset_epochs().unwrap();
+   |         ^^^^^^^^^^^^^^^^ this needs `Epoch`, `TlsfEpoch`, `SlabEpoch` or `Hybrid`
    |
    = help: the trait `HasEpoch` is not implemented for `Slab`
 help: the following other types implement trait `HasEpoch`
@@ -50,15 +50,15 @@ help: the following other types implement trait `HasEpoch`
 ...
    | impl<P: TlsfProfile> HasEpoch for Hybrid<P> {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Hybrid<P>`
-note: required by a bound in `LocalArena::<'a, C>::try_reset_all`
+note: required by a bound in `LocalArena::<'a, C>::try_reset_epochs`
   --> src/mem/local.rs
    |
    | impl<'a, C: Config> LocalArena<'a, C> {
 ...
-   |   pub fn try_reset_all(&self) -> Result<(), Busy>
+   |   pub fn try_reset_epochs(&self) -> Result<(), Busy>
    |   where
    |     C::Engines: HasEpoch,
-   |                 ^^^^^^^^ required by this bound in `LocalArena::<'a, C>::try_reset_all`
+   |                 ^^^^^^^^ required by this bound in `LocalArena::<'a, C>::try_reset_epochs`
 
 error[E0277]: `Slab` has no epoch engine
   --> tests/ui/no_epoch_engine.rs:16:18

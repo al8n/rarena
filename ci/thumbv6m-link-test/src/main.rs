@@ -56,8 +56,8 @@ pub extern "C" fn _start() -> ! {
       unsafe { arena.deallocate(block.cast(), layout) };
     }
     arena.advance_epoch();
-    arena.reset_idle();
-    let _ = black_box(arena.try_reset_all());
+    arena.reset_idle_epochs();
+    let _ = black_box(arena.try_reset_epochs());
     let _ = black_box(arena.stats());
     let _ = black_box(arena.purge(PurgeMode::ToPool));
   }

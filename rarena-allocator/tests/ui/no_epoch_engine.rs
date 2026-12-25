@@ -12,7 +12,7 @@ static_arena! { struct Shared: SlabTlsf; }
 fn main() {
   let local = LocalSlabArena::try_new(Options::new()).unwrap();
   local.epoch();
-  local.try_reset_all().unwrap();
+  local.try_reset_epochs().unwrap();
   EpochView::new(Rc::new(local));
   SyncTlsfArena::try_new(Options::new()).unwrap().epoch();
   Scratch.epoch();

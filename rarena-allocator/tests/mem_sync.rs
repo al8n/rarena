@@ -272,7 +272,7 @@ fn all_seven_sync_arenas_14_row_allocator_contract_local_and_foreign() {
   let epoch_eh = EpochView::new(Arc::clone(&epoch_h));
   exercise_14_rows_local_and_foreign(&epoch_h, 17, 128, 9, 1);
   exercise_14_rows_local_and_foreign(&epoch_eh, 5, 4500, 3, 1);
-  epoch_h.try_reset_all().unwrap();
+  epoch_h.try_reset_epochs().unwrap();
   assert_eq!(epoch_h.stats().region_live_allocs(), 0);
   drop(epoch_eh);
   assert!(Arc::into_inner(epoch_h).unwrap().try_destroy().is_ok());
@@ -287,7 +287,7 @@ fn all_seven_sync_arenas_14_row_allocator_contract_local_and_foreign() {
   let te = SyncArena::<Detailed<Pages4K<TlsfEpoch>>>::try_new(base_opts).unwrap();
   exercise_14_rows_local_and_foreign(&te, 64, 512, 32, 16);
   exercise_14_rows_local_and_foreign(&te.epoch(), 1, 9, 1, 1);
-  te.try_reset_all().unwrap();
+  te.try_reset_epochs().unwrap();
   assert_eq!(te.stats().region_live_allocs(), 0);
   assert!(te.try_destroy().is_ok());
 
@@ -300,7 +300,7 @@ fn all_seven_sync_arenas_14_row_allocator_contract_local_and_foreign() {
   assert_eq!(se.stats().epoch().unwrap().epoch_region_live_allocs(), 0);
   exercise_14_rows_local_and_foreign(&se, 24, 128, 16, 8);
   exercise_14_rows_local_and_foreign(&se.epoch(), 1, 3000, 1, 1);
-  se.try_reset_all().unwrap();
+  se.try_reset_epochs().unwrap();
   assert_eq!(se.stats().region_live_allocs(), 0);
   assert!(se.try_destroy().is_ok());
 
@@ -312,7 +312,7 @@ fn all_seven_sync_arenas_14_row_allocator_contract_local_and_foreign() {
   let he = EpochView::new(Arc::clone(&hh));
   exercise_14_rows_local_and_foreign(&hh, 64, 20 * 1024, 32, 8);
   exercise_14_rows_local_and_foreign(&he, 13, 256, 5, 1);
-  hh.try_reset_all().unwrap();
+  hh.try_reset_epochs().unwrap();
   assert_eq!(hh.stats().region_live_allocs(), 0);
   drop(he);
   assert!(Arc::into_inner(hh).unwrap().try_destroy().is_ok());
@@ -407,7 +407,7 @@ fn cross_view_primary_and_epoch_foreign_relocation_and_accounting() {
 
   // SAFETY: `moved_to_epoch` is live with `l512`.
   unsafe { arena.deallocate(moved_to_epoch.ptr, l512) };
-  arena.try_reset_all().unwrap();
+  arena.try_reset_epochs().unwrap();
   let st3 = arena.stats();
   let m = st3.metrics().unwrap();
   assert_eq!(st3.region_live_allocs(), 0);
@@ -832,8 +832,8 @@ fn multithread_tsan_stress_all_seven_arenas() {
             let _ = h.stats();
             let _ = h.purge(PurgeMode::ToPool);
             h.advance_epoch();
-            h.reset_idle();
-            let _ = h.try_reset_all();
+            h.reset_idle_epochs();
+            let _ = h.try_reset_epochs();
           }
         }
         bar.wait();
@@ -846,7 +846,7 @@ fn multithread_tsan_stress_all_seven_arenas() {
     }
   });
 
-  handle.try_reset_all().unwrap();
+  handle.try_reset_epochs().unwrap();
   let _ = handle.purge(PurgeMode::ToPool);
   let st = handle.stats();
   assert_eq!(st.region_live_allocs(), 0);
@@ -1170,7 +1170,7 @@ fn soak_idle_producer_reclamation_pool_and_max_chunks_scavenge() {
       });
     });
 
-    // (i) Automatic scavenge_on_oom WITHOUT calling reset_idle() or purge(): allocate a large
+    // (i) Automatic scavenge_on_oom WITHOUT calling reset_idle_epochs() or purge(): allocate a large
     //     block close to full pool capacity so pool exhaustion forces coalesced scavenge!
     let big_bytes = if cfg!(miri) { 25 * 4096 } else { 6_500_000 };
     let l_big = Layout::from_size_align(big_bytes, 4096).unwrap();
@@ -1181,8 +1181,8 @@ fn soak_idle_producer_reclamation_pool_and_max_chunks_scavenge() {
     // SAFETY: `big` is live with `l_big`.
     unsafe { arena.deallocate(big.cast(), l_big) };
 
-    // (ii) Explicit reset_idle + purge(ToPool) + purge(ReleasePhysical) + Linux RSS drop check.
-    arena.reset_idle();
+    // (ii) Explicit reset_idle_epochs + purge(ToPool) + purge(ReleasePhysical) + Linux RSS drop check.
+    arena.reset_idle_epochs();
     let _ = arena.purge(PurgeMode::ToPool);
     let phys = arena.purge(PurgeMode::ReleasePhysical);
     assert_eq!(
@@ -1434,7 +1434,7 @@ fn soak_cross_size_class_phase_shift_and_span_retirement_unpoisoning() {
       ep_blk.cast::<u8>().as_ptr().write_bytes(0x3B, 3072);
       arena.deallocate(ep_blk.cast(), Layout::from_size_align(3072, 8).unwrap());
     }
-    arena.try_reset_all().unwrap();
+    arena.try_reset_epochs().unwrap();
     let _ = arena.purge(PurgeMode::ToPool);
   }
 
@@ -1533,7 +1533,7 @@ fn peek_only_deallocate_no_adopt_non_auto_reset_cursor_and_tls_lru_eviction() {
   let fresh = ep.allocate(l2k).unwrap();
   // SAFETY: `fresh` is live with `l2k`.
   unsafe { ep.deallocate(fresh.cast(), l2k) };
-  ep.try_reset_all().unwrap();
+  ep.try_reset_epochs().unwrap();
   let _ = ep.purge(PurgeMode::ToPool);
   assert_eq!(ep.stats().region_live_allocs(), 0);
   assert!(ep.try_destroy().is_ok());
@@ -1587,14 +1587,14 @@ fn an_arena_behind_an_arc_is_destroyed_by_its_last_owner() {
   let arena = Arc::into_inner(view.into_arena()).unwrap();
   let l = Layout::from_size_align(64, 8).unwrap();
   let p = arena.allocate(l).unwrap();
-  assert_eq!(arena.try_reset_all().unwrap_err().live_allocs(), 1);
+  assert_eq!(arena.try_reset_epochs().unwrap_err().live_allocs(), 1);
   let busy = arena.try_destroy().unwrap_err();
   assert_eq!(busy.live_allocs(), 1);
 
   let arena = busy.into_arena();
   // SAFETY: `p` is live with `l`.
   unsafe { arena.deallocate(p.cast(), l) };
-  arena.try_reset_all().unwrap();
+  arena.try_reset_epochs().unwrap();
   assert!(arena.try_destroy().is_ok());
 }
 

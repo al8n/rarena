@@ -182,7 +182,7 @@ fn check_14_row_matrix<const TAIL_LIFO: bool, const AUTO_RESET: bool, M: Metrics
   unsafe { arena.deallocate(g13.cast(), l256) };
 
   assert_eq!(arena.stats().region_live_allocs(), 0);
-  assert_eq!(arena.try_reset_all(), Ok(()));
+  assert_eq!(arena.try_reset_epochs(), Ok(()));
 }
 
 #[test]
@@ -269,7 +269,7 @@ fn c4_epoch_lazy_init_max_chunks_tail_growth_and_padding() {
   // Oversize now succeeds when ordinary chunk was retired (initial_chunks=0, release_excess=true).
   let big = arena.allocate(l8k).expect("oversize after retire");
   assert_eq!(arena.stats().epoch().unwrap().owned_oversize_chunks(), 1);
-  let busy = arena.try_reset_all().unwrap_err();
+  let busy = arena.try_reset_epochs().unwrap_err();
   assert_eq!(busy.live_allocs(), 1);
   // SAFETY: big is live with l8k.
   unsafe { arena.deallocate(big.cast(), l8k) };
@@ -624,7 +624,7 @@ fn c5_mmap_prefault_mlock_hugepage_and_physical_purge() {
     )
     .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024));
   match LocalEpochArena::try_new(shift25_error) {
-    Err(InitError::HugePageUnsupported(_)) => {}
+    Err(InitError::HugePagesUnavailable(_)) => {}
     Ok(a) => {
       assert!(a.stats().pool().usable_bytes() >= (32 << 20));
       assert_eq!(a.take_diagnostics().hugepage_fallback_events(), 0);
@@ -645,7 +645,7 @@ fn c5_mmap_prefault_mlock_hugepage_and_physical_purge() {
     .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024));
   assert!(matches!(
     LocalEpochArena::try_new(shift12_error),
-    Err(InitError::HugePageUnsupported(_))
+    Err(InitError::HugePagesUnavailable(_))
   ));
 
   let shift12_regular = Options::new()

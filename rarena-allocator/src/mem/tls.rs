@@ -318,8 +318,8 @@ fn handles_of_every_kind_reach_their_arena() {
   EpochSlot
     .with(|arena| {
       arena.advance_epoch();
-      arena.reset_idle();
-      arena.try_reset_all().unwrap();
+      arena.reset_idle_epochs();
+      arena.try_reset_epochs().unwrap();
     })
     .unwrap();
   assert_eq!(EpochSlot.try_destroy(), Ok(()));

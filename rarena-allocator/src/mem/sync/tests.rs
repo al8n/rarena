@@ -150,13 +150,13 @@ mod unit {
       Options::new()
         .with_sync(SyncOptions::new().with_max_shards(0))
         .validate_sync(),
-      Err(InitError::InvalidOptions(BadOption::new("sync.max_shards")))
+      Err(InitError::InvalidOption(BadOption::new("sync.max_shards")))
     );
     assert_eq!(
       Options::new()
-        .with_sync(SyncOptions::new().with_max_shards(SyncOptions::MAX_DYNAMIC_SHARDS + 1))
+        .with_sync(SyncOptions::new().with_max_shards(SyncOptions::MAX_SHARDS + 1))
         .validate_sync(),
-      Err(InitError::InvalidOptions(BadOption::new("sync.max_shards")))
+      Err(InitError::InvalidOption(BadOption::new("sync.max_shards")))
     );
     assert!(
       Options::new()
@@ -166,7 +166,7 @@ mod unit {
     );
     assert!(
       Options::new()
-        .with_sync(SyncOptions::new().with_max_shards(SyncOptions::MAX_DYNAMIC_SHARDS))
+        .with_sync(SyncOptions::new().with_max_shards(SyncOptions::MAX_SHARDS))
         .validate_sync()
         .is_ok()
     );
@@ -703,7 +703,7 @@ mod loom_models {
       t1.join().unwrap();
       t2.join().unwrap();
 
-      handle.try_reset_all().unwrap();
+      handle.try_reset_epochs().unwrap();
       let st = handle.stats();
       assert_eq!(st.region_live_allocs(), 0);
       assert_eq!(st.epoch().unwrap().epoch_region_live_allocs(), 0);
@@ -934,7 +934,7 @@ mod loom_models {
   }
 
   #[test]
-  fn loom_l6a_try_reset_all_ascending_barrier() {
+  fn loom_l6a_try_reset_epochs_ascending_barrier() {
     check(|| {
       let opts = Options::new()
         .with_memory(
@@ -972,16 +972,19 @@ mod loom_models {
       let p2 = Arc::clone(&phase);
       let t2 = thread::spawn(move || {
         let before = p2.load(Ordering::Acquire);
-        let res = h2.try_reset_all();
+        let res = h2.try_reset_epochs();
         let after = p2.load(Ordering::Acquire);
         if before == 1 && after == 1 {
-          assert!(res.is_err(), "try_reset_all must never succeed while live");
+          assert!(
+            res.is_err(),
+            "try_reset_epochs must never succeed while live"
+          );
         }
       });
 
       t1.join().unwrap();
       t2.join().unwrap();
-      handle.try_reset_all().unwrap();
+      handle.try_reset_epochs().unwrap();
       destroy(handle);
     });
   }
