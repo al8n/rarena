@@ -318,6 +318,10 @@ fn custom_sparse_lut_and_validator_rejections() {
       check_config::<Listed<OneSlotPerPage>>(),
       ConfigError::ClassAboveHalfGranule,
     ),
+    (
+      check_config::<Bits<Listed<OneSlotPerPage>>>(),
+      ConfigError::ClassAboveHalfGranule,
+    ),
     // The default classes go up to 8 KiB.
     (
       check_config::<Granules<Slab, 13>>(),
@@ -328,6 +332,7 @@ fn custom_sparse_lut_and_validator_rejections() {
     assert_eq!(found, Err(expected));
   }
   assert_eq!(check_config::<Listed<SparseCustom4K>>(), Ok(()));
+  assert_eq!(check_config::<Bits<Listed<SparseCustom4K>>>(), Ok(()));
   // Without a slab engine, nobody asks for the classes.
   assert_eq!(
     check_config::<Classes<Pages4K<super::super::Epoch>, EmptyTable>>(),
