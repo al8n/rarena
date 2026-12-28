@@ -142,6 +142,21 @@ pub(crate) fn abs_align_pad(root_addr: usize, cand_off: usize, align: usize) -> 
   Some(if rem == 0 { 0 } else { align - rem })
 }
 
+/// Where `req` granules at this alignment begin in a free run, which is a first granule and a length. `None` if
+/// the run has no room for them. `base` is the address of granule 0.
+#[inline]
+pub(crate) fn place_in_run(
+  (start, len): (u32, u32),
+  req: u32,
+  align: usize,
+  page_shift: u32,
+  base: usize,
+) -> Option<u32> {
+  let pad = abs_align_pad(base, granules_to_bytes(start, page_shift)?, align)?;
+  let place = start.checked_add(u32::try_from(pad >> page_shift).ok()?)?;
+  (place.checked_add(req)? <= start.checked_add(len)?).then_some(place)
+}
+
 /// Returns the number of `InternalMeta` granules needed to hold `desc_count` 64-byte descriptors.
 #[inline]
 pub(crate) const fn meta_granules_for_descriptors(

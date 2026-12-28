@@ -23,9 +23,9 @@ use super::{
   },
   error::{Busy, InitError, OsError},
   footprint::Footprint,
-  granule::has_exact_bin,
+  granule::is_found_at_once,
   local::Resize,
-  math::{bytes_to_granules_ceil, checked_align_up, granule_size, granules_to_bytes, run_for},
+  math::{bytes_to_granules_ceil, checked_align_up, granule_size, granules_to_bytes},
   options::{Metrics, Options, PurgeMode},
   region::Region,
   scrub::{resize_global, scrub},
@@ -1979,9 +1979,11 @@ impl<'a, C: Config> SyncCell<'a, C> {
     if let Ok(block) = alone() {
       return Ok(block);
     }
-    // A pass is no use to a block that does not fit into an empty arena either.
-    let run = run_for(layout, C::GRANULE_SHIFT)
-      .filter(|&run| miss == ShardAllocErr::PoolExhausted && run <= self.num_span_granules)
+    // A pass is no use to a block if the arena does not have as many granules when it is empty.
+    let granules = bytes_to_granules_ceil(layout.size(), C::GRANULE_SHIFT)
+      .filter(|&granules| {
+        miss == ShardAllocErr::PoolExhausted && granules <= self.num_span_granules
+      })
       .ok_or(AllocError)?;
     if !self.scavenge_on_oom {
       return Err(AllocError);
@@ -1991,7 +1993,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
       return Err(AllocError);
     }
     self.pass_after_miss();
-    let block = self.with_whole_bins(run, || {
+    let block = self.with_whole_bins(granules, layout.align(), || {
       if layout.size() >= self.huge_direct_threshold
         && let Ok(block) = alone()
       {
@@ -2008,10 +2010,10 @@ impl<'a, C: Config> SyncCell<'a, C> {
     block
   }
 
-  /// Runs `f`, and a search for `run` granules finds them meanwhile wherever they are.
+  /// Runs `f`, and a search for so many granules at this alignment finds them meanwhile wherever they are.
   #[inline]
-  fn with_whole_bins<R>(&self, run: u32, f: impl FnOnce() -> R) -> R {
-    let whole_bins = !has_exact_bin(run);
+  fn with_whole_bins<R>(&self, granules: u32, align: usize, f: impl FnOnce() -> R) -> R {
+    let whole_bins = !is_found_at_once(granules, align, C::GRANULE_SHIFT);
     if whole_bins {
       self.pool.0.with(|pool| pool.granules.whole_bins += 1);
     }

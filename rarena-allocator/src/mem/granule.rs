@@ -15,9 +15,9 @@ use super::{
   config::Config,
   error::InitError,
   math::{
-    MAX_GRANULES, abs_align_pad, bytes_to_granules_ceil, checked_align_up, descriptor_granules,
+    MAX_GRANULES, bytes_to_granules_ceil, checked_align_up, descriptor_granules,
     granule_range_bytes, granule_size, granules_to_bytes, is_valid_page_shift,
-    meta_granules_for_descriptors, metas_per_granule,
+    meta_granules_for_descriptors, metas_per_granule, place_in_run,
   },
   scrub::scrub,
 };
@@ -318,6 +318,13 @@ pub(crate) const fn has_exact_bin(len: u32) -> bool {
   len <= 15
 }
 
+/// Whether the quick search for so many granules at this alignment finds a place whenever there is one. Then the
+/// search with whole bins has nothing to add.
+#[inline]
+pub(crate) const fn is_found_at_once(req: u32, align: usize, page_shift: u32) -> bool {
+  has_exact_bin(req) && align <= granule_size(page_shift)
+}
+
 /// Precondition on every call is a run length in 1..=MAX_GRANULES.
 #[inline]
 pub(crate) fn map_granule_insert(len: u32) -> GranuleBin {
@@ -426,6 +433,17 @@ impl RunIndex {
     let fl = mask.trailing_zeros() as usize;
     let bits = *self.sl_bitmap.get(fl)?;
     (bits != 0).then(|| self.head(GranuleBin::Large(fl, bits.trailing_zeros() as usize)))
+  }
+
+  /// The heads of all bins from that of `len` granules on, whether they have a run or not. Every run of this length
+  /// or more is in one of these bins.
+  pub(crate) fn heads_from(&self, len: u32) -> impl Iterator<Item = u32> + '_ {
+    let (small, large) = match map_granule_insert(len) {
+      GranuleBin::Small(i) => (i, 0),
+      GranuleBin::Large(fl, sl) => (self.small_heads.len(), fl * 8 + sl),
+    };
+    let large = self.large_heads.iter().flatten().skip(large);
+    self.small_heads.iter().skip(small).chain(large).copied()
   }
 }
 
@@ -719,7 +737,7 @@ impl<C: Config> GranulePool<C> {
     self.free_count -= len;
   }
 
-  /// Runs `f` while a search looks at every run that could be long enough.
+  /// Runs `f` while a search looks at every run that could be long enough, or could begin in the right place.
   pub(crate) fn with_whole_bins<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
     self.scan_limit = usize::MAX;
     let result = f(self);
@@ -763,6 +781,35 @@ impl<C: Config> GranulePool<C> {
     None
   }
 
+  /// A free run that has `req` granules at this alignment.
+  ///
+  /// The quick search wants a run that has them wherever it begins. Only the search with whole bins tries the
+  /// shorter ones as well. It finds a run whenever there is one.
+  #[inline]
+  fn find_aligned_span(&self, req: u32, align: usize) -> Option<(u32, u32)> {
+    // The first granule that is aligned well enough can be the last one of so many.
+    let candidates = (align >> C::GRANULE_SHIFT).max(1);
+    let quick = u32::try_from(candidates)
+      .ok()
+      .and_then(|candidates| req.checked_add(candidates - 1))
+      .and_then(|run| self.find_span(run));
+    if quick.is_some() || candidates == 1 || self.scan_limit != usize::MAX {
+      return quick;
+    }
+    self.try_every_run(req, align)
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn try_every_run(&self, req: u32, align: usize) -> Option<(u32, u32)> {
+    let base = self.root_addr().checked_add(self.metadata_bytes())?;
+    self
+      .bins
+      .heads_from(req)
+      .flat_map(|head| self.runs_from(head))
+      .find(|&run| place_in_run(run, req, align, C::GRANULE_SHIFT, base).is_some())
+  }
+
   /// Carve a fresh range. All arithmetic, containment and tag checks precede
   /// unlinking. A failed request never transiently removes a candidate.
   pub(crate) fn alloc_granules_aligned(
@@ -776,24 +823,12 @@ impl<C: Config> GranulePool<C> {
       return None;
     }
     let tag = mode.entry(req)?;
-    let align_g = u32::try_from((align >> C::GRANULE_SHIFT).max(1)).ok()?;
-    let total = req.checked_add(align_g - 1)?;
-    if total > MAX_GRANULES {
-      return None;
-    }
     granules_to_bytes(req, C::GRANULE_SHIFT)?;
-    let (start, found) = self.find_span(total)?;
-    let (rel_start, _) = self.data_range(start, found)?;
+    let (start, found) = self.find_aligned_span(req, align)?;
     let base = self.root_addr().checked_add(self.metadata_bytes())?;
-    let pad = abs_align_pad(base, rel_start, align)?;
-    let prefix = u32::try_from(pad >> C::GRANULE_SHIFT).ok()?;
-    let aligned = start.checked_add(prefix)?;
-    let end = aligned.checked_add(req)?;
-    let found_end = start.checked_add(found)?;
-    if end > found_end {
-      return None;
-    }
+    let aligned = place_in_run((start, found), req, align, C::GRANULE_SHIFT, base)?;
     let span = self.span(aligned, req)?;
+    let (prefix, end, found_end) = (aligned - start, aligned + req, start + found);
 
     self.unlink_run(start, found);
     match mode {

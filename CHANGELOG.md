@@ -86,6 +86,8 @@ takes an allocator can live in one. The feature `mem` is on by default.
   and each of the seven combinations has a name, `LocalHybridArena` for example.
 - A `LocalArena` keeps the small blocks that were freed last at hand and gives them out again first. They go
   back to their pages before it refuses anything, and `SlabStats` counts them.
+- An arena takes back what it keeps without need before it refuses a block. Then a large block finds its place
+  in every free run that has one at its alignment.
 - A type of yours that implements `Config` fixes the rest at compile time: size classes, the length of a
   granule, metrics, and whether a full arena asks the global allocator.
 - `Options` say how an arena is made: capacity, huge pages, pages that are in RAM beforehand, `mlock`, memory
