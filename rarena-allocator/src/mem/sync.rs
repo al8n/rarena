@@ -2387,7 +2387,17 @@ impl<'a, C: Config> SyncCell<'a, C> {
     }
   }
 
-  /// Resizes a block of the caller's shard where it is, under the lock of the shard. `None` leaves it as it was.
+  /// Whether the page map names the generation that a shard has now. For a live block it does: only a shard without
+  /// a block gets another one. The shard that threads share has only one.
+  #[inline]
+  fn has_generation(&self, shard: u16, pagemap_gen: u32) -> bool {
+    self
+      .presence
+      .state(shard)
+      .is_none_or(|state| unpack_presence_gen(state.load(Ordering::Acquire)) == pagemap_gen)
+  }
+
+  /// Resizes a block where it is, under the lock of its shard and no other. `None` leaves it as it was.
   ///
   /// # Safety
   /// `owner` is what the page map says of the live block at `addr`, which belongs to `shard` and fits `old`. The
@@ -2681,9 +2691,19 @@ impl<'a, C: Config> SyncCell<'a, C> {
       return Ok(new_block);
     }
 
-    // Foreign shard resize: never inspect or mutate `owner_shard`'s metadata!
+    // Foreign shard resize. Only the last attempt inspects or mutates `owner_shard`'s metadata, and takes its lock as
+    // the pass before it has done. Until then, the block moves without a wait for the other thread.
     let shard = Some((my_shard, my_gen));
     let region = self.allocate_raw_region_with_shard::<EPOCH_VIEW, false>(new, false, shard);
+    if region.is_err()
+      && self.has_generation(owner_shard, pagemap_gen)
+      // SAFETY: The page map says that the live block at `addr` belongs to `owner_shard`. A refused allocation leaves
+      // every live block where it is.
+      && let Some(block) =
+        unsafe { self.try_in_place_again(owner_shard, owner, addr, old, new, kind) }
+    {
+      return Ok(block);
+    }
     let (new_block, fallback) = match Self::or_from_global(region, new) {
       Ok(v) => v,
       Err(err) => {

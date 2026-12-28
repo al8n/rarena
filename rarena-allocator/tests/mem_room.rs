@@ -154,6 +154,18 @@ fn allocate_layout(allocator: &impl Allocator, layout: Layout) -> Option<Block> 
   Some(Block { ptr: block, layout })
 }
 
+/// `enlarge` in a thread that has allocated nothing in the arena.
+fn enlarge_elsewhere<A: Arena + Sync>(
+  arena: &A,
+  block: Block,
+  size: usize,
+) -> Result<Block, Block> {
+  thread::scope(|scope| {
+    let other = scope.spawn(|| arena.enlarge(block, size));
+    other.join().unwrap()
+  })
+}
+
 macro_rules! impl_arena {
   ($passes:literal: $($name:ident),+ $(,)?) => {$(
     impl Arena for $name<'static> {
@@ -315,6 +327,11 @@ test_for!(
     shared_tlsf_epoch SyncTlsfEpochArena,
     shared_hybrid SyncHybridArena;
   a_block_grows_into_what_another_thread_has_freed:
+    shared_tlsf SyncTlsfArena,
+    shared_slab_tlsf SyncSlabTlsfArena,
+    shared_tlsf_epoch SyncTlsfEpochArena,
+    shared_hybrid SyncHybridArena;
+  a_block_of_another_thread_grows_where_it_is:
     shared_tlsf SyncTlsfArena,
     shared_slab_tlsf SyncSlabTlsfArena,
     shared_tlsf_epoch SyncTlsfEpochArena,
@@ -780,6 +797,33 @@ fn a_block_that_can_grow_does_not_leave_the_arena<A: Arena>() {
     after.in_place_grow_hits()
   );
   for block in rest.into_iter().chain([moved]) {
+    arena.free(block);
+  }
+  assert_eq!(arena.stats().total_live_allocs(), 0);
+}
+
+/// A block lies in the shard of one thread, and another one makes it larger. Only the memory behind it is free, or
+/// the rest of its own slot.
+fn a_block_of_another_thread_grows_where_it_is<A: Arena + Sync>() {
+  const SIZE: usize = 10 * KIB;
+  let arena = A::try_new(single_granules(MIB)).unwrap();
+  let small = arena.alloc(17).unwrap();
+  let mut blocks = arena.fill(SIZE);
+  let (block, behind) = (blocks.remove(0), blocks.remove(0));
+  assert!(behind.addr() - block.addr() < SIZE + 64);
+  arena.free(behind);
+  for (block, size) in [(small, 20), (block, 2 * SIZE)] {
+    let (addr, old) = (block.addr(), block.layout.size());
+    block.mark();
+    let Ok(block) = enlarge_elsewhere(&arena, block, size) else {
+      panic!("there is room for {size} bytes");
+    };
+    assert_eq!(block.addr(), addr);
+    assert!(block.is_marked(old));
+    block.mark();
+    blocks.push(block);
+  }
+  for block in blocks {
     arena.free(block);
   }
   assert_eq!(arena.stats().total_live_allocs(), 0);

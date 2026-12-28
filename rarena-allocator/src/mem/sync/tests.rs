@@ -933,6 +933,79 @@ mod loom_models {
     during_a_pass(epoch_handle, free_and_take);
   }
 
+  /// The arena is one span, and two blocks fill it. While its neighbour is freed, the first one grows in a thread
+  /// that has no part in its shard.
+  #[test]
+  fn loom_l5f_a_block_of_another_shard_grows_while_its_neighbour_is_freed() {
+    const SMALL: Layout = Layout::new::<[u64; 125]>();
+    const LARGE: Layout = Layout::new::<[u64; 375]>();
+    const TAG: u64 = 0x1122_3344_5566_7788;
+
+    /// The neighbour is freed by the thread that has the shard, or by one more that has not.
+    fn model(by_the_owner: bool) {
+      check(move || {
+        let opts = Options::new()
+          .with_memory(
+            MemoryOptions::new()
+              .with_backing(BackingKind::AlignedHeap)
+              .with_virtual_capacity(3 * 4096),
+          )
+          .with_tlsf(
+            TlsfOptions::new()
+              .with_span_size(4096)
+              .with_huge_direct_threshold(4096),
+          )
+          .with_sync(SyncOptions::new().with_max_shards(1));
+        let handle: Handle<Pages4K<Tlsf>> = Arc::new(SyncArena::try_new(opts).unwrap());
+        let block = SendPtr(handle.allocate(SMALL).unwrap().cast());
+        let neighbour = SendPtr(handle.allocate(LARGE).unwrap().cast());
+        // SAFETY: The block is new, and has as many words as its layout.
+        unsafe { block.ptr().cast::<u64>().add(124).write(TAG) };
+        let freed = Arc::new(AtomicBool::new(false));
+
+        let free = {
+          let (handle, freed) = (handle.clone(), Arc::clone(&freed));
+          move || {
+            // SAFETY: The neighbour is live, and nobody else frees it.
+            unsafe { handle.deallocate(neighbour.ptr(), LARGE) };
+            freed.store(true, Ordering::Release);
+          }
+        };
+        let grow = {
+          let handle = handle.clone();
+          move || {
+            // SAFETY: The block is live until it has grown, and it is known to this thread alone.
+            let grow = || unsafe { handle.grow(block.ptr(), SMALL, LARGE) };
+            let grown = grow().or_else(|_| {
+              while !freed.load(Ordering::Acquire) {
+                thread::yield_now();
+              }
+              grow()
+            });
+            let grown: NonNull<u8> = grown.expect("the memory behind the block is free").cast();
+            assert_eq!(grown, block.ptr());
+            // SAFETY: The block is live, and the word was written before it has grown.
+            unsafe {
+              assert_eq!(grown.cast::<u64>().add(124).read(), TAG);
+              handle.deallocate(grown, LARGE);
+            }
+          }
+        };
+        let grow = thread::spawn(grow);
+        if by_the_owner {
+          free();
+          drop(free);
+        } else {
+          thread::spawn(free).join().unwrap();
+        }
+        grow.join().unwrap();
+        destroy(handle);
+      });
+    }
+    model(true);
+    model(false);
+  }
+
   #[test]
   fn loom_l6a_try_reset_epochs_ascending_barrier() {
     check(|| {
