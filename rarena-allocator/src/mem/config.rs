@@ -723,7 +723,7 @@ macro_rules! tlsf_profile {
 
 #[cfg(target_pointer_width = "64")]
 tlsf_profile! {
-  /// Blocks of almost 8 GiB, 32 classes for each power of two, and 7,288 bytes for the engine. The
+  /// Blocks of almost 8 GiB, 32 classes for each power of two, and 7,296 bytes for the engine. The
   /// alignment of a block is at least 16 bytes.
   pub FullTlsf: 5, 32, 16, 32, 28;
 }
@@ -737,7 +737,7 @@ tlsf_profile! {
 
 #[cfg(target_pointer_width = "64")]
 tlsf_profile! {
-  /// Blocks of almost 512 MiB, 16 classes for each power of two, and 3,176 bytes for the engine. The
+  /// Blocks of almost 512 MiB, 16 classes for each power of two, and 3,184 bytes for the engine. The
   /// alignment of a block is at least 16 bytes.
   pub CompactTlsf: 4, 16, 16, 28, 24;
 }

@@ -193,8 +193,8 @@ mod profile_tests {
     #[cfg(target_pointer_width = "64")]
     {
       let extra = if cfg!(rarena_asan_poison) { 8 } else { 0 };
-      assert_eq!(size_of::<TlsfCore<CompactTlsf>>(), 3_176 + extra);
-      assert_eq!(size_of::<TlsfCore<FullTlsf>>(), 7_288 + extra);
+      assert_eq!(size_of::<TlsfCore<CompactTlsf>>(), 3_184 + extra);
+      assert_eq!(size_of::<TlsfCore<FullTlsf>>(), 7_296 + extra);
       assert_eq!(align_of::<TlsfCore<CompactTlsf>>(), 8);
       assert_eq!(align_of::<TlsfCore<FullTlsf>>(), 8);
     }
@@ -204,8 +204,8 @@ mod profile_tests {
       let alignment = align_of::<u64>().max(align_of::<usize>());
       let extra = usize::from(cfg!(rarena_asan_poison));
       let aligned_size = |size: usize| (size + extra + alignment - 1) & !(alignment - 1);
-      assert_eq!(size_of::<TlsfCore<CompactTlsf>>(), aligned_size(1_708));
-      assert_eq!(size_of::<TlsfCore<FullTlsf>>(), aligned_size(3_308));
+      assert_eq!(size_of::<TlsfCore<CompactTlsf>>(), aligned_size(1_712));
+      assert_eq!(size_of::<TlsfCore<FullTlsf>>(), aligned_size(3_312));
       assert_eq!(align_of::<TlsfCore<CompactTlsf>>(), alignment);
       assert_eq!(align_of::<TlsfCore<FullTlsf>>(), alignment);
       assert_eq!(mapping_insert::<FullTlsf>(16), (0, 0));

@@ -991,6 +991,23 @@ impl<P: TlsfProfile, C: Config> SyncTlsfShard<P, C> {
     Ok(block)
   }
 
+  /// `try_allocate_cached` with a look at every free block that could hold this one.
+  #[cold]
+  #[inline(never)]
+  pub(crate) fn allocate_anywhere(
+    &mut self,
+    layout: Layout,
+    zeroed: bool,
+  ) -> Result<NonNull<[u8]>, ShardAllocErr> {
+    if self.core.is_full() {
+      return Err(ShardAllocErr::PoolExhausted);
+    }
+    self.core.look_at_every_block(true);
+    let block = self.try_allocate_cached(layout, zeroed);
+    self.core.look_at_every_block(false);
+    block
+  }
+
   /// Acquires a fresh TLSF span from `pool_lock` and carves `layout` from it.
   #[cold]
   #[inline(never)]
