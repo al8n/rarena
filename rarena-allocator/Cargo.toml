@@ -77,7 +77,7 @@ bumpalo = { version = "3", features = ["allocator-api2"] }
 crc32fast = "1"
 crossbeam-queue = "0.3"
 criterion = "0.8"
-parking_lot = "0.12"
+parking_lot = "0.13"
 rand = "0.10"
 rlsf = "0.2"
 tempfile = "3"
