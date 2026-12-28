@@ -86,7 +86,7 @@ trybuild = "1"
 wg = "1"
 
 [target.'cfg(all(not(miri), not(target_family = "wasm"), any(unix, windows)))'.dev-dependencies]
-mimalloc = { version = "0.1.52", default-features = false }
+mimalloc = { version = "3.7.3", default-features = false }
 
 [target.'cfg(all(not(miri), unix, not(target_family = "wasm"), not(target_os = "android")))'.dev-dependencies]
 tikv-jemallocator = "0.8"
