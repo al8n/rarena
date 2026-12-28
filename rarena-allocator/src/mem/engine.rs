@@ -22,7 +22,7 @@ use super::{
   error::{Busy, InitError},
   granule::GranulePool,
   local::{LocalInner, LocalTlsf, Resize, SliceBackend},
-  math::{checked_align_up, granule_size, run_for},
+  math::{bytes_to_granules_ceil, checked_align_up, granule_size},
   options::{NoMetrics, Options},
   sealed,
   slab::SlabEngine,
@@ -278,9 +278,10 @@ pub trait Engine<C: Config>: Sized {
     Err(AllocError)
   }
 
-  /// The length of a run that would serve this block. `None` if nothing can make the engine hold it.
+  /// The granules that serve this block, if they begin in the right place. `None` if nothing can make the engine
+  /// hold it.
   #[inline(always)]
-  fn run_for(&self, _layout: Layout) -> Option<u32> {
+  fn granules_for(&self, _layout: Layout) -> Option<u32> {
     None
   }
 
@@ -587,7 +588,7 @@ impl<C: Config> Engine<C> for SlabEngine<C> {
     SlabEngine::flush(self, pool);
   }
 
-  fn run_for(&self, layout: Layout) -> Option<u32> {
+  fn granules_for(&self, layout: Layout) -> Option<u32> {
     ClassTable::<C>::class_for_general(layout.size(), layout.align()).map(|_| 1)
   }
 
@@ -683,8 +684,8 @@ impl<P: TlsfProfile, C: Config> Engine<C> for Spans<P, C> {
     self.tlsf.has_empty_spans()
   }
 
-  fn run_for(&self, layout: Layout) -> Option<u32> {
-    run_for(layout, C::GRANULE_SHIFT)
+  fn granules_for(&self, layout: Layout) -> Option<u32> {
+    bytes_to_granules_ceil(layout.size(), C::GRANULE_SHIFT)
   }
 
   #[inline(always)]
@@ -906,8 +907,8 @@ impl<C: Config> Engine<C> for EpochEngine<C> {
     EpochEngine::flush(self, pool);
   }
 
-  fn run_for(&self, layout: Layout) -> Option<u32> {
-    EpochEngine::run_for(self, layout)
+  fn granules_for(&self, layout: Layout) -> Option<u32> {
+    EpochEngine::granules_for(self, layout)
   }
 
   fn advance_epoch(&mut self, pool: &mut GranulePool<C>) {

@@ -283,9 +283,11 @@ impl<C: Config> EpochEngine<C> {
     granules_to_bytes(self.descriptors.meta_granules(), C::GRANULE_SHIFT).unwrap_or(0)
   }
 
-  /// The length of a run that would serve this block. `None` if `max_chunks` rules it out for good.
-  pub(crate) fn run_for(&self, layout: Layout) -> Option<u32> {
-    run_for(layout, C::GRANULE_SHIFT).filter(|&run| self.rules.allow(run, 0))
+  /// The granules that serve this block, if they begin in the right place. `None` if `max_chunks` rules it out for
+  /// good.
+  pub(crate) fn granules_for(&self, layout: Layout) -> Option<u32> {
+    bytes_to_granules_ceil(layout.size(), C::GRANULE_SHIFT)
+      .filter(|&count| self.rules.allow(count, 0))
   }
 
   /// Fresh slots start detached. Validate the first allocation, if present,

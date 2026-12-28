@@ -15,7 +15,7 @@ use crate::mem::{
   config::{Config, TlsfProfile},
   engine::{Engine, EpochOf, Hybrid, SlabOf, SpansOf},
   error::{Busy, InitError},
-  granule::{GranulePool, MetadataLayout, PageMapEntry, PageOwner, has_exact_bin},
+  granule::{GranulePool, MetadataLayout, PageMapEntry, PageOwner, is_found_at_once},
   math::{granule_size, granules_to_bytes},
   options::{Metrics, Options, PurgeMode},
   region::Region,
@@ -185,16 +185,16 @@ impl<'a, C: Config> LocalInner<'a, C> {
     if !EPOCH_VIEW && let Ok(block) = self.spans.allocate_alone(&mut self.pool, layout, zeroed) {
       return Ok(block);
     }
-    let run = if EPOCH_VIEW {
-      self.epoch.run_for(layout)
+    let granules = if EPOCH_VIEW {
+      self.epoch.granules_for(layout)
     } else if Self::SPANS {
-      self.spans.run_for(layout)
+      self.spans.granules_for(layout)
     } else {
-      self.slab.run_for(layout)
+      self.slab.granules_for(layout)
     };
-    // The caches stay if the block does not fit into an empty arena either.
-    let run = run
-      .filter(|&run| run <= self.pool.num_span_granules())
+    // The caches stay if the arena does not have as many granules when it is empty.
+    let granules = granules
+      .filter(|&granules| granules <= self.pool.num_span_granules())
       .ok_or(AllocError)?;
     // What one engine keeps can be all that a request of another one needs.
     let free = self.pool.free_granule_count();
@@ -205,7 +205,8 @@ impl<'a, C: Config> LocalInner<'a, C> {
       self.counts.diagnostics.record_scavenge();
     }
     // Without a new granule, only a longer search can find something that was not there before.
-    if self.pool.free_granule_count() == free && has_exact_bin(run) {
+    let at_once = is_found_at_once(granules, layout.align(), C::GRANULE_SHIFT);
+    if at_once && self.pool.free_granule_count() == free {
       return Err(AllocError);
     }
     let Self {

@@ -26,9 +26,9 @@ use super::super::{
     has_exact_bin, map_granule_insert, map_granule_search,
   },
   math::{
-    MAX_GRANULES, abs_align_pad, bytes_to_granules_ceil, checked_align_up, descriptor_granules,
+    MAX_GRANULES, bytes_to_granules_ceil, checked_align_up, descriptor_granules,
     granule_range_bytes, granule_size, granules_to_bytes, is_valid_page_shift,
-    meta_granules_for_descriptors, metas_per_granule,
+    meta_granules_for_descriptors, metas_per_granule, place_in_run,
   },
 };
 
@@ -388,7 +388,8 @@ pub(crate) struct SyncGranulePool<C> {
   bins: RunIndex,
   free_count: u32,
   /// The threads that make their last attempt. While there is one, a search looks at all runs of a bin,
-  /// and not only at the first ones.
+  /// and not only at the first ones, and for a larger alignment at every run that could begin in the
+  /// right place.
   pub(crate) whole_bins: u32,
   #[cfg(rarena_asan_poison)]
   poison: bool,
@@ -689,6 +690,35 @@ impl<C: Config> SyncGranulePool<C> {
     None
   }
 
+  /// A free run that has `req` granules at this alignment.
+  ///
+  /// The quick search wants a run that has them wherever it begins. Only a thread that makes its last attempt tries
+  /// the shorter ones as well. It finds a run whenever there is one.
+  #[inline]
+  fn find_aligned_span(&self, req: u32, align: usize) -> Option<(u32, u32)> {
+    // The first granule that is aligned well enough can be the last one of so many.
+    let candidates = (align >> C::GRANULE_SHIFT).max(1);
+    let quick = u32::try_from(candidates)
+      .ok()
+      .and_then(|candidates| req.checked_add(candidates - 1))
+      .and_then(|run| self.find_span(run));
+    if quick.is_some() || candidates == 1 || self.whole_bins == 0 {
+      return quick;
+    }
+    self.try_every_run(req, align)
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn try_every_run(&self, req: u32, align: usize) -> Option<(u32, u32)> {
+    let base = self.root_addr().checked_add(self.metadata_bytes())?;
+    self
+      .bins
+      .heads_from(req)
+      .flat_map(|head| self.runs_from(head))
+      .find(|&run| place_in_run(run, req, align, C::GRANULE_SHIFT, base).is_some())
+  }
+
   /// Unlinks an aligned run of `req` granules, leaving its `PageMap` entries `Unassigned` until
   /// the caller commits and publishes ownership via `publish_span_tag`.
   pub(crate) fn alloc_untagged_aligned(&mut self, req: u32, align: usize) -> Option<Span> {
@@ -696,24 +726,12 @@ impl<C: Config> SyncGranulePool<C> {
     if req > self.free_count || req == 0 || !align.is_power_of_two() {
       return None;
     }
-    let align_g = u32::try_from((align >> C::GRANULE_SHIFT).max(1)).ok()?;
-    let total = req.checked_add(align_g - 1)?;
-    if total > MAX_GRANULES {
-      return None;
-    }
     granules_to_bytes(req, C::GRANULE_SHIFT)?;
-    let (start, found) = self.find_span(total)?;
-    let (rel_start, _) = self.data_range(start, found)?;
+    let (start, found) = self.find_aligned_span(req, align)?;
     let base = self.root_addr().checked_add(self.metadata_bytes())?;
-    let pad = abs_align_pad(base, rel_start, align)?;
-    let prefix = u32::try_from(pad >> C::GRANULE_SHIFT).ok()?;
-    let aligned = start.checked_add(prefix)?;
-    let end = aligned.checked_add(req)?;
-    let found_end = start.checked_add(found)?;
-    if end > found_end {
-      return None;
-    }
+    let aligned = place_in_run((start, found), req, align, C::GRANULE_SHIFT, base)?;
     let span = self.span(aligned, req)?;
+    let (prefix, end, found_end) = (aligned - start, aligned + req, start + found);
 
     self.unlink_run(start, found);
     if prefix != 0 {
