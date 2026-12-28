@@ -2140,44 +2140,20 @@ impl<'a, C: Config> SyncCell<'a, C> {
     spans.allocate_fresh(&self.pool.0, pagemap_gen, shard_idx, layout, zeroed)
   }
 
-  /// Internal raw allocation helper trying region view first, then `Global` if `FALLBACK_GLOBAL`
-  /// (with zero locks held).
+  /// The new place of a block that moves: what the region has given, or else one from `Global`, which the flag
+  /// says. No lock is held.
   #[inline]
-  fn allocate_raw_view<const EPOCH_VIEW: bool>(
-    &self,
+  fn or_from_global(
+    region: Result<NonNull<[u8]>, AllocError>,
     layout: Layout,
-    zeroed: bool,
   ) -> Result<(NonNull<[u8]>, bool), AllocError> {
-    self.allocate_raw_view_with_shard::<EPOCH_VIEW>(layout, zeroed, None)
-  }
-
-  #[inline]
-  fn allocate_raw_view_with_shard<const EPOCH_VIEW: bool>(
-    &self,
-    layout: Layout,
-    zeroed: bool,
-    bound_shard: Option<(u16, u32)>,
-  ) -> Result<(NonNull<[u8]>, bool), AllocError> {
-    if let Ok(block) =
-      self.allocate_raw_region_with_shard::<EPOCH_VIEW, false>(layout, zeroed, bound_shard)
-    {
-      return Ok((block, false));
-    }
-    if Self::FALLBACK_GLOBAL {
-      let res = if zeroed {
-        Global.allocate_zeroed(layout)
-      } else {
-        Global.allocate(layout)
-      };
-      if let Ok(block) = res {
-        if zeroed {
-          // SAFETY: Newly returned `Global` slice belongs exclusively to the caller.
-          unsafe { block.cast::<u8>().as_ptr().write_bytes(0, block.len()) };
-        }
-        return Ok((block, true));
+    match region {
+      Ok(block) => Ok((block, false)),
+      Err(AllocError) if Self::FALLBACK_GLOBAL => {
+        Global.allocate(layout).map(|block| (block, true))
       }
+      Err(AllocError) => Err(AllocError),
     }
-    Err(AllocError)
   }
 
   #[inline]
@@ -2411,6 +2387,111 @@ impl<'a, C: Config> SyncCell<'a, C> {
     }
   }
 
+  /// Resizes a block of the caller's shard where it is, under the lock of the shard. `None` leaves it as it was.
+  ///
+  /// # Safety
+  /// `owner` is what the page map says of the live block at `addr`, which belongs to `shard` and fits `old`. The
+  /// layouts are nonempty and satisfy the allocator contract for `kind`.
+  #[inline(always)]
+  unsafe fn try_in_place(
+    &self,
+    shard: u16,
+    owner: SyncPageOwner,
+    addr: usize,
+    old: Layout,
+    new: Layout,
+    kind: Resize,
+  ) -> Option<NonNull<[u8]>> {
+    self.shards.as_slice().get(shard as usize)?.lock.with(
+      #[inline(always)]
+      |inner| {
+        let prev_phys = if Self::METRICS_ENABLED {
+          match owner {
+            // SAFETY: Live allocation owned by `shard`.
+            SyncPageOwner::SmallSlab { desc_id, .. } => unsafe {
+              inner.engine.slab.usable_len(desc_id, addr)
+            },
+            // SAFETY: Live allocation owned by `shard`.
+            SyncPageOwner::TlsfSpan { desc_id, .. } => unsafe {
+              inner.engine.spans.usable_len(desc_id, addr)
+            },
+            SyncPageOwner::BumpEpoch { .. } => old.size(),
+            SyncPageOwner::HugeSpan { .. } => 0,
+          }
+        } else {
+          0
+        };
+        let in_place = match owner {
+          SyncPageOwner::SmallSlab { desc_id, .. } => {
+            // SAFETY: Live slab slot owned by `shard` fitting `old`.
+            unsafe {
+              inner
+                .engine
+                .slab
+                .resize_in_place(desc_id, addr, old, new, kind)
+            }
+            .map(|b| (b, false))
+          }
+          SyncPageOwner::TlsfSpan { desc_id, .. } => {
+            // SAFETY: Live TLSF block owned by `shard` fitting `old`.
+            unsafe {
+              inner
+                .engine
+                .spans
+                .resize_in_place(desc_id, addr, old, new, kind)
+            }
+            .map(|b| (b, false))
+          }
+          SyncPageOwner::BumpEpoch { desc_id, .. } => {
+            // SAFETY: Live epoch block owned by `shard` fitting `old`.
+            unsafe {
+              inner
+                .engine
+                .epoch
+                .resize_in_place(desc_id, addr, old, new, kind)
+            }
+            .map(|b| (b, true))
+          }
+          SyncPageOwner::HugeSpan { .. } => None,
+        };
+        let (block, tail_lifo_hit) = in_place?;
+        if Self::METRICS_ENABLED {
+          self.global_metrics.apply_net_delta(prev_phys, block.len());
+          inner
+            .metrics
+            .record_region_to_region_realloc(prev_phys, new.size(), block.len());
+          if tail_lifo_hit {
+            inner.metrics.record_tail_lifo_hit();
+          }
+          if new.size() > old.size() {
+            inner.metrics.record_in_place_grow_hit();
+          }
+        }
+        Some(block)
+      },
+    )
+  }
+
+  /// `try_in_place` for a block that has found no other place either. The pass over the shards has given back what
+  /// they kept and what other threads had freed, and that can lie behind the block.
+  ///
+  /// # Safety
+  /// As for `try_in_place`.
+  #[cold]
+  #[inline(never)]
+  unsafe fn try_in_place_again(
+    &self,
+    shard: u16,
+    owner: SyncPageOwner,
+    addr: usize,
+    old: Layout,
+    new: Layout,
+    kind: Resize,
+  ) -> Option<NonNull<[u8]>> {
+    // SAFETY: Forwarded unchanged.
+    unsafe { self.try_in_place(shard, owner, addr, old, new, kind) }
+  }
+
   /// # Safety
   /// Caller upholds the `Allocator::{grow, grow_zeroed, shrink}` contract for `ptr`, `old`, `new`.
   #[inline]
@@ -2485,95 +2566,32 @@ impl<'a, C: Config> SyncCell<'a, C> {
     let (my_shard, my_gen) = self.bind_shard();
 
     if owner_shard == my_shard && pagemap_gen == my_gen {
-      // Try local in-place resize first under `shard[my_shard].lock`.
-      if let Some(slot) = self.shards.as_slice().get(my_shard as usize) {
-        let resized = slot.lock.with(
-          #[inline(always)]
-          |inner| {
-            let prev_phys = if Self::METRICS_ENABLED {
-              match owner {
-                // SAFETY: Live allocation owned by `my_shard`.
-                SyncPageOwner::SmallSlab { desc_id, .. } => unsafe {
-                  inner.engine.slab.usable_len(desc_id, addr)
-                },
-                // SAFETY: Live allocation owned by `my_shard`.
-                SyncPageOwner::TlsfSpan { desc_id, .. } => unsafe {
-                  inner.engine.spans.usable_len(desc_id, addr)
-                },
-                SyncPageOwner::BumpEpoch { .. } => old.size(),
-                SyncPageOwner::HugeSpan { .. } => 0,
-              }
-            } else {
-              0
-            };
-            let in_place = match owner {
-              SyncPageOwner::SmallSlab { desc_id, .. } => {
-                // SAFETY: Live slab slot owned by `my_shard` fitting `old`.
-                unsafe {
-                  inner
-                    .engine
-                    .slab
-                    .resize_in_place(desc_id, addr, old, new, kind)
-                }
-                .map(|b| (b, false))
-              }
-              SyncPageOwner::TlsfSpan { desc_id, .. } => {
-                // SAFETY: Live TLSF block owned by `my_shard` fitting `old`.
-                unsafe {
-                  inner
-                    .engine
-                    .spans
-                    .resize_in_place(desc_id, addr, old, new, kind)
-                }
-                .map(|b| (b, false))
-              }
-              SyncPageOwner::BumpEpoch { desc_id, .. } => {
-                // SAFETY: Live epoch block owned by `my_shard` fitting `old`.
-                unsafe {
-                  inner
-                    .engine
-                    .epoch
-                    .resize_in_place(desc_id, addr, old, new, kind)
-                }
-                .map(|b| (b, true))
-              }
-              SyncPageOwner::HugeSpan { .. } => None,
-            };
-            let (block, tail_lifo_hit) = in_place?;
-            if Self::METRICS_ENABLED {
-              self.global_metrics.apply_net_delta(prev_phys, block.len());
-              inner
-                .metrics
-                .record_region_to_region_realloc(prev_phys, new.size(), block.len());
-              if tail_lifo_hit {
-                inner.metrics.record_tail_lifo_hit();
-              }
-              if new.size() > old.size() {
-                inner.metrics.record_in_place_grow_hit();
-              }
-            }
-            Some(block)
-          },
-        );
-        if let Some(block) = resized {
-          return Ok(block);
-        }
+      // SAFETY: The page map says that the live block at `addr` belongs to `my_shard`.
+      if let Some(block) = unsafe { self.try_in_place(my_shard, owner, addr, old, new, kind) } {
+        return Ok(block);
       }
 
       // Local relocation: release `shard.lock` BEFORE allocating destination so `scavenge` and
       // `Global` run with zero locks held, then re-acquire `owner_shard` to free old locally.
-      let (new_block, fallback) =
-        match self.allocate_raw_view_with_shard::<EPOCH_VIEW>(new, false, Some((my_shard, my_gen)))
-        {
-          Ok(v) => v,
-          Err(err) => {
-            self.diagnostics.record_oom();
-            if Self::METRICS_ENABLED {
-              self.global_metrics.record_global_failed_alloc();
-            }
-            return Err(err);
+      let shard = Some((my_shard, my_gen));
+      let region = self.allocate_raw_region_with_shard::<EPOCH_VIEW, false>(new, false, shard);
+      if region.is_err()
+        // SAFETY: As above. A refused allocation leaves every live block where it is.
+        && let Some(block) =
+          unsafe { self.try_in_place_again(my_shard, owner, addr, old, new, kind) }
+      {
+        return Ok(block);
+      }
+      let (new_block, fallback) = match Self::or_from_global(region, new) {
+        Ok(v) => v,
+        Err(err) => {
+          self.diagnostics.record_oom();
+          if Self::METRICS_ENABLED {
+            self.global_metrics.record_global_failed_alloc();
           }
-        };
+          return Err(err);
+        }
+      };
       // SAFETY: Source and destination are live disjoint allocations; source uses root provenance.
       unsafe {
         let src = self.usable_base.byte_add(off);
@@ -2664,17 +2682,18 @@ impl<'a, C: Config> SyncCell<'a, C> {
     }
 
     // Foreign shard resize: never inspect or mutate `owner_shard`'s metadata!
-    let (new_block, fallback) =
-      match self.allocate_raw_view_with_shard::<EPOCH_VIEW>(new, false, Some((my_shard, my_gen))) {
-        Ok(v) => v,
-        Err(err) => {
-          self.diagnostics.record_oom();
-          if Self::METRICS_ENABLED {
-            self.global_metrics.record_global_failed_alloc();
-          }
-          return Err(err);
+    let shard = Some((my_shard, my_gen));
+    let region = self.allocate_raw_region_with_shard::<EPOCH_VIEW, false>(new, false, shard);
+    let (new_block, fallback) = match Self::or_from_global(region, new) {
+      Ok(v) => v,
+      Err(err) => {
+        self.diagnostics.record_oom();
+        if Self::METRICS_ENABLED {
+          self.global_metrics.record_global_failed_alloc();
         }
-      };
+        return Err(err);
+      }
+    };
     // SAFETY: Source and destination are live disjoint allocations; source uses root provenance.
     unsafe {
       let src = self.usable_base.byte_add(off);
@@ -2766,6 +2785,25 @@ impl<'a, C: Config> SyncCell<'a, C> {
     let old_bytes = granules_to_bytes(old_g, C::GRANULE_SHIFT).ok_or(AllocError)?;
     let addr = self.region_root_addr.wrapping_add(off);
     let aligned = (addr & (new.align() - 1)) == 0;
+    let grow = || {
+      let (block, prev_bytes) = self.pool.0.with(|pool| {
+        // SAFETY: Live `HugeSpan` owned exclusively by caller.
+        unsafe {
+          pool
+            .granules
+            .grow_or_same_huge_in_place(start, old, new, kind == Resize::GrowZeroed)
+        }
+      })?;
+      if Self::METRICS_ENABLED {
+        self.global_metrics.record_global_region_to_region_realloc(
+          prev_bytes,
+          new.size(),
+          block.len(),
+          new.size() > old.size(),
+        );
+      }
+      Some(block)
+    };
 
     if aligned && let Some(new_g) = bytes_to_granules_ceil(new.size(), C::GRANULE_SHIFT) {
       if kind == Resize::Shrink && new_g < old_g {
@@ -2795,31 +2833,22 @@ impl<'a, C: Config> SyncCell<'a, C> {
           }
           return Ok(block);
         }
-      } else if new_g >= old_g {
-        let in_place = self.pool.0.with(|pool| {
-          // SAFETY: Live `HugeSpan` owned exclusively by caller.
-          unsafe {
-            pool
-              .granules
-              .grow_or_same_huge_in_place(start, old, new, kind == Resize::GrowZeroed)
-          }
-        });
-        if let Some((block, prev_bytes)) = in_place {
-          if Self::METRICS_ENABLED {
-            self.global_metrics.record_global_region_to_region_realloc(
-              prev_bytes,
-              new.size(),
-              block.len(),
-              new.size() > old.size(),
-            );
-          }
-          return Ok(block);
-        }
+      } else if new_g >= old_g
+        && let Some(block) = grow()
+      {
+        return Ok(block);
       }
     }
 
     // Path 4: Relocate with zero locks held.
-    let (new_block, fallback) = match self.allocate_raw_view::<EPOCH_VIEW>(new, false) {
+    let region = self.allocate_raw_region::<EPOCH_VIEW, false>(new, false);
+    // The pass over the shards has given back what they kept, and that can lie behind the block.
+    if region.is_err()
+      && let Some(block) = grow()
+    {
+      return Ok(block);
+    }
+    let (new_block, fallback) = match Self::or_from_global(region, new) {
       Ok(v) => v,
       Err(err) => {
         self.diagnostics.record_oom();

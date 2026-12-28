@@ -467,6 +467,24 @@ impl<'a, E: Entry> Access<'a, E> {
       }
       return Self::failed(self.backend().counts_mut());
     }
+    // SAFETY: the source lies in the region, and the caller guarantees the rest.
+    unsafe { self.resize_in_region::<false>(addr, old, new, kind) }
+  }
+
+  /// Resizes a block of the region where it is, or moves it. In the `LAST` attempt the region has no new place, so
+  /// a block that has to move goes to `Global`.
+  ///
+  /// # Safety
+  /// The exclusively owned region block at absolute address addr fits old. Both layouts
+  /// are nonzero and satisfy the size relation for kind.
+  #[inline(always)]
+  unsafe fn resize_in_region<const LAST: bool>(
+    &mut self,
+    addr: usize,
+    old: Layout,
+    new: Layout,
+    kind: Resize,
+  ) -> Result<NonNull<[u8]>, AllocError> {
     let prev_phys = if Self::METRICS_ENABLED {
       // SAFETY: The region block still has its original extent and old fits.
       unsafe { self.backend().live_block_phys_len(addr, old) }
@@ -494,14 +512,45 @@ impl<'a, E: Entry> Access<'a, E> {
     }
 
     // SAFETY: a missed in-place resize leaves the entire live region block unchanged.
-    unsafe { self.relocate(addr, old, new, kind) }
+    unsafe { self.relocate::<LAST>(addr, old, new, kind) }
   }
 
+  /// The last attempt. The search for a new place has emptied the caches, and what they held can lie behind the
+  /// block.
+  ///
+  /// # Safety
+  /// As for `resize_in_region`.
+  #[cold]
+  #[inline(never)]
+  unsafe fn resize_again(
+    &mut self,
+    addr: usize,
+    old: Layout,
+    new: Layout,
+    kind: Resize,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    // SAFETY: Forwarded unchanged.
+    unsafe { self.resize_in_region::<true>(addr, old, new, kind) }
+  }
+
+  /// Gets a block from `Global`, if the arena can.
+  #[inline]
+  fn allocate_from_global(&mut self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    #[cfg(any(feature = "std", feature = "alloc"))]
+    if self.may_ask_global() {
+      return self.external(|| Global.allocate(layout));
+    }
+    let _ = layout;
+    Err(AllocError)
+  }
+
+  /// Moves a block to a new place in the region, or `TO_GLOBAL`.
+  ///
   /// # Safety
   /// The exclusively owned region block at absolute address off fits old. Both layouts
   /// are nonzero and satisfy the size relation for kind.
   #[inline(never)]
-  unsafe fn relocate(
+  unsafe fn relocate<const TO_GLOBAL: bool>(
     &mut self,
     off: usize,
     old: Layout,
@@ -509,19 +558,18 @@ impl<'a, E: Entry> Access<'a, E> {
     kind: Resize,
   ) -> Result<NonNull<[u8]>, AllocError> {
     // No mutation of the source is permitted until a disjoint destination exists.
-    let dest = if E::EPOCH_VIEW {
+    let dest = if TO_GLOBAL {
+      self.allocate_from_global(new)
+    } else if E::EPOCH_VIEW {
       self.backend().allocate_epoch_region(new, false)
     } else {
       self.backend().allocate_region(new, false)
     };
-    let (block, fallback) = match dest {
-      Ok(block) => (block, false),
-      #[cfg(any(feature = "std", feature = "alloc"))]
-      Err(_) if self.may_ask_global() => match self.external(|| Global.allocate(new)) {
-        Ok(block) => (block, true),
-        Err(_) => return Self::failed(self.backend().counts_mut()),
-      },
-      Err(_) => return Self::failed(self.backend().counts_mut()),
+    let block = match dest {
+      Ok(block) => block,
+      Err(AllocError) if TO_GLOBAL => return Self::failed(self.backend().counts_mut()),
+      // SAFETY: a refused allocation leaves every live block unchanged.
+      Err(AllocError) => return unsafe { self.resize_again(off, old, new, kind) },
     };
     let (root, _) = self.backend().bounds();
     let src_offset = off - root.addr().get();
@@ -554,7 +602,7 @@ impl<'a, E: Entry> Access<'a, E> {
     } else {
       unsafe { self.backend().deallocate_region(off, old, |_, _| {}) }
     };
-    if fallback {
+    if TO_GLOBAL {
       let counts = self.backend().counts_mut();
       counts.fallback_live_allocs += 1;
       counts.fallback_live_bytes += new.size();
@@ -565,7 +613,7 @@ impl<'a, E: Entry> Access<'a, E> {
       if tail_lifo_hit {
         counts.metrics.record_tail_lifo_hit();
       }
-      if fallback {
+      if TO_GLOBAL {
         counts
           .metrics
           .record_region_to_global_realloc(prev_phys, new.size());
