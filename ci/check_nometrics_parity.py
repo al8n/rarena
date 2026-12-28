@@ -117,7 +117,7 @@ EXPECTED_METRICS_BODIES = (
     """
     let counts = self.backend().counts_mut();
     if tail_lifo_hit { counts.metrics.record_tail_lifo_hit(); }
-    if fallback {
+    if TO_GLOBAL {
       counts.metrics.record_region_to_global_realloc(prev_phys, new.size());
     } else {
       counts.metrics.record_region_to_region_realloc(prev_phys, new.size(), block.len());
@@ -160,8 +160,8 @@ def strip_metrics_from_local_rs(source: str) -> str:
     )
     actions = (resize_action, source_action)
     functions = (
-        "  unsafe fn resize(\n",
-        "  unsafe fn relocate(\n",
+        "  unsafe fn resize_in_region<const LAST: bool>(\n",
+        "  unsafe fn relocate<const TO_GLOBAL: bool>(\n",
     )
     if len(reads) != 2 or [m.group(1) for m in reads] != ["addr", "off"]:
         raise ValueError("Unexpected metrics-only physical-length reads")
@@ -301,8 +301,8 @@ def strip_metrics_from_sync_rs(source: str) -> str:
             1,
         ),
         (
-            "            let (block, tail_lifo_hit) = in_place?;\n",
-            "            let (block, _) = in_place?;\n",
+            "        let (block, tail_lifo_hit) = in_place?;\n",
+            "        let (block, _) = in_place?;\n",
             1,
         ),
         (
@@ -320,8 +320,8 @@ def strip_metrics_from_sync_rs(source: str) -> str:
             1,
         ),
         (
-            "        if let Some((block, prev_bytes)) = in_place {\n",
-            "        if let Some((block, _)) = in_place {\n",
+            "      let (block, prev_bytes) = self.pool.0.with(|pool| {\n",
+            "      let (block, _) = self.pool.0.with(|pool| {\n",
             1,
         ),
         (
@@ -347,13 +347,13 @@ def strip_metrics_from_sync_rs(source: str) -> str:
             )
         out = out.replace(old, new)
 
-    # Remove metrics-only prev_phys read in resize_impl
+    # Remove metrics-only prev_phys read in try_in_place
     prev_phys_pat = re.compile(
-        r"(?m)^            let prev_phys = if Self::METRICS_ENABLED \{\n"
-        r"(?:              [^\n]*\n)+"
-        r"            \} else \{\n"
-        r"              0\n"
-        r"            \};\n"
+        r"(?m)^        let prev_phys = if Self::METRICS_ENABLED \{\n"
+        r"(?:          [^\n]*\n)+"
+        r"        \} else \{\n"
+        r"          0\n"
+        r"        \};\n"
     )
     out, n_prev = prev_phys_pat.subn("", out)
     if n_prev != 1:
