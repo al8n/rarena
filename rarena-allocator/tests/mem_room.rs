@@ -100,7 +100,11 @@ trait Arena: Allocator + Sized {
 /// The arenas with an epoch engine.
 trait EpochArena: Arena {
   /// Allocates through the epoch view.
-  fn alloc_in_epoch(&self, size: usize) -> Option<Block>;
+  fn alloc_layout_in_epoch(&self, layout: Layout) -> Option<Block>;
+
+  fn alloc_in_epoch(&self, size: usize) -> Option<Block> {
+    self.alloc_layout_in_epoch(Layout::from_size_align(size, 8).unwrap())
+  }
 }
 
 struct Block {
@@ -177,8 +181,8 @@ macro_rules! impl_arena {
 macro_rules! impl_epoch_arena {
   ($($name:ident),+ $(,)?) => {$(
     impl EpochArena for $name<'static> {
-      fn alloc_in_epoch(&self, size: usize) -> Option<Block> {
-        allocate_from(&$name::epoch(self), size)
+      fn alloc_layout_in_epoch(&self, layout: Layout) -> Option<Block> {
+        allocate_layout(&$name::epoch(self), layout)
       }
     }
   )+};
@@ -318,6 +322,11 @@ test_for!(
   a_block_that_can_grow_does_not_leave_the_arena:
     local LocalFallbackArena,
     shared SyncFallbackArena;
+  a_short_chunk_begins_where_its_block_can:
+    local_tlsf_epoch LocalTlsfEpochArena,
+    local_hybrid LocalHybridArena,
+    shared_tlsf_epoch SyncTlsfEpochArena,
+    shared_hybrid SyncHybridArena;
   a_model_agrees_with_every_refusal:
     local_epoch LocalEpochArena,
     local_slab_tlsf LocalSlabTlsfArena,
@@ -774,6 +783,34 @@ fn a_block_that_can_grow_does_not_leave_the_arena<A: Arena>() {
     arena.free(block);
   }
   assert_eq!(arena.stats().total_live_allocs(), 0);
+}
+
+/// One granule is free, at a place where the block can begin. A chunk that holds the block wherever the chunk begins
+/// takes two.
+fn a_short_chunk_begins_where_its_block_can<A: EpochArena>() {
+  const ALIGN: usize = 2 * GRANULE;
+  let epoch = EpochOptions::new()
+    .with_chunk_size(4 * GRANULE)
+    .with_initial_chunks(0);
+  let arena = A::try_new(single_granules(MIB).with_epoch(epoch)).unwrap();
+  let mut blocks = arena.fill(GRANULE);
+  let place = blocks
+    .iter()
+    .position(|block| block.addr().is_multiple_of(ALIGN))
+    .unwrap();
+  let addr = blocks[place].addr();
+  arena.free(blocks.remove(place));
+
+  let layout = Layout::from_size_align(GRANULE, ALIGN).unwrap();
+  let block = arena
+    .alloc_layout_in_epoch(layout)
+    .expect("the block fits into a chunk of one granule");
+  assert_eq!(block.addr(), addr);
+  assert_eq!(arena.stats().epoch().unwrap().short_chunks(), 1);
+  assert!(arena.alloc_layout_in_epoch(layout).is_none());
+  for block in blocks.into_iter().chain([block]) {
+    arena.free(block);
+  }
 }
 
 struct Rng(u64);

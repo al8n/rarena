@@ -651,6 +651,12 @@ impl<C: Config> SyncGranulePool<C> {
     self.free_count -= len;
   }
 
+  /// Whether a thread makes its last attempt for a block, and a search tries every run.
+  #[inline]
+  pub(crate) fn tries_every_run(&self) -> bool {
+    self.whole_bins != 0
+  }
+
   pub(crate) fn find_span(&self, req: u32) -> Option<(u32, u32)> {
     if !(1..=MAX_GRANULES).contains(&req) {
       return None;
@@ -671,10 +677,10 @@ impl<C: Config> SyncGranulePool<C> {
       return Some((start, self.page_relaxed(start).free_len()?));
     }
 
-    let limit = if self.whole_bins == 0 {
-      PARTIAL_BIN_SCAN_LIMIT
-    } else {
+    let limit = if self.tries_every_run() {
       usize::MAX
+    } else {
+      PARTIAL_BIN_SCAN_LIMIT
     };
     let mut cur = self.bins.head(map_granule_insert(req));
     for _ in 0..limit {
@@ -702,7 +708,7 @@ impl<C: Config> SyncGranulePool<C> {
       .ok()
       .and_then(|candidates| req.checked_add(candidates - 1))
       .and_then(|run| self.find_span(run));
-    if quick.is_some() || candidates == 1 || self.whole_bins == 0 {
+    if quick.is_some() || candidates == 1 || !self.tries_every_run() {
       return quick;
     }
     self.try_every_run(req, align)
