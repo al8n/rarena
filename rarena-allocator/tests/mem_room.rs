@@ -14,11 +14,20 @@ use core::{
 use std::{sync::Barrier, thread};
 
 use rarena_allocator::mem::{
-  ArenaStats, BackingKind, DiagnosticsSnapshot, EpochOptions, InitError, LocalEpochArena,
-  LocalHybridArena, LocalSlabArena, LocalSlabEpochArena, LocalSlabTlsfArena, LocalTlsfEpochArena,
-  MemoryOptions, Options, PoolStats, PurgeMode, SyncHybridArena, SyncSlabArena, SyncSlabEpochArena,
-  SyncSlabTlsfArena, SyncTlsfArena, SyncTlsfEpochArena, TlsfOptions,
+  ArenaStats, BackingKind, DiagnosticsSnapshot, EpochOptions, Hybrid, InitError, LocalArena,
+  LocalEpochArena, LocalHybridArena, LocalSlabArena, LocalSlabEpochArena, LocalSlabTlsfArena,
+  LocalTlsfEpochArena, MemoryOptions, Options, PoolStats, PurgeMode, SyncArena, SyncEpochArena,
+  SyncHybridArena, SyncOptions, SyncSlabArena, SyncSlabEpochArena, SyncSlabTlsfArena,
+  SyncTlsfArena, SyncTlsfEpochArena, TlsfOptions,
 };
+
+mod support;
+
+use support::config::{Detailed, Fallback};
+
+/// These count everything, and what they cannot serve comes from the global allocator.
+type LocalFallbackArena<'a> = LocalArena<'a, Fallback<Detailed<Hybrid>>>;
+type SyncFallbackArena<'a> = SyncArena<'a, Fallback<Detailed<Hybrid>>>;
 
 const KIB: usize = 1 << 10;
 const MIB: usize = 1 << 20;
@@ -42,6 +51,23 @@ trait Arena: Allocator + Sized {
 
   fn alloc(&self, size: usize) -> Option<Block> {
     allocate_from(self, size)
+  }
+
+  fn alloc_aligned(&self, size: usize, align: usize) -> Option<Block> {
+    allocate_layout(self, Layout::from_size_align(size, align).unwrap())
+  }
+
+  /// Makes a block larger. If the arena refuses, the block comes back as it was.
+  fn enlarge(&self, block: Block, size: usize) -> Result<Block, Block> {
+    let layout = Layout::from_size_align(size, block.layout.align()).unwrap();
+    // SAFETY: The block came from this arena, and `size` is no less than its own.
+    match unsafe { self.grow(block.ptr, block.layout, layout) } {
+      Ok(ptr) => Ok(Block {
+        ptr: ptr.cast(),
+        layout,
+      }),
+      Err(_) => Err(block),
+    }
   }
 
   /// Allocates blocks of `size` bytes until one is refused, and returns them in the order of their
@@ -82,11 +108,45 @@ struct Block {
   layout: Layout,
 }
 
+// SAFETY: The memory of a block belongs to whoever has the block.
+unsafe impl Send for Block {}
+
+impl Block {
+  fn addr(&self) -> usize {
+    self.ptr.addr().get()
+  }
+
+  /// The bytes at both ends of a block, as `mark` leaves them.
+  fn ends(&self, size: usize) -> [NonNull<u8>; 2] {
+    // SAFETY: The block has at least `size` bytes.
+    [self.ptr, unsafe { self.ptr.add(size - 1) }]
+  }
+
+  fn mark(&self) {
+    for end in self.ends(self.layout.size()) {
+      // SAFETY: The byte lies in this live block.
+      unsafe { end.write(0xA5) };
+    }
+  }
+
+  /// Whether the first `size` bytes still have their marks.
+  fn is_marked(&self, size: usize) -> bool {
+    self
+      .ends(size)
+      .into_iter()
+      // SAFETY: The byte lies in this live block, and `mark` has written it.
+      .all(|end| unsafe { end.read() } == 0xA5)
+  }
+}
+
 fn allocate_from(allocator: &impl Allocator, size: usize) -> Option<Block> {
-  let layout = Layout::from_size_align(size, 8).unwrap();
+  allocate_layout(allocator, Layout::from_size_align(size, 8).unwrap())
+}
+
+fn allocate_layout(allocator: &impl Allocator, layout: Layout) -> Option<Block> {
   let block = allocator.allocate(layout).ok()?.cast::<u8>();
-  // SAFETY: The block has `size` bytes, and nobody else knows it.
-  unsafe { block.as_ptr().write_bytes(0x5A, size.min(64)) };
+  // SAFETY: The block has that many bytes, and nobody else knows it.
+  unsafe { block.as_ptr().write_bytes(0x5A, layout.size().min(64)) };
   Some(Block { ptr: block, layout })
 }
 
@@ -132,16 +192,19 @@ impl_arena!(
   LocalSlabTlsfArena,
   LocalTlsfEpochArena,
   LocalHybridArena,
+  LocalFallbackArena,
 );
 
 impl_arena!(
   1:
   SyncSlabArena,
+  SyncEpochArena,
   SyncTlsfArena,
   SyncSlabEpochArena,
   SyncSlabTlsfArena,
   SyncTlsfEpochArena,
   SyncHybridArena,
+  SyncFallbackArena,
 );
 
 impl_epoch_arena!(
@@ -229,6 +292,42 @@ test_for!(
     shared_slab_tlsf SyncSlabTlsfArena,
     shared_tlsf_epoch SyncTlsfEpochArena,
     shared_hybrid SyncHybridArena;
+  the_only_aligned_place_is_found:
+    local_epoch LocalEpochArena,
+    local_slab_tlsf LocalSlabTlsfArena,
+    local_tlsf_epoch LocalTlsfEpochArena,
+    local_hybrid LocalHybridArena,
+    shared_epoch SyncEpochArena,
+    shared_tlsf SyncTlsfArena,
+    shared_slab_tlsf SyncSlabTlsfArena,
+    shared_tlsf_epoch SyncTlsfEpochArena,
+    shared_hybrid SyncHybridArena;
+  a_block_grows_into_what_an_engine_keeps:
+    local_slab_tlsf LocalSlabTlsfArena,
+    local_tlsf_epoch LocalTlsfEpochArena,
+    local_hybrid LocalHybridArena,
+    shared_tlsf SyncTlsfArena,
+    shared_slab_tlsf SyncSlabTlsfArena,
+    shared_tlsf_epoch SyncTlsfEpochArena,
+    shared_hybrid SyncHybridArena;
+  a_block_grows_into_what_another_thread_has_freed:
+    shared_tlsf SyncTlsfArena,
+    shared_slab_tlsf SyncSlabTlsfArena,
+    shared_tlsf_epoch SyncTlsfEpochArena,
+    shared_hybrid SyncHybridArena;
+  a_block_that_can_grow_does_not_leave_the_arena:
+    local LocalFallbackArena,
+    shared SyncFallbackArena;
+  a_model_agrees_with_every_refusal:
+    local_epoch LocalEpochArena,
+    local_slab_tlsf LocalSlabTlsfArena,
+    local_tlsf_epoch LocalTlsfEpochArena,
+    local_hybrid LocalHybridArena,
+    shared_epoch SyncEpochArena,
+    shared_tlsf SyncTlsfArena,
+    shared_slab_tlsf SyncSlabTlsfArena,
+    shared_tlsf_epoch SyncTlsfEpochArena,
+    shared_hybrid SyncHybridArena;
 );
 
 fn options(capacity: usize) -> Options {
@@ -237,6 +336,21 @@ fn options(capacity: usize) -> Options {
       .with_backing(BackingKind::AlignedHeap)
       .with_virtual_capacity(capacity),
   )
+}
+
+/// Every block of whole granules has granules of its own, and an engine takes no more than one granule at once.
+/// There are few shards, because each refusal looks into all of them.
+fn single_granules(capacity: usize) -> Options {
+  let tlsf = TlsfOptions::new()
+    .with_span_size(GRANULE)
+    .with_huge_direct_threshold(GRANULE);
+  let epoch = EpochOptions::new()
+    .with_chunk_size(GRANULE)
+    .with_initial_chunks(0);
+  options(capacity)
+    .with_tlsf(tlsf)
+    .with_epoch(epoch)
+    .with_sync(SyncOptions::new().with_max_shards(2))
 }
 
 /// The first small block comes when large ones fill the pool. Its engine has had its descriptors since
@@ -507,5 +621,299 @@ fn the_last_search_looks_at_every_run<A: Arena>() {
   assert!(arena.alloc(17 * GRANULE).is_none());
   for block in guards.into_iter().chain([last]) {
     arena.free(block);
+  }
+}
+
+/// Of all free runs one alone begins where the block can begin, and it is as long as the block. The one beside it
+/// lacks a granule.
+fn the_only_aligned_place_is_found<A: Arena>() {
+  const SIZE: usize = if cfg!(miri) { MIB / 2 } else { 2 * MIB };
+  const COUNT: usize = SIZE / GRANULE;
+  let arena = A::try_new(single_granules(4 * SIZE)).unwrap();
+  let blocks = arena.fill(GRANULE);
+  let place = blocks
+    .iter()
+    .position(|block| block.addr().is_multiple_of(SIZE))
+    .unwrap();
+  let addr = blocks[place].addr();
+  let mut kept = Vec::new();
+  for (i, block) in blocks.into_iter().enumerate() {
+    let behind = i.wrapping_sub(place);
+    if behind < 2 * COUNT && behind != COUNT {
+      arena.free(block);
+    } else {
+      kept.push(block);
+    }
+  }
+
+  let block = arena.alloc_aligned(SIZE, SIZE).expect("there is a place");
+  assert_eq!(block.addr(), addr);
+  assert!(arena.alloc_aligned(SIZE, SIZE).is_none());
+  // The other run is as good as any for a smaller alignment.
+  let other = arena.alloc(SIZE - GRANULE).unwrap();
+  assert_eq!(other.addr(), addr + SIZE + GRANULE);
+  for block in kept.into_iter().chain([block, other]) {
+    arena.free(block);
+  }
+}
+
+/// Fills an arena, and has the engine for small blocks take the second granule. Returns the block in the first one,
+/// so many small blocks behind it, and the rest.
+fn small_blocks_behind_a_large_one<A: Arena>(
+  arena: &A,
+  count: usize,
+) -> (Block, Vec<Block>, Vec<Block>) {
+  let mut rest = arena.fill(GRANULE);
+  let (large, second) = (rest.remove(0), rest.remove(0));
+  let behind = second.addr();
+  assert_eq!(behind, large.addr() + GRANULE);
+  arena.free(second);
+  let small: Vec<Block> = (0..count).map(|_| arena.alloc(64).unwrap()).collect();
+  assert!(small.iter().all(|block| block.addr() - behind < GRANULE));
+  assert_eq!(arena.pool().free_granules(), 0);
+  large.mark();
+  (large, small, rest)
+}
+
+/// Nothing is free, but the granule behind a block is one that its engine keeps without need. To give it back does
+/// not make a new place for the block, which can only grow where it is.
+fn a_block_grows_into_what_an_engine_keeps<A: Arena>() {
+  for in_use in [false, true] {
+    let arena = A::try_new(single_granules(MIB)).unwrap();
+    let (block, mut small, mut rest) = small_blocks_behind_a_large_one(&arena, 2);
+    if in_use {
+      rest.extend(small.pop());
+    }
+    for block in small {
+      arena.free(block);
+    }
+    assert_eq!(arena.pool().free_granules(), 0);
+    let _ = arena.take_diagnostics();
+
+    let addr = block.addr();
+    let grown = arena.enlarge(block, 2 * GRANULE);
+    let diagnostics = arena.take_diagnostics();
+    assert_eq!(grown.is_err(), in_use);
+    assert_eq!(diagnostics.oom_events(), u64::from(in_use));
+    let (Ok(block) | Err(block)) = grown;
+    assert_eq!(block.addr(), addr);
+    assert!(block.is_marked(GRANULE));
+    if !in_use {
+      assert_eq!(diagnostics.scavenge_calls(), 1);
+      block.mark();
+    }
+    for block in rest.into_iter().chain([block]) {
+      arena.free(block);
+    }
+    assert_eq!(arena.stats().total_live_allocs(), 0);
+  }
+}
+
+/// The block behind another one is free, but only the pass over all shards finds that out.
+fn a_block_grows_into_what_another_thread_has_freed<A: Arena + Sync>() {
+  const SIZE: usize = 10 * KIB;
+  let arena = A::try_new(single_granules(MIB)).unwrap();
+  let mut blocks = arena.fill(SIZE);
+  let (block, behind) = (blocks.remove(0), blocks.remove(0));
+  assert!(behind.addr() - block.addr() < SIZE + 64);
+  block.mark();
+  let addr = block.addr();
+  thread::scope(|scope| scope.spawn(|| arena.free(behind)).join().unwrap());
+
+  let grown = arena.enlarge(block, 2 * SIZE);
+  let Ok(block) = grown else {
+    panic!("the free block behind it is long enough");
+  };
+  assert_eq!(block.addr(), addr);
+  assert!(block.is_marked(SIZE));
+  for block in blocks.into_iter().chain([block]) {
+    arena.free(block);
+  }
+}
+
+/// A growth goes to the global allocator only if the block cannot stay where it is.
+fn a_block_that_can_grow_does_not_leave_the_arena<A: Arena>() {
+  let arena = A::try_new(single_granules(MIB)).unwrap();
+  let granules = arena.pool().free_granules() as usize;
+  let mut rest: Vec<Block> = (0..granules)
+    .map(|_| arena.alloc(GRANULE).unwrap())
+    .collect();
+  rest.sort_by_key(|block| block.ptr);
+  let (block, second) = (rest.remove(0), rest.remove(0));
+  arena.free(second);
+  let small = arena.alloc(64).unwrap();
+  assert_eq!(arena.pool().free_granules(), 0);
+  arena.free(small);
+  block.mark();
+  let before = arena.stats().metrics().unwrap();
+
+  let addr = block.addr();
+  let grown = arena.enlarge(block, 2 * GRANULE).ok().unwrap();
+  assert_eq!(grown.addr(), addr);
+  assert!(grown.is_marked(GRANULE));
+  let stats = arena.stats();
+  assert_eq!(stats.fallback_live_allocs(), 0);
+  let after = stats.metrics().unwrap();
+  assert_eq!(after.in_place_grow_hits(), before.in_place_grow_hits() + 1);
+  assert_eq!(after.realloc_count(), before.realloc_count() + 1);
+  assert_eq!(
+    after.live_returned_bytes(),
+    before.live_returned_bytes() + GRANULE
+  );
+
+  // Its new neighbour is in use.
+  let moved = arena.enlarge(grown, 3 * GRANULE).ok().unwrap();
+  assert!(moved.is_marked(GRANULE));
+  let stats = arena.stats();
+  assert_eq!(stats.fallback_live_allocs(), 1);
+  assert_eq!(
+    stats.metrics().unwrap().in_place_grow_hits(),
+    after.in_place_grow_hits()
+  );
+  for block in rest.into_iter().chain([moved]) {
+    arena.free(block);
+  }
+  assert_eq!(arena.stats().total_live_allocs(), 0);
+}
+
+struct Rng(u64);
+
+impl Rng {
+  fn next(&mut self) -> usize {
+    self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = self.0;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)) as usize
+  }
+}
+
+/// How many blocks each granule has. What an engine keeps without a block counts as free.
+struct Model {
+  base: usize,
+  users: Vec<usize>,
+}
+
+impl Model {
+  /// The granules in which a block lies.
+  fn granules(&mut self, block: &Block) -> &mut [usize] {
+    let start = (block.addr() - self.base) / GRANULE;
+    let end = (block.addr() + block.layout.size() - self.base).div_ceil(GRANULE);
+    &mut self.users[start..end]
+  }
+
+  fn add(&mut self, block: &Block) {
+    for users in self.granules(block) {
+      *users += 1;
+    }
+  }
+
+  fn remove(&mut self, block: &Block) {
+    for users in self.granules(block) {
+      *users -= 1;
+    }
+  }
+
+  fn is_free(&self, start: usize, count: usize) -> bool {
+    let granules = self.users.get(start..start + count);
+    granules.is_some_and(|granules| granules.iter().all(|&users| users == 0))
+  }
+
+  /// Tries every granule by hand.
+  fn has_place(&self, layout: Layout) -> bool {
+    let count = layout.size() / GRANULE;
+    (0..self.users.len()).any(|start| {
+      (self.base + start * GRANULE).is_multiple_of(layout.align()) && self.is_free(start, count)
+    })
+  }
+}
+
+/// Blocks of whole granules and small ones come, grow and go at random. A model of the arena knows for each request
+/// whether there is a place, at any alignment and with every cache empty.
+fn a_model_agrees_with_every_refusal<A: Arena>() {
+  // In the smallest arena, most alignments ask for more granules than there are if a block may begin anywhere.
+  let (lengths, states) = if cfg!(miri) {
+    ([10, 20], 40)
+  } else {
+    ([10, 128], 50_000)
+  };
+  for (seed, length) in lengths.into_iter().enumerate() {
+    let arena = A::try_new(single_granules(length * GRANULE)).unwrap();
+    let all = arena.fill(GRANULE);
+    let mut model = Model {
+      base: all[0].addr(),
+      users: vec![0; all.len()],
+    };
+    assert_eq!(
+      all.last().unwrap().addr(),
+      model.base + (all.len() - 1) * GRANULE
+    );
+    for block in all {
+      arena.free(block);
+    }
+
+    let has_tlsf = arena.stats().tlsf().is_some();
+    let mut rng = Rng(seed as u64);
+    let mut blocks: Vec<Block> = Vec::new();
+    let (mut found, mut refused) = (0, 0);
+    for state in 0..states {
+      let what = rng.next() % 8;
+      if what < 4 {
+        let layout = Layout::from_size_align(
+          (1 + rng.next() % (length / 3)) * GRANULE,
+          GRANULE << (rng.next() % 6),
+        )
+        .unwrap();
+        let block = allocate_layout(&arena, layout);
+        assert_eq!(
+          block.is_some(),
+          model.has_place(layout),
+          "{state}: {layout:?}"
+        );
+        if let Some(block) = block {
+          assert!(block.addr().is_multiple_of(layout.align()));
+          assert!(model.granules(&block).iter().all(|&users| users == 0));
+          model.add(&block);
+          blocks.push(block);
+          found += 1;
+        } else {
+          refused += 1;
+        }
+      } else if what == 4 {
+        match arena.alloc(1 << (3 + rng.next() % 12)) {
+          Some(block) => {
+            model.add(&block);
+            blocks.push(block);
+          }
+          None => assert!(!model.has_place(Layout::from_size_align(GRANULE, 8).unwrap())),
+        }
+      } else if !blocks.is_empty() {
+        let at = rng.next() % blocks.len();
+        let block = blocks.swap_remove(at);
+        let size = block.layout.size();
+        if what == 5 && has_tlsf && size >= GRANULE {
+          let more = 1 + rng.next() % 3;
+          let layout =
+            Layout::from_size_align(size + more * GRANULE, block.layout.align()).unwrap();
+          let behind = (block.addr() + size - model.base) / GRANULE;
+          let possible = model.is_free(behind, more) || model.has_place(layout);
+          model.remove(&block);
+          let grown = arena.enlarge(block, layout.size());
+          assert_eq!(grown.is_ok(), possible, "{state}: to {layout:?}");
+          let (Ok(block) | Err(block)) = grown;
+          assert!(model.granules(&block).iter().all(|&users| users == 0));
+          model.add(&block);
+          blocks.push(block);
+        } else {
+          model.remove(&block);
+          arena.free(block);
+        }
+      }
+    }
+    assert!(cfg!(miri) || (found > states / 50 && refused > states / 50));
+    for block in blocks {
+      arena.free(block);
+    }
+    assert_eq!(arena.stats().total_live_allocs(), 0);
   }
 }
