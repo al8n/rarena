@@ -69,7 +69,7 @@ vitrina = { version = "0.1", default-features = false, optional = true, features
 rustix = { version = "1", default-features = false, optional = true, features = ["fs", "mm", "param", "thread", "use-libc-auxv"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", default-features = false, optional = true, features = ["Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", default-features = false, optional = true, features = ["Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 allocator-api2-02 = { package = "allocator-api2", version = "0.2", default-features = false }
