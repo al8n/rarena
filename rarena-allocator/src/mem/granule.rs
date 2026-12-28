@@ -737,6 +737,12 @@ impl<C: Config> GranulePool<C> {
     self.free_count -= len;
   }
 
+  /// Whether this is the last attempt for a block, and a search tries every run.
+  #[inline]
+  pub(crate) fn tries_every_run(&self) -> bool {
+    self.scan_limit == usize::MAX
+  }
+
   /// Runs `f` while a search looks at every run that could be long enough, or could begin in the right place.
   pub(crate) fn with_whole_bins<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
     self.scan_limit = usize::MAX;
@@ -793,7 +799,7 @@ impl<C: Config> GranulePool<C> {
       .ok()
       .and_then(|candidates| req.checked_add(candidates - 1))
       .and_then(|run| self.find_span(run));
-    if quick.is_some() || candidates == 1 || self.scan_limit != usize::MAX {
+    if quick.is_some() || candidates == 1 || !self.tries_every_run() {
       return quick;
     }
     self.try_every_run(req, align)

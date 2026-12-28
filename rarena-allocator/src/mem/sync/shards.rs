@@ -28,7 +28,7 @@ use super::super::{
   error::InitError,
   granule::{DESC_NONE, Span},
   local::Resize,
-  math::{abs_align_pad, bytes_to_granules_ceil, granule_size, granules_to_bytes, run_for},
+  math::{abs_align_pad, bytes_to_granules_ceil, granule_size, granules_to_bytes},
   options::{EpochOptions, TlsfOptions},
   scrub::scrub,
   slab::{FREE_NONE, PageListState, SlabAccess, SlabEngine, SlabMeta},
@@ -1964,16 +1964,20 @@ impl<C: Config> SyncEpochShard<C> {
         ..
       } = pool;
       let descs = epoch_descs.as_mut().ok_or(ShardAllocErr::NotEligible)?;
-      let count = rules
-        .next_len(*epoch_granules, run_for(first, C::GRANULE_SHIFT), |count| {
-          granules.find_span(count).is_some()
-        })
+      let (count, align) = rules
+        .next_chunk(
+          C::GRANULE_SHIFT,
+          *epoch_granules,
+          Some(first),
+          granules.tries_every_run(),
+          |count| granules.find_span(count).is_some(),
+        )
         .ok_or(ShardAllocErr::PoolExhausted)?;
       let (id, _, place) = descs
         .acquire(
           granules,
           count,
-          granule_size(C::GRANULE_SHIFT),
+          align,
           |id| SyncTagMode::BumpEpoch {
             pagemap_gen,
             owner_shard: shard_idx,

@@ -118,20 +118,33 @@ impl ChunkRules {
     self.counted(count) <= self.limit.saturating_sub(used)
   }
 
-  /// The length of the next ordinary chunk.
+  /// The length and the alignment of the next ordinary chunk.
   ///
-  /// If there is no run of the configured length, or the limit does not leave as much, a chunk is only
-  /// as long as `first`, the run that its first block needs.
-  pub(crate) fn next_len(
+  /// If there is no run of the configured length, or the limit does not leave as much, a chunk is only as long as
+  /// its `first` block needs, wherever the chunk begins. In the `last` attempt it is no longer than the block
+  /// itself, and begins where the block can.
+  pub(crate) fn next_chunk(
     self,
+    page_shift: u32,
     used: usize,
-    first: Option<u32>,
+    first: Option<Layout>,
+    last: bool,
     has_run: impl FnOnce(u32) -> bool,
-  ) -> Option<u32> {
+  ) -> Option<(u32, usize)> {
+    let granule = granule_size(page_shift);
     if self.allow(self.chunk, used) && has_run(self.chunk) {
-      return Some(self.chunk);
+      return Some((self.chunk, granule));
     }
-    first.filter(|&short| short < self.chunk && self.allow(short, used))
+    let first = first?;
+    let (short, align) = if last {
+      (
+        bytes_to_granules_ceil(first.size(), page_shift)?,
+        first.align(),
+      )
+    } else {
+      (run_for(first, page_shift)?, granule)
+    };
+    (short < self.chunk && self.allow(short, used)).then_some((short, align))
   }
 }
 
@@ -299,11 +312,13 @@ impl<C: Config> EpochEngine<C> {
     pool: &mut GranulePool<C>,
     first: Option<Layout>,
   ) -> Result<(u32, Placement), AllocError> {
-    let count = self
+    let (count, align) = self
       .rules
-      .next_len(
+      .next_chunk(
+        C::GRANULE_SHIFT,
         self.counted_granules,
-        first.and_then(|first| run_for(first, C::GRANULE_SHIFT)),
+        first,
+        pool.tries_every_run(),
         |count| pool.find_span(count).is_some(),
       )
       .ok_or(AllocError)?;
@@ -311,7 +326,7 @@ impl<C: Config> EpochEngine<C> {
     let acquired = self.descriptors.acquire(
       pool,
       count,
-      granule_size(C::GRANULE_SHIFT),
+      align,
       TagMode::BumpEpoch,
       |span| match first {
         Some(layout) => placement(root + span.offset, 0, span.bytes, layout).ok_or(AllocError),
