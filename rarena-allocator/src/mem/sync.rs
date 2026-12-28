@@ -1953,7 +1953,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
       Some(shard) => shard,
       None => self.bind_shard(),
     };
-    match self.allocate_from_shard::<EPOCH_VIEW, RECORD_ALLOC>(shard, layout, zeroed) {
+    match self.allocate_from_shard::<EPOCH_VIEW, RECORD_ALLOC, false>(shard, layout, zeroed) {
       Ok(block) => Ok(block),
       Err(miss) => self.after_miss::<EPOCH_VIEW, RECORD_ALLOC>(shard, layout, zeroed, miss),
     }
@@ -1999,10 +1999,17 @@ impl<'a, C: Config> SyncCell<'a, C> {
       {
         return Ok(block);
       }
-      match self.allocate_from_shard::<EPOCH_VIEW, RECORD_ALLOC>(shard, layout, zeroed) {
-        Ok(block) => Ok(block),
-        Err(_) => alone(),
-      }
+      self
+        .allocate_from_shard::<EPOCH_VIEW, RECORD_ALLOC, false>(shard, layout, zeroed)
+        .or_else(|_| alone())
+        .or_else(|_| {
+          if EPOCH_VIEW || !Self::SPANS {
+            return Err(AllocError);
+          }
+          self
+            .allocate_from_shard::<false, RECORD_ALLOC, true>(shard, layout, zeroed)
+            .map_err(|_| AllocError)
+        })
     });
     if Self::FALLBACK_GLOBAL && block.is_err() {
       self.passes.0.was_vain(given_up);
@@ -2048,9 +2055,9 @@ impl<'a, C: Config> SyncCell<'a, C> {
     Ok(block)
   }
 
-  /// Makes one attempt in a shard.
+  /// Makes one attempt in a shard. The `LAST` one looks at every free block of its spans, and nowhere else.
   #[inline(always)]
-  fn allocate_from_shard<const EPOCH_VIEW: bool, const RECORD_ALLOC: bool>(
+  fn allocate_from_shard<const EPOCH_VIEW: bool, const RECORD_ALLOC: bool, const LAST: bool>(
     &self,
     shard: (u16, u32),
     layout: Layout,
@@ -2062,7 +2069,11 @@ impl<'a, C: Config> SyncCell<'a, C> {
     slot.lock.with(
       #[inline(always)]
       |inner| -> Result<NonNull<[u8]>, ShardAllocErr> {
-        let block = self.allocate_in_shard::<EPOCH_VIEW>(slot, inner, shard, layout, zeroed)?;
+        let block = if LAST {
+          inner.engine.spans.allocate_anywhere(layout, zeroed)?
+        } else {
+          self.allocate_in_shard::<EPOCH_VIEW>(slot, inner, shard, layout, zeroed)?
+        };
         if RECORD_ALLOC && Self::METRICS_ENABLED {
           inner
             .metrics

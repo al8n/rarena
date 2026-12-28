@@ -204,11 +204,6 @@ impl<'a, C: Config> LocalInner<'a, C> {
       self.epoch.flush(&mut self.pool);
       self.counts.diagnostics.record_scavenge();
     }
-    // Without a new granule, only a longer search can find something that was not there before.
-    let at_once = is_found_at_once(granules, layout.align(), C::GRANULE_SHIFT);
-    if at_once && self.pool.free_granule_count() == free {
-      return Err(AllocError);
-    }
     let Self {
       pool,
       slab,
@@ -216,15 +211,26 @@ impl<'a, C: Config> LocalInner<'a, C> {
       epoch,
       ..
     } = self;
-    pool.with_whole_bins(|pool| {
-      if EPOCH_VIEW {
-        return epoch.allocate(pool, layout, zeroed);
+    // Without a new granule, only a longer search can find something that was not there before.
+    let at_once = is_found_at_once(granules, layout.align(), C::GRANULE_SHIFT);
+    if !at_once || pool.free_granule_count() != free {
+      let block = pool.with_whole_bins(|pool| {
+        if EPOCH_VIEW {
+          return epoch.allocate(pool, layout, zeroed);
+        }
+        slab
+          .allocate(pool, layout, zeroed)
+          .or_else(|_| spans.allocate(pool, layout, zeroed))
+          .or_else(|_| spans.allocate_alone(pool, layout, zeroed))
+      });
+      if block.is_ok() {
+        return block;
       }
-      slab
-        .allocate(pool, layout, zeroed)
-        .or_else(|_| spans.allocate(pool, layout, zeroed))
-        .or_else(|_| spans.allocate_alone(pool, layout, zeroed))
-    })
+    }
+    if EPOCH_VIEW {
+      return Err(AllocError);
+    }
+    spans.allocate_anywhere(pool, layout, zeroed)
   }
 
   /// `deallocate_region` for a block that is not a slab slot.
@@ -731,6 +737,42 @@ impl<'a, P: TlsfProfile, C: Config> LocalTlsf<'a, P, C> {
       counts,
     })
   }
+
+  #[inline(always)]
+  fn allocate_block(&mut self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
+    let root = self.region.usable_base;
+    // SAFETY: admission establishes a nonempty request and exclusive access
+    // to the index paired with this live backing.
+    let block = unsafe {
+      if zeroed {
+        self
+          .core
+          .allocate_zeroed(root, layout, self.split_threshold)
+      } else {
+        self.core.allocate(root, layout, self.split_threshold)
+      }
+    }?;
+    // Each live block consumes at least one disjoint byte of the isize-bounded span.
+    self.region_live_allocs += 1;
+    Ok(block)
+  }
+
+  /// The last attempt for a block, with a look at every free block that could hold it.
+  #[cold]
+  #[inline(never)]
+  fn allocate_anywhere(
+    &mut self,
+    layout: Layout,
+    zeroed: bool,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    if self.core.is_full() {
+      return Err(AllocError);
+    }
+    self.core.look_at_every_block(true);
+    let block = self.allocate_block(layout, zeroed);
+    self.core.look_at_every_block(false);
+    block
+  }
 }
 
 #[cfg(rarena_asan_poison)]
@@ -864,21 +906,10 @@ impl<P: TlsfProfile, C: Config> Backend for LocalTlsf<'_, P, C> {
 
   #[inline(always)]
   fn allocate_region(&mut self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
-    let root = self.region.usable_base;
-    // SAFETY: admission establishes a nonempty request and exclusive access
-    // to the index paired with this live backing.
-    let block = unsafe {
-      if zeroed {
-        self
-          .core
-          .allocate_zeroed(root, layout, self.split_threshold)
-      } else {
-        self.core.allocate(root, layout, self.split_threshold)
-      }
-    }?;
-    // Each live block consumes at least one disjoint byte of the isize-bounded span.
-    self.region_live_allocs += 1;
-    Ok(block)
+    match self.allocate_block(layout, zeroed) {
+      Ok(block) => Ok(block),
+      Err(AllocError) => self.allocate_anywhere(layout, zeroed),
+    }
   }
 
   #[inline(always)]

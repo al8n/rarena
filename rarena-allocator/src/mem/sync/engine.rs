@@ -44,6 +44,12 @@ pub trait ShardEngine<C: Config>: Send + Sized {
     Err(ShardAllocErr::NotEligible)
   }
 
+  /// `allocate_cached` with a look at every free block that could hold this one, and not only at the first ones.
+  #[inline(always)]
+  fn allocate_anywhere(&mut self, _layout: Layout, _zeroed: bool) -> Allocated {
+    Err(ShardAllocErr::NotEligible)
+  }
+
   /// Allocate from a page or a span that the pool has just given.
   #[inline(always)]
   fn allocate_fresh(
@@ -303,6 +309,10 @@ impl<P: TlsfProfile, C: Config> ShardEngine<C> for SyncTlsfShard<P, C> {
   #[inline(always)]
   fn allocate_cached(&mut self, layout: Layout, zeroed: bool) -> Allocated {
     self.try_allocate_cached(layout, zeroed)
+  }
+
+  fn allocate_anywhere(&mut self, layout: Layout, zeroed: bool) -> Allocated {
+    SyncTlsfShard::allocate_anywhere(self, layout, zeroed)
   }
 
   #[inline(always)]

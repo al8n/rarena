@@ -428,6 +428,8 @@ pub(crate) struct TlsfCore<P: TlsfProfile = FullTlsf> {
   fl_bitmap: u64,
   sl_bitmap: P::SlBitmap,
   blocks: P::BlockRows,
+  /// How many blocks of a bin a search looks at, if not every block of the bin is long enough.
+  scan_limit: usize,
   // A borrowed arena can be forgotten without ever running its destructor.
   // Only an owned backing may have its shadow state changed by the allocator.
   #[cfg(rarena_asan_poison)]
@@ -438,8 +440,8 @@ pub(crate) struct TlsfCore<P: TlsfProfile = FullTlsf> {
 const _: () = {
   use super::config::CompactTlsf;
   let extra = if cfg!(rarena_asan_poison) { 8 } else { 0 };
-  assert!(size_of::<TlsfCore<CompactTlsf>>() == 3_176 + extra);
-  assert!(size_of::<TlsfCore<FullTlsf>>() == 7_288 + extra);
+  assert!(size_of::<TlsfCore<CompactTlsf>>() == 3_184 + extra);
+  assert!(size_of::<TlsfCore<FullTlsf>>() == 7_296 + extra);
 };
 
 impl<P: TlsfProfile> TlsfCore<P> {
@@ -448,6 +450,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
       fl_bitmap: 0,
       sl_bitmap: P::zero_sl_bitmap(),
       blocks: P::empty_blocks(),
+      scan_limit: PARTIAL_BIN_SCAN_LIMIT,
       #[cfg(rarena_asan_poison)]
       poison,
     }
@@ -676,6 +679,22 @@ impl<P: TlsfProfile> TlsfCore<P> {
     }
   }
 
+  /// Whether there is no free block at all. Then the last attempt has nothing to look at.
+  #[inline]
+  pub(crate) fn is_full(&self) -> bool {
+    self.fl_bitmap == 0
+  }
+
+  /// Makes a search look at every block that could be long enough, or only at the first ones.
+  #[inline]
+  pub(crate) fn look_at_every_block(&mut self, every: bool) {
+    self.scan_limit = if every {
+      usize::MAX
+    } else {
+      PARTIAL_BIN_SCAN_LIMIT
+    };
+  }
+
   #[inline(always)]
   fn guaranteed_candidate(&self, search: usize) -> Option<Bin> {
     self.occupied_bin(mapping_search::<P>(search)?)
@@ -747,8 +766,9 @@ impl<P: TlsfProfile> TlsfCore<P> {
     unsafe { self.find_partial(root, required, align, search) }
   }
 
-  /// Step B inspects at most two partial buckets. A fortuitously aligned
-  /// fit in an intermediate bucket can be missed.
+  /// Step B looks at the buckets whose blocks need not fit. The quick search
+  /// inspects two of them, and only the first blocks of each, so it can miss
+  /// a fit. The last one inspects every block that could be long enough.
   ///
   /// # Safety
   /// The root and index meet find_candidate's requirements. Both sizes
@@ -768,11 +788,40 @@ impl<P: TlsfProfile> TlsfCore<P> {
       if let Some(plan) = self.scan_bin(root, bin, required, align) {
         return Some(plan);
       }
+      if self.scan_limit == usize::MAX {
+        return self.scan_bins_above(root, bin, required, align);
+      }
       let other = mapping_insert::<P>(search?);
       if other == bin {
         return None;
       }
       self.scan_bin(root, other, required, align)
+    }
+  }
+
+  /// # Safety
+  /// root and the index meet find_candidate's requirements.
+  /// bin was mapped from a representable physical size.
+  #[cold]
+  #[inline(never)]
+  unsafe fn scan_bins_above(
+    &self,
+    root: NonNull<u8>,
+    mut bin: Bin,
+    required: usize,
+    align: usize,
+  ) -> Option<Carve> {
+    loop {
+      let next = if bin.1 + 1 < P::SL_LEN {
+        (bin.0, bin.1 + 1)
+      } else {
+        (bin.0 + 1, 0)
+      };
+      bin = self.occupied_bin(next)?;
+      // SAFETY: An occupied bin is one of the index.
+      if let Some(plan) = unsafe { self.scan_bin(root, bin, required, align) } {
+        return Some(plan);
+      }
     }
   }
 
@@ -789,7 +838,7 @@ impl<P: TlsfProfile> TlsfCore<P> {
     align: usize,
   ) -> Option<Carve> {
     let mut hdr = self.head(bin);
-    for _ in 0..PARTIAL_BIN_SCAN_LIMIT {
+    for _ in 0..self.scan_limit {
       if hdr == NONE {
         break;
       }
@@ -1686,6 +1735,27 @@ impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
     }
     self.live_allocs += 1;
     Ok(block)
+  }
+
+  /// `allocate` with a look at every free block of the spans that could hold this one.
+  #[cold]
+  #[inline(never)]
+  pub(crate) fn allocate_anywhere(
+    &mut self,
+    pool: &mut GranulePool<C>,
+    layout: Layout,
+    zeroed: bool,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    self.core.look_at_every_block(true);
+    let block = self.allocate(pool, layout, zeroed);
+    self.core.look_at_every_block(false);
+    block
+  }
+
+  /// Whether no span has a free block.
+  #[inline]
+  pub(crate) fn is_full(&self) -> bool {
+    self.core.is_full()
   }
 
   #[cold]

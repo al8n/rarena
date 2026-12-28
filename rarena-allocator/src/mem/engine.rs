@@ -278,6 +278,18 @@ pub trait Engine<C: Config>: Sized {
     Err(AllocError)
   }
 
+  /// Allocate from what the engine has, with a look at every free block that could hold this one. `allocate` only
+  /// looks at the first ones.
+  #[inline(always)]
+  fn allocate_anywhere(
+    &mut self,
+    _pool: &mut GranulePool<C>,
+    _layout: Layout,
+    _zeroed: bool,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    Err(AllocError)
+  }
+
   /// The granules that serve this block, if they begin in the right place. `None` if nothing can make the engine
   /// hold it.
   #[inline(always)]
@@ -677,6 +689,20 @@ impl<P: TlsfProfile, C: Config> Engine<C> for Spans<P, C> {
     let block = pool.alloc_huge(layout, zeroed)?;
     self.huge_live_allocs += 1;
     Ok(block)
+  }
+
+  #[inline]
+  fn allocate_anywhere(
+    &mut self,
+    pool: &mut GranulePool<C>,
+    layout: Layout,
+    zeroed: bool,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    // An arena that is full of small blocks comes here each time that it refuses one.
+    if self.tlsf.is_full() {
+      return Err(AllocError);
+    }
+    self.tlsf.allocate_anywhere(pool, layout, zeroed)
   }
 
   #[inline]

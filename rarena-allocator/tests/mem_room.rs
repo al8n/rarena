@@ -16,9 +16,9 @@ use std::{sync::Barrier, thread};
 use rarena_allocator::mem::{
   ArenaStats, BackingKind, DiagnosticsSnapshot, EpochOptions, Hybrid, InitError, LocalArena,
   LocalEpochArena, LocalHybridArena, LocalSlabArena, LocalSlabEpochArena, LocalSlabTlsfArena,
-  LocalTlsfEpochArena, MemoryOptions, Options, PoolStats, PurgeMode, SyncArena, SyncEpochArena,
-  SyncHybridArena, SyncOptions, SyncSlabArena, SyncSlabEpochArena, SyncSlabTlsfArena,
-  SyncTlsfArena, SyncTlsfEpochArena, TlsfOptions,
+  LocalTlsfArena, LocalTlsfEpochArena, MemoryOptions, Options, PoolStats, PurgeMode, SyncArena,
+  SyncEpochArena, SyncHybridArena, SyncOptions, SyncSlabArena, SyncSlabEpochArena,
+  SyncSlabTlsfArena, SyncTlsfArena, SyncTlsfEpochArena, TlsfOptions,
 };
 
 mod support;
@@ -203,6 +203,7 @@ macro_rules! impl_epoch_arena {
 impl_arena!(
   0:
   LocalSlabArena,
+  LocalTlsfArena,
   LocalEpochArena,
   LocalSlabEpochArena,
   LocalSlabTlsfArena,
@@ -342,6 +343,24 @@ test_for!(
   a_short_chunk_begins_where_its_block_can:
     local_tlsf_epoch LocalTlsfEpochArena,
     local_hybrid LocalHybridArena,
+    shared_tlsf_epoch SyncTlsfEpochArena,
+    shared_hybrid SyncHybridArena;
+  the_last_search_looks_at_every_block_of_a_bin:
+    local_tlsf LocalTlsfArena,
+    local_slab_tlsf LocalSlabTlsfArena,
+    local_tlsf_epoch LocalTlsfEpochArena,
+    local_hybrid LocalHybridArena,
+    shared_tlsf SyncTlsfArena,
+    shared_slab_tlsf SyncSlabTlsfArena,
+    shared_tlsf_epoch SyncTlsfEpochArena,
+    shared_hybrid SyncHybridArena;
+  the_last_search_looks_at_every_bin_for_an_alignment:
+    local_tlsf LocalTlsfArena,
+    local_slab_tlsf LocalSlabTlsfArena,
+    local_tlsf_epoch LocalTlsfEpochArena,
+    local_hybrid LocalHybridArena,
+    shared_tlsf SyncTlsfArena,
+    shared_slab_tlsf SyncSlabTlsfArena,
     shared_tlsf_epoch SyncTlsfEpochArena,
     shared_hybrid SyncHybridArena;
   a_model_agrees_with_every_refusal:
@@ -853,6 +872,61 @@ fn a_short_chunk_begins_where_its_block_can<A: EpochArena>() {
   assert_eq!(arena.stats().epoch().unwrap().short_chunks(), 1);
   assert!(arena.alloc_layout_in_epoch(layout).is_none());
   for block in blocks.into_iter().chain([block]) {
+    arena.free(block);
+  }
+}
+
+/// Fills an arena with blocks that are a little too long for a slab class. After the first two, which are `first`
+/// and one of 12 KiB at a multiple of 4 KiB, they are all alike. Returns these two, the others in the order of their
+/// addresses, and what fills the gaps between them.
+fn spans_of_blocks<A: Arena>(arena: &A, first: usize) -> (Block, Block, Vec<Block>, Vec<Block>) {
+  let first = arena.alloc(first).unwrap();
+  let aligned = arena.alloc_aligned(12 * KIB, 4 * KIB).unwrap();
+  let others = arena.fill(8200);
+  let gaps = [4 * KIB, KIB, 256, 64, 8].map(|size| arena.fill(size));
+  (first, aligned, others, gaps.into_iter().flatten().collect())
+}
+
+/// More free blocks share a bin than the quick search looks at. The only one that is long enough is the last of
+/// them.
+fn the_last_search_looks_at_every_block_of_a_bin<A: Arena>() {
+  const SIZE: usize = 8390;
+  let arena = A::try_new(single_granules(2 * MIB)).unwrap();
+  let (first, aligned, others, mut rest) = spans_of_blocks(&arena, SIZE);
+  let addr = first.addr();
+  arena.free(first);
+  let mut free = 0;
+  for (i, block) in others.into_iter().enumerate() {
+    // No two of these are neighbours, and none is one of the first two blocks.
+    if i % 2 == 1 {
+      arena.free(block);
+      free += 1;
+    } else {
+      rest.push(block);
+    }
+  }
+  assert!(free > 64);
+
+  let block = arena.alloc(SIZE).expect("one block is long enough");
+  assert_eq!(block.addr(), addr);
+  assert!(arena.alloc(SIZE).is_none());
+  for block in rest.into_iter().chain([aligned, block]) {
+    arena.free(block);
+  }
+}
+
+/// A free block of 12 KiB would be too short for 9 KiB at this alignment if it began anywhere else. Its bin lies
+/// between the two at which the quick search looks.
+fn the_last_search_looks_at_every_bin_for_an_alignment<A: Arena>() {
+  let arena = A::try_new(single_granules(MIB)).unwrap();
+  let (first, aligned, others, rest) = spans_of_blocks(&arena, 8200);
+  let addr = aligned.addr();
+  arena.free(aligned);
+  let block = arena
+    .alloc_aligned(9 * KIB, 4 * KIB)
+    .expect("the free block begins in the right place");
+  assert_eq!(block.addr(), addr);
+  for block in others.into_iter().chain(rest).chain([first, block]) {
     arena.free(block);
   }
 }
