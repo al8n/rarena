@@ -340,6 +340,8 @@ test_for!(
   a_block_that_can_grow_does_not_leave_the_arena:
     local LocalFallbackArena,
     shared SyncFallbackArena;
+  a_pass_that_makes_room_behind_a_block_has_helped:
+    shared SyncFallbackArena;
   a_short_chunk_begins_where_its_block_can:
     local_tlsf_epoch LocalTlsfEpochArena,
     local_hybrid LocalHybridArena,
@@ -846,6 +848,34 @@ fn a_block_of_another_thread_grows_where_it_is<A: Arena + Sync>() {
     arena.free(block);
   }
   assert_eq!(arena.stats().total_live_allocs(), 0);
+}
+
+/// Two blocks grow, one after the other, and each needs a pass that makes room behind it. The first pass has found
+/// no new place, but it was not in vain, so the second block gets one as well.
+fn a_pass_that_makes_room_behind_a_block_has_helped<A: Arena>() {
+  let arena = A::try_new(single_granules(MIB)).unwrap();
+  let granules = arena.pool().free_granules() as usize;
+  let mut blocks: Vec<Block> = (0..granules)
+    .map(|_| arena.alloc(GRANULE).unwrap())
+    .collect();
+  blocks.sort_by_key(|block| block.ptr);
+  let mut grown = Vec::new();
+  let _ = arena.take_diagnostics();
+  for _ in 0..2 {
+    let (block, behind) = (blocks.remove(0), blocks.remove(0));
+    arena.free(behind);
+    arena.free(arena.alloc(64).unwrap());
+    assert_eq!(arena.pool().free_granules(), 0);
+    let addr = block.addr();
+    let block = arena.enlarge(block, 2 * GRANULE).ok().unwrap();
+    assert_eq!(arena.take_diagnostics().scavenge_calls(), 1);
+    assert_eq!(block.addr(), addr);
+    grown.push(block);
+  }
+  assert_eq!(arena.stats().fallback_live_allocs(), 0);
+  for block in blocks.into_iter().chain(grown) {
+    arena.free(block);
+  }
 }
 
 /// One granule is free, at a place where the block can begin. A chunk that holds the block wherever the chunk begins

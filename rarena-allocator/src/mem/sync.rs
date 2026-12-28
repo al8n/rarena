@@ -1471,6 +1471,12 @@ impl Passes {
     let vain = (u64::from(given_up) << 32) | u64::from(MISSES_AFTER_A_VAIN_PASS);
     self.vain.store(vain, Ordering::Relaxed);
   }
+
+  /// A pass that has found no new place for a block was not in vain if the block can grow where it is.
+  #[inline]
+  fn has_helped(&self) {
+    self.vain.store(0, Ordering::Relaxed);
+  }
 }
 
 /// The blocks that `Global` has lent out for an arena. The two counts change together.
@@ -2510,7 +2516,9 @@ impl<'a, C: Config> SyncCell<'a, C> {
     kind: Resize,
   ) -> Option<NonNull<[u8]>> {
     // SAFETY: Forwarded unchanged.
-    unsafe { self.try_in_place(shard, owner, addr, old, new, kind) }
+    let block = unsafe { self.try_in_place(shard, owner, addr, old, new, kind) }?;
+    self.passes.0.has_helped();
+    Some(block)
   }
 
   /// # Safety
@@ -2877,6 +2885,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
     if region.is_err()
       && let Some(block) = grow()
     {
+      self.passes.0.has_helped();
       return Ok(block);
     }
     let (new_block, fallback) = match Self::or_from_global(region, new) {
