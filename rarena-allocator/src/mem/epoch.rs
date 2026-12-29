@@ -560,15 +560,14 @@ impl<C: Config> EpochEngine<C> {
     let slack = layout
       .align()
       .saturating_sub(granule_size(C::GRANULE_SHIFT));
-    if layout
+    // An ordinary chunk may begin where such a block does not fit into it.
+    let oversize = layout
       .size()
       .checked_add(slack)
-      .is_none_or(|bytes| bytes > self.chunk_cap)
-    {
-      return self.allocate_oversize(pool, layout);
-    }
-    // Only over-aligned requests have yet to try the active chunk.
+      .is_none_or(|bytes| bytes > self.chunk_cap);
+    // Only over-aligned requests have yet to try the active chunk. An oversize one does so in the last attempt.
     if slack != 0
+      && (!oversize || pool.tries_every_run())
       && let Some(place) = placement(
         self.active_base.addr().get(),
         self.active_cursor(),
@@ -577,6 +576,9 @@ impl<C: Config> EpochEngine<C> {
       )
     {
       return Ok(self.commit_bump(place, layout.size()));
+    }
+    if oversize {
+      return self.allocate_oversize(pool, layout);
     }
 
     let (id, place) = if self.idle_head != DESC_NONE {

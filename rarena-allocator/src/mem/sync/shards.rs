@@ -2112,16 +2112,14 @@ impl<C: Config> SyncEpochShard<C> {
     let slack = layout
       .align()
       .saturating_sub(granule_size(C::GRANULE_SHIFT));
-    if layout
+    // An ordinary chunk may begin where such a block does not fit into it.
+    let oversize = layout
       .size()
       .checked_add(slack)
-      .is_none_or(|bytes| bytes > self.chunk_cap)
-    {
-      let _ = self.sweep_lists(pool_lock, EPOCH_SWEEP_BUDGET, false);
-      return self.allocate_oversize(pool_lock, next_gen, pagemap_gen, shard_idx, layout);
-    }
-
+      .is_none_or(|bytes| bytes > self.chunk_cap);
+    // Only over-aligned requests have yet to try the active chunk. An oversize one does so in the last attempt.
     if slack != 0
+      && (!oversize || pool_lock.with(|pool| pool.granules.tries_every_run()))
       && let Some(place) = placement(
         self.active_base.addr().get(),
         self.active_cursor(),
@@ -2130,6 +2128,10 @@ impl<C: Config> SyncEpochShard<C> {
       )
     {
       return Ok(self.commit_bump(place, layout.size()));
+    }
+    if oversize {
+      let _ = self.sweep_lists(pool_lock, EPOCH_SWEEP_BUDGET, false);
+      return self.allocate_oversize(pool_lock, next_gen, pagemap_gen, shard_idx, layout);
     }
 
     // If the engine resets itself and all allocations in `active` were freed remotely, reset

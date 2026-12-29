@@ -426,6 +426,11 @@ test_for!(
     local_hybrid LocalHybridArena,
     shared_tlsf_epoch SyncTlsfEpochArena,
     shared_hybrid SyncHybridArena;
+  the_only_aligned_place_is_in_the_active_chunk:
+    local_tlsf_epoch LocalTlsfEpochArena,
+    local_hybrid LocalHybridArena,
+    shared_tlsf_epoch SyncTlsfEpochArena,
+    shared_hybrid SyncHybridArena;
   the_last_search_looks_at_every_block_of_a_bin:
     local_tlsf LocalTlsfArena,
     local_slab_tlsf LocalSlabTlsfArena,
@@ -1142,6 +1147,38 @@ fn a_short_chunk_begins_where_its_block_can<A: EpochArena>() {
   }
 }
 
+/// A chunk of the usual length need not have a place for the block, so it would get a chunk of its own. But the only
+/// place that is left lies in the active chunk.
+fn the_only_aligned_place_is_in_the_active_chunk<A: EpochArena>() {
+  let layout = Layout::from_size_align(GRANULE, 2 * CHUNK).unwrap();
+  assert!(is_oversize(layout));
+  let epoch = EpochOptions::new()
+    .with_chunk_size(CHUNK)
+    .with_initial_chunks(0);
+  let arena = A::try_new(single_granules(2 * MIB).with_epoch(epoch)).unwrap();
+  let mut blocks = arena.fill(GRANULE);
+  let place = (1..blocks.len() - 2)
+    .find(|&i| blocks[i].addr().is_multiple_of(layout.align()))
+    .unwrap();
+  let addr = blocks[place].addr();
+  let chunk = place - 1..place - 1 + CHUNK / GRANULE;
+  blocks.drain(chunk).for_each(|block| arena.free(block));
+  let first = arena.alloc_in_epoch(64).unwrap();
+  assert_eq!(first.addr(), addr - GRANULE);
+  assert_eq!(arena.pool().free_granules(), 0);
+
+  let block = arena
+    .alloc_layout_in_epoch(layout)
+    .expect("there is a place behind the first block");
+  assert_eq!(block.addr(), addr);
+  assert_eq!(arena.stats().epoch().unwrap().owned_oversize_chunks(), 0);
+  assert!(arena.alloc_layout_in_epoch(layout).is_none());
+  for block in blocks.into_iter().chain([first, block]) {
+    arena.free(block);
+  }
+  assert_eq!(arena.stats().total_live_allocs(), 0);
+}
+
 /// Fills an arena with blocks that are a little too long for a slab class. After the first two, which are `first`
 /// and one of 12 KiB at a multiple of 4 KiB, they are all alike. Returns these two, the others in the order of their
 /// addresses, and what fills the gaps between them.
@@ -1345,12 +1382,12 @@ impl Model {
     self.has_run(layout) || self.gaps(elsewhere).iter().any(|gap| fits(gap, layout))
   }
 
-  /// Whether the pool or the active chunk has a place for a block. One that can be oversize does not ask the chunk.
+  /// Whether the pool or the active chunk has a place for a block.
   fn has_place_in_epoch(&self, layout: Layout) -> bool {
     let fits_into_chunk = self.chunk.as_ref().is_some_and(|(granules, end)| {
       end.next_multiple_of(layout.align()) + layout.size() <= self.base + granules.end * GRANULE
     });
-    (fits_into_chunk && !is_oversize(layout)) || self.has_run(layout)
+    fits_into_chunk || self.has_run(layout)
   }
 
   /// Whether a block has room for more bytes where it is. Of one in a chunk, the model does not know.
@@ -1385,9 +1422,13 @@ impl Model {
     self.entries.insert(addr, entry);
   }
 
-  /// Enters a block that has a new place.
+  /// Enters a block that has a new place. If another one has lost its place for that, `forget_chunk` has to follow.
   fn add<A: Arena>(&mut self, arena: &A, block: Block, in_epoch: bool, elsewhere: bool) {
     let (addr, end) = (block.addr(), block.addr() + block.len);
+    let in_active_chunk = self
+      .chunk
+      .as_ref()
+      .is_some_and(|(granules, _)| granules.contains(&((addr - self.base) / GRANULE)));
     // The length of a slot is a multiple of two words, but for the shortest ones.
     let in_span = block.len % UNIT == WORD && block.len >= LEAST - WORD;
     let home = match block.len {
@@ -1398,7 +1439,7 @@ impl Model {
     };
     let granules = if self.span.is_some() {
       0..0
-    } else if in_epoch && !is_oversize(block.layout) {
+    } else if in_epoch && (in_active_chunk || !is_oversize(block.layout)) {
       let epoch = arena.stats().epoch().unwrap();
       let start = end - epoch.active_cursor_bytes() - self.base;
       assert!(start.is_multiple_of(GRANULE));
@@ -1572,8 +1613,8 @@ fn check_model<A: Arena>(in_epoch: Option<(Allocate<A>, Resize<A>)>, elsewhere: 
           model.put_back(entry);
         } else {
           assert!(!shorter || entry.home != Home::Chunk, "{state}: {old:?}");
-          model.forget_chunk();
           model.add(&arena, block, only_epoch, is_elsewhere);
+          model.forget_chunk();
         }
       }
     }
