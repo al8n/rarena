@@ -112,6 +112,8 @@ impl<P: TlsfProfile> Engines for Tlsf<P> {
 impl<P: TlsfProfile> HasTlsf for Tlsf<P> {}
 
 /// Blocks one after the other in chunks, and each chunk is used again as a whole.
+///
+/// A block that becomes shorter stays where it is, and what it gives up comes back with its chunk at the latest.
 pub struct Epoch;
 
 impl sealed::Sealed for Epoch {}

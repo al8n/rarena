@@ -480,12 +480,18 @@ fn slab_epoch_strict_isolation_and_cross_view_routing() {
       assert!(s[64..].iter().all(|&b| b == 0));
     }
 
-    // Relocate back Epoch -> Slab via primary view: epoch_region_live_allocs drops to 0.
-    // SAFETY: moved_ep is live with l3000; shrinking to 64 on primary view relocates to Slab
-    // after blocking in-place tail shrink with another Epoch allocation.
+    // The primary view shrinks an Epoch block in place too, with another one behind it.
     let ep_tail = arena.epoch().allocate(l64).unwrap();
-    // SAFETY: moved_ep is no longer at active tail, so primary shrink relocates into Slab.
-    let back_slab = unsafe { arena.shrink(moved_ep.cast(), l3000, l64) }.unwrap();
+    // SAFETY: moved_ep is live with l3000.
+    let shrunk_ep = unsafe { arena.shrink(moved_ep.cast(), l3000, l64) }.unwrap();
+    assert_eq!(shrunk_ep.cast::<u8>(), moved_ep.cast::<u8>());
+    let epoch = arena.stats().epoch().unwrap();
+    assert_eq!(epoch.epoch_region_live_allocs(), 2);
+
+    // Relocate back Epoch -> Slab via primary view: epoch_region_live_allocs drops to 0.
+    let l128 = Layout::from_size_align(128, 8).unwrap();
+    // SAFETY: shrunk_ep is live with l64. It is not at the active tail, so it cannot grow in place.
+    let back_slab = unsafe { arena.grow(shrunk_ep.cast(), l64, l128) }.unwrap();
     // SAFETY: ep_tail is live with l64.
     unsafe { arena.epoch().deallocate(ep_tail.cast(), l64) };
     let st = arena.stats();
@@ -494,14 +500,14 @@ fn slab_epoch_strict_isolation_and_cross_view_routing() {
     assert_eq!(st.slab().unwrap().live_slots(), 1);
     arena.try_reset_epochs().unwrap();
 
-    // SAFETY: back_slab preserves 0..64 and is live with l64.
+    // SAFETY: back_slab preserves 0..64 and is live with l128.
     unsafe {
       assert!(
         core::slice::from_raw_parts(back_slab.cast::<u8>().as_ptr(), 64)
           .iter()
           .all(|&b| b == 0x41)
       );
-      arena.epoch().deallocate(back_slab.cast(), l64);
+      arena.epoch().deallocate(back_slab.cast(), l128);
     }
     assert_eq!(arena.stats().region_live_allocs(), 0);
   }
