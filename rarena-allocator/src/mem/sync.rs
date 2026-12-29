@@ -2500,8 +2500,44 @@ impl<'a, C: Config> SyncCell<'a, C> {
     )
   }
 
-  /// `try_in_place` for a block that has found no other place either. The pass over the shards has given back what
-  /// they kept and what other threads had freed, and that can lie behind the block.
+  /// Makes a block in a chunk shorter where it is. `None` leaves it as it was, and so does any other block. The `last`
+  /// attempt is for one that should have left its chunk, and has found no other place.
+  ///
+  /// The chunk counts its blocks and not their bytes. So this takes no lock, whichever shard has the chunk.
+  ///
+  /// # Safety
+  /// As for `try_in_place`, whatever the shard.
+  #[inline]
+  unsafe fn shorten_in_place(
+    &self,
+    owner: SyncPageOwner,
+    addr: usize,
+    old: Layout,
+    new: Layout,
+    last: bool,
+  ) -> Option<NonNull<[u8]>> {
+    if !matches!(owner, SyncPageOwner::BumpEpoch { .. }) {
+      return None;
+    }
+    // SAFETY: The page map says that the live block at `addr` lies in a chunk, and the caller has it for itself.
+    let block = unsafe {
+      let block = self.usable_base.byte_add(addr - self.region_root_addr);
+      shorten_in_chunk::<C>(block, old, new, &self.opts, last)
+    }?;
+    if Self::METRICS_ENABLED {
+      self.global_metrics.record_global_region_to_region_realloc(
+        old.size(),
+        new.size(),
+        block.len(),
+        false,
+      );
+    }
+    Some(block)
+  }
+
+  /// `try_in_place` for a block that has found no other place either. One that should have left its chunk becomes
+  /// shorter there. For the others, the pass over the shards has given back what they kept and what other threads had
+  /// freed, and that can lie behind the block.
   ///
   /// # Safety
   /// As for `try_in_place`.
@@ -2516,6 +2552,10 @@ impl<'a, C: Config> SyncCell<'a, C> {
     new: Layout,
     kind: Resize,
   ) -> Option<NonNull<[u8]>> {
+    // SAFETY: Forwarded unchanged.
+    if let Some(block) = unsafe { self.shorten_in_place(owner, addr, old, new, true) } {
+      return Some(block);
+    }
     // SAFETY: Forwarded unchanged.
     let block = unsafe { self.try_in_place(shard, owner, addr, old, new, kind) }?;
     self.passes.0.has_helped();
@@ -2602,21 +2642,8 @@ impl<'a, C: Config> SyncCell<'a, C> {
     {
       return Ok(block);
     }
-    // The chunk counts its blocks and not their bytes. So this takes no lock, whichever shard has the chunk.
-    if matches!(owner, SyncPageOwner::BumpEpoch { .. })
-      // SAFETY: The page map says that the live block at `off` lies in a chunk, and the caller has it for itself.
-      && let Some(block) = unsafe {
-        shorten_in_chunk(self.usable_base.byte_add(off), old, new, self.zero_on_free)
-      }
-    {
-      if Self::METRICS_ENABLED {
-        self.global_metrics.record_global_region_to_region_realloc(
-          old.size(),
-          new.size(),
-          block.len(),
-          false,
-        );
-      }
+    // SAFETY: The page map names `owner` for the live block at `addr`, which the caller has for itself.
+    if let Some(block) = unsafe { self.shorten_in_place(owner, addr, old, new, false) } {
       return Ok(block);
     }
 

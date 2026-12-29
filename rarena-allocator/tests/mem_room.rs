@@ -410,6 +410,23 @@ test_for!(
   a_block_that_becomes_shorter_does_not_leave_the_arena:
     local LocalFallbackArena,
     shared SyncFallbackArena;
+  a_long_vector_leaves_its_chunk_if_it_can:
+    local_epoch LocalEpochArena,
+    local_slab_epoch LocalSlabEpochArena,
+    local_tlsf_epoch LocalTlsfEpochArena,
+    local_hybrid LocalHybridArena,
+    local_fallback LocalFallbackArena,
+    shared_epoch SyncEpochArena,
+    shared_slab_epoch SyncSlabEpochArena,
+    shared_tlsf_epoch SyncTlsfEpochArena,
+    shared_hybrid SyncHybridArena,
+    shared_fallback SyncFallbackArena;
+  a_long_block_leaves_the_chunk_of_another_thread_if_it_can:
+    shared_epoch SyncEpochArena,
+    shared_slab_epoch SyncSlabEpochArena,
+    shared_tlsf_epoch SyncTlsfEpochArena,
+    shared_hybrid SyncHybridArena,
+    shared_fallback SyncFallbackArena;
   a_vector_in_a_chunk_shrinks_to_fit:
     local_epoch LocalEpochArena,
     local_slab_epoch LocalSlabEpochArena,
@@ -1045,6 +1062,94 @@ fn a_block_that_becomes_shorter_does_not_leave_the_arena<A: EpochArena>() {
   assert_eq!(stats.metrics().unwrap().live_returned_bytes(), 0);
 }
 
+/// Shrinks a vector of `0..len` to fit, and says whether it is still where it was.
+fn stays(numbers: &mut Vec<u64, impl Allocator>) -> bool {
+  let (before, len) = (numbers.as_ptr(), numbers.len());
+  numbers.shrink_to_fit();
+  assert_eq!(numbers.capacity(), len);
+  assert!(numbers.iter().copied().eq(0..len as u64));
+  numbers.as_ptr() == before
+}
+
+/// A vector is as long as eight ordinary chunks, and has one to itself. When it needs less than half of that, it
+/// moves, and its chunk goes back at once. It stays only if nothing else has room for it.
+fn a_long_vector_leaves_its_chunk_if_it_can<A: EpochArena>() {
+  const LONG: usize = 8 * GRANULE / size_of::<u64>();
+  let arena = A::try_new(single_granules(2 * MIB)).unwrap();
+  let all = arena.pool().free_granules();
+  let taken = || all - arena.pool().free_granules();
+  let vector = |len: usize| {
+    let mut numbers: Vec<u64, _> = Vec::with_capacity_in(LONG, arena.view());
+    numbers.extend(0..len as u64);
+    numbers
+  };
+
+  let mut half = vector(LONG / 2);
+  assert!(stays(&mut half));
+  assert_eq!(taken(), 8);
+  drop(half);
+  let mut less = vector(LONG / 2 - 1);
+  assert!(!stays(&mut less));
+  assert_eq!(taken(), 4);
+  drop(less);
+  let mut few = vector(3);
+  assert!(!stays(&mut few));
+  assert_eq!(taken(), 1);
+  drop(few);
+
+  let mut few = vector(3);
+  let rest: Vec<Block> = (8..all)
+    .map(|_| arena.alloc_in_epoch(GRANULE).unwrap())
+    .collect();
+  assert_eq!(taken(), all);
+  assert!(stays(&mut few));
+  assert_eq!(arena.stats().fallback_live_allocs(), 0);
+  drop(few);
+  for block in rest {
+    arena.free(block);
+  }
+  assert_eq!(arena.stats().total_live_allocs(), 0);
+}
+
+/// As before, but another thread makes the block shorter.
+fn a_long_block_leaves_the_chunk_of_another_thread_if_it_can<A: EpochArena + Sync>() {
+  const LONG: usize = 8 * GRANULE;
+  let arena = A::try_new(single_granules(2 * MIB)).unwrap();
+  let all = arena.pool().free_granules();
+  let long = || arena.alloc_in_epoch(LONG).unwrap();
+  let shorten = |block: Block, size: usize| {
+    let addr = block.addr();
+    block.mark_first(size);
+    let layout = Layout::from_size_align(size, 8).unwrap();
+    let block = resize_elsewhere(&arena, block, layout).ok().unwrap();
+    assert!(block.is_marked(size));
+    (block.addr() == addr, block)
+  };
+
+  let (stays, half) = shorten(long(), LONG / 2);
+  assert!(stays);
+  let (stays, short) = shorten(long(), 1000);
+  assert!(!stays);
+  // The shard gives the chunk back when it hears of that.
+  arena.purge();
+  assert_eq!(arena.pool().free_granules(), all - 8 - 1);
+  arena.free(half);
+  arena.free(short);
+  arena.purge();
+
+  let block = long();
+  let rest: Vec<Block> = (8..all)
+    .map(|_| arena.alloc_in_epoch(GRANULE).unwrap())
+    .collect();
+  let (stays, block) = shorten(block, 1000);
+  assert!(stays);
+  assert_eq!(arena.stats().fallback_live_allocs(), 0);
+  for block in rest.into_iter().chain([block]) {
+    arena.free(block);
+  }
+  assert_eq!(arena.stats().total_live_allocs(), 0);
+}
+
 /// `Vec` has no way to report that it cannot become shorter. It ends the process.
 fn a_vector_in_a_chunk_shrinks_to_fit<A: EpochArena>() {
   let arena = A::try_new(single_granules(MIB)).unwrap();
@@ -1267,12 +1372,18 @@ fn fits(gap: &Range<usize>, layout: Layout) -> bool {
   addr - WORD + tlsf_len(layout.size()) <= gap.end
 }
 
-/// The chunks of the epoch engine in the model.
-const CHUNK: usize = 4 * GRANULE;
+/// The chunks of the epoch engine in the model: longer than a granule, so that there are short ones too, and shorter
+/// than many a block.
+const CHUNK: usize = 2 * GRANULE;
 
 /// Whether a block gets a chunk of its own, because an ordinary one need not hold it.
 fn is_oversize(layout: Layout) -> bool {
   layout.size() + layout.align().max(GRANULE) - GRANULE > CHUNK
+}
+
+/// Whether a block is so long that it has a chunk to itself, and would use less than half of it.
+fn should_leave_chunk(old: Layout, size: usize) -> bool {
+  old.size() > CHUNK && size < old.size() / 2
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1494,6 +1605,16 @@ impl Model {
       .take_if(|(granules, _)| users[granules.start] == 0);
   }
 
+  /// The longest block in a chunk.
+  fn longest_in_chunk(&self) -> Option<usize> {
+    let in_chunks = self
+      .entries
+      .iter()
+      .filter(|(_, entry)| entry.home == Home::Chunk);
+    let longest = in_chunks.max_by_key(|(_, entry)| entry.block.len);
+    longest.map(|(&addr, _)| addr)
+  }
+
   fn pick(&self, n: usize) -> usize {
     *self.entries.keys().nth(n % self.entries.len()).unwrap()
   }
@@ -1527,6 +1648,7 @@ fn check_model<A: Arena>(in_epoch: Option<(Allocate<A>, Resize<A>)>, elsewhere: 
     let has_shards = sync.is_some_and(|sync| sync.active_shards() != 0);
     let mut rng = Rng(seed as u64);
     let (mut refused, mut stayed, mut from_gaps) = (0, 0, 0);
+    let (mut left, mut kept) = (0, 0);
     for state in 0..states {
       let what = rng.next() % 16;
       if what < 10 {
@@ -1572,9 +1694,13 @@ fn check_model<A: Arena>(in_epoch: Option<(Allocate<A>, Resize<A>)>, elsewhere: 
           arena.free(entry.block);
           continue;
         }
+        let shorter = rng.next().is_multiple_of(4);
+        // Blocks that are longer than a chunk are rare in a full arena, and chance alone hardly ever finds one.
+        let longest = model.longest_in_chunk();
+        let longest = longest.filter(|_| shorter && rng.next().is_multiple_of(2));
+        let addr = longest.unwrap_or(addr);
         let entry = &model.entries[&addr];
         let old = entry.block.layout;
-        let shorter = rng.next().is_multiple_of(4);
         let size = match old.size() {
           size if shorter => match 1 + rng.next() % size {
             // Slots for other sizes can be as long as a TLSF block, and `add` could not tell them apart.
@@ -1590,14 +1716,15 @@ fn check_model<A: Arena>(in_epoch: Option<(Allocate<A>, Resize<A>)>, elsewhere: 
         let view = in_epoch.filter(|_| shorter && rng.next().is_multiple_of(2));
         let is_elsewhere = other.is_some() && has_shards;
         let can_stay = shorter || model.can_stay(entry, size);
-        let has_place = if only_epoch {
+        let through_epoch = view.is_some() || only_epoch;
+        let has_place = if through_epoch {
           model.has_place_in_epoch(layout)
         } else {
           model.has_place(layout, is_elsewhere)
         };
         let mut entry = model.take(addr);
-        let kept = size.min(old.size());
-        entry.block.mark_first(kept);
+        let common = size.min(old.size());
+        entry.block.mark_first(common);
         let resize = other.or(view.map(|(_, resize)| resize));
         let resized = resize.unwrap_or(A::resize)(&arena, entry.block, layout);
         assert!(
@@ -1606,14 +1733,25 @@ fn check_model<A: Arena>(in_epoch: Option<(Allocate<A>, Resize<A>)>, elsewhere: 
         );
         refused += usize::from(resized.is_err());
         let (Ok(block) | Err(block)) = resized;
-        assert!(block.is_marked(kept));
+        assert!(block.is_marked(common));
+        if shorter && entry.home == Home::Chunk {
+          let moved = block.addr() != addr;
+          let should_move = should_leave_chunk(old, size);
+          assert!(!moved || should_move, "{state}: {old:?} to {size}");
+          // The model does not know of every slot of a slab page, so it can have moved without a place as well.
+          assert!(
+            moved || !should_move || !has_place,
+            "{state}: {old:?} to {size}"
+          );
+          left += usize::from(moved);
+          kept += usize::from(should_move && !moved);
+        }
         if block.addr() == addr {
           stayed += usize::from(!shorter && block.layout.size() == size);
           entry.block = block;
           model.put_back(entry);
         } else {
-          assert!(!shorter || entry.home != Home::Chunk, "{state}: {old:?}");
-          model.add(&arena, block, only_epoch, is_elsewhere);
+          model.add(&arena, block, through_epoch, is_elsewhere);
           model.forget_chunk();
         }
       }
@@ -1621,6 +1759,7 @@ fn check_model<A: Arena>(in_epoch: Option<(Allocate<A>, Resize<A>)>, elsewhere: 
     // Each of these has to happen now and then.
     assert!(cfg!(miri) || refused > states / 4);
     assert!(cfg!(miri) || only_epoch || stayed.min(from_gaps) > states / 100);
+    assert!(cfg!(miri) || !only_epoch || left.min(kept) > 0);
     for (_, entry) in model.entries {
       arena.free(entry.block);
     }

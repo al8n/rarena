@@ -116,7 +116,9 @@ impl<P: TlsfProfile> HasTlsf for Tlsf<P> {}
 
 /// Blocks one after the other in chunks, and each chunk is used again as a whole.
 ///
-/// A block that becomes shorter stays where it is, and what it gives up comes back with its chunk at the latest.
+/// A block that becomes shorter stays where it is, and what it gives up comes back with its chunk at the latest. But
+/// one that is longer than a chunk has one to itself. When it becomes less than half as long, it moves if the arena
+/// has room for it, and its chunk comes back at once.
 pub struct Epoch;
 
 impl sealed::Sealed for Epoch {}

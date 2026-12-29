@@ -294,8 +294,8 @@ impl<'a, C: Config> LocalInner<'a, C> {
     unsafe { self.deallocate_region(addr, old, freed) }
   }
 
-  /// `resize_in_place` for a block of the epoch engine. One that becomes shorter stays where it is, although others
-  /// lie behind it.
+  /// `resize_in_place` for a block of the epoch engine. One that becomes shorter can stay although others lie behind
+  /// it.
   #[inline(always)]
   unsafe fn resize_in_chunk(
     &mut self,
@@ -309,11 +309,10 @@ impl<'a, C: Config> LocalInner<'a, C> {
     if let Some(block) = unsafe { self.epoch.resize_in_place(id, addr, old, new, kind) } {
       return Some((block, true));
     }
-    let zero_on_free = self.opts.memory().zero_on_free();
     // SAFETY: The live block lies in the region of the pool, and the caller has it for itself.
     let block = unsafe {
       let block = self.pool.ptr_at(addr - self.pool.root_addr());
-      shorten_in_chunk(block, old, new, zero_on_free)
+      shorten_in_chunk::<C>(block, old, new, &self.opts, false)
     };
     block.map(|block| (block, false))
   }
@@ -654,6 +653,13 @@ impl<C: Config> Backend for LocalInner<'_, C> {
     }
     // SAFETY: The block is not at the active tail. The page map names its engine.
     unsafe { self.resize_epoch_cold(addr, old, new, kind) }
+  }
+
+  unsafe fn stay_in_chunk(&self, addr: usize, old: Layout, new: Layout) -> Option<NonNull<[u8]>> {
+    let off = addr - self.pool.root_addr();
+    self.pool.epoch_id(off)?;
+    // SAFETY: The page map says that the live block at `off` lies in a chunk, and the caller has it for itself.
+    unsafe { shorten_in_chunk::<C>(self.pool.ptr_at(off), old, new, &self.opts, true) }
   }
 
   fn set_slab_empty_page_cache_limit(&mut self, limit: usize) -> usize {

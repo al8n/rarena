@@ -17,7 +17,7 @@ use super::{
   error::{Busy, InitError},
   granule::{DESC_NONE, DescriptorPool, GranulePool, Span, TagMode},
   math::{abs_align_pad, bytes_to_granules_ceil, granule_size, granules_to_bytes, run_for},
-  options::EpochOptions,
+  options::{EpochOptions, Options},
   scrub::scrub,
   stats::EpochStats,
 };
@@ -93,21 +93,32 @@ fn placement(base: usize, cursor: usize, cap: usize, layout: Layout) -> Option<P
 /// What the block gives up comes back with the chunk. That counts its blocks and not their bytes, so its engine does
 /// not have to know.
 ///
+/// A block that is longer than an ordinary chunk has one to itself, which comes back at once if the block moves. If
+/// it becomes less than half as long, it stays only in the `last` attempt, when nothing else has room for it.
+///
 /// # Safety
-/// `block` is a live block of an epoch engine that fits `old`, and the pointer is valid for all of it. The caller has
-/// the block for itself, and gives up what lies behind the new length.
+/// `block` is a live block of the epoch engine that `opts` describes, it fits `old`, and the pointer is valid for all
+/// of it. The caller has the block for itself, and gives up what lies behind the new length.
 #[inline]
-pub(crate) unsafe fn shorten_in_chunk(
+pub(crate) unsafe fn shorten_in_chunk<C: Config>(
   block: NonNull<u8>,
   old: Layout,
   new: Layout,
-  zero_on_free: bool,
+  opts: &Options,
+  last: bool,
 ) -> Option<NonNull<[u8]>> {
   let given_up = old.size().checked_sub(new.size())?;
   if block.addr().get() & (new.align() - 1) != 0 {
     return None;
   }
-  if zero_on_free {
+  let granules = |bytes| bytes_to_granules_ceil(bytes, C::GRANULE_SHIFT);
+  if !last
+    && new.size() < old.size() / 2
+    && granules(old.size()) > granules(opts.epoch().chunk_size())
+  {
+    return None;
+  }
+  if opts.memory().zero_on_free() {
     // SAFETY: These are the last bytes of the block, and the caller gives them up.
     unsafe { scrub(block.byte_add(new.size()), given_up) };
   }
