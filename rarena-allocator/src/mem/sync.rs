@@ -21,6 +21,7 @@ use super::{
     Engine, Epoch, EpochOf, HasEpoch, HasSlab, HasTlsf, Hybrid, Slab, SlabEpoch, SlabOf, SlabTlsf,
     SpansOf, Tlsf, TlsfEpoch,
   },
+  epoch::shorten_in_chunk,
   error::{Busy, InitError, OsError},
   footprint::Footprint,
   granule::is_found_at_once,
@@ -2593,13 +2594,33 @@ impl<'a, C: Config> SyncCell<'a, C> {
       } => (owner_shard, pagemap_gen),
     };
     let (my_shard, my_gen) = self.bind_shard();
+    let is_own = owner_shard == my_shard && pagemap_gen == my_gen;
 
-    if owner_shard == my_shard && pagemap_gen == my_gen {
+    if is_own
       // SAFETY: The page map says that the live block at `addr` belongs to `my_shard`.
-      if let Some(block) = unsafe { self.try_in_place(my_shard, owner, addr, old, new, kind) } {
-        return Ok(block);
+      && let Some(block) = unsafe { self.try_in_place(my_shard, owner, addr, old, new, kind) }
+    {
+      return Ok(block);
+    }
+    // The chunk counts its blocks and not their bytes. So this takes no lock, whichever shard has the chunk.
+    if matches!(owner, SyncPageOwner::BumpEpoch { .. })
+      // SAFETY: The page map says that the live block at `off` lies in a chunk, and the caller has it for itself.
+      && let Some(block) = unsafe {
+        shorten_in_chunk(self.usable_base.byte_add(off), old, new, self.zero_on_free)
       }
+    {
+      if Self::METRICS_ENABLED {
+        self.global_metrics.record_global_region_to_region_realloc(
+          old.size(),
+          new.size(),
+          block.len(),
+          false,
+        );
+      }
+      return Ok(block);
+    }
 
+    if is_own {
       // Local relocation: release `shard.lock` BEFORE allocating destination so `scavenge` and
       // `Global` run with zero locks held, then re-acquire `owner_shard` to free old locally.
       let shard = Some((my_shard, my_gen));

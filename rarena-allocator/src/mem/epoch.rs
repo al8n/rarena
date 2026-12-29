@@ -87,6 +87,33 @@ fn placement(base: usize, cursor: usize, cap: usize, layout: Layout) -> Option<P
   (end <= cap).then_some(Placement { start, end })
 }
 
+/// Makes a block shorter where it is, wherever it lies in its chunk. `None` if the new layout is longer, or if the
+/// address does not suit its alignment, and then nothing has happened.
+///
+/// What the block gives up comes back with the chunk. That counts its blocks and not their bytes, so its engine does
+/// not have to know.
+///
+/// # Safety
+/// `block` is a live block of an epoch engine that fits `old`, and the pointer is valid for all of it. The caller has
+/// the block for itself, and gives up what lies behind the new length.
+#[inline]
+pub(crate) unsafe fn shorten_in_chunk(
+  block: NonNull<u8>,
+  old: Layout,
+  new: Layout,
+  zero_on_free: bool,
+) -> Option<NonNull<[u8]>> {
+  let given_up = old.size().checked_sub(new.size())?;
+  if block.addr().get() & (new.align() - 1) != 0 {
+    return None;
+  }
+  if zero_on_free {
+    // SAFETY: These are the last bytes of the block, and the caller gives them up.
+    unsafe { scrub(block.byte_add(new.size()), given_up) };
+  }
+  Some(NonNull::slice_from_raw_parts(block, new.size()))
+}
+
 /// How long chunks are, in granules.
 #[derive(Clone, Copy)]
 pub(crate) struct ChunkRules {

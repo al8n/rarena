@@ -14,6 +14,7 @@ use crate::mem::footprint::Footprint;
 use crate::mem::{
   config::{Config, TlsfProfile},
   engine::{Engine, EpochOf, Hybrid, SlabOf, SpansOf},
+  epoch::shorten_in_chunk,
   error::{Busy, InitError},
   granule::{GranulePool, MetadataLayout, PageMapEntry, PageOwner, is_found_at_once},
   math::{granule_size, granules_to_bytes},
@@ -293,6 +294,30 @@ impl<'a, C: Config> LocalInner<'a, C> {
     unsafe { self.deallocate_region(addr, old, freed) }
   }
 
+  /// `resize_in_place` for a block of the epoch engine. One that becomes shorter stays where it is, although others
+  /// lie behind it.
+  #[inline(always)]
+  unsafe fn resize_in_chunk(
+    &mut self,
+    id: u32,
+    addr: usize,
+    old: Layout,
+    new: Layout,
+    kind: Resize,
+  ) -> Option<(NonNull<[u8]>, bool)> {
+    // SAFETY: Forwarded unchanged.
+    if let Some(block) = unsafe { self.epoch.resize_in_place(id, addr, old, new, kind) } {
+      return Some((block, true));
+    }
+    let zero_on_free = self.opts.memory().zero_on_free();
+    // SAFETY: The live block lies in the region of the pool, and the caller has it for itself.
+    let block = unsafe {
+      let block = self.pool.ptr_at(addr - self.pool.root_addr());
+      shorten_in_chunk(block, old, new, zero_on_free)
+    };
+    block.map(|block| (block, false))
+  }
+
   /// `resize_in_place` for a block that is not a slab slot.
   #[inline(always)]
   unsafe fn resize_other(
@@ -320,7 +345,7 @@ impl<'a, C: Config> LocalInner<'a, C> {
       }
       PageOwner::BumpEpoch(id) if Self::EPOCH => {
         // SAFETY: `addr` names a live epoch block fitting `old`.
-        unsafe { self.epoch.resize_in_place(id, addr, old, new, kind) }.map(|b| (b, true))
+        unsafe { self.resize_in_chunk(id, addr, old, new, kind) }
       }
       _ => None,
     }
@@ -349,8 +374,7 @@ impl<'a, C: Config> LocalInner<'a, C> {
     new: Layout,
     kind: Resize,
   ) -> Option<(NonNull<[u8]>, bool)> {
-    // SAFETY: The caller names a live region block. If it belongs to the epoch engine, it is not at
-    // the active tail, and the engine refuses it again.
+    // SAFETY: The caller names a live region block, and `resize_in_place` takes the blocks of every engine.
     unsafe { self.resize_in_place(addr, old, new, kind) }
   }
 }
@@ -593,7 +617,7 @@ impl<C: Config> Backend for LocalInner<'_, C> {
   ) -> Option<(NonNull<[u8]>, bool)> {
     if !Self::SLAB && !Self::SPANS {
       // SAFETY: Every region block belongs to the epoch engine, which does not look at the ID.
-      return unsafe { self.epoch.resize_in_place(0, addr, old, new, kind) }.map(|b| (b, true));
+      return unsafe { self.resize_in_chunk(0, addr, old, new, kind) };
     }
     let (granule, entry) = self.pool.page_entry_for_addr(addr)?;
     if Self::SLAB {
@@ -619,13 +643,14 @@ impl<C: Config> Backend for LocalInner<'_, C> {
     new: Layout,
     kind: Resize,
   ) -> Option<(NonNull<[u8]>, bool)> {
+    if !Self::SLAB && !Self::SPANS {
+      // SAFETY: Forwarded unchanged.
+      return unsafe { self.resize_in_place(addr, old, new, kind) };
+    }
     // SAFETY: The active tail is disjoint from the blocks of all other engines. The epoch engine
     // looks at nothing else, and not at the ID.
     if let Some(block) = unsafe { self.epoch.resize_in_place(0, addr, old, new, kind) } {
       return Some((block, true));
-    }
-    if !Self::SLAB && !Self::SPANS {
-      return None;
     }
     // SAFETY: The block is not at the active tail. The page map names its engine.
     unsafe { self.resize_epoch_cold(addr, old, new, kind) }

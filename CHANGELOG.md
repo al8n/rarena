@@ -89,7 +89,7 @@ takes an allocator can live in one. The feature `mem` is on by default.
 - An arena takes back what it keeps without need before it refuses a block. Then it looks at everything that is
   free, every run of granules and every block in the TLSF spans of the caller, for a place at the alignment that
   was asked for. A block that grows and finds none can still stay where it is, also one from the shard of
-  another thread.
+  another thread. One that becomes shorter needs no other place, so `Vec::shrink_to_fit` works in a full arena.
 - A type of yours that implements `Config` fixes the rest at compile time: size classes, the length of a
   granule, metrics, and whether a full arena asks the global allocator.
 - `Options` say how an arena is made: capacity, huge pages, pages that are in RAM beforehand, `mlock`, memory

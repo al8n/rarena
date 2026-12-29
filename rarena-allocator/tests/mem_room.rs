@@ -60,18 +60,15 @@ trait Arena: Allocator + Sized {
     allocate_layout(self, Layout::from_size_align(size, align).unwrap())
   }
 
+  /// Gives a block another layout. If the arena refuses, the block comes back as it was.
+  fn resize(&self, block: Block, layout: Layout) -> Result<Block, Block> {
+    resize_in(self, block, layout)
+  }
+
   /// Makes a block larger. If the arena refuses, the block comes back as it was.
   fn enlarge(&self, block: Block, size: usize) -> Result<Block, Block> {
     let layout = Layout::from_size_align(size, block.layout.align()).unwrap();
-    // SAFETY: The block came from this arena, and `size` is no less than its own.
-    match unsafe { self.grow(block.ptr, block.layout, layout) } {
-      Ok(block) => Ok(Block {
-        ptr: block.cast(),
-        layout,
-        len: block.len(),
-      }),
-      Err(_) => Err(block),
-    }
+    self.resize(block, layout)
   }
 
   /// Allocates blocks of `size` bytes until one is refused, and returns them in the order of their
@@ -103,11 +100,26 @@ trait Arena: Allocator + Sized {
 
 /// The arenas with an epoch engine.
 trait EpochArena: Arena {
+  /// The epoch view.
+  fn view(&self) -> impl Allocator;
+
   /// Allocates through the epoch view.
-  fn alloc_layout_in_epoch(&self, layout: Layout) -> Option<Block>;
+  fn alloc_layout_in_epoch(&self, layout: Layout) -> Option<Block> {
+    allocate_layout(&self.view(), layout)
+  }
 
   fn alloc_in_epoch(&self, size: usize) -> Option<Block> {
     self.alloc_layout_in_epoch(Layout::from_size_align(size, 8).unwrap())
+  }
+
+  /// `resize` through the epoch view, which takes the blocks of every engine.
+  fn resize_in_epoch(&self, block: Block, layout: Layout) -> Result<Block, Block> {
+    resize_in(&self.view(), block, layout)
+  }
+
+  /// Allocates blocks of `size` bytes through the epoch view until one is refused.
+  fn fill_epoch(&self, size: usize) -> Vec<Block> {
+    std::iter::from_fn(|| self.alloc_in_epoch(size)).collect()
   }
 }
 
@@ -133,7 +145,12 @@ impl Block {
   }
 
   fn mark(&self) {
-    for end in self.ends(self.layout.size()) {
+    self.mark_first(self.layout.size());
+  }
+
+  /// Marks the first `size` bytes as if they were the block.
+  fn mark_first(&self, size: usize) {
+    for end in self.ends(size) {
       // SAFETY: The byte lies in this live block.
       unsafe { end.write(0xA5) };
     }
@@ -161,14 +178,34 @@ fn allocate_layout(allocator: &impl Allocator, layout: Layout) -> Option<Block> 
   Some(Block { ptr, layout, len })
 }
 
-/// `enlarge` in a thread that has allocated nothing in the arena.
-fn enlarge_elsewhere<A: Arena + Sync>(
+fn resize_in(allocator: &impl Allocator, block: Block, layout: Layout) -> Result<Block, Block> {
+  let (ptr, old) = (block.ptr, block.layout);
+  // SAFETY: The block came from the arena of this allocator, and the sizes are in the order that each method wants.
+  let resized = unsafe {
+    if layout.size() < old.size() {
+      allocator.shrink(ptr, old, layout)
+    } else {
+      allocator.grow(ptr, old, layout)
+    }
+  };
+  match resized {
+    Ok(block) => Ok(Block {
+      ptr: block.cast(),
+      layout,
+      len: block.len(),
+    }),
+    Err(_) => Err(block),
+  }
+}
+
+/// `resize` in a thread that has allocated nothing in the arena.
+fn resize_elsewhere<A: Arena + Sync>(
   arena: &A,
   block: Block,
-  size: usize,
+  layout: Layout,
 ) -> Result<Block, Block> {
   thread::scope(|scope| {
-    let other = scope.spawn(|| arena.enlarge(block, size));
+    let other = scope.spawn(|| arena.resize(block, layout));
     other.join().unwrap()
   })
 }
@@ -204,8 +241,8 @@ macro_rules! impl_arena {
 macro_rules! impl_epoch_arena {
   ($($name:ident),+ $(,)?) => {$(
     impl EpochArena for $name<'static> {
-      fn alloc_layout_in_epoch(&self, layout: Layout) -> Option<Block> {
-        allocate_layout(&$name::epoch(self), layout)
+      fn view(&self) -> impl Allocator {
+        $name::epoch(self)
       }
     }
   )+};
@@ -236,11 +273,16 @@ impl_arena!(
 );
 
 impl_epoch_arena!(
+  LocalEpochArena,
   LocalSlabEpochArena,
   LocalTlsfEpochArena,
   LocalHybridArena,
+  LocalFallbackArena,
+  SyncEpochArena,
+  SyncSlabEpochArena,
   SyncTlsfEpochArena,
   SyncHybridArena,
+  SyncFallbackArena,
 );
 
 /// Runs a function as a test for each arena that is named after it.
@@ -351,6 +393,32 @@ test_for!(
   a_block_that_can_grow_does_not_leave_the_arena:
     local LocalFallbackArena,
     shared SyncFallbackArena;
+  a_block_in_a_chunk_becomes_shorter_where_it_is:
+    local_epoch LocalEpochArena,
+    local_slab_epoch LocalSlabEpochArena,
+    local_tlsf_epoch LocalTlsfEpochArena,
+    local_hybrid LocalHybridArena,
+    shared_epoch SyncEpochArena,
+    shared_slab_epoch SyncSlabEpochArena,
+    shared_tlsf_epoch SyncTlsfEpochArena,
+    shared_hybrid SyncHybridArena;
+  a_block_in_the_chunk_of_another_thread_becomes_shorter_there:
+    shared_epoch SyncEpochArena,
+    shared_slab_epoch SyncSlabEpochArena,
+    shared_tlsf_epoch SyncTlsfEpochArena,
+    shared_hybrid SyncHybridArena;
+  a_block_that_becomes_shorter_does_not_leave_the_arena:
+    local LocalFallbackArena,
+    shared SyncFallbackArena;
+  a_vector_in_a_chunk_shrinks_to_fit:
+    local_epoch LocalEpochArena,
+    local_slab_epoch LocalSlabEpochArena,
+    local_tlsf_epoch LocalTlsfEpochArena,
+    local_hybrid LocalHybridArena,
+    shared_epoch SyncEpochArena,
+    shared_slab_epoch SyncSlabEpochArena,
+    shared_tlsf_epoch SyncTlsfEpochArena,
+    shared_hybrid SyncHybridArena;
   a_pass_that_makes_room_behind_a_block_has_helped:
     shared SyncFallbackArena;
   a_short_chunk_begins_where_its_block_can:
@@ -841,6 +909,155 @@ fn a_block_that_can_grow_does_not_leave_the_arena<A: Arena>() {
   assert_eq!(arena.stats().total_live_allocs(), 0);
 }
 
+/// An arena is full of blocks in chunks, and the first one has a chunk of its own. Each becomes shorter where it is,
+/// at every alignment that its address suits. In the end nothing is left of any of them.
+fn a_block_in_a_chunk_becomes_shorter_where_it_is<A: EpochArena>() {
+  const SIZE: usize = 16 * KIB;
+  const SHORT: usize = 1000;
+  let epoch = EpochOptions::new()
+    .with_chunk_size(2 * GRANULE)
+    .with_initial_chunks(0);
+  let opts = single_granules(MIB).with_epoch(epoch);
+  let memory = opts.memory().with_zero_on_free(true);
+  let arena = A::try_new(opts.with_memory(memory)).unwrap();
+  let all = arena.pool().free_granules() as usize * GRANULE;
+  let mut blocks = vec![arena.alloc_in_epoch(3 * GRANULE).unwrap()];
+  blocks.extend(arena.fill_epoch(SIZE));
+  assert_eq!(blocks.iter().map(|block| block.len).sum::<usize>(), all);
+
+  let shorten = |(i, block): (usize, Block)| {
+    // SAFETY: The block has that many bytes.
+    unsafe { block.ptr.write_bytes(0xA5, block.len) };
+    let addr = block.addr();
+    let align = 1_usize << addr.trailing_zeros();
+    // At twice this alignment it would need another place.
+    let elsewhere = Layout::from_size_align(SHORT, 2 * align).unwrap();
+    let Err(mut block) = arena.resize(block, elsewhere) else {
+      panic!("the arena is full");
+    };
+    for size in [SIZE - 1, SHORT, SHORT] {
+      let layout = Layout::from_size_align(size, align).unwrap();
+      // Both views come to the same block.
+      let resized = if i % 2 == 0 {
+        arena.resize(block, layout)
+      } else {
+        arena.resize_in_epoch(block, layout)
+      };
+      block = resized.ok().expect("a shorter block fits where it is");
+      assert_eq!((block.addr(), block.len), (addr, size));
+    }
+    // SAFETY: These bytes were written above.
+    let bytes = unsafe { core::slice::from_raw_parts(block.ptr.as_ptr(), SHORT) };
+    assert!(bytes.iter().all(|&byte| byte == 0xA5));
+    block
+  };
+  let mut blocks: Vec<Block> = blocks.into_iter().enumerate().map(shorten).collect();
+  // Nothing lies behind the last one, so what it has given up is free at once.
+  blocks.push(arena.alloc_in_epoch(SIZE - SHORT).unwrap());
+
+  for block in blocks {
+    arena.free(block);
+  }
+  assert_eq!(arena.stats().total_live_allocs(), 0);
+  let whole = arena.alloc_in_epoch(all).unwrap();
+  // SAFETY: The blocks have covered the whole arena, and every byte of them was written.
+  let bytes = unsafe { core::slice::from_raw_parts(whole.ptr.as_ptr(), all) };
+  // The first 64 have been written again.
+  let mut chunks = bytes[64..].chunks(KIB);
+  assert!(chunks.all(|chunk| chunk == &[0_u8; KIB][..chunk.len()]));
+  arena.free(whole);
+}
+
+/// The thread that makes a block shorter is not the one whose shard has its chunk. First there is room elsewhere, and
+/// then the arena is full.
+fn a_block_in_the_chunk_of_another_thread_becomes_shorter_there<A: EpochArena + Sync>() {
+  const SIZE: usize = 16 * KIB;
+  let arena = A::try_new(single_granules(MIB)).unwrap();
+  let all = arena.pool().free_granules() as usize * GRANULE;
+  let shorten = |block: Block| {
+    let addr = block.addr();
+    block.mark_first(1000);
+    let layout = Layout::from_size_align(1000, 8).unwrap();
+    let block = resize_elsewhere(&arena, block, layout);
+    let block = block.ok().expect("a shorter block fits where it is");
+    assert_eq!(block.addr(), addr);
+    assert!(block.is_marked(1000));
+    block
+  };
+  let first = shorten(arena.alloc_in_epoch(SIZE).unwrap());
+  let others: Vec<Block> = arena.fill_epoch(SIZE).into_iter().map(shorten).collect();
+  assert_eq!((others.len() + 1) * SIZE, all);
+
+  // The other thread frees them, too.
+  let blocks = others.into_iter().chain([first]);
+  thread::scope(|scope| {
+    let other = scope.spawn(|| blocks.for_each(|block| arena.free(block)));
+    other.join().unwrap();
+  });
+  assert_eq!(arena.stats().total_live_allocs(), 0);
+  let whole = arena.alloc_in_epoch(all).unwrap();
+  arena.free(whole);
+}
+
+/// A block that becomes shorter does not go to the global allocator, and it is counted as what it is. Only the last
+/// one in the active chunk takes the cursor along.
+fn a_block_that_becomes_shorter_does_not_leave_the_arena<A: EpochArena>() {
+  const SIZE: usize = GRANULE / 2;
+  const SHORT: usize = 1000;
+  let arena = A::try_new(single_granules(MIB)).unwrap();
+  let granules = arena.pool().free_granules() as usize;
+  let mut blocks: Vec<Block> = (0..2 * granules)
+    .map(|_| arena.alloc_in_epoch(SIZE).unwrap())
+    .collect();
+  assert_eq!(arena.pool().free_granules(), 0);
+
+  let last = blocks.len() - 1;
+  for i in [0, last - 1, last] {
+    let before = arena.stats().metrics().unwrap();
+    let block = blocks.swap_remove(i);
+    let addr = block.addr();
+    let layout = Layout::from_size_align(SHORT, 8).unwrap();
+    let block = arena.resize(block, layout).ok().unwrap();
+    assert_eq!(block.addr(), addr);
+    blocks.push(block);
+    blocks.swap(i, last);
+
+    let stats = arena.stats();
+    assert_eq!(stats.fallback_live_allocs(), 0);
+    let after = stats.metrics().unwrap();
+    let returned = before.live_returned_bytes() - (SIZE - SHORT);
+    assert_eq!(after.live_returned_bytes(), returned);
+    assert_eq!(after.realloc_count(), before.realloc_count() + 1);
+    assert_eq!(after.in_place_grow_hits(), before.in_place_grow_hits());
+    let hits = before.tail_lifo_hits() + u64::from(i == last);
+    assert_eq!(after.tail_lifo_hits(), hits);
+  }
+  for block in blocks {
+    arena.free(block);
+  }
+  let stats = arena.stats();
+  assert_eq!(stats.total_live_allocs(), 0);
+  assert_eq!(stats.metrics().unwrap().live_returned_bytes(), 0);
+}
+
+/// `Vec` has no way to report that it cannot become shorter. It ends the process.
+fn a_vector_in_a_chunk_shrinks_to_fit<A: EpochArena>() {
+  let arena = A::try_new(single_granules(MIB)).unwrap();
+  let mut numbers: Vec<u64, _> = Vec::with_capacity_in(1000, arena.view());
+  numbers.extend(0..500);
+  let mut rest = arena.fill_epoch(8 * KIB);
+  rest.extend(arena.fill_epoch(KIB));
+
+  numbers.shrink_to_fit();
+  assert_eq!(numbers.capacity(), 500);
+  assert!(numbers.iter().copied().eq(0..500));
+  drop(numbers);
+  for block in rest {
+    arena.free(block);
+  }
+  assert_eq!(arena.stats().total_live_allocs(), 0);
+}
+
 /// A block lies in the shard of one thread, and another one makes it larger. Only the memory behind it is free, or
 /// the rest of its own slot.
 fn a_block_of_another_thread_grows_where_it_is<A: Arena + Sync>() {
@@ -854,7 +1071,8 @@ fn a_block_of_another_thread_grows_where_it_is<A: Arena + Sync>() {
   for (block, size) in [(small, 20), (block, 2 * SIZE)] {
     let (addr, old) = (block.addr(), block.layout.size());
     block.mark();
-    let Ok(block) = enlarge_elsewhere(&arena, block, size) else {
+    let layout = Layout::from_size_align(size, 8).unwrap();
+    let Ok(block) = resize_elsewhere(&arena, block, layout) else {
       panic!("there is room for {size} bytes");
     };
     assert_eq!(block.addr(), addr);
@@ -1198,7 +1416,7 @@ impl Model {
     });
   }
 
-  /// Enters a block again that is where it was, longer or not.
+  /// Enters a block again that is where it was, with whatever length.
   fn put_back(&mut self, mut entry: Entry) {
     let len = entry.block.len;
     match (&entry.home, &mut self.chunk) {
@@ -1218,6 +1436,12 @@ impl Model {
     for users in &mut self.users[entry.granules.clone()] {
       *users -= 1;
     }
+    // The cursor goes back with the last block of the chunk.
+    if let Some((_, end)) = &mut self.chunk
+      && *end == addr + entry.block.len
+    {
+      *end = addr;
+    }
     entry
   }
 
@@ -1235,13 +1459,14 @@ impl Model {
 }
 
 type Allocate<A> = fn(&A, Layout) -> Option<Block>;
-type Enlarge<A> = fn(&A, Block, usize) -> Result<Block, Block>;
+type Resize<A> = fn(&A, Block, Layout) -> Result<Block, Block>;
 
-/// Blocks of all kinds come, grow and go at random. A model of the arena knows for each request whether the pool or
-/// an engine of the caller has a place, at any alignment and with every cache empty.
+/// Blocks of all kinds come, grow, become shorter and go at random. A model of the arena knows for each request whether
+/// the pool or an engine of the caller has a place, at any alignment and with every cache empty.
 ///
-/// `in_epoch` allocates through the epoch view, and `elsewhere` makes a block larger in another thread.
-fn check_model<A: Arena>(in_epoch: Option<Allocate<A>>, elsewhere: Option<Enlarge<A>>) {
+/// `in_epoch` allocates through the epoch view, and makes blocks of all engines shorter there. `elsewhere` resizes a
+/// block in another thread.
+fn check_model<A: Arena>(in_epoch: Option<(Allocate<A>, Resize<A>)>, elsewhere: Option<Resize<A>>) {
   // In the smaller arena, most alignments ask for more granules than there are if a block may begin anywhere.
   let (lengths, states): (&[usize], usize) = if cfg!(miri) {
     (&[12], 40)
@@ -1279,7 +1504,7 @@ fn check_model<A: Arena>(in_epoch: Option<Allocate<A>>, elsewhere: Option<Enlarg
         let layout = Layout::from_size_align(size, align).unwrap();
         let view = in_epoch.filter(|_| what >= 8);
         let block = match view {
-          Some(allocate) => allocate(&arena, layout),
+          Some((allocate, _)) => allocate(&arena, layout),
           None => allocate_layout(&arena, layout),
         };
         let through_epoch = view.is_some() || only_epoch;
@@ -1308,37 +1533,45 @@ fn check_model<A: Arena>(in_epoch: Option<Allocate<A>>, elsewhere: Option<Enlarg
         }
         let entry = &model.entries[&addr];
         let old = entry.block.layout;
+        let shorter = rng.next().is_multiple_of(4);
         let size = match old.size() {
+          size if shorter => match 1 + rng.next() % size {
+            // Slots for other sizes can be as long as a TLSF block, and `add` could not tell them apart.
+            size @ ..64 => 1_usize << size.ilog2(),
+            size => size,
+          },
           size if entry.home == Home::Granules => size + (1 + rng.next() % 3) * GRANULE,
           size @ ..=8192 => 2 * size,
           size => size + 1 + rng.next() % (16 * KIB),
         };
         let layout = Layout::from_size_align(size, old.align()).unwrap();
         let other = elsewhere.filter(|_| rng.next().is_multiple_of(2));
+        let view = in_epoch.filter(|_| shorter && rng.next().is_multiple_of(2));
         let is_elsewhere = other.is_some() && has_shards;
-        let can_stay = model.can_stay(entry, size);
+        let can_stay = shorter || model.can_stay(entry, size);
         let has_place = if only_epoch {
           model.has_place_in_epoch(layout)
         } else {
           model.has_place(layout, is_elsewhere)
         };
         let mut entry = model.take(addr);
-        let grown = match other {
-          Some(enlarge) => enlarge(&arena, entry.block, size),
-          None => arena.enlarge(entry.block, size),
-        };
+        let kept = size.min(old.size());
+        entry.block.mark_first(kept);
+        let resize = other.or(view.map(|(_, resize)| resize));
+        let resized = resize.unwrap_or(A::resize)(&arena, entry.block, layout);
         assert!(
-          grown.is_ok() || !(can_stay || has_place),
+          resized.is_ok() || !(can_stay || has_place),
           "{state}: {old:?} to {size}, {can_stay}, {has_place}"
         );
-        refused += usize::from(grown.is_err());
-        let (Ok(block) | Err(block)) = grown;
-        assert!(block.is_marked(old.size()));
+        refused += usize::from(resized.is_err());
+        let (Ok(block) | Err(block)) = resized;
+        assert!(block.is_marked(kept));
         if block.addr() == addr {
-          stayed += usize::from(block.layout.size() == size);
+          stayed += usize::from(!shorter && block.layout.size() == size);
           entry.block = block;
           model.put_back(entry);
         } else {
+          assert!(!shorter || entry.home != Home::Chunk, "{state}: {old:?}");
           model.forget_chunk();
           model.add(&arena, block, only_epoch, is_elsewhere);
         }
@@ -1359,9 +1592,9 @@ fn a_model_agrees_with_every_refusal<A: Arena>() {
 }
 
 fn a_model_agrees_through_the_epoch_view<A: EpochArena>() {
-  check_model::<A>(Some(A::alloc_layout_in_epoch), None);
+  check_model::<A>(Some((A::alloc_layout_in_epoch, A::resize_in_epoch)), None);
 }
 
 fn a_model_agrees_with_two_threads<A: Arena + Sync>() {
-  check_model::<A>(None, Some(enlarge_elsewhere::<A>));
+  check_model::<A>(None, Some(resize_elsewhere::<A>));
 }
