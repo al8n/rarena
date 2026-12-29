@@ -1,4 +1,4 @@
-#![cfg(all(feature = "mem", feature = "std", not(miri), not(tarpaulin)))]
+#![cfg(all(feature = "mem", feature = "std", not(miri), not(coverage)))]
 
 //! One file for each kind of mistake that the compiler catches.
 

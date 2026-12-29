@@ -445,34 +445,3 @@ jobs:
         run: cargo doc --workspace --exclude no-panic-shims --lib --no-deps --all-features
         env:
           RUSTDOCFLAGS: --cfg docsrs -Dwarnings
-
-  coverage:
-    name: cargo tarpaulin
-    runs-on: ubuntu-latest
-    needs: [rustfmt, clippy, tiers-and-cross, test, no-panic]
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust nightly
-        run: rustup toolchain install nightly --no-self-update && rustup default nightly
-      - name: Install cargo-tarpaulin
-        run: cargo install cargo-tarpaulin
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ubuntu-coverage-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: |
-            ubuntu-coverage-
-      - name: Run tarpaulin
-        env:
-          RUSTFLAGS: "--cfg tarpaulin"
-        run: cargo tarpaulin -p rarena-allocator -p rarena --all-features --run-types tests --run-types lib --out xml
-      - name: Upload to codecov.io
-        uses: codecov/codecov-action@v7
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          slug: ${{ github.repository }}
-          fail_ci_if_error: true
