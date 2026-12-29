@@ -159,6 +159,19 @@ pub trait Backend: Sized {
     // SAFETY: forwarded to the backend's unified in-place resize routine.
     unsafe { self.resize_in_place(addr, old, new, kind) }
   }
+  /// Make a block shorter in a chunk that it should have left. `None` leaves it as it is, and so does every block
+  /// outside the epoch engine.
+  ///
+  /// # Safety
+  /// As for `resize_in_place`.
+  unsafe fn stay_in_chunk(
+    &self,
+    _addr: usize,
+    _old: Layout,
+    _new: Layout,
+  ) -> Option<NonNull<[u8]>> {
+    None
+  }
   /// Returns the old limit. An engine that is absent, or that keeps nothing, has none.
   fn set_slab_empty_page_cache_limit(&mut self, _limit: usize) -> usize {
     0
@@ -496,6 +509,11 @@ impl<'a, E: Entry> Access<'a, E> {
       unsafe { self.backend().resize_in_place_epoch(addr, old, new, kind) }
     } else {
       unsafe { self.backend().resize_in_place(addr, old, new, kind) }
+    };
+    let in_place = match in_place {
+      // SAFETY: As above. The attempt before has left the block as it was.
+      None if LAST => unsafe { self.backend().stay_in_chunk(addr, old, new) }.map(|b| (b, false)),
+      in_place => in_place,
     };
     if let Some((block, tail_lifo_hit)) = in_place {
       if Self::METRICS_ENABLED {
