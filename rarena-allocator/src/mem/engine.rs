@@ -95,6 +95,9 @@ impl Engines for Slab {
 impl HasSlab for Slab {}
 
 /// Blocks of any size, which merge with their neighbors when they are freed.
+///
+/// An allocation takes a bounded time, but before an arena refuses one, it looks at every free block that could be
+/// long enough.
 pub struct Tlsf<P = FullTlsf>(PhantomData<P>);
 
 impl<P: TlsfProfile> sealed::Sealed for Tlsf<P> {}
