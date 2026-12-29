@@ -3,7 +3,7 @@
   feature = "std",
   target_has_atomic = "64",
   not(miri),
-  not(tarpaulin)
+  not(coverage)
 ))]
 
 #[test]

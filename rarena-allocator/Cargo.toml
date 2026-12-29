@@ -148,9 +148,9 @@ rustdoc-args = ["--cfg", "docsrs"]
 rust_2018_idioms = "warn"
 single_use_lifetimes = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = [
+  'cfg(coverage)',
   'cfg(docsrs)',
   'cfg(loom)',
   'cfg(rarena_asan_poison)',
   'cfg(rarena_msan_neg)',
-  'cfg(tarpaulin)',
 ] }
