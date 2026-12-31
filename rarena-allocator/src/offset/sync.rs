@@ -1,5 +1,7 @@
 use core::{
-  fmt, mem,
+  fmt,
+  marker::PhantomData,
+  mem::{self, MaybeUninit},
   ptr::{self, NonNull},
   slice,
 };
@@ -367,7 +369,7 @@ impl<'a> Link<'a> {
 }
 
 struct FreelistGuard<'a> {
-  arena: &'a Arena,
+  arena: &'a Arena<'a>,
 }
 
 impl Drop for FreelistGuard<'_> {
@@ -382,7 +384,11 @@ impl Drop for FreelistGuard<'_> {
 
 /// A concurrent arena with lock-free bump allocation. A process-local guard
 /// serializes free-list operations across clones of this arena.
-pub struct Arena {
+///
+/// `'a` is how long its memory is there. An arena that has memory of its own is an `Arena<'static>`,
+/// and this is what to write as the type of a field. One [in a slice](Options::in_slice) lives no
+/// longer than the borrow of the slice, and neither does what holds a handle to it.
+pub struct Arena<'a> {
   ptr: *mut u8,
   allocated_ptr: NonNull<AtomicU32>,
   data_offset: u32,
@@ -399,9 +405,10 @@ pub struct Arena {
   freelist: Freelist,
   page_size: u32,
   zeroed: bool,
+  _memory: PhantomData<&'a mut [MaybeUninit<u8>]>,
 }
 
-impl fmt::Debug for Arena {
+impl fmt::Debug for Arena<'_> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let stats = self.stats();
     f.debug_struct("Arena")
@@ -420,7 +427,7 @@ impl fmt::Debug for Arena {
   }
 }
 
-impl Clone for Arena {
+impl Clone for Arena<'_> {
   fn clone(&self) -> Self {
     // SAFETY: `self.inner` points to a live `Memory` with refcount >= 1.
     unsafe {
@@ -447,12 +454,13 @@ impl Clone for Arena {
         freelist: self.freelist,
         page_size: self.page_size,
         zeroed: self.zeroed,
+        _memory: PhantomData,
       }
     }
   }
 }
 
-impl From<Memory> for Arena {
+impl From<Memory> for Arena<'_> {
   fn from(memory: Memory) -> Self {
     let ptr = memory.as_mut_ptr();
     let freelist = memory.freelist();
@@ -488,11 +496,12 @@ impl From<Memory> for Arena {
       freelist,
       page_size: *PAGE_SIZE,
       zeroed,
+      _memory: PhantomData,
     }
   }
 }
 
-impl Sealed for Arena {
+impl Sealed for Arena<'_> {
   #[cfg(feature = "std")]
   type PathRefCounter = std::sync::Arc<std::path::PathBuf>;
 
@@ -648,7 +657,7 @@ impl Sealed for Arena {
   }
 }
 
-impl AsRef<Memory> for Arena {
+impl AsRef<Memory> for Arena<'_> {
   #[inline]
   fn as_ref(&self) -> &Memory {
     // SAFETY: `self.inner` stays valid until the last `Arena` handle drops.
@@ -656,7 +665,7 @@ impl AsRef<Memory> for Arena {
   }
 }
 
-impl Allocator for Arena {
+impl Allocator for Arena<'_> {
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -1149,18 +1158,18 @@ impl Allocator for Arena {
   }
 }
 
-unsafe impl Send for Arena {}
-unsafe impl Sync for Arena {}
-impl core::panic::UnwindSafe for Arena {}
-impl core::panic::RefUnwindSafe for Arena {}
+unsafe impl Send for Arena<'_> {}
+unsafe impl Sync for Arena<'_> {}
+impl core::panic::UnwindSafe for Arena<'_> {}
+impl core::panic::RefUnwindSafe for Arena<'_> {}
 
 #[cfg(feature = "allocator_api2")]
 #[cfg_attr(docsrs, doc(cfg(feature = "allocator_api2")))]
-unsafe impl allocator_api2::alloc::Allocator for Arena {
-  impl_core_allocator!(Arena, allocator_api2::alloc);
+unsafe impl allocator_api2::alloc::Allocator for Arena<'_> {
+  impl_core_allocator!(Arena<'_>, allocator_api2::alloc);
 }
 
-impl Arena {
+impl Arena<'_> {
   #[inline]
   fn project_allocated_ptr(inner: NonNull<Memory>) -> NonNull<AtomicU32> {
     let inner_ptr = inner.as_ptr();
@@ -1659,7 +1668,7 @@ impl FreelistGuard<'_> {
 
 /// The last handle lets go of the memory. An arena that is kept in a file is written to it, but an
 /// error of that is lost: `Allocator::close` reports it.
-impl Drop for Arena {
+impl Drop for Arena<'_> {
   fn drop(&mut self) {
     // SAFETY: Arc-style reference-counted teardown of the shared `Memory` allocation.
     unsafe {

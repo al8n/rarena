@@ -43,7 +43,7 @@ fn make_v1_image(freelist: Freelist, cap: u32, payload: &[u8]) -> (Vec<u8>, usiz
         .with_create_new(true)
         .with_read(true)
         .with_write(true)
-        .map_mut::<unsync::Arena, _>(&path)
+        .map_mut::<unsync::Arena<'static>, _>(&path)
     }
     .unwrap();
     let mut vb = arena.alloc_uninit(payload.len() as u32).unwrap();
@@ -72,7 +72,7 @@ fn truncations_and_pre_extension_validation_do_not_grow_file() {
       .with_read(true)
       .with_write(true);
     // SAFETY: Private file rejected before any `set_len` growth.
-    let err = unsafe { opts.map_mut::<unsync::Arena, _>(&path) }.unwrap_err();
+    let err = unsafe { opts.map_mut::<unsync::Arena<'static>, _>(&path) }.unwrap_err();
     assert!(matches!(
       err.kind(),
       ErrorKind::InvalidInput | ErrorKind::InvalidData
@@ -160,14 +160,14 @@ fn preamble_and_header_v1_fault_matrix() {
         .with_read(true)
         .with_write(true);
       // SAFETY: Private file with no concurrent writers.
-      let err = unsafe { opts.map_mut::<unsync::Arena, _>(&path) }.unwrap_err();
+      let err = unsafe { opts.map_mut::<unsync::Arena<'static>, _>(&path) }.unwrap_err();
       assert_eq!(
         err.kind(),
         ErrorKind::InvalidData,
         "case {label} ({mode:?}) expected InvalidData, got {err}"
       );
       // SAFETY: Private file with no concurrent writers.
-      let ro_err = unsafe { opts.map::<unsync::Arena, _>(&path) }.unwrap_err();
+      let ro_err = unsafe { opts.map::<unsync::Arena<'static>, _>(&path) }.unwrap_err();
       assert_eq!(
         ro_err.kind(),
         ErrorKind::InvalidData,
@@ -184,7 +184,7 @@ fn preamble_and_header_v1_fault_matrix() {
       .with_freelist(Freelist::None)
       .with_read(true)
       .with_write(true)
-      .map_mut::<unsync::Arena, _>(&path)
+      .map_mut::<unsync::Arena<'static>, _>(&path)
   }
   .unwrap_err();
   assert_eq!(err.kind(), ErrorKind::InvalidData);
@@ -208,7 +208,7 @@ fn preamble_and_header_v1_fault_matrix() {
           .with_recovery_mode(mode)
           .with_read(true)
           .with_write(true)
-          .map_mut::<unsync::Arena, _>(&path)
+          .map_mut::<unsync::Arena<'static>, _>(&path)
       }
       .unwrap_err();
       assert_eq!(err.kind(), ErrorKind::InvalidData);
@@ -443,9 +443,9 @@ fn simulated_mid_freelist_crash_fault_matrix() {
   faults.push(("lead_not_in_the_byte_count", f));
 
   for (label, bytes) in faults {
-    check_freelist_fault_dual::<unsync::Arena>(&path, label, &bytes, payload_off, payload);
+    check_freelist_fault_dual::<unsync::Arena<'static>>(&path, label, &bytes, payload_off, payload);
     #[cfg(target_has_atomic = "64")]
-    check_freelist_fault_dual::<sync::Arena>(&path, label, &bytes, payload_off, payload);
+    check_freelist_fault_dual::<sync::Arena<'static>>(&path, label, &bytes, payload_off, payload);
   }
 }
 
@@ -501,9 +501,9 @@ fn ignores_the_stored_list<A: Allocator + core::fmt::Debug>(name: &str) {
 
 #[test]
 fn a_stored_free_list_is_ignored_on_request() {
-  ignores_the_stored_list::<unsync::Arena>("ignore_unsync.bin");
+  ignores_the_stored_list::<unsync::Arena<'static>>("ignore_unsync.bin");
   #[cfg(target_has_atomic = "64")]
-  ignores_the_stored_list::<sync::Arena>("ignore_sync.bin");
+  ignores_the_stored_list::<sync::Arena<'static>>("ignore_sync.bin");
 }
 
 #[test]
@@ -514,25 +514,25 @@ fn pre_open_truncate_create_orphan_lock_meta_and_alignment_traps() {
   assert!(
     Options::new()
       .with_reserved(0xFFFF_FFC0)
-      .data_offset_unify_checked::<unsync::Arena>()
+      .data_offset_unify_checked::<unsync::Arena<'static>>()
       .is_some()
   );
   assert!(
     Options::new()
       .with_reserved(0xFFFF_FFC1)
-      .data_offset_unify_checked::<unsync::Arena>()
+      .data_offset_unify_checked::<unsync::Arena<'static>>()
       .is_none()
   );
   assert!(
     Options::new()
       .with_reserved(0xFFFF_FFC1)
-      .data_offset_for_version::<unsync::Arena>(FormatVersion::V0)
+      .data_offset_for_version::<unsync::Arena<'static>>(FormatVersion::V0)
       .is_some()
   );
   assert!(
     Options::new()
       .with_reserved(0xFFFF_FFD9)
-      .data_offset_for_version::<unsync::Arena>(FormatVersion::V0)
+      .data_offset_for_version::<unsync::Arena<'static>>(FormatVersion::V0)
       .is_none()
   );
 
@@ -544,7 +544,7 @@ fn pre_open_truncate_create_orphan_lock_meta_and_alignment_traps() {
       .with_create(true)
       .with_read(true)
       .with_write(true)
-      .map_mut::<unsync::Arena, _>(&no_orphan)
+      .map_mut::<unsync::Arena<'static>, _>(&no_orphan)
   }
   .unwrap_err();
   assert_eq!(err.kind(), ErrorKind::NotFound);
@@ -559,7 +559,7 @@ fn pre_open_truncate_create_orphan_lock_meta_and_alignment_traps() {
       .with_truncate(true)
       .with_read(true)
       .with_write(true)
-      .map_mut::<unsync::Arena, _>(&existing)
+      .map_mut::<unsync::Arena<'static>, _>(&existing)
   }
   .unwrap_err();
   assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -577,7 +577,7 @@ fn pre_open_truncate_create_orphan_lock_meta_and_alignment_traps() {
         .with_offset(4096)
         .with_read(true)
         .with_write(true)
-        .map_mut::<unsync::Arena, _>(&trunc_ok)
+        .map_mut::<unsync::Arena<'static>, _>(&trunc_ok)
     }
     .unwrap();
     assert_eq!(arena.capacity(), 4096);
@@ -591,7 +591,7 @@ fn pre_open_truncate_create_orphan_lock_meta_and_alignment_traps() {
     .with_capacity(4096)
     .with_unify(false)
     .with_lock_meta(true)
-    .map_anon::<unsync::Arena>()
+    .map_anon::<unsync::Arena<'static>>()
     .unwrap();
   assert!(!anon.unify());
   drop(anon);
@@ -608,7 +608,7 @@ fn pre_open_truncate_create_orphan_lock_meta_and_alignment_traps() {
         .with_create_new(true)
         .with_read(true)
         .with_write(true)
-        .map_mut::<unsync::Arena, _>(&page_cross)
+        .map_mut::<unsync::Arena<'static>, _>(&page_cross)
     }
     .unwrap();
     assert_eq!(arena.data_offset(), 4144);
@@ -630,7 +630,7 @@ fn pre_open_truncate_create_orphan_lock_meta_and_alignment_traps() {
     Options::new()
       .with_reserved(4088)
       .with_read(true)
-      .map::<unsync::Arena, _>(&page_cross)
+      .map::<unsync::Arena<'static>, _>(&page_cross)
   }
   .unwrap();
   let view = ro.as_read_only().unwrap();
@@ -654,7 +654,7 @@ fn pre_open_truncate_create_orphan_lock_meta_and_alignment_traps() {
     Options::new()
       .with_read(true)
       .with_write(true)
-      .map_mut::<unsync::Arena, _>(&cap_path)
+      .map_mut::<unsync::Arena<'static>, _>(&cap_path)
   }
   .unwrap();
   assert!(capped.alloc_uninit_aligned(64, 4096).is_ok());
@@ -686,14 +686,14 @@ fn an_arena_that_cannot_be_made_leaves_no_new_file() {
     options.with_create(true).with_truncate(true),
   ] {
     // SAFETY: Nobody else knows the file.
-    let refused = unsafe { options.map_mut::<unsync::Arena, _>(&path) };
+    let refused = unsafe { options.map_mut::<unsync::Arena<'static>, _>(&path) };
     assert_eq!(refused.unwrap_err().kind(), ErrorKind::PermissionDenied);
     assert!(!path.exists());
 
     // A file that was there stays.
     fs::write(&path, b"something else").unwrap();
     // SAFETY: As above.
-    let refused = unsafe { options.map_mut::<unsync::Arena, _>(&path) };
+    let refused = unsafe { options.map_mut::<unsync::Arena<'static>, _>(&path) };
     assert!(refused.is_err());
     assert!(path.exists());
     fs::remove_file(&path).unwrap();
@@ -714,7 +714,7 @@ fn map_copy_rejects_truncate_without_unmapping_or_mutating_file() {
         .with_create_new(true)
         .with_read(true)
         .with_write(true)
-        .map_mut::<unsync::Arena, _>(&path)
+        .map_mut::<unsync::Arena<'static>, _>(&path)
     }
     .unwrap();
     let mut vb = arena.alloc_uninit(12).unwrap();
@@ -734,7 +734,7 @@ fn map_copy_rejects_truncate_without_unmapping_or_mutating_file() {
       Options::new()
         .with_freelist(Freelist::Optimistic)
         .with_read(true)
-        .map_copy::<unsync::Arena, _>(&path)
+        .map_copy::<unsync::Arena<'static>, _>(&path)
     }
     .unwrap();
     let mut vb = cow.alloc_uninit(16).unwrap();
@@ -784,7 +784,7 @@ fn map_copy_rejects_truncate_without_unmapping_or_mutating_file() {
         .with_read(true)
         .with_write(true)
         .with_truncate(true)
-        .map_copy::<unsync::Arena, _>(&path)
+        .map_copy::<unsync::Arena<'static>, _>(&path)
     }
     .unwrap();
     // SAFETY: Original committed payload is initialized at `payload_off`.
@@ -815,7 +815,7 @@ fn a_file_that_nobody_may_write_to_is_mapped() {
       .with_write(true)
       .with_create_new(true);
     // SAFETY: Nobody else knows the file.
-    let arena = unsafe { new.map_mut::<unsync::Arena, _>(&path) }.unwrap();
+    let arena = unsafe { new.map_mut::<unsync::Arena<'static>, _>(&path) }.unwrap();
     let mut record = arena.alloc_uninit(6).unwrap();
     record.put_slice(b"SEALED").unwrap();
     record.commit().offset() as usize
@@ -827,7 +827,7 @@ fn a_file_that_nobody_may_write_to_is_mapped() {
   // SAFETY: Nobody writes to the file.
   let arenas = unsafe {
     [
-      opts.map::<unsync::Arena, _>(&path).unwrap(),
+      opts.map::<unsync::Arena<'static>, _>(&path).unwrap(),
       opts.map_copy_read_only(&path).unwrap(),
       opts.map_copy(&path).unwrap(),
     ]
@@ -847,7 +847,11 @@ fn a_file_that_nobody_may_write_to_is_mapped() {
   // Whoever is `root` may write to it all the same.
   if fs::OpenOptions::new().write(true).open(&path).is_err() {
     // SAFETY: As above.
-    let refused = unsafe { opts.with_write(true).map_mut::<unsync::Arena, _>(&path) };
+    let refused = unsafe {
+      opts
+        .with_write(true)
+        .map_mut::<unsync::Arena<'static>, _>(&path)
+    };
     assert_eq!(refused.unwrap_err().kind(), ErrorKind::PermissionDenied);
   }
 }
@@ -866,7 +870,7 @@ fn map_mut_truncate_error_preserves_mapping_and_growth_persists() {
         .with_create_new(true)
         .with_read(true)
         .with_write(true)
-        .map_mut::<unsync::Arena, _>(&path)
+        .map_mut::<unsync::Arena<'static>, _>(&path)
     }
     .unwrap();
     let mut vb = arena.alloc_uninit(12).unwrap();
@@ -910,7 +914,7 @@ fn map_mut_truncate_error_preserves_mapping_and_growth_persists() {
   let ro = unsafe {
     Options::new()
       .with_read(true)
-      .map::<unsync::Arena, _>(&path)
+      .map::<unsync::Arena<'static>, _>(&path)
   }
   .unwrap();
   assert_eq!(ro.capacity(), 8192);
@@ -935,7 +939,7 @@ fn ondisk_freelist_mutations_and_create_truncate_leave_clean_state() {
         .with_truncate(true)
         .with_read(true)
         .with_write(true)
-        .map_mut::<unsync::Arena, _>(&path)
+        .map_mut::<unsync::Arena<'static>, _>(&path)
     }
     .unwrap();
     let _pad = arena.alloc_uninit(3).unwrap().commit();
@@ -958,7 +962,7 @@ fn ondisk_freelist_mutations_and_create_truncate_leave_clean_state() {
       Options::new()
         .with_read(true)
         .with_recovery_mode(RecoveryMode::Strict)
-        .map::<unsync::Arena, _>(&path)
+        .map::<unsync::Arena<'static>, _>(&path)
     }
     .unwrap();
     assert_eq!(ro.stats().format_version(), FormatVersion::V1);
@@ -977,7 +981,7 @@ fn ondisk_freelist_mutations_and_create_truncate_leave_clean_state() {
         .with_truncate(true)
         .with_read(true)
         .with_write(true)
-        .map_mut::<sync::Arena, _>(&path)
+        .map_mut::<sync::Arena<'static>, _>(&path)
     }
     .unwrap();
     let s1 = arena.alloc_uninit(64).unwrap().commit();
@@ -1092,9 +1096,9 @@ fn starts_in_a_blank_file<A: Allocator + core::fmt::Debug>(name: &str) {
 
 #[test]
 fn a_file_that_holds_nothing_yet_gets_an_arena_only_with_create() {
-  starts_in_a_blank_file::<unsync::Arena>("blank_unsync.bin");
+  starts_in_a_blank_file::<unsync::Arena<'static>>("blank_unsync.bin");
   #[cfg(target_has_atomic = "64")]
-  starts_in_a_blank_file::<sync::Arena>("blank_sync.bin");
+  starts_in_a_blank_file::<sync::Arena<'static>>("blank_sync.bin");
 }
 
 fn closes<A: Allocator + core::fmt::Debug>(name: &str) {
@@ -1156,9 +1160,9 @@ fn closes<A: Allocator + core::fmt::Debug>(name: &str) {
 
 #[test]
 fn close_writes_the_file_and_lets_other_handles_go_on() {
-  closes::<unsync::Arena>("close_unsync.bin");
+  closes::<unsync::Arena<'static>>("close_unsync.bin");
   #[cfg(target_has_atomic = "64")]
-  closes::<sync::Arena>("close_sync.bin");
+  closes::<sync::Arena<'static>>("close_sync.bin");
 }
 
 /// Three parts of a file, whole pages on every system: the header, a reference to an object, and
@@ -1175,7 +1179,7 @@ fn object_after_power_loss(path: &Path, parts: [&[u8]; 3]) -> Option<bool> {
     Options::new()
       .with_read(true)
       .with_write(true)
-      .map_mut::<unsync::Arena, _>(path)
+      .map_mut::<unsync::Arena<'static>, _>(path)
   }
   .unwrap();
   // SAFETY: The reference is initialized in both states of its part.
@@ -1198,7 +1202,7 @@ fn the_documented_order_of_writes_survives_a_loss_of_power() {
       opts
         .with_capacity(3 * PART as u32)
         .with_create_new(true)
-        .map_mut::<unsync::Arena, _>(&path)
+        .map_mut::<unsync::Arena<'static>, _>(&path)
     }
     .unwrap();
     let fill = (PART - arena.data_offset()) as u32;
@@ -1210,7 +1214,7 @@ fn the_documented_order_of_writes_survives_a_loss_of_power() {
   let before = fs::read(&path).unwrap();
   {
     // SAFETY: The arena above was dropped.
-    let arena = unsafe { opts.map_mut::<unsync::Arena, _>(&path) }.unwrap();
+    let arena = unsafe { opts.map_mut::<unsync::Arena<'static>, _>(&path) }.unwrap();
     let mut object = arena.alloc_uninit(OBJECT.len() as u32).unwrap();
     object.put_slice(OBJECT).unwrap();
     let offset = object.commit().offset();
@@ -1298,7 +1302,7 @@ fn either_list_policy_goes_on<A: Allocator + core::fmt::Debug>(name: &str) {
 
 #[test]
 fn a_file_goes_on_under_either_list_policy() {
-  either_list_policy_goes_on::<unsync::Arena>("policy_unsync.bin");
+  either_list_policy_goes_on::<unsync::Arena<'static>>("policy_unsync.bin");
   #[cfg(target_has_atomic = "64")]
-  either_list_policy_goes_on::<sync::Arena>("policy_sync.bin");
+  either_list_policy_goes_on::<sync::Arena<'static>>("policy_sync.bin");
 }

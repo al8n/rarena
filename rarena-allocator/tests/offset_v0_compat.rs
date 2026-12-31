@@ -149,9 +149,9 @@ fn check_read_only_default_policy<A: Allocator + core::fmt::Debug>() {
 
 #[test]
 fn legacy_v0_fixtures_read_only_cross_reopen() {
-  check_read_only_default_policy::<unsync::Arena>();
+  check_read_only_default_policy::<unsync::Arena<'static>>();
   #[cfg(target_has_atomic = "64")]
-  check_read_only_default_policy::<sync::Arena>();
+  check_read_only_default_policy::<sync::Arena<'static>>();
 }
 
 #[test]
@@ -167,7 +167,7 @@ fn legacy_v0_tiny_40_byte_file_opens_under_default_options() {
         .with_create_new(true)
         .with_read(true)
         .with_write(true)
-        .map_mut::<unsync::Arena, _>(&path)
+        .map_mut::<unsync::Arena<'static>, _>(&path)
     }
     .unwrap();
     assert_eq!(writer.data_offset(), 32);
@@ -184,7 +184,7 @@ fn legacy_v0_tiny_40_byte_file_opens_under_default_options() {
   let ro = unsafe {
     Options::new()
       .with_read(true)
-      .map::<unsync::Arena, _>(&path)
+      .map::<unsync::Arena<'static>, _>(&path)
   }
   .unwrap();
   assert_eq!(ro.version(), 0);
@@ -309,9 +309,9 @@ fn check_read_write_compat<A: Allocator + core::fmt::Debug>() {
 
 #[test]
 fn legacy_v0_read_write_compat_and_persistence() {
-  check_read_write_compat::<unsync::Arena>();
+  check_read_write_compat::<unsync::Arena<'static>>();
   #[cfg(target_has_atomic = "64")]
-  check_read_write_compat::<sync::Arena>();
+  check_read_write_compat::<sync::Arena<'static>>();
 }
 
 #[test]
@@ -343,32 +343,47 @@ fn legacy_v0_reject_policy_blocks_all_fixtures() {
     // SAFETY: Private immutable fixtures; all opens must fail with InvalidData.
     unsafe {
       assert_eq!(
-        ro_opts.map::<unsync::Arena, _>(&p).unwrap_err().kind(),
-        ErrorKind::InvalidData
-      );
-      assert_eq!(
         ro_opts
-          .map_copy_read_only::<unsync::Arena, _>(&p)
+          .map::<unsync::Arena<'static>, _>(&p)
           .unwrap_err()
           .kind(),
         ErrorKind::InvalidData
       );
       assert_eq!(
-        rw_opts.map_mut::<unsync::Arena, _>(&p).unwrap_err().kind(),
+        ro_opts
+          .map_copy_read_only::<unsync::Arena<'static>, _>(&p)
+          .unwrap_err()
+          .kind(),
         ErrorKind::InvalidData
       );
       assert_eq!(
-        rw_opts.map_copy::<unsync::Arena, _>(&p).unwrap_err().kind(),
+        rw_opts
+          .map_mut::<unsync::Arena<'static>, _>(&p)
+          .unwrap_err()
+          .kind(),
+        ErrorKind::InvalidData
+      );
+      assert_eq!(
+        rw_opts
+          .map_copy::<unsync::Arena<'static>, _>(&p)
+          .unwrap_err()
+          .kind(),
         ErrorKind::InvalidData
       );
       #[cfg(target_has_atomic = "64")]
       {
         assert_eq!(
-          ro_opts.map::<sync::Arena, _>(&p).unwrap_err().kind(),
+          ro_opts
+            .map::<sync::Arena<'static>, _>(&p)
+            .unwrap_err()
+            .kind(),
           ErrorKind::InvalidData
         );
         assert_eq!(
-          rw_opts.map_mut::<sync::Arena, _>(&p).unwrap_err().kind(),
+          rw_opts
+            .map_mut::<sync::Arena<'static>, _>(&p)
+            .unwrap_err()
+            .kind(),
           ErrorKind::InvalidData
         );
       }

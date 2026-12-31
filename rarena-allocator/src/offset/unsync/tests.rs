@@ -2,7 +2,7 @@
 
 use super::*;
 
-common_unit_tests!("unsync": Arena {
+common_unit_tests!("unsync": Arena<'static> {
   type Header = crate::offset::unsync::sealed::HeaderV0;
   type SegmentNode = super::SegmentNode;
 });
@@ -23,7 +23,7 @@ fn oversized_typed_allocation_preserves_arena() {
     let arena = Options::new()
       .with_capacity(256)
       .with_freelist(freelist)
-      .alloc::<Arena>()
+      .alloc::<Arena<'static>>()
       .unwrap();
     let allocated = arena.allocated();
     // SAFETY: Oversized type fails validation before touching storage.
@@ -58,7 +58,7 @@ fn over_page_aligned_typed_allocation_rejected_on_disk() {
       .with_read(true)
       .with_write(true)
       .with_create_new(true)
-      .map_mut::<Arena, _>(&path)
+      .map_mut::<Arena<'static>, _>(&path)
   }
   .unwrap();
   assert!(arena.is_ondisk());
@@ -73,7 +73,7 @@ fn over_page_aligned_typed_allocation_rejected_on_disk() {
   ));
 }
 
-fn truncate(mut arena: Arena) {
+fn truncate(mut arena: Arena<'static>) {
   let mut b = arena.alloc_bytes(100).unwrap();
   b.set_len(100);
   b.fill(1);
@@ -115,7 +115,10 @@ fn truncate(mut arena: Arena) {
 #[test]
 fn test_truncate_vec() {
   crate::offset::tests::run(|| {
-    let arena = Options::new().with_capacity(1024).alloc::<Arena>().unwrap();
+    let arena = Options::new()
+      .with_capacity(1024)
+      .alloc::<Arena<'static>>()
+      .unwrap();
     truncate(arena);
   });
 }
@@ -126,7 +129,7 @@ fn test_truncate_vec_unify() {
     let arena = Options::new()
       .with_capacity(1024)
       .with_unify(true)
-      .alloc::<Arena>()
+      .alloc::<Arena<'static>>()
       .unwrap();
     truncate(arena);
   })
@@ -138,7 +141,7 @@ fn test_truncate_map_anon() {
   crate::offset::tests::run(|| {
     let arena = Options::new()
       .with_capacity(1024)
-      .map_anon::<Arena>()
+      .map_anon::<Arena<'static>>()
       .unwrap();
     truncate(arena);
   })
@@ -151,7 +154,7 @@ fn test_truncate_map_anon_unify() {
     let arena = Options::new()
       .with_capacity(1024)
       .with_unify(true)
-      .map_anon::<Arena>()
+      .map_anon::<Arena<'static>>()
       .unwrap();
     truncate(arena);
   })
@@ -163,7 +166,7 @@ fn tiny_tail_is_rejected_before_node_alignment() {
   let arena = Options::new()
     .with_capacity(128)
     .with_format_version(FormatVersion::V0)
-    .alloc::<Arena>()
+    .alloc::<Arena<'static>>()
     .unwrap();
   let last_aligned = u32::MAX - 7;
   for (offset, size, charge) in [
@@ -183,25 +186,25 @@ fn tiny_tail_is_rejected_before_node_alignment() {
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_type_in_slow_path() {
-  crate::offset::tests::reuse::typed::<Arena>(Freelist::Optimistic);
+  crate::offset::tests::reuse::typed::<Arena<'static>>(Freelist::Optimistic);
 }
 
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_type_in_slow_path_pessimistic() {
-  crate::offset::tests::reuse::typed::<Arena>(Freelist::Pessimistic);
+  crate::offset::tests::reuse::typed::<Arena<'static>>(Freelist::Pessimistic);
 }
 
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_aligned_in_slow_path() {
-  crate::offset::tests::reuse::aligned::<Arena>(Freelist::Optimistic);
+  crate::offset::tests::reuse::aligned::<Arena<'static>>(Freelist::Optimistic);
 }
 
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_aligned_in_slow_path_pessimistic() {
-  crate::offset::tests::reuse::aligned::<Arena>(Freelist::Pessimistic);
+  crate::offset::tests::reuse::aligned::<Arena<'static>>(Freelist::Pessimistic);
 }
 
 #[test]
@@ -217,7 +220,7 @@ fn test_truncate_map() {
         .with_create_new(true)
         .with_read(true)
         .with_write(true)
-        .map_mut::<Arena, _>(&p)
+        .map_mut::<Arena<'static>, _>(&p)
         .unwrap()
     };
     truncate(arena);
@@ -231,7 +234,7 @@ fn test_print_segment_list_optimistic() {
     let arena = Options::new()
       .with_capacity(4096)
       .with_freelist(crate::offset::Freelist::Optimistic)
-      .alloc::<Arena>()
+      .alloc::<Arena<'static>>()
       .unwrap();
 
     // Create segments by allocating, detaching, then deallocating
@@ -266,7 +269,7 @@ fn test_print_segment_list_pessimistic() {
     let arena = Options::new()
       .with_capacity(4096)
       .with_freelist(crate::offset::Freelist::Pessimistic)
-      .alloc::<Arena>()
+      .alloc::<Arena<'static>>()
       .unwrap();
 
     let mut blocks = Vec::new();
@@ -297,7 +300,7 @@ fn test_print_segment_list_empty() {
     let arena = Options::new()
       .with_capacity(4096)
       .with_freelist(crate::offset::Freelist::Optimistic)
-      .alloc::<Arena>()
+      .alloc::<Arena<'static>>()
       .unwrap();
 
     // Print empty freelist - exercises the sentinel-only path
@@ -319,7 +322,10 @@ fn test_unsync_segment_node_debug() {
 #[test]
 fn test_non_zero_offset() {
   crate::offset::tests::run(|| {
-    let arena = Options::new().with_capacity(4096).alloc::<Arena>().unwrap();
+    let arena = Options::new()
+      .with_capacity(4096)
+      .alloc::<Arena<'static>>()
+      .unwrap();
     let buf = arena.alloc_bytes(16).unwrap();
     let ptr = buf.as_ptr();
     let offset = unsafe { arena.non_zero_offset(ptr) };
@@ -335,7 +341,10 @@ fn test_allocator_api2_basic() {
   use allocator_api2::alloc::Allocator as Api2Allocator;
 
   crate::offset::tests::run(|| {
-    let arena = Options::new().with_capacity(4096).alloc::<Arena>().unwrap();
+    let arena = Options::new()
+      .with_capacity(4096)
+      .alloc::<Arena<'static>>()
+      .unwrap();
 
     let b = allocator_api2::boxed::Box::new_in(42u64, &arena);
     assert_eq!(*b, 42);
@@ -357,7 +366,10 @@ fn test_allocator_api2_aligned() {
   use core::alloc::Layout;
 
   crate::offset::tests::run(|| {
-    let arena = Options::new().with_capacity(8192).alloc::<Arena>().unwrap();
+    let arena = Options::new()
+      .with_capacity(8192)
+      .alloc::<Arena<'static>>()
+      .unwrap();
 
     for align in [1, 2, 4, 8, 16, 32, 64] {
       let layout = Layout::from_size_align(64, align).unwrap();
@@ -377,7 +389,7 @@ fn zero_size_freelist_nodes_are_spliced_in_memory() {
       .with_unify(true)
       .with_format_version(FormatVersion::V0)
       .with_freelist(policy)
-      .alloc::<Arena>()
+      .alloc::<Arena<'static>>()
       .unwrap();
     let b1 = arena.alloc_bytes(32).unwrap();
     let b2 = arena.alloc_bytes(48).unwrap();
@@ -405,7 +417,7 @@ fn zero_size_freelist_nodes_are_spliced_in_memory() {
       .with_unify(true)
       .with_format_version(FormatVersion::V0)
       .with_freelist(policy)
-      .alloc::<Arena>()
+      .alloc::<Arena<'static>>()
       .unwrap();
     let b0 = arena.alloc_bytes(28).unwrap();
     let _pad = arena.alloc_bytes(4).unwrap();
