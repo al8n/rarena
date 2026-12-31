@@ -188,6 +188,12 @@ fn all_seven_sync_arenas_return_busy_and_destroy_cleanly() {
               .with_backing(BackingKind::AlignedHeap)
               .with_virtual_capacity(4 * MIB),
           )
+          .with_epoch(EpochOptions::new().with_chunk_size(256 << 10))
+          .with_tlsf(
+            TlsfOptions::new()
+              .with_span_size(512 << 10)
+              .with_huge_direct_threshold(512 << 10),
+          )
           .with_sync(SyncOptions::new().with_max_shards(2)),
       )
       .unwrap();
