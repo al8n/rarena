@@ -1,6 +1,6 @@
 //! The engines of one shard, each of them present or absent.
 
-use core::{alloc::Layout, ptr::NonNull};
+use core::{alloc::Layout, mem::MaybeUninit, ptr::NonNull};
 
 use super::{
   super::{
@@ -61,6 +61,39 @@ pub trait ShardEngine<C: Config>: Send + Sized {
     _zeroed: bool,
   ) -> Allocated {
     Err(ShardAllocErr::NotEligible)
+  }
+
+  /// The bytes of the slab pages that the shard has.
+  fn slab_bytes(&self) -> usize {
+    0
+  }
+
+  /// Takes slots of a class from the pages that the shard has, and returns how many places of `out` it has written.
+  fn take_many(&mut self, _cls: usize, _out: &mut [MaybeUninit<NonNull<u8>>]) -> usize {
+    0
+  }
+
+  /// Takes slots back that lie in one page.
+  ///
+  /// # Safety
+  /// They are different used slots of the page `id` of this shard, and their owner gives them up. It has scrubbed and
+  /// poisoned them.
+  unsafe fn return_run(
+    &mut self,
+    _pool: &SyncLock<PoolState<C>>,
+    _limit: &AtomicUsize,
+    _id: u32,
+    _addresses: impl ExactSizeIterator<Item = usize>,
+  ) {
+  }
+
+  /// Checks the slab pages of the shard, and returns them. `at_hand` has the addresses of all blocks in drawers.
+  #[cfg(all(test, feature = "std"))]
+  fn verify_slab_pages(
+    &self,
+    _at_hand: &std::collections::BTreeSet<usize>,
+  ) -> std::vec::Vec<super::shards::tests::Page> {
+    std::vec::Vec::new()
   }
 
   /// Allocate at the cursor of the epoch engine, in another chunk if the active one is full.
@@ -199,7 +232,7 @@ impl<C: Config> ShardEngine<C> for Absent {
 
 impl<C: Config> ShardEngine<C> for SyncSlabShard<C> {
   fn min_granules(opts: &Options) -> Result<usize, InitError> {
-    // A shared arena has the same pages as a local one.
+    // As in a local arena: one granule for the first page.
     <SlabEngine<C> as Engine<C>>::min_granules(opts)
   }
 
@@ -212,8 +245,40 @@ impl<C: Config> ShardEngine<C> for SyncSlabShard<C> {
     Ok(SyncSlabShard::new(
       at,
       directory,
+      at.slab_map.ok_or(InitError::CapacityTooSmall)?,
+      opts.sync().max_shards(),
       opts.memory().zero_on_free(),
     ))
+  }
+
+  #[cfg(all(test, feature = "std"))]
+  fn verify_slab_pages(
+    &self,
+    at_hand: &std::collections::BTreeSet<usize>,
+  ) -> std::vec::Vec<super::shards::tests::Page> {
+    self.verify_invariants(at_hand)
+  }
+
+  #[inline]
+  fn slab_bytes(&self) -> usize {
+    self.owned_pages() << C::GRANULE_SHIFT
+  }
+
+  #[inline]
+  fn take_many(&mut self, cls: usize, out: &mut [MaybeUninit<NonNull<u8>>]) -> usize {
+    SyncSlabShard::take_many(self, cls, out)
+  }
+
+  #[inline]
+  unsafe fn return_run(
+    &mut self,
+    pool: &SyncLock<PoolState<C>>,
+    limit: &AtomicUsize,
+    id: u32,
+    addresses: impl ExactSizeIterator<Item = usize>,
+  ) {
+    // SAFETY: As the caller guarantees.
+    unsafe { SyncSlabShard::return_run(self, pool, limit, id, addresses) }
   }
 
   #[inline(always)]

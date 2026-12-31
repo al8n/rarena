@@ -34,22 +34,6 @@ impl OnExhausted {
   }
 }
 
-/// How a slab page knows which of its slots are free.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum SlotTracker {
-  /// A list through the free slots themselves.
-  Freelist,
-  /// Bits in the descriptor and at the start of the page. Free slots stay untouched.
-  Bitmap,
-}
-
-impl SlotTracker {
-  const fn is_bitmap(self) -> bool {
-    matches!(self, Self::Bitmap)
-  }
-}
-
 /// Everything about an arena that is fixed at compile time.
 ///
 /// Each of the seven combinations of engines is a configuration of its own, with the default of every
@@ -99,8 +83,8 @@ pub trait Config: Sized + 'static {
   /// The arena hands its memory to its engines in granules: a page of slots is one, and a TLSF span or
   /// an epoch chunk is a run of them. Each engine of an arena takes 64 bytes for each granule when the
   /// arena is made. With granules of 64 KiB, that is 0.1% of the capacity, and with granules of 4 KiB
-  /// 1.6%. In a local arena, the slab engine also takes a word for each granule, and room for the blocks
-  /// that it keeps at hand: at most a 64th of the memory, or what its tables have left of a granule.
+  /// 1.6%. The slab engine also takes a word for each granule. In a local arena, it takes room for the blocks
+  /// that it keeps at hand as well: at most a 64th of the memory, or what its tables have left of a granule.
   /// [`Footprint`](super::Footprint) says what all of that comes to. The local arena with a TLSF engine
   /// alone has no granules.
   const GRANULE_SHIFT: u32 = 16;
@@ -110,8 +94,6 @@ pub trait Config: Sized + 'static {
   /// two, and at least two of each size fit into a granule. A larger block is one for the TLSF engine,
   /// if the arena has one.
   const SIZE_CLASSES: &'static [usize] = DEFAULT_SIZE_CLASSES;
-  /// How a slab page knows which of its slots are free.
-  const SLOT_TRACKER: SlotTracker = SlotTracker::Freelist;
   /// Whether the epoch engine takes back the memory of a block that is freed at the end of the
   /// active chunk.
   const EPOCH_TAIL_REUSE: bool = true;
@@ -257,45 +239,19 @@ pub(crate) const fn slot_magic_mul(slot_size: usize) -> u64 {
   (1u64 << 40).div_ceil(s)
 }
 
-/// Builds the 257-entry compile-time fast-path lookup table for the classes `slots`.
-///
-/// `LUT_SMALL[0]` is always `u8::MAX`. For `k` in `1..=256`, `LUT_SMALL[k]` is the smallest class
-/// index `c` with `slots[c] >= k * MIN_GUARANTEED_ALIGN`, or `u8::MAX` if none fits.
-const fn lut_small(slots: &[usize]) -> [u8; 257] {
-  let mut lut = [LUT_NONE; 257];
-  let mut k = 1usize;
-  while k <= 256 {
-    let req = k * MIN_GUARANTEED_ALIGN;
-    let mut c = 0usize;
-    while c < slots.len() {
-      if slots[c] >= req {
-        lut[k] = c as u8;
-        break;
-      }
+/// Up to 8 KiB, every multiple of a word has a class in the table.
+pub(crate) const LUT_LEN: usize = 8192 / MIN_GUARANTEED_ALIGN + 1;
+
+const fn lut_small(slots: &[usize]) -> [u8; LUT_LEN] {
+  let mut lut = [LUT_NONE; LUT_LEN];
+  let mut c = 0;
+  let mut k = 1;
+  while k < LUT_LEN {
+    while c < slots.len() && slots[c] < k * MIN_GUARANTEED_ALIGN {
       c += 1;
     }
-    k += 1;
-  }
-  lut
-}
-
-/// Builds a 33-entry compile-time lower-bound lookup table for requests up to `8192` bytes.
-///
-/// For `k` in `0..=32`, `LUT_MID_FLOOR[k]` is the smallest class index `c` with
-/// `slots[c] >= k * 256`, or `slots.len() as u8` if none fits.
-const fn lut_mid_floor(slots: &[usize]) -> [u8; 33] {
-  let len = slots.len();
-  let mut lut = [len as u8; 33];
-  let mut k = 0usize;
-  while k <= 32 {
-    let floor_req = k * 256;
-    let mut c = 0usize;
-    while c < len {
-      if slots[c] >= floor_req {
-        lut[k] = c as u8;
-        break;
-      }
-      c += 1;
+    if c < slots.len() {
+      lut[k] = c as u8;
     }
     k += 1;
   }
@@ -355,7 +311,7 @@ pub(crate) const fn check_config<C: Config>() -> Result<(), ConfigError> {
     if i > 0 && s <= slots[i - 1] {
       return Err(ConfigError::ClassesNotIncreasing);
     }
-    // A page can have bits in front of its slots or not, whatever tracker this configuration names.
+    // The pages of a shared arena have bits in front of their slots. A configuration serves both kinds of arenas.
     let align = slot_align(s, page_size);
     if page_size / s < 2 || max_bitmap_slots(page_size, s, align) < 2 {
       return Err(ConfigError::ClassAboveHalfGranule);
@@ -400,14 +356,6 @@ pub(crate) struct ClassGeom {
   pub(crate) slot_cap: u32,
   pub(crate) data_origin: u32,
   pub(crate) magic_mul: u64,
-  /// The part of the table by size that is for this class.
-  #[allow(
-    dead_code,
-    reason = "only the shards of a shared arena have such a table"
-  )]
-  pub(crate) lut_start: u16,
-  #[allow(dead_code, reason = "as above")]
-  pub(crate) lut_end: u16,
   pub(crate) l1_words: u8,
   pub(crate) tier: BitmapTier,
 }
@@ -419,19 +367,15 @@ impl ClassGeom {
     slot_cap: 0,
     data_origin: 0,
     magic_mul: 0,
-    lut_start: 0,
-    lut_end: 0,
     l1_words: 0,
     tier: BitmapTier::TierA,
   };
 }
 
 /// Builds the compile-time per-class geometry array for a validated slab configuration.
-const fn build_class_geom<C: Config>() -> [ClassGeom; MAX_SLAB_CLASSES] {
+const fn build_class_geom<C: Config>(bitmap: bool) -> [ClassGeom; MAX_SLAB_CLASSES] {
   assert_config::<C>();
-  let bitmap = C::SLOT_TRACKER.is_bitmap();
   let slots = C::SIZE_CLASSES;
-  let lut = lut_small(slots);
   let mut table = [ClassGeom::EMPTY; MAX_SLAB_CLASSES];
   let page_size = granule_size(C::GRANULE_SHIFT);
   let mut i = 0usize;
@@ -453,26 +397,12 @@ const fn build_class_geom<C: Config>() -> [ClassGeom; MAX_SLAB_CLASSES] {
     } else {
       (page_size / s, 0, BitmapTier::TierA, 0)
     };
-    let mut lut_start = 0u16;
-    let mut lut_end = 0u16;
-    let mut k = 1usize;
-    while k <= 256 {
-      if lut[k] == i as u8 {
-        if lut_start == 0 {
-          lut_start = k as u16;
-        }
-        lut_end = (k + 1) as u16;
-      }
-      k += 1;
-    }
     table[i] = ClassGeom {
       slot_size: s as u32,
       slot_align: align as u32,
       slot_cap: cap as u32,
       data_origin: data_origin as u32,
       magic_mul: slot_magic_mul(s),
-      lut_start,
-      lut_end,
       l1_words,
       tier,
     };
@@ -485,9 +415,6 @@ const fn build_class_geom<C: Config>() -> [ClassGeom; MAX_SLAB_CLASSES] {
 pub(crate) struct ClassTable<C>(PhantomData<C>);
 
 impl<C: Config> ClassTable<C> {
-  /// Whether free slots are tracked by bits instead of a list.
-  pub(crate) const BITMAP: bool = C::SLOT_TRACKER.is_bitmap();
-
   /// The size of the largest slot, a power of two.
   pub(crate) const LARGEST: usize = {
     assert_config::<C>();
@@ -497,21 +424,25 @@ impl<C: Config> ClassTable<C> {
     }
   };
 
-  pub(crate) const LUT_SMALL: [u8; 257] = {
+  pub(crate) const LUT_SMALL: [u8; LUT_LEN] = {
     assert_config::<C>();
     lut_small(C::SIZE_CLASSES)
   };
 
-  pub(crate) const LUT_MID_FLOOR: [u8; 33] = lut_mid_floor(C::SIZE_CLASSES);
-
-  pub(crate) const CLASS_GEOM: [ClassGeom; MAX_SLAB_CLASSES] = build_class_geom::<C>();
+  pub(crate) const CLASS_GEOM: [ClassGeom; MAX_SLAB_CLASSES] = build_class_geom::<C>(false);
+  #[cfg(all(
+    any(feature = "std", feature = "alloc"),
+    target_has_atomic = "64",
+    target_has_atomic = "ptr"
+  ))]
+  pub(crate) const SHARED_GEOM: [ClassGeom; MAX_SLAB_CLASSES] = build_class_geom::<C>(true);
 
   /// Selects the smallest class index in `0..C::SIZE_CLASSES.len()` satisfying both `size` and
   /// `align`.
   #[inline(always)]
   pub(crate) fn class_for(size: usize, align: usize) -> Option<usize> {
     let lut = &Self::LUT_SMALL;
-    if size <= 256 * MIN_GUARANTEED_ALIGN && align <= MIN_GUARANTEED_ALIGN {
+    if size <= 8192 && align <= MIN_GUARANTEED_ALIGN {
       let idx = (size + (MIN_GUARANTEED_ALIGN - 1)) >> MIN_GUARANTEED_ALIGN.trailing_zeros();
       let cls = lut.get(idx).copied()?;
       return (cls != LUT_NONE).then_some(cls as usize);
@@ -528,7 +459,7 @@ impl<C: Config> ClassTable<C> {
     }
     let len = C::SIZE_CLASSES.len();
     let geom = &Self::CLASS_GEOM;
-    if req <= 256 * MIN_GUARANTEED_ALIGN {
+    if req <= 8192 {
       let idx = (req + (MIN_GUARANTEED_ALIGN - 1)) >> MIN_GUARANTEED_ALIGN.trailing_zeros();
       let cls = Self::LUT_SMALL.get(idx).copied()?;
       if cls == LUT_NONE {
@@ -540,22 +471,6 @@ impl<C: Config> ClassTable<C> {
       }
       for c in (start + 1)..len {
         if geom.get(c)?.slot_align as usize >= align {
-          return Some(c);
-        }
-      }
-      return None;
-    }
-    if req <= 8192 {
-      let start = Self::LUT_MID_FLOOR.get(req >> 8).copied()? as usize;
-      if let Some(g) = geom.get(start)
-        && g.slot_size as usize >= req
-        && g.slot_align as usize >= align
-      {
-        return Some(start);
-      }
-      for c in (start + 1)..len {
-        let g = geom.get(c)?;
-        if g.slot_size as usize >= req && g.slot_align as usize >= align {
           return Some(c);
         }
       }

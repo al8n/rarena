@@ -1,5 +1,7 @@
 //! The arena that threads share: its interface, its shards, and the passes over them.
 
+mod bundle;
+mod drawers;
 mod engine;
 mod lock;
 mod pool;
@@ -37,6 +39,7 @@ use super::{
   },
   view::{EpochAccess, EpochView, allocator_methods},
 };
+use drawers::{Block, Budget, Counts, Drawers, Events, SlabMap};
 use engine::Shard;
 use lock::{CachePad128, SyncLock};
 use pool::{
@@ -51,9 +54,17 @@ pub(super) use self::{
 };
 
 // The blocks that other threads have freed are named by their offsets. Every live allocation lies at
-// an offset >= metadata_bytes >= 4096 that is a multiple of a word, which leaves 0 and bit 0.
+// an offset >= metadata_bytes >= 4096 that is a multiple of a word, which leaves 0 and the two low bits.
+// No region is longer than `isize::MAX` bytes, which leaves the highest one.
 const REMOTE_NONE: usize = 0;
-const REMOTE_REALLOC_FLAG: usize = 1usize;
+/// The block names others that go back with it. See [`bundle`].
+const REMOTE_BUNDLE_FLAG: usize = 1 << (usize::BITS - 1);
+// Two marks for the metrics. Without them, no offset has any.
+/// The block has moved, so this is no free.
+const REMOTE_REALLOC_FLAG: usize = 1;
+/// The block has lain in a drawer. The thread that put it there has counted it.
+const REMOTE_COUNTED_FLAG: usize = 2;
+const REMOTE_FLAGS: usize = REMOTE_REALLOC_FLAG | REMOTE_COUNTED_FLAG | REMOTE_BUNDLE_FLAG;
 
 // 64-bit ShardPresenceWord encoding: [wrap_epoch: 42b | pagemap_gen: 19b | state: 3b].
 const SHARD_STATE_FREE: u64 = 0;
@@ -298,6 +309,55 @@ impl Drop for PresenceRef {
   }
 }
 
+/// What a thread has in an arena: its shard, the generation of that, and the address of its drawers.
+///
+/// It holds until the thread takes a shard in another arena, or until `Global` runs, whose code can do that. Then
+/// another thread may have the shard, with its drawers.
+///
+/// It is two scalars, so that it stays in registers. Through memory, a read of one part can wait until every write
+/// before it is done. No value of it is invalid. The compiler would use such a one to say that a thread has no
+/// thread-local storage any more, and look for it with every block.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Binding {
+  /// The generation, above the 16 bits of the shard.
+  place: u64,
+  /// `None` if the arena has no drawers, or for the shard that threads share.
+  drawers: Option<NonNull<u8>>,
+}
+
+impl Binding {
+  #[inline]
+  const fn new(shard: u16, generation: u32, drawers: Option<NonNull<u8>>) -> Self {
+    Self {
+      place: ((generation as u64) << 16) | shard as u64,
+      drawers,
+    }
+  }
+
+  #[inline(always)]
+  const fn shard(self) -> u16 {
+    self.place as u16
+  }
+
+  #[inline(always)]
+  const fn generation(self) -> u32 {
+    (self.place >> 16) as u32
+  }
+
+  /// The shard of all threads that have none of their own.
+  #[inline]
+  const fn overflow(max_shards: u16) -> Self {
+    Self::new(max_shards, 1, None)
+  }
+
+  /// Whether a page with this owner belongs to the shard.
+  #[inline(always)]
+  const fn owns(self, shard: u16, generation: u32) -> bool {
+    self.shard() == shard && self.generation() == generation
+  }
+}
+
 // Native-TLS shard cache is compiled ONLY on verified `target_thread_local` targets (plus Loom).
 // Non-native-TLS `std` targets and `no_std + alloc` targets route directly to `OVERFLOW_SHARD`
 // without allocating OS TLS keys or risking multi-pass pthread teardown reinitialization.
@@ -349,17 +409,18 @@ mod tls_binding {
   use core::{cell::Cell, ptr::NonNull};
 
   use super::{
-    AtomicU64, Ordering, PresenceRef, SHARD_STATE_ABANDONED, SHARD_STATE_ACTIVE, SHARD_STATE_FREE,
-    ShardPresenceHeader, pack_presence_word, unpack_presence_gen, unpack_presence_state,
-    unpack_presence_wrap_epoch,
+    AtomicU64, Binding, Ordering, PresenceRef, SHARD_STATE_ABANDONED, SHARD_STATE_ACTIVE,
+    SHARD_STATE_FREE, ShardPresenceHeader, pack_presence_word, unpack_presence_gen,
+    unpack_presence_state, unpack_presence_wrap_epoch,
   };
 
-  const TLS_CACHE_SLOTS: usize = 8;
+  pub(super) const ENABLED: bool = true;
+  /// In how many arenas a thread can have a shard at once. In a model, a third arena already takes one away.
+  const TLS_CACHE_SLOTS: usize = if cfg!(all(loom, test)) { 2 } else { 8 };
 
   struct TlsShardSlot {
     arena_id: Cell<u64>,
-    shard_idx: Cell<u16>,
-    pagemap_gen: Cell<u32>,
+    binding: Cell<Binding>,
     wrap_epoch: Cell<u64>,
     last_use: Cell<u32>,
     /// `None` if the slot is empty, or if the thread has found no shard in this arena.
@@ -370,8 +431,7 @@ mod tls_binding {
     const fn empty() -> Self {
       Self {
         arena_id: Cell::new(0),
-        shard_idx: Cell::new(0),
-        pagemap_gen: Cell::new(0),
+        binding: Cell::new(Binding::overflow(0)),
         wrap_epoch: Cell::new(0),
         last_use: Cell::new(0),
         presence: Cell::new(None),
@@ -402,13 +462,13 @@ mod tls_binding {
   }
 
   #[inline]
-  fn abandon_slot(ptr: NonNull<ShardPresenceHeader>, shard_idx: u16, pagemap_gen: u32, wrap: u64) {
+  fn abandon_slot(ptr: NonNull<ShardPresenceHeader>, binding: Binding, wrap: u64) {
     let pref = PresenceRef { ptr };
     if pref.header().arena_alive.load(Ordering::Acquire)
-      && let Some(state_word) = pref.state(shard_idx)
+      && let Some(state_word) = pref.state(binding.shard())
     {
-      let cur = pack_presence_word(SHARD_STATE_ACTIVE, pagemap_gen, wrap);
-      let next = pack_presence_word(SHARD_STATE_ABANDONED, pagemap_gen, wrap);
+      let cur = pack_presence_word(SHARD_STATE_ACTIVE, binding.generation(), wrap);
+      let next = pack_presence_word(SHARD_STATE_ABANDONED, binding.generation(), wrap);
       let _ = state_word.compare_exchange(cur, next, Ordering::Release, Ordering::Relaxed);
       // Whoever sees this count finds the shard abandoned.
       pref.header().given_up.fetch_add(1, Ordering::Release);
@@ -417,19 +477,40 @@ mod tls_binding {
   }
 
   /// The binding for the arena that the thread used last.
+  ///
+  /// The short way to a block reads `binding.drawers` and `with_drawers`. They lie side by side, so that one load can
+  /// fetch both.
   #[derive(Clone, Copy)]
+  #[repr(C)]
   struct FastTlsHint {
+    binding: Binding,
+    /// The ID of the arena if the binding has drawers, and otherwise 0, which no arena has. So the short way asks one
+    /// question.
+    with_drawers: u64,
     arena_id: u64,
-    shard_idx: u16,
-    pagemap_gen: u32,
   }
 
   impl FastTlsHint {
     const EMPTY: Self = Self {
+      binding: Binding::overflow(0),
+      with_drawers: 0,
       arena_id: 0,
-      shard_idx: 0,
-      pagemap_gen: 0,
     };
+
+    /// Makes this binding the one that the thread finds first.
+    #[inline]
+    fn set(arena_id: u64, binding: Binding) {
+      let hint = Self {
+        binding,
+        with_drawers: if binding.drawers.is_some() {
+          arena_id
+        } else {
+          0
+        },
+        arena_id,
+      };
+      let _ = SYNC_FAST_HINT.try_with(|last| last.set(hint));
+    }
   }
 
   impl Drop for TlsShardCache {
@@ -440,12 +521,11 @@ mod tls_binding {
         // Move evicted metadata onto the stack before releasing the `PresenceRef` so reentrant
         // deallocator hooks never observe half-updated TLS slot fields.
         let old_ptr = slot.presence.replace(None);
-        let old_shard = slot.shard_idx.get();
-        let old_gen = slot.pagemap_gen.get();
+        let old = slot.binding.get();
         let old_wrap = slot.wrap_epoch.get();
         slot.arena_id.set(0);
         if let Some(ptr) = old_ptr {
-          abandon_slot(ptr, old_shard, old_gen, old_wrap);
+          abandon_slot(ptr, old, old_wrap);
         }
       }
     }
@@ -455,6 +535,8 @@ mod tls_binding {
   std::thread_local! {
     static SYNC_TEARDOWN_TERMINATED: Cell<bool> = const { Cell::new(false) };
     static SYNC_FAST_HINT: Cell<FastTlsHint> = const { Cell::new(FastTlsHint::EMPTY) };
+    /// How many more frees do not ask for a shard, because the last one that did was refused.
+    static SYNC_FREES_TO_WAIT: Cell<usize> = const { Cell::new(0) };
     static SYNC_TLS_CACHE: TlsShardCache = const { TlsShardCache::new() };
   }
 
@@ -462,6 +544,7 @@ mod tls_binding {
   loom::thread_local! {
     static SYNC_TEARDOWN_TERMINATED: Cell<bool> = Cell::new(false);
     static SYNC_FAST_HINT: Cell<FastTlsHint> = Cell::new(FastTlsHint::EMPTY);
+    static SYNC_FREES_TO_WAIT: Cell<usize> = Cell::new(0);
     static SYNC_TLS_CACHE: TlsShardCache = TlsShardCache::new();
   }
 
@@ -476,12 +559,11 @@ mod tls_binding {
     let _ = SYNC_TLS_CACHE.try_with(|cache| {
       for slot in &cache.slots {
         let old_ptr = slot.presence.replace(None);
-        let old_shard = slot.shard_idx.get();
-        let old_gen = slot.pagemap_gen.get();
+        let old = slot.binding.get();
         let old_wrap = slot.wrap_epoch.get();
         slot.arena_id.set(0);
         if let Some(ptr) = old_ptr {
-          abandon_slot(ptr, old_shard, old_gen, old_wrap);
+          abandon_slot(ptr, old, old_wrap);
         }
       }
     });
@@ -521,13 +603,16 @@ mod tls_binding {
     }
   }
 
-  /// Non-panicking refcount increment returning `None` if saturated.
+  /// Adds a reference, or returns `None` if there are more than `most` already.
+  ///
+  /// The arena has one, and each thread with a shard has one more. It takes that before the shard, and drops it after
+  /// it has given the shard up.
   #[inline]
-  fn try_retain_presence(pref: &PresenceRef) -> Option<PresenceRef> {
+  fn try_retain_presence(pref: &PresenceRef, most: usize) -> Option<PresenceRef> {
     let rc = &pref.header().ref_count;
     let mut cur = rc.load(Ordering::Relaxed);
     loop {
-      if cur == 0 || cur >= isize::MAX as usize {
+      if cur == 0 || cur > most {
         return None;
       }
       match rc.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
@@ -537,30 +622,39 @@ mod tls_binding {
     }
   }
 
-  /// Read-only cache lookup used by `deallocate`: never binds or adopts a dynamic shard on miss.
-  #[inline]
-  pub(super) fn peek_matches(
-    arena_id: u64,
-    owner_shard: u16,
-    pagemap_gen: u32,
-    _max_shards: u16,
-  ) -> bool {
-    if let Ok(hint) = SYNC_FAST_HINT.try_with(Cell::get)
-      && hint.arena_id == arena_id
-    {
-      return hint.shard_idx == owner_shard && hint.pagemap_gen == pagemap_gen;
+  /// The drawers of the calling thread, if this is the arena that it used last, and it has some there.
+  #[inline(always)]
+  pub(super) fn drawers(arena_id: u64) -> Option<NonNull<u8>> {
+    let hint = SYNC_FAST_HINT.try_with(Cell::get).ok()?;
+    if hint.with_drawers != arena_id {
+      return None;
     }
+    // SAFETY: `set` writes this ID only beside drawers, and an arena never has the ID 0.
+    Some(unsafe { hint.binding.drawers.unwrap_unchecked() })
+  }
+
+  /// The binding of the calling thread, if this is the arena that it used last.
+  #[inline(always)]
+  fn hint(arena_id: u64) -> Option<Binding> {
+    let hint = SYNC_FAST_HINT.try_with(Cell::get).ok()?;
+    (hint.arena_id == arena_id).then_some(hint.binding)
+  }
+
+  /// The binding of the calling thread in this arena, if it has one. It never looks for a shard.
+  #[inline(always)]
+  pub(super) fn peek(arena_id: u64, _max_shards: u16) -> Option<Binding> {
+    hint(arena_id).or_else(|| search(arena_id))
+  }
+
+  /// `peek` for an arena that is not the one that the thread used last.
+  #[inline(never)]
+  fn search(arena_id: u64) -> Option<Binding> {
     with_cache(|cache| {
-      for slot in &cache.slots {
-        if slot.arena_id.get() == arena_id {
-          let shard = slot.shard_idx.get();
-          let pm_gen = slot.pagemap_gen.get();
-          return shard == owner_shard && pm_gen == pagemap_gen;
-        }
-      }
-      false
-    })
-    .unwrap_or(false)
+      let mut slots = cache.slots.iter();
+      slots
+        .find(|slot| slot.arena_id.get() == arena_id)
+        .map(|slot| slot.binding.get())
+    })?
   }
 
   /// Binds the calling thread to a dynamic shard on `allocate`/`resize`, preferring `Abandoned`
@@ -575,11 +669,10 @@ mod tls_binding {
     max_shards: u16,
     remember: bool,
     overflow_counter: &AtomicU64,
-  ) -> (u16, u32) {
-    if let Ok(hint) = SYNC_FAST_HINT.try_with(Cell::get)
-      && hint.arena_id == arena_id
-    {
-      return (hint.shard_idx, hint.pagemap_gen);
+    drawers_of: impl FnOnce(u16) -> Option<NonNull<u8>>,
+  ) -> Binding {
+    if let Some(binding) = hint(arena_id) {
+      return binding;
     }
 
     // Fast hit check without retaining or touching any atomic state word.
@@ -592,27 +685,27 @@ mod tls_binding {
             cache.clock.set(tick);
             slot.last_use.set(tick);
           }
-          let shard_idx = slot.shard_idx.get();
-          let pagemap_gen = slot.pagemap_gen.get();
-          let _ = SYNC_FAST_HINT.try_with(|h| {
-            h.set(FastTlsHint {
-              arena_id,
-              shard_idx,
-              pagemap_gen,
-            });
-          });
-          return Some((shard_idx, pagemap_gen));
+          let binding = slot.binding.get();
+          FastTlsHint::set(arena_id, binding);
+          return Some(binding);
         }
       }
       None
     });
     match fast_hit {
       Some(Some(hit)) => return hit,
-      None => return (max_shards, 1),
+      None => return Binding::overflow(max_shards),
       Some(None) => {}
     }
 
-    bind_slow(arena_id, presence, max_shards, remember, overflow_counter)
+    bind_slow(
+      arena_id,
+      presence,
+      max_shards,
+      remember,
+      overflow_counter,
+      drawers_of,
+    )
   }
 
   /// Keeps the overflow shard as the binding of the calling thread.
@@ -620,17 +713,11 @@ mod tls_binding {
   /// No shard of another arena is given up for that. If all slots name one, only the hint remembers,
   /// until the thread uses another arena.
   fn remember_overflow(arena_id: u64, max_shards: u16) {
-    let _ = SYNC_FAST_HINT.try_with(|h| {
-      h.set(FastTlsHint {
-        arena_id,
-        shard_idx: max_shards,
-        pagemap_gen: 1,
-      });
-    });
+    let binding = Binding::overflow(max_shards);
+    FastTlsHint::set(arena_id, binding);
     with_cache(|cache| {
       if let Some(slot) = cache.vacant() {
-        slot.shard_idx.set(max_shards);
-        slot.pagemap_gen.set(1);
+        slot.binding.set(binding);
         slot.arena_id.set(arena_id);
       }
     });
@@ -654,6 +741,69 @@ mod tls_binding {
     });
   }
 
+  /// A shard that the calling thread has just taken: its number, its generation, and its wrap epoch.
+  type Claimed = (u16, u32, u64);
+
+  /// Takes the first shard that is in the state `from`.
+  #[inline]
+  fn claim(presence: &PresenceRef, max_shards: u16, from: u64) -> Option<Claimed> {
+    for i in 0..max_shards {
+      let state_word = presence.state(i)?;
+      let w = state_word.load(Ordering::Acquire);
+      if unpack_presence_state(w) != from {
+        continue;
+      }
+      let pm_gen = unpack_presence_gen(w);
+      let wrap = unpack_presence_wrap_epoch(w);
+      let active = pack_presence_word(SHARD_STATE_ACTIVE, pm_gen, wrap);
+      if state_word
+        .compare_exchange(w, active, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+      {
+        return Some((i, pm_gen, wrap));
+      }
+    }
+    None
+  }
+
+  /// Takes a shard for a thread that frees a block and has none, so that it can send blocks home together.
+  ///
+  /// With this one, at most half of the shards are taken, so those that allocate find others. It is a free one: an
+  /// abandoned shard can have pages, and nobody could use them until this thread allocates. And no other arena loses
+  /// its place in the cache for it.
+  ///
+  /// If there is none, the next `wait` frees of this thread do not ask, in whichever arena. `clean_up` frees the
+  /// shards that others like this thread have left.
+  #[inline]
+  pub(super) fn bind_for_free(
+    arena_id: u64,
+    presence: &PresenceRef,
+    max_shards: u16,
+    wait: usize,
+    clean_up: impl FnOnce() -> bool,
+    drawers_of: impl FnOnce(u16) -> Option<NonNull<u8>>,
+  ) -> Option<Binding> {
+    let set = |frees| {
+      let _ = SYNC_FREES_TO_WAIT.try_with(|left| left.set(frees));
+    };
+    let left = SYNC_FREES_TO_WAIT.try_with(Cell::get).ok()?;
+    if left != 0 {
+      set(left - 1);
+      return None;
+    }
+    set(wait);
+    if !with_cache(|cache| cache.vacant().is_some())? {
+      return None;
+    }
+    // Before there is anything to drop, so that the compiler can prove that nothing here unwinds.
+    clean_up();
+    // The reference of the arena counts for the shard that is taken now.
+    let retained = try_retain_presence(presence, usize::from(max_shards / 2))?;
+    let claimed = claim(presence, max_shards, SHARD_STATE_FREE)?;
+    set(0);
+    Some(install(arena_id, retained, claimed, max_shards, drawers_of))
+  }
+
   #[cold]
   #[inline(never)]
   fn bind_slow(
@@ -662,63 +812,35 @@ mod tls_binding {
     max_shards: u16,
     remember: bool,
     overflow_counter: &AtomicU64,
-  ) -> (u16, u32) {
-    let Some(retained) = try_retain_presence(presence) else {
-      return (max_shards, 1);
+    drawers_of: impl FnOnce(u16) -> Option<NonNull<u8>>,
+  ) -> Binding {
+    let Some(retained) = try_retain_presence(presence, isize::MAX as usize - 1) else {
+      return Binding::overflow(max_shards);
     };
-
-    let mut claimed: Option<(u16, u32, u64)> = None;
-
-    // Pass 1: adopt an existing `Abandoned` shard to reuse its caches and drain its remote frees.
-    for i in 0..max_shards {
-      let Some(state_word) = presence.state(i) else {
-        break;
-      };
-      let w = state_word.load(Ordering::Acquire);
-      if unpack_presence_state(w) == SHARD_STATE_ABANDONED {
-        let pm_gen = unpack_presence_gen(w);
-        let wrap = unpack_presence_wrap_epoch(w);
-        let active = pack_presence_word(SHARD_STATE_ACTIVE, pm_gen, wrap);
-        if state_word
-          .compare_exchange(w, active, Ordering::AcqRel, Ordering::Acquire)
-          .is_ok()
-        {
-          claimed = Some((i, pm_gen, wrap));
-          break;
-        }
-      }
-    }
-
-    // Pass 2: claim a fresh `Free` shard.
-    if claimed.is_none() {
-      for i in 0..max_shards {
-        let Some(state_word) = presence.state(i) else {
-          break;
-        };
-        let w = state_word.load(Ordering::Acquire);
-        if unpack_presence_state(w) == SHARD_STATE_FREE {
-          let pm_gen = unpack_presence_gen(w);
-          let wrap = unpack_presence_wrap_epoch(w);
-          let active = pack_presence_word(SHARD_STATE_ACTIVE, pm_gen, wrap);
-          if state_word
-            .compare_exchange(w, active, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-          {
-            claimed = Some((i, pm_gen, wrap));
-            break;
-          }
-        }
-      }
-    }
-
-    let Some((shard_idx, pagemap_gen, wrap_epoch)) = claimed else {
+    // An abandoned shard comes first, to reuse its caches and to drain what others have freed there.
+    let claimed = claim(presence, max_shards, SHARD_STATE_ABANDONED)
+      .or_else(|| claim(presence, max_shards, SHARD_STATE_FREE));
+    let Some(claimed) = claimed else {
       drop(retained);
       overflow_counter.fetch_add(1, Ordering::Relaxed);
       if remember {
         remember_overflow(arena_id, max_shards);
       }
-      return (max_shards, 1);
+      return Binding::overflow(max_shards);
     };
+    install(arena_id, retained, claimed, max_shards, drawers_of)
+  }
+
+  /// Makes a shard that was just taken the binding of the calling thread.
+  #[inline]
+  fn install(
+    arena_id: u64,
+    retained: PresenceRef,
+    (shard_idx, pagemap_gen, wrap_epoch): Claimed,
+    max_shards: u16,
+    drawers_of: impl FnOnce(u16) -> Option<NonNull<u8>>,
+  ) -> Binding {
+    let binding = Binding::new(shard_idx, pagemap_gen, drawers_of(shard_idx));
 
     // Transfer `retained` into the TLS cache slot, moving any evicted entry onto the stack
     // before abandoning/dropping it outside TLS state.
@@ -734,36 +856,32 @@ mod tls_binding {
         .vacant()
         .or_else(|| cache.slots.iter().max_by_key(age))
       else {
-        return Some((new_ptr, shard_idx, pagemap_gen, wrap_epoch));
+        return Some((new_ptr, binding, wrap_epoch));
       };
       let old_ptr = slot.presence.replace(Some(new_ptr));
-      let old_shard = slot.shard_idx.replace(shard_idx);
-      let old_gen = slot.pagemap_gen.replace(pagemap_gen);
+      let old = slot.binding.replace(binding);
       let old_wrap = slot.wrap_epoch.replace(wrap_epoch);
       slot.arena_id.set(arena_id);
       slot.last_use.set(tick);
-      let _ = SYNC_FAST_HINT.try_with(|h| {
-        h.set(FastTlsHint {
-          arena_id,
-          shard_idx,
-          pagemap_gen,
-        });
-      });
-      old_ptr.map(|p| (p, old_shard, old_gen, old_wrap))
+      // First the hint, and then the old shard. So no hint names a shard that was given up.
+      FastTlsHint::set(arena_id, binding);
+      old_ptr.map(|p| (p, old, old_wrap))
     });
 
     match evicted {
       None => {
         // Thread entered teardown before installing into TLS; abandon the newly claimed shard.
         let _ = SYNC_FAST_HINT.try_with(|h| h.set(FastTlsHint::EMPTY));
-        abandon_slot(new_ptr, shard_idx, pagemap_gen, wrap_epoch);
-        (max_shards, 1)
+        abandon_slot(new_ptr, binding, wrap_epoch);
+        Binding::overflow(max_shards)
       }
-      Some(Some((old_ptr, old_shard, old_gen, old_wrap))) => {
-        abandon_slot(old_ptr, old_shard, old_gen, old_wrap);
-        (shard_idx, pagemap_gen)
+      Some(Some((old_ptr, old, old_wrap))) => {
+        abandon_slot(old_ptr, old, old_wrap);
+        // If that was the last trace of an arena, `Global` has run. Its code can have used so many others that this
+        // binding is gone as well.
+        peek(arena_id, max_shards).unwrap_or(Binding::overflow(max_shards))
       }
-      Some(None) => (shard_idx, pagemap_gen),
+      Some(None) => binding,
     }
   }
 }
@@ -811,16 +929,20 @@ mod tls_binding {
   )
 )))]
 mod tls_binding {
-  use super::{AtomicU64, PresenceRef};
+  use core::ptr::NonNull;
 
-  #[inline]
-  pub(super) fn peek_matches(
-    _arena_id: u64,
-    owner_shard: u16,
-    pagemap_gen: u32,
-    max_shards: u16,
-  ) -> bool {
-    owner_shard == max_shards && pagemap_gen == 1
+  use super::{AtomicU64, Binding, PresenceRef};
+
+  pub(super) const ENABLED: bool = false;
+
+  #[inline(always)]
+  pub(super) fn drawers(_arena_id: u64) -> Option<NonNull<u8>> {
+    None
+  }
+
+  #[inline(always)]
+  pub(super) fn peek(_arena_id: u64, max_shards: u16) -> Option<Binding> {
+    Some(Binding::overflow(max_shards))
   }
 
   #[inline]
@@ -830,11 +952,24 @@ mod tls_binding {
     max_shards: u16,
     _remember: bool,
     _overflow_counter: &AtomicU64,
-  ) -> (u16, u32) {
-    (max_shards, 1)
+    _drawers_of: impl FnOnce(u16) -> Option<NonNull<u8>>,
+  ) -> Binding {
+    Binding::overflow(max_shards)
   }
 
-  /// Every thread uses the overflow shard here.
+  /// Every thread uses the overflow shard here, so no free looks for another one.
+  #[inline(always)]
+  pub(super) fn bind_for_free(
+    _arena_id: u64,
+    _presence: &PresenceRef,
+    _max_shards: u16,
+    _wait: usize,
+    _clean_up: impl FnOnce() -> bool,
+    _drawers_of: impl FnOnce(u16) -> Option<NonNull<u8>>,
+  ) -> Option<Binding> {
+    None
+  }
+
   #[inline(always)]
   pub(super) fn forget_overflow(_arena_id: u64) {}
 
@@ -857,15 +992,42 @@ struct ShardInner<S, M> {
 /// lock. Only read-modify-write operations change it, and `reset`, which is alone in the arena. So
 /// whoever takes the stack has synchronized with every push in it.
 #[repr(C, align(128))]
-struct ShardSlot<S, M> {
+struct ShardSlot<S, M: MetricsTracker> {
   freed: CachePad128<AtomicUsize>,
   lock: SyncLock<ShardInner<S, M>>,
+  /// They lie behind the slots, in the same allocation. The overflow shard has none, since many threads use it at
+  /// once.
+  drawers: Option<NonNull<Drawers<CountsOf<M>>>>,
 }
 
-impl<S, M: Default> ShardSlot<S, M> {
+// SAFETY: The slot owns everything that it points to.
+unsafe impl<S: Send, M: MetricsTracker + Send> Send for ShardSlot<S, M> {}
+// SAFETY: The lock guards the engine. The drawers belong to one thread at a time, and what others read of them
+// meanwhile is atomic.
+unsafe impl<S: Send, M: MetricsTracker + Send> Sync for ShardSlot<S, M> {}
+
+impl<S, M: MetricsTracker> ShardSlot<S, M> {
+  #[inline]
+  fn drawers(&self) -> Option<&Drawers<CountsOf<M>>> {
+    // SAFETY: They live as long as the slot.
+    self.drawers.map(|ptr| unsafe { ptr.as_ref() })
+  }
+}
+
+impl<S, M: MetricsTracker> Drop for ShardSlot<S, M> {
+  fn drop(&mut self) {
+    if let Some(drawers) = self.drawers {
+      // SAFETY: They belong to this slot alone. Its memory goes with that of all slots.
+      unsafe { ptr::drop_in_place(drawers.as_ptr()) }
+    }
+  }
+}
+
+impl<S, M: MetricsTracker> ShardSlot<S, M> {
   fn new(engine: S) -> Self {
     Self {
       freed: CachePad128::new(AtomicUsize::new(REMOTE_NONE)),
+      drawers: None,
       lock: SyncLock::new(ShardInner {
         taken: REMOTE_NONE,
         drain_countdown: 0,
@@ -877,37 +1039,72 @@ impl<S, M: Default> ShardSlot<S, M> {
 }
 
 /// Fallibly allocated heap array of `max_shards + 1` `ShardSlot`s.
-struct OwnedShards<S, M> {
+struct OwnedShards<S, M: MetricsTracker> {
   ptr: NonNull<ShardSlot<S, M>>,
   len: usize,
+  layout: Layout,
 }
 
 // SAFETY: `OwnedShards` owns a unique allocation of `Sync` `ShardSlot` elements.
-unsafe impl<S: Send, M: Send> Send for OwnedShards<S, M> {}
+unsafe impl<S: Send, M: MetricsTracker + Send> Send for OwnedShards<S, M> {}
 // SAFETY: Shared references expose `&[ShardSlot<S, M>]`, whose elements synchronize internally.
-unsafe impl<S: Send, M: Send> Sync for OwnedShards<S, M> {}
+unsafe impl<S: Send, M: MetricsTracker + Send> Sync for OwnedShards<S, M> {}
 
-impl<S, M: Default> OwnedShards<S, M> {
-  fn layout(len: usize) -> Result<Layout, InitError> {
-    Layout::array::<ShardSlot<S, M>>(len).map_err(|_| InitError::AllocationFailed(OsError::UNKNOWN))
+impl<S, M: MetricsTracker> OwnedShards<S, M> {
+  /// The slots, then the drawers of each one, then the places for the blocks in them. Returns where the last two
+  /// begin.
+  ///
+  /// The places are apart from the rest and are not written here. So those that no thread uses take address space,
+  /// and no memory.
+  fn layout(len: usize, places: usize) -> Result<(Layout, usize, usize), InitError> {
+    let error = |_| InitError::AllocationFailed(OsError::UNKNOWN);
+    let slots = Layout::array::<ShardSlot<S, M>>(len).map_err(error)?;
+    let n = if places == 0 {
+      0
+    } else {
+      len.saturating_sub(1)
+    };
+    let (layout, drawers) = slots
+      .extend(Layout::array::<Drawers<CountsOf<M>>>(n).map_err(error)?)
+      .map_err(error)?;
+    let (layout, rows) = layout
+      .extend(Layout::array::<Block>(places.saturating_mul(n)).map_err(error)?)
+      .map_err(error)?;
+    Ok((layout, drawers, rows))
   }
 
   /// Not inlined: a shard with a TLSF engine has more than 7 KiB, and each step that passes it on can keep
   /// a copy on the stack. This way the caller does not have them for as long as it runs.
   #[inline(never)]
-  fn try_new(
+  fn try_new<C: Config>(
     len: usize,
+    at: Place,
+    opts: &Options,
     mut make_engine: impl FnMut() -> Result<S, InitError>,
   ) -> Result<Self, InitError> {
-    let layout = Self::layout(len)?;
+    let places = drawers::places::<C>(opts);
+    let (layout, drawers, rows) = Self::layout(len, places)?;
     let raw = alloc_raw(layout).ok_or(InitError::AllocationFailed(OsError::UNKNOWN))?;
     let base = raw.cast::<ShardSlot<S, M>>();
     let mut initialized = 0usize;
     for i in 0..len {
       match make_engine() {
         Ok(engine) => {
+          let mut slot = ShardSlot::new(engine);
+          if places != 0
+            && i + 1 < len
+            && let Some(map) = SlabMap::new(at)
+          {
+            // SAFETY: The layout has drawers and `places` places for every shard but the last one.
+            unsafe {
+              let drawers = raw.byte_add(drawers).cast::<Drawers<CountsOf<M>>>().add(i);
+              let row = raw.byte_add(rows).cast::<Block>().add(i * places);
+              drawers.write(Drawers::new::<C>(row, map, at, opts));
+              slot.drawers = Some(drawers);
+            }
+          }
           // SAFETY: `i < len` lies inside the freshly allocated aligned array.
-          unsafe { ptr::write(base.as_ptr().add(i), ShardSlot::new(engine)) };
+          unsafe { ptr::write(base.as_ptr().add(i), slot) };
           initialized += 1;
         }
         Err(err) => {
@@ -922,7 +1119,11 @@ impl<S, M: Default> OwnedShards<S, M> {
         }
       }
     }
-    Ok(Self { ptr: base, len })
+    Ok(Self {
+      ptr: base,
+      len,
+      layout,
+    })
   }
 
   #[inline]
@@ -932,28 +1133,26 @@ impl<S, M: Default> OwnedShards<S, M> {
   }
 }
 
-impl<S, M> Drop for OwnedShards<S, M> {
+impl<S, M: MetricsTracker> Drop for OwnedShards<S, M> {
   fn drop(&mut self) {
-    if let Ok(layout) = Layout::array::<ShardSlot<S, M>>(self.len) {
-      // SAFETY: All `self.len` slots were initialized by `try_new` and no threads remain.
-      unsafe {
-        for i in 0..self.len {
-          ptr::drop_in_place(self.ptr.as_ptr().add(i));
-        }
-        dealloc_raw(self.ptr.cast::<u8>(), layout);
+    // SAFETY: All `self.len` slots were initialized by `try_new` and no threads remain.
+    unsafe {
+      for i in 0..self.len {
+        ptr::drop_in_place(self.ptr.as_ptr().add(i));
       }
+      dealloc_raw(self.ptr.cast::<u8>(), self.layout);
     }
   }
 }
 
 /// The shards of an arena while [`Self::with`] holds all their locks, for `try_reset_epochs()`.
 #[cfg(not(all(loom, test)))]
-struct LockedShards<'a, S, M> {
+struct LockedShards<'a, S, M: MetricsTracker> {
   shards: &'a [ShardSlot<S, M>],
 }
 
 #[cfg(not(all(loom, test)))]
-impl<S, M> LockedShards<'_, S, M> {
+impl<S, M: MetricsTracker> LockedShards<'_, S, M> {
   /// Runs `f` while holding every lock. As in [`SyncLock::with`], `f` must not unwind.
   fn with<R>(shards: &[ShardSlot<S, M>], f: impl FnOnce(&mut LockedShards<'_, S, M>) -> R) -> R {
     for slot in shards {
@@ -990,7 +1189,7 @@ struct LockedShards<'a, S, M> {
 }
 
 #[cfg(all(loom, test))]
-impl<S, M> LockedShards<'_, S, M> {
+impl<S, M: MetricsTracker> LockedShards<'_, S, M> {
   fn with<R>(shards: &[ShardSlot<S, M>], f: impl FnOnce(&mut LockedShards<'_, S, M>) -> R) -> R {
     let mut locked = LockedShards {
       guards: shards.iter().map(|slot| slot.lock.lock()).collect(),
@@ -1031,7 +1230,7 @@ impl RemoteLink {
   unsafe fn of(root: NonNull<u8>, raw_off: usize) -> NonNull<Self> {
     // SAFETY: Such a block has size >= size_of::<usize>(), alignment >= align_of::<usize>(), and lies
     // strictly inside `[metadata_bytes..usable_len)`.
-    unsafe { root.byte_add(raw_off & !REMOTE_REALLOC_FLAG) }.cast()
+    unsafe { root.byte_add(raw_off & !REMOTE_FLAGS) }.cast()
   }
 
   #[inline(always)]
@@ -1064,9 +1263,28 @@ impl RemoteLink {
 /// `raw_off` must name a Slab or TLSF block of the shard in the region at `root`, and the caller gives
 /// it up.
 #[inline]
-unsafe fn push_remote<S, M>(slot: &ShardSlot<S, M>, root: NonNull<u8>, raw_off: usize) {
+unsafe fn push_remote<S, M: MetricsTracker>(
+  slot: &ShardSlot<S, M>,
+  root: NonNull<u8>,
+  raw_off: usize,
+) {
+  // SAFETY: One block is a chain.
+  unsafe { push_remote_chain(slot, root, raw_off, raw_off) };
+}
+
+/// Pushes blocks onto the stack of the shard they belong to, with one exchange for all of them.
+///
+/// # Safety
+/// Each block belongs to this shard, and to this thread alone. The link of each one but `last` names the next one.
+#[inline]
+unsafe fn push_remote_chain<S, M: MetricsTracker>(
+  slot: &ShardSlot<S, M>,
+  root: NonNull<u8>,
+  first: usize,
+  last: usize,
+) {
   // SAFETY: As the caller guarantees.
-  let link = unsafe { RemoteLink::of(root, raw_off) };
+  let link = unsafe { RemoteLink::of(root, last) };
   let mut head = slot.freed.0.load(Ordering::Relaxed);
   loop {
     // SAFETY: Until the exchange succeeds, the block belongs to this thread alone.
@@ -1074,7 +1292,7 @@ unsafe fn push_remote<S, M>(slot: &ShardSlot<S, M>, root: NonNull<u8>, raw_off: 
     match slot
       .freed
       .0
-      .compare_exchange_weak(head, raw_off, Ordering::AcqRel, Ordering::Relaxed)
+      .compare_exchange_weak(head, first, Ordering::AcqRel, Ordering::Relaxed)
     {
       Ok(_) => return,
       // This value is fresh, and the failure has brought its cache line here.
@@ -1084,20 +1302,29 @@ unsafe fn push_remote<S, M>(slot: &ShardSlot<S, M>, root: NonNull<u8>, raw_off: 
   }
 }
 
+/// Whether other threads have freed blocks that nobody has taken yet. The caller holds the lock of the shard.
+#[inline]
+fn has_remote<S, M: MetricsTracker>(slot: &ShardSlot<S, M>, inner: &mut ShardInner<S, M>) -> bool {
+  if inner.taken == REMOTE_NONE {
+    // An exchange would take the cache line from the threads that free, so look first.
+    if slot.freed.0.load(Ordering::Relaxed) == REMOTE_NONE {
+      return false;
+    }
+    // Only the holder of the lock takes blocks out, so there is still one.
+    inner.taken = slot.freed.0.swap(REMOTE_NONE, Ordering::Acquire);
+  }
+  true
+}
+
 /// Takes one of the blocks that other threads have freed. The caller holds the lock of the shard.
 #[inline]
-fn pop_remote<S, M>(
+fn pop_remote<S, M: MetricsTracker>(
   slot: &ShardSlot<S, M>,
   inner: &mut ShardInner<S, M>,
   root: NonNull<u8>,
 ) -> Option<usize> {
-  if inner.taken == REMOTE_NONE {
-    // An exchange would take the cache line from the threads that free, so look first.
-    if slot.freed.0.load(Ordering::Relaxed) == REMOTE_NONE {
-      return None;
-    }
-    // Only the holder of the lock takes blocks out, so there is still one.
-    inner.taken = slot.freed.0.swap(REMOTE_NONE, Ordering::Acquire);
+  if !has_remote(slot, inner) {
+    return None;
   }
   let raw_off = inner.taken;
   // SAFETY: The block came out of the stack. So its push has written the link, and nobody else has it.
@@ -1170,6 +1397,9 @@ impl SyncDiagnostics {
 
 /// Global atomic metrics storage for concurrent arenas (`0` bytes under `NoMetrics`).
 pub trait SyncMetricsTracker: Sized + Send + Sync {
+  /// What a thread counts beside its drawers.
+  type AtHand: Counts;
+
   fn new() -> Self;
   fn add_live(&self, bytes: usize);
   fn sub_live(&self, bytes: usize);
@@ -1199,6 +1429,8 @@ pub trait SyncMetricsTracker: Sized + Send + Sync {
 pub struct NoSyncMetricsStorage;
 
 impl SyncMetricsTracker for NoSyncMetricsStorage {
+  type AtHand = ();
+
   #[inline(always)]
   fn new() -> Self {
     Self
@@ -1257,6 +1489,8 @@ pub struct DetailedSyncMetricsStorage {
 }
 
 impl SyncMetricsTracker for DetailedSyncMetricsStorage {
+  type AtHand = Events;
+
   fn new() -> Self {
     Self {
       global_live_returned_bytes: AtomicUsize::new(0),
@@ -1487,6 +1721,7 @@ struct FallbackLive {
 }
 
 type StorageOf<C> = <<C as Config>::Metrics as Metrics>::Storage;
+type CountsOf<M> = <<M as MetricsTracker>::GlobalSync as SyncMetricsTracker>::AtHand;
 type SlotOf<C> = ShardSlot<Shard<C>, StorageOf<C>>;
 type InnerOf<C> = ShardInner<Shard<C>, StorageOf<C>>;
 
@@ -1499,6 +1734,8 @@ pub struct SyncCell<'a, C: Config> {
   region_root_addr: usize,
   region_usable_len: usize,
   usable_base: NonNull<u8>,
+  /// In which units a bundle names its blocks, as a shift.
+  unit_shift: u32,
   metadata_bytes: usize,
   num_data_granules: u32,
   /// The most that one block can have.
@@ -1506,9 +1743,14 @@ pub struct SyncCell<'a, C: Config> {
   max_shards: u16,
   remote_drain_batch: u16,
   scavenge_on_oom: bool,
+  thread_cache: bool,
+  /// Whether a thread that frees a block and has no shard takes one.
+  frees_take_shards: bool,
   zero_on_free: bool,
   huge_direct_threshold: usize,
   pagemap: NonNull<AtomicU64>,
+  slab_map: Option<SlabMap>,
+  budget: CachePad128<Budget>,
   epoch_dir: Option<NonNull<AtomicPtr<u8>>>,
   presence: PresenceRef,
   shards: OwnedShards<Shard<C>, StorageOf<C>>,
@@ -1527,9 +1769,10 @@ pub struct SyncCell<'a, C: Config> {
   _invariant: PhantomData<fn(&'a ()) -> &'a ()>,
 }
 
-// SAFETY: Every field of `SyncCell` synchronizes access internally via atomics or locks in strict
-// global lock order (`passes.finished < shard[0..=max_shards].lock < pool.lock`). The region belongs
-// to the cell, and nothing changes it before the last owner drops the cell.
+// SAFETY: Every field of `SyncCell` synchronizes access internally via atomics or locks in strict global lock order
+// (`passes.finished < shard[0..=max_shards].lock < pool.lock`). The drawers of a shard belong to one thread at a
+// time, and the word of the shard orders one after the other. The region belongs to the cell, and nothing changes it
+// before the last owner drops the cell.
 unsafe impl<C: Config> Send for SyncCell<'_, C> {}
 // SAFETY: Every shared operation on `&SyncCell` is thread-safe and lock-order sound.
 unsafe impl<C: Config> Sync for SyncCell<'_, C> {}
@@ -1593,7 +1836,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
   /// How a window of this length is divided, if it is long enough.
   fn layout(usable_len: usize, opts: &Options) -> Result<SyncMetadataLayout, InitError> {
     let directories = Self::SLAB as usize + Self::SPANS as usize + Self::EPOCH as usize;
-    let layout = SyncMetadataLayout::new(C::GRANULE_SHIFT, usable_len, directories)?;
+    let layout = SyncMetadataLayout::new(C::GRANULE_SHIFT, usable_len, directories, Self::SLAB)?;
     if (layout.num_span_granules() as usize) < Shard::<C>::min_granules(opts)? {
       return Err(InitError::CapacityTooSmall);
     }
@@ -1607,7 +1850,10 @@ impl<'a, C: Config> SyncCell<'a, C> {
     let data = granules_to_bytes(layout.num_span_granules(), C::GRANULE_SHIFT)
       .ok_or(InitError::ExceedsMaxGranules)?;
     let max_shards = opts.sync().max_shards();
-    let shards = OwnedShards::<Shard<C>, StorageOf<C>>::layout(usize::from(max_shards) + 1)?;
+    let (shards, _, _) = OwnedShards::<Shard<C>, StorageOf<C>>::layout(
+      usize::from(max_shards) + 1,
+      drawers::places::<C>(opts),
+    )?;
     let heap = shards.size() + PresenceRef::layout(max_shards)?.size();
     let metadata = layout.metadata_bytes;
     Ok(Footprint::new(region, opts, metadata, data, control, heap))
@@ -1621,6 +1867,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
       metadata_bytes: layout.metadata_bytes,
       num_data_granules: layout.num_data_granules(),
       pagemap: pool.granules.pagemap_ptr(),
+      slab_map: pool.granules.slab_map_ptr(),
       #[cfg(rarena_asan_poison)]
       poison: region.is_owned(),
     }
@@ -1661,6 +1908,10 @@ impl<'a, C: Config> SyncCell<'a, C> {
         unreachable!("the same steps have succeeded when the arena was made")
       };
       // `&mut self` has synchronized with every thread that has pushed here.
+      if let Some(drawers) = slot.drawers() {
+        // SAFETY: `&mut self` is all there is of the arena.
+        unsafe { drawers.reset() };
+      }
       slot.freed.0.store(REMOTE_NONE, Ordering::Relaxed);
       slot.lock.with(|inner| {
         inner.taken = REMOTE_NONE;
@@ -1671,6 +1922,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
     self.pool.0.with(|old| *old = pool);
     self.huge_live_allocs.0.store(0, Ordering::Relaxed);
     self.passes.0.vain.store(0, Ordering::Relaxed);
+    self.budget.0.reset();
     self.global_metrics.record_reset();
   }
 
@@ -1702,7 +1954,9 @@ impl<'a, C: Config> SyncCell<'a, C> {
       Ok((
         alloc_arena_id()?,
         PresenceRef::try_new(max_shards)?,
-        OwnedShards::try_new(max_shards as usize + 1, || Shard::new(&pool, place, &opts))?,
+        OwnedShards::try_new::<C>(max_shards as usize + 1, place, &opts, || {
+          Shard::new(&pool, place, &opts)
+        })?,
       ))
     };
     let (arena_id, presence, shards) = match parts() {
@@ -1724,6 +1978,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
       arena_id,
       region_root_addr: region.usable_base.addr().get(),
       region_usable_len: region.usable_len,
+      unit_shift: bundle::unit_shift(region.usable_len),
       usable_base: region.usable_base,
       metadata_bytes: layout.metadata_bytes,
       num_data_granules: layout.num_data_granules(),
@@ -1731,6 +1986,8 @@ impl<'a, C: Config> SyncCell<'a, C> {
       max_shards,
       remote_drain_batch: opts.sync().remote_drain_batch(),
       scavenge_on_oom: opts.sync().scavenge_on_oom(),
+      thread_cache: drawers::places::<C>(&opts) != 0,
+      frees_take_shards: drawers::places::<C>(&opts) != 0 && !opts.is_strict(),
       zero_on_free: opts.memory().zero_on_free(),
       huge_direct_threshold: checked_align_up(
         opts.tlsf().huge_direct_threshold(),
@@ -1738,6 +1995,10 @@ impl<'a, C: Config> SyncCell<'a, C> {
       )
       .unwrap_or(usize::MAX),
       pagemap: place.pagemap,
+      slab_map: SlabMap::new(place),
+      budget: CachePad128::new(Budget::new(
+        (layout.num_span_granules() as usize) << C::GRANULE_SHIFT,
+      )),
       epoch_dir: pool.epoch_descs.as_ref().map(SyncDescriptorPool::directory),
       presence,
       shards,
@@ -1782,31 +2043,44 @@ impl<'a, C: Config> SyncCell<'a, C> {
   }
 
   #[inline(always)]
-  fn bind_shard(&self) -> (u16, u32) {
+  fn bind_shard(&self) -> Binding {
     tls_binding::bind_or_overflow(
       self.arena_id,
       &self.presence,
       self.max_shards,
       self.drains_by_count(),
       &self.diagnostics.shard_overflow_events,
+      |shard| self.drawers_address(shard),
     )
   }
 
+  /// Where the drawers of a shard are, as a binding has it.
+  #[inline]
+  fn drawers_address(&self, shard: u16) -> Option<NonNull<u8>> {
+    let slot = self.shards.as_slice().get(shard as usize)?;
+    slot.drawers.map(NonNull::cast)
+  }
+
+  /// The binding of this thread, if it has one.
   #[inline(always)]
-  fn tls_peek_matches(&self, owner_shard: u16, pagemap_gen: u32) -> bool {
-    tls_binding::peek_matches(self.arena_id, owner_shard, pagemap_gen, self.max_shards)
+  fn peek_shard(&self) -> Option<Binding> {
+    tls_binding::peek(self.arena_id, self.max_shards)
   }
 
   #[inline]
-  fn recycle_remote_node(&self, inner: &mut InnerOf<C>, raw_off: usize) {
+  fn recycle_remote_node(&self, inner: &mut InnerOf<C>, raw_off: usize) -> usize {
+    if Self::SLAB && raw_off & REMOTE_BUNDLE_FLAG != 0 {
+      return self.recycle_bundle(inner, raw_off & !REMOTE_FLAGS);
+    }
     let is_realloc = Self::METRICS_ENABLED && (raw_off & REMOTE_REALLOC_FLAG) != 0;
+    let is_counted = Self::METRICS_ENABLED && (raw_off & REMOTE_COUNTED_FLAG) != 0;
     let off = if Self::METRICS_ENABLED {
-      raw_off & !REMOTE_REALLOC_FLAG
+      raw_off & !REMOTE_FLAGS
     } else {
       raw_off
     };
     let Some((g, entry)) = self.load_pagemap_for_off(off) else {
-      return;
+      return 1;
     };
     let addr = self.region_root_addr.wrapping_add(off);
     let prev_phys = match entry.decode(g) {
@@ -1834,35 +2108,108 @@ impl<'a, C: Config> SyncCell<'a, C> {
       }
       _ => 0,
     };
-    if Self::METRICS_ENABLED {
+    if Self::METRICS_ENABLED && !is_counted {
       self.global_metrics.sub_live(prev_phys);
       if !is_realloc {
         inner.metrics.record_region_dealloc(prev_phys);
       }
     }
+    1
   }
 
-  /// Recycles up to `limit` of the blocks that other threads have freed.
+  /// Puts a bundle back, and what it names. Returns how many blocks that are.
+  ///
+  /// All of them come out of a drawer. The thread that had them there has counted them, and has overwritten and
+  /// poisoned what it had to. So nobody looks at a block that has only been named.
+  fn recycle_bundle(&self, inner: &mut InnerOf<C>, off: usize) -> usize {
+    // SAFETY: The offset is that of a slot in the region.
+    let block = unsafe { self.usable_base.byte_add(off) };
+    // SAFETY: The bundle came out of the stack, and it goes back last.
+    let names = unsafe { bundle::Names::of(block) };
+    let count = names.count();
+    // SAFETY: Each `at` below is less than the count.
+    let offset = |at| unsafe { names.get(at) as usize } << self.unit_shift;
+    let mut at = 0;
+    while at < count {
+      // Those that lie in the same page, one behind the other in the list, go back together.
+      let first = offset(at);
+      let mut end = at + 1;
+      while end < count && (offset(end) ^ first) >> C::GRANULE_SHIFT == 0 {
+        end += 1;
+      }
+      // SAFETY: These are slots of this shard, and nobody else has them.
+      unsafe { self.put_back(inner, first, (at..end).map(offset)) };
+      at = end;
+    }
+    let len = bundle::len(count);
+    if self.zero_on_free {
+      // SAFETY: The list lies in the block, which belongs to the shard now.
+      unsafe { scrub(block, len) };
+    }
+    #[cfg(rarena_asan_poison)]
+    if self.region.is_owned() {
+      // SAFETY: As above.
+      unsafe { super::slab::poison_slot(block, len) };
+    }
+    // SAFETY: As for the others.
+    unsafe { self.put_back(inner, off, core::iter::once(off)) };
+    count + 1
+  }
+
+  /// Puts slots back into the page that the one at `off` lies in.
+  ///
+  /// # Safety
+  /// `offsets` are those of different used slots in this page. It belongs to the locked shard, which gets them.
+  #[inline(always)]
+  unsafe fn put_back(
+    &self,
+    inner: &mut InnerOf<C>,
+    off: usize,
+    offsets: impl ExactSizeIterator<Item = usize>,
+  ) {
+    let Some((_, entry)) = self.load_pagemap_for_off(off) else {
+      return;
+    };
+    let addresses = offsets.map(|off| self.region_root_addr.wrapping_add(off));
+    // SAFETY: The page has used slots, so the page map names its descriptor. The rest is as the caller guarantees.
+    unsafe {
+      inner.engine.slab.return_run(
+        &self.pool.0,
+        &self.slab_empty_page_cache_limit,
+        entry.desc_id(),
+        addresses,
+      )
+    };
+  }
+
+  /// Recycles blocks that other threads have freed, until it has `limit` of them. The last ones can come in a bundle,
+  /// which goes back whole.
   ///
   /// It also ends without a limit while others go on freeing: the shard is locked, so it hands out no
   /// block meanwhile.
-  #[inline(never)]
+  #[inline]
   fn drain_remote(&self, slot: &SlotOf<C>, inner: &mut InnerOf<C>, limit: usize) {
-    if !(Self::SLAB || Self::SPANS) {
-      return;
-    }
-    for _ in 0..limit {
-      let Some(raw_off) = pop_remote(slot, inner, self.usable_base) else {
-        return;
-      };
-      self.recycle_remote_node(inner, raw_off);
+    // A pass comes to every shard, and most of them have none.
+    if (Self::SLAB || Self::SPANS) && limit != 0 && has_remote(slot, inner) {
+      self.recycle_remote(slot, inner, limit);
     }
   }
 
-  /// Gives everything back that no block needs, in every shard. The caller holds no lock.
+  #[inline(never)]
+  fn recycle_remote(&self, slot: &SlotOf<C>, inner: &mut InnerOf<C>, limit: usize) {
+    let mut taken = 0;
+    while taken < limit
+      && let Some(raw_off) = pop_remote(slot, inner, self.usable_base)
+    {
+      taken += self.recycle_remote_node(inner, raw_off);
+    }
+  }
+
+  /// Gives everything back that no block needs, in every shard, but not what running threads keep at hand. The
+  /// caller holds no lock.
   ///
   /// The pass of another thread does as well, if its number is greater than the one that this call
-  /// reads in `started`. Such a pass has found every free that happened before this call:
+  /// reads in `started`. Such a pass has found everything that was given back to a shard before this call:
   ///
   /// - A free under the lock of its shard. If the pass had left the shard by then, its store to
   ///   `started` happened before the free, and this call would have read its number.
@@ -1870,6 +2217,8 @@ impl<'a, C: Config> SyncCell<'a, C> {
   ///   of a chunk. If a load of the pass had missed that, fence (2) would come before fence (1) in the
   ///   order of all `SeqCst` fences, and again this call would have read its number. This holds for a
   ///   relaxed load as well.
+  /// - A thread that has given its shard up, with the blocks that it kept at hand. That exchanges the word of the
+  ///   shard, and what holds for the head of a stack holds for it.
   #[cold]
   #[inline(never)]
   fn pass_after_miss(&self) {
@@ -1886,6 +2235,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
       // (2)
       fence(Ordering::SeqCst);
       self.diagnostics.record_scavenge();
+      self.flush_abandoned_drawers();
       for (i, slot) in self.shards.as_slice().iter().enumerate() {
         slot.lock.with(|inner| self.scavenge_shard(i, slot, inner));
       }
@@ -1893,18 +2243,62 @@ impl<'a, C: Config> SyncCell<'a, C> {
     });
   }
 
+  /// Empties the drawers of the shards that were given up, and returns how many bytes of pages went to the pool with
+  /// that. A shard without pages is free then, like those of threads that only free.
+  ///
+  /// Their blocks can belong to any shard, also to one with a lower number. So this comes before a pass takes what
+  /// lies on the stacks. If another thread is emptying a shard, this waits for it, or a pass would miss these blocks.
+  fn flush_abandoned_drawers(&self) -> usize {
+    if !self.thread_cache {
+      return 0;
+    }
+    let mut retired = 0usize;
+    for (i, slot) in self.shards.as_slice().iter().enumerate() {
+      let state = self.presence.state(i as u16);
+      let state = state.map(|word| unpack_presence_state(word.load(Ordering::Acquire)));
+      if let Some(SHARD_STATE_ABANDONED | SHARD_STATE_REAPING) = state {
+        let bytes = slot
+          .lock
+          .with(|inner| self.reap_shard(i, slot, inner, false));
+        retired = retired.saturating_add(bytes.unwrap_or(0));
+      }
+    }
+    retired
+  }
+
+  /// Does that if a shard was given up since the last time, and says whether it did.
+  #[cold]
+  #[inline(never)]
+  fn flush_abandoned_drawers_once(&self) -> bool {
+    let given_up = self.presence.header().given_up.load(Ordering::Acquire);
+    let flushed_at = &self.budget.0.flushed_at;
+    let is_new = flushed_at.load(Ordering::Relaxed) != given_up
+      && flushed_at.swap(given_up, Ordering::Relaxed) != given_up;
+    if is_new {
+      self.flush_abandoned_drawers();
+    }
+    is_new
+  }
+
   /// Gives everything back that no block of the locked shard `i` needs.
   fn scavenge_shard(&self, i: usize, slot: &SlotOf<C>, inner: &mut InnerOf<C>) {
-    if self.reap_shard(i, slot, inner).is_none() {
+    if self.reap_shard(i, slot, inner, true).is_none() {
       self.drain_remote(slot, inner, usize::MAX);
       inner.engine.flush(&self.pool.0);
     }
   }
 
-  /// Flushes the locked shard `i` if its thread has gone, and frees its slot if that leaves it empty.
+  /// Flushes the locked shard `i` if its thread has gone, and frees its slot if that leaves it empty. If not `whole`,
+  /// only what lies in the drawers goes.
   ///
   /// Returns the bytes that went back to the pool, and `None` if a thread still uses the shard.
-  fn reap_shard(&self, i: usize, slot: &SlotOf<C>, inner: &mut InnerOf<C>) -> Option<usize> {
+  fn reap_shard(
+    &self,
+    i: usize,
+    slot: &SlotOf<C>,
+    inner: &mut InnerOf<C>,
+    whole: bool,
+  ) -> Option<usize> {
     if i >= self.max_shards as usize {
       return None;
     }
@@ -1919,8 +2313,19 @@ impl<'a, C: Config> SyncCell<'a, C> {
     state_word
       .compare_exchange(cur, reaping, Ordering::AcqRel, Ordering::Acquire)
       .ok()?;
-    self.drain_remote(slot, inner, usize::MAX);
-    let returned = inner.engine.flush(&self.pool.0);
+    let before = inner.engine.slab.slab_bytes();
+    if let Some(drawers) = slot.drawers() {
+      // The shard can have been given up since `flush_abandoned_drawers`.
+      // SAFETY: The exchange has made the shard `REAPING`, with an acquire. The store below comes after this.
+      unsafe { drawers.reap(self, i as u16, inner) };
+    }
+    if whole {
+      self.drain_remote(slot, inner, usize::MAX);
+    }
+    let mut returned = before - inner.engine.slab.slab_bytes();
+    if whole {
+      returned = returned.saturating_add(inner.engine.flush(&self.pool.0));
+    }
     // A block that is not recycled yet is still live in its engine.
     let next_word = if inner.engine.is_empty() {
       self.presence.next_free_or_exhausted(pm_gen, wrap)
@@ -1948,7 +2353,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
     &self,
     layout: Layout,
     zeroed: bool,
-    bound_shard: Option<(u16, u32)>,
+    bound: Option<Binding>,
   ) -> Result<NonNull<[u8]>, AllocError> {
     if !EPOCH_VIEW
       && layout.size() >= self.huge_direct_threshold
@@ -1956,23 +2361,30 @@ impl<'a, C: Config> SyncCell<'a, C> {
     {
       return Ok(block);
     }
-    let shard = match bound_shard {
-      Some(shard) => shard,
+    let bound = match bound {
+      Some(bound) => bound,
       None => self.bind_shard(),
     };
-    match self.allocate_from_shard::<EPOCH_VIEW, RECORD_ALLOC, false>(shard, layout, zeroed) {
+    if !EPOCH_VIEW
+      && Self::SLAB
+      // SAFETY: Since the binding was read, nobody has called `Global`.
+      && let Some(block) = unsafe { self.take_cached::<RECORD_ALLOC>(bound, layout, zeroed) }
+    {
+      return Ok(block);
+    }
+    match self.allocate_from_shard::<EPOCH_VIEW, RECORD_ALLOC, false>(bound, layout, zeroed) {
       Ok(block) => Ok(block),
-      Err(miss) => self.after_miss::<EPOCH_VIEW, RECORD_ALLOC>(shard, layout, zeroed, miss),
+      Err(miss) => self.after_miss::<EPOCH_VIEW, RECORD_ALLOC>(bound, layout, zeroed, miss),
     }
   }
 
-  /// What is left when the shard has refused a block: granules for the block alone, and then
-  /// everything once more after a pass over all shards.
+  /// What is left when the shard has refused a block: granules for the block alone, then what this thread keeps at
+  /// hand, and then everything once more after a pass over all shards.
   #[cold]
   #[inline(never)]
   fn after_miss<const EPOCH_VIEW: bool, const RECORD_ALLOC: bool>(
     &self,
-    shard: (u16, u32),
+    bound: Binding,
     layout: Layout,
     zeroed: bool,
     miss: ShardAllocErr,
@@ -1986,18 +2398,31 @@ impl<'a, C: Config> SyncCell<'a, C> {
     if let Ok(block) = alone() {
       return Ok(block);
     }
-    // A pass is no use to a block if the arena does not have as many granules when it is empty.
+    // Nothing that is given back helps a block if the arena does not have as many granules when it is empty.
     let granules = bytes_to_granules_ceil(layout.size(), C::GRANULE_SHIFT)
       .filter(|&granules| {
         miss == ShardAllocErr::PoolExhausted && granules <= self.num_span_granules
       })
       .ok_or(AllocError)?;
+    // The blocks that this thread keeps at hand can hold the pages that the block needs. If no page comes back, the
+    // shard would refuse it again.
+    if self.thread_cache
+      && self.empty_own(true).is_some_and(|bytes| bytes != 0)
+      && let Ok(block) = self
+        .allocate_from_shard::<EPOCH_VIEW, RECORD_ALLOC, false>(bound, layout, zeroed)
+        .or_else(|_| alone())
+    {
+      return Ok(block);
+    }
     if !self.scavenge_on_oom {
       return Err(AllocError);
     }
     let given_up = self.presence.header().given_up.load(Ordering::Acquire) as u32;
     if Self::FALLBACK_GLOBAL && self.passes.0.would_be_vain(given_up) {
       return Err(AllocError);
+    }
+    if self.thread_cache {
+      self.budget.0.request();
     }
     self.pass_after_miss();
     let block = self.with_whole_bins(granules, layout.align(), || {
@@ -2007,14 +2432,14 @@ impl<'a, C: Config> SyncCell<'a, C> {
         return Ok(block);
       }
       self
-        .allocate_from_shard::<EPOCH_VIEW, RECORD_ALLOC, false>(shard, layout, zeroed)
+        .allocate_from_shard::<EPOCH_VIEW, RECORD_ALLOC, false>(bound, layout, zeroed)
         .or_else(|_| alone())
         .or_else(|_| {
           if EPOCH_VIEW || !Self::SPANS {
             return Err(AllocError);
           }
           self
-            .allocate_from_shard::<false, RECORD_ALLOC, true>(shard, layout, zeroed)
+            .allocate_from_shard::<false, RECORD_ALLOC, true>(bound, layout, zeroed)
             .map_err(|_| AllocError)
         })
     });
@@ -2066,11 +2491,11 @@ impl<'a, C: Config> SyncCell<'a, C> {
   #[inline(always)]
   fn allocate_from_shard<const EPOCH_VIEW: bool, const RECORD_ALLOC: bool, const LAST: bool>(
     &self,
-    shard: (u16, u32),
+    bound: Binding,
     layout: Layout,
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, ShardAllocErr> {
-    let Some(slot) = self.shards.as_slice().get(shard.0 as usize) else {
+    let Some(slot) = self.shards.as_slice().get(bound.shard() as usize) else {
       return Err(ShardAllocErr::NotEligible);
     };
     slot.lock.with(
@@ -2079,7 +2504,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
         let block = if LAST {
           inner.engine.spans.allocate_anywhere(layout, zeroed)?
         } else {
-          self.allocate_in_shard::<EPOCH_VIEW>(slot, inner, shard, layout, zeroed)?
+          self.allocate_in_shard::<EPOCH_VIEW>(slot, inner, bound, layout, zeroed)?
         };
         if RECORD_ALLOC && Self::METRICS_ENABLED {
           inner
@@ -2097,10 +2522,11 @@ impl<'a, C: Config> SyncCell<'a, C> {
     &self,
     slot: &SlotOf<C>,
     inner: &mut InnerOf<C>,
-    (shard_idx, pagemap_gen): (u16, u32),
+    bound: Binding,
     layout: Layout,
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, ShardAllocErr> {
+    let (shard_idx, pagemap_gen) = (bound.shard(), bound.generation());
     if self.drains_by_count() {
       if inner.drain_countdown == 0 {
         // A drain after a miss leaves the count alone. Otherwise a thread that only grows would never
@@ -2174,7 +2600,20 @@ impl<'a, C: Config> SyncCell<'a, C> {
     }
   }
 
-  #[inline]
+  /// The short way is a part of the caller, and everything else is called.
+  #[inline(always)]
+  fn allocate<const EPOCH_VIEW: bool>(
+    &self,
+    layout: Layout,
+    zeroed: bool,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    if !EPOCH_VIEW && let Some(block) = self.take_at_hand(layout, zeroed) {
+      return Ok(block);
+    }
+    self.allocate_impl::<EPOCH_VIEW>(layout, zeroed)
+  }
+
+  #[inline(never)]
   fn allocate_impl<const EPOCH_VIEW: bool>(
     &self,
     layout: Layout,
@@ -2222,9 +2661,69 @@ impl<'a, C: Config> SyncCell<'a, C> {
     self.diagnostics.record_fallback();
   }
 
+  /// As for `allocate`.
+  ///
   /// # Safety
   /// Caller upholds the `Allocator::deallocate` contract for `ptr` and `old`.
-  #[inline]
+  #[inline(always)]
+  unsafe fn deallocate(&self, ptr: NonNull<u8>, old: Layout) {
+    // SAFETY: The block is live, and the caller gives it up.
+    if unsafe { self.put_at_hand(ptr.addr().get()) } {
+      return;
+    }
+    // SAFETY: Nothing has happened to the block yet.
+    unsafe { self.deallocate_impl(ptr, old) }
+  }
+
+  /// Gives a block to the shard it belongs to.
+  ///
+  /// # Safety
+  /// `off` names a live Slab or TLSF block of `size` bytes of the shard `owner`, and the caller gives it up.
+  #[inline(always)]
+  unsafe fn push_home(&self, off: usize, size: usize, owner: u16) {
+    if self.zero_on_free {
+      // SAFETY: Until the push, the block belongs to the caller alone.
+      unsafe { scrub(self.usable_base.byte_add(off), size) };
+    }
+    if let Some(slot) = self.shards.as_slice().get(owner as usize) {
+      // SAFETY: As the caller guarantees.
+      unsafe { push_remote(slot, self.usable_base, off) };
+    }
+  }
+
+  /// Frees a slab block for a thread that has no shard. It takes one for that if it may: see
+  /// [`SyncOptions::thread_cache`](super::SyncOptions::thread_cache).
+  ///
+  /// This is not a part of `deallocate_impl`, because it would cost the frees of all other threads as well.
+  ///
+  /// # Safety
+  /// As for `push_home`, but no TLSF block.
+  #[inline(never)]
+  unsafe fn free_without_shard(&self, off: usize, size: usize, owner: u16) {
+    let addr = self.region_root_addr.wrapping_add(off);
+    if self.frees_take_shards
+      // Some blocks lie in no drawer. A shard for them would be wasted.
+      && let Some((1.., _)) = self.slab_map.and_then(|map| map.lookup::<C>(addr))
+      && let Some(bound) = tls_binding::bind_for_free(
+        self.arena_id,
+        &self.presence,
+        self.max_shards,
+        drawers::MAX_SLOTS,
+        || self.flush_abandoned_drawers_once(),
+        |shard| self.drawers_address(shard),
+      )
+      // SAFETY: The thread has got this binding just now, and the caller gives the block up.
+      && unsafe { self.put_cached::<true>(bound, addr) }.is_some()
+    {
+      return;
+    }
+    // SAFETY: As the caller guarantees.
+    unsafe { self.push_home(off, size, owner) };
+  }
+
+  /// # Safety
+  /// As for `deallocate`.
+  #[inline(never)]
   unsafe fn deallocate_impl(&self, ptr: NonNull<u8>, old: Layout) {
     if old.size() == 0 {
       return;
@@ -2246,6 +2745,14 @@ impl<'a, C: Config> SyncCell<'a, C> {
       return;
     }
 
+    let bound = self.peek_shard();
+    if Self::SLAB
+      && let Some(bound) = bound
+      // SAFETY: The binding was read just now. The caller gives this live block of the region up.
+      && unsafe { self.put_cached::<true>(bound, addr) }.is_some()
+    {
+      return;
+    }
     let off = addr.wrapping_sub(self.region_root_addr);
     let Some((g, entry)) = self.load_pagemap_for_off(off) else {
       self.diagnostics.record_ignored_free();
@@ -2280,7 +2787,11 @@ impl<'a, C: Config> SyncCell<'a, C> {
         owner_shard,
         desc_id,
       } => {
-        if self.tls_peek_matches(owner_shard, pagemap_gen) {
+        let Some(bound) = bound else {
+          // SAFETY: The page map says that `off` names such a block, and the caller frees it.
+          return unsafe { self.free_without_shard(off, old.size(), owner_shard) };
+        };
+        if bound.owns(owner_shard, pagemap_gen) {
           if let Some(slot) = self.shards.as_slice().get(owner_shard as usize) {
             slot.lock.with(
               #[inline(always)]
@@ -2303,14 +2814,8 @@ impl<'a, C: Config> SyncCell<'a, C> {
             );
           }
         } else {
-          if self.zero_on_free {
-            // SAFETY: Caller exclusively owns `[off .. off + old.size())` prior to the push.
-            unsafe { scrub(self.usable_base.byte_add(off), old.size()) };
-          }
-          if let Some(slot) = self.shards.as_slice().get(owner_shard as usize) {
-            // SAFETY: The page map says that `off` names such a block, and the caller frees it.
-            unsafe { push_remote(slot, self.usable_base, off) };
-          }
+          // SAFETY: The page map says that `off` names such a block, and the caller frees it.
+          unsafe { self.push_home(off, old.size(), owner_shard) };
         }
       }
       SyncPageOwner::TlsfSpan {
@@ -2318,7 +2823,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
         owner_shard,
         desc_id,
       } => {
-        if self.tls_peek_matches(owner_shard, pagemap_gen) {
+        if bound.is_some_and(|bound| bound.owns(owner_shard, pagemap_gen)) {
           if let Some(slot) = self.shards.as_slice().get(owner_shard as usize) {
             slot.lock.with(
               #[inline(always)]
@@ -2341,14 +2846,8 @@ impl<'a, C: Config> SyncCell<'a, C> {
             );
           }
         } else {
-          if self.zero_on_free {
-            // SAFETY: Caller exclusively owns `[off .. off + old.size())` prior to the push.
-            unsafe { scrub(self.usable_base.byte_add(off), old.size()) };
-          }
-          if let Some(slot) = self.shards.as_slice().get(owner_shard as usize) {
-            // SAFETY: The page map says that `off` names such a block, and the caller frees it.
-            unsafe { push_remote(slot, self.usable_base, off) };
-          }
+          // SAFETY: The page map says that `off` names such a block, and the caller frees it.
+          unsafe { self.push_home(off, old.size(), owner_shard) };
         }
       }
       SyncPageOwner::BumpEpoch {
@@ -2356,7 +2855,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
         owner_shard,
         desc_id,
       } => {
-        if self.tls_peek_matches(owner_shard, pagemap_gen) {
+        if bound.is_some_and(|bound| bound.owns(owner_shard, pagemap_gen)) {
           if let Some(slot) = self.shards.as_slice().get(owner_shard as usize) {
             slot.lock.with(
               #[inline(always)]
@@ -2562,6 +3061,40 @@ impl<'a, C: Config> SyncCell<'a, C> {
     Some(block)
   }
 
+  /// Puts the slot that a block has left into a drawer. `false` leaves it to the caller.
+  ///
+  /// # Safety
+  /// `addr` is that of a live slab slot, which its owner gives up if this succeeds.
+  #[inline]
+  unsafe fn cache_after_move(
+    &self,
+    addr: usize,
+    requested: usize,
+    returned: usize,
+    fallback: bool,
+  ) -> bool {
+    // `Global` can have run since the operation has read its binding. So this reads it again.
+    let Some(bound) = self.peek_shard() else {
+      return false;
+    };
+    // SAFETY: The binding was read just now, and the caller gives the block up.
+    let Some(prev) = (unsafe { self.put_cached::<false>(bound, addr) }) else {
+      return false;
+    };
+    if Self::METRICS_ENABLED {
+      if fallback {
+        self
+          .global_metrics
+          .record_global_region_to_global_realloc(prev, requested);
+      } else {
+        self
+          .global_metrics
+          .record_global_region_to_region_realloc(prev, requested, returned, false);
+      }
+    }
+    true
+  }
+
   /// # Safety
   /// Caller upholds the `Allocator::{grow, grow_zeroed, shrink}` contract for `ptr`, `old`, `new`.
   #[inline]
@@ -2604,6 +3137,36 @@ impl<'a, C: Config> SyncCell<'a, C> {
       return Err(AllocError);
     }
 
+    // Only the map says whether this is a slab slot, and how long it is. A block of the TLSF engine can have the size
+    // of a class.
+    if Self::SLAB
+      && !EPOCH_VIEW
+      && let Some(map) = self.slab_map
+      && let Some((row, block)) = map.lookup::<C>(addr)
+      && let Some(&size) = C::SIZE_CLASSES.get(row.wrapping_sub(1))
+      && new.size() <= size
+      && addr & (new.align() - 1) == 0
+    {
+      if kind == Resize::GrowZeroed {
+        // SAFETY: The slot has `size` bytes, and `old.size() <= new.size() <= size`.
+        unsafe {
+          block
+            .byte_add(old.size())
+            .as_ptr()
+            .write_bytes(0, size - old.size())
+        };
+      }
+      if Self::METRICS_ENABLED {
+        self.global_metrics.record_global_region_to_region_realloc(
+          size,
+          new.size(),
+          size,
+          new.size() > old.size(),
+        );
+      }
+      return Ok(NonNull::slice_from_raw_parts(block, size));
+    }
+
     let off = addr.wrapping_sub(self.region_root_addr);
     let Some((g, entry)) = self.load_pagemap_for_off(off) else {
       return Err(AllocError);
@@ -2633,12 +3196,12 @@ impl<'a, C: Config> SyncCell<'a, C> {
         ..
       } => (owner_shard, pagemap_gen),
     };
-    let (my_shard, my_gen) = self.bind_shard();
-    let is_own = owner_shard == my_shard && pagemap_gen == my_gen;
+    let bound = self.bind_shard();
+    let is_own = bound.owns(owner_shard, pagemap_gen);
 
     if is_own
-      // SAFETY: The page map says that the live block at `addr` belongs to `my_shard`.
-      && let Some(block) = unsafe { self.try_in_place(my_shard, owner, addr, old, new, kind) }
+      // SAFETY: The page map says that the live block at `addr` belongs to `owner_shard`.
+      && let Some(block) = unsafe { self.try_in_place(owner_shard, owner, addr, old, new, kind) }
     {
       return Ok(block);
     }
@@ -2650,12 +3213,12 @@ impl<'a, C: Config> SyncCell<'a, C> {
     if is_own {
       // Local relocation: release `shard.lock` BEFORE allocating destination so `scavenge` and
       // `Global` run with zero locks held, then re-acquire `owner_shard` to free old locally.
-      let shard = Some((my_shard, my_gen));
-      let region = self.allocate_raw_region_with_shard::<EPOCH_VIEW, false>(new, false, shard);
+      let region =
+        self.allocate_raw_region_with_shard::<EPOCH_VIEW, false>(new, false, Some(bound));
       if region.is_err()
         // SAFETY: As above. A refused allocation leaves every live block where it is.
         && let Some(block) =
-          unsafe { self.try_in_place_again(my_shard, owner, addr, old, new, kind) }
+          unsafe { self.try_in_place_again(owner_shard, owner, addr, old, new, kind) }
       {
         return Ok(block);
       }
@@ -2683,6 +3246,12 @@ impl<'a, C: Config> SyncCell<'a, C> {
       }
       if fallback {
         self.add_fallback(new.size());
+      }
+      if matches!(owner, SyncPageOwner::SmallSlab { .. })
+        // SAFETY: The contents have moved, and the caller gives the old slot up.
+        && unsafe { self.cache_after_move(addr, new.size(), new_block.len(), fallback) }
+      {
+        return Ok(new_block);
       }
       if let Some(slot) = self.shards.as_slice().get(owner_shard as usize) {
         slot.lock.with(
@@ -2760,8 +3329,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
 
     // Foreign shard resize. Only the last attempt inspects or mutates `owner_shard`'s metadata, and takes its lock as
     // the pass before it has done. Until then, the block moves without a wait for the other thread.
-    let shard = Some((my_shard, my_gen));
-    let region = self.allocate_raw_region_with_shard::<EPOCH_VIEW, false>(new, false, shard);
+    let region = self.allocate_raw_region_with_shard::<EPOCH_VIEW, false>(new, false, Some(bound));
     if region.is_err()
       && self.has_generation(owner_shard, pagemap_gen)
       // SAFETY: The page map says that the live block at `addr` belongs to `owner_shard`. A refused allocation leaves
@@ -2795,6 +3363,12 @@ impl<'a, C: Config> SyncCell<'a, C> {
     }
     if fallback {
       self.add_fallback(new.size());
+    }
+    if matches!(owner, SyncPageOwner::SmallSlab { .. })
+      // SAFETY: The contents have moved, and the caller gives the old slot up.
+      && unsafe { self.cache_after_move(addr, new.size(), new_block.len(), fallback) }
+    {
+      return Ok(new_block);
     }
     match owner {
       SyncPageOwner::BumpEpoch { desc_id, .. } => {
@@ -2989,14 +3563,21 @@ impl<'a, C: Config> SyncCell<'a, C> {
   /// Exclusive drain and live count used by `try_destroy` and `Drop`.
   fn drain_and_count_live(&mut self) -> usize {
     let mut live = 0usize;
+    let mut cached = 0usize;
     for slot in self.shards.as_slice() {
+      if let Some(drawers) = slot.drawers() {
+        cached += drawers.contents::<C>().0;
+      }
       slot.lock.with(|inner| {
         self.drain_remote(slot, inner, usize::MAX);
         inner.engine.epoch.sweep(&self.pool.0);
         live = live.saturating_add(inner.engine.live_allocs());
       });
     }
+    // For its engine, a block at hand is live. It can lie in the drawer of another shard, so only the sums fit
+    // together.
     live
+      .saturating_sub(cached)
       .saturating_add(self.huge_live_allocs.0.load(Ordering::Acquire))
       .saturating_add(self.fallback_live.0.allocs.load(Ordering::Acquire))
   }
@@ -3030,6 +3611,16 @@ impl<'a, C: Config> SyncCell<'a, C> {
 
     let shards = self.shards.as_slice();
     for (i, slot) in shards.iter().enumerate() {
+      if let Some(drawers) = slot.drawers() {
+        if let Some(slab) = stats.slab.as_mut() {
+          let (count, bytes) = drawers.contents::<C>();
+          slab.cached_slots = slab.cached_slots.saturating_add(count);
+          slab.cached_slot_bytes = slab.cached_slot_bytes.saturating_add(bytes);
+        }
+        if let Some(acc) = shard_metrics.as_mut() {
+          drawers.counts().add_to(acc);
+        }
+      }
       slot.lock.with(|inner| {
         self.drain_remote(slot, inner, usize::MAX);
         let this_live = inner.engine.add_stats(&mut stats);
@@ -3063,6 +3654,13 @@ impl<'a, C: Config> SyncCell<'a, C> {
       });
     }
 
+    // For its engine, a block at hand is live. Its thread can have given it back between the look at the drawer and
+    // the one at the engine. Then there are more at hand than live for a moment, and no other engine pays for that.
+    if let Some(slab) = stats.slab.as_mut() {
+      region_live = region_live.saturating_sub(slab.cached_slots.min(slab.live_slots));
+      slab.live_slots = slab.live_slots.saturating_sub(slab.cached_slots);
+      slab.live_slot_bytes = slab.live_slot_bytes.saturating_sub(slab.cached_slot_bytes);
+    }
     let huge_live = self.huge_live_allocs.0.load(Ordering::Acquire);
     let fallback_live = self.fallback_live.0.allocs.load(Ordering::Acquire);
     region_live = region_live.saturating_add(huge_live);
@@ -3133,12 +3731,19 @@ impl<'a, C: Config> SyncCell<'a, C> {
 
   pub(crate) fn purge(&self, mode: PurgeMode) -> PurgeReport {
     let mut returned = 0usize;
+    if self.thread_cache {
+      self.budget.0.request();
+      returned = self.empty_own(false).unwrap_or(0);
+      returned = returned.saturating_add(self.flush_abandoned_drawers());
+    }
     let shards = self.shards.as_slice();
     for (i, slot) in shards.iter().enumerate() {
       slot.lock.with(|inner| {
-        let bytes = self.reap_shard(i, slot, inner).unwrap_or_else(|| {
+        let bytes = self.reap_shard(i, slot, inner, true).unwrap_or_else(|| {
+          let before = inner.engine.slab.slab_bytes();
           self.drain_remote(slot, inner, usize::MAX);
-          inner.engine.purge(&self.pool.0)
+          let retired = before - inner.engine.slab.slab_bytes();
+          retired.saturating_add(inner.engine.purge(&self.pool.0))
         });
         returned = returned.saturating_add(bytes);
       });
@@ -3286,13 +3891,18 @@ impl<'a, C: Config> SyncCell<'a, C> {
 /// let arena = Arc::new(SyncHybridArena::try_new(Options::new())?);
 /// let mut squares = Vec::new_in(arena.clone());
 /// squares.extend((0..100_u64).map(|n| n * n));
-/// // Another thread can free the block. It goes back to the shard that it came from.
+/// // Another thread can free the block.
 /// std::thread::spawn(move || assert_eq!(squares[9], 81)).join().unwrap();
 /// # Ok::<(), InitError>(())
 /// ```
 ///
 /// Every thread allocates in a shard of its own, as long as there is one, so threads do not wait for
 /// each other. [`SyncOptions`](super::SyncOptions) says how many there are.
+///
+/// A thread keeps the small blocks that it has freed last at hand, and takes them again without a lock. The pages of
+/// these blocks are not free for others meanwhile, so the arena can refuse a block although nobody uses that memory.
+/// A thread that is going to sleep for long calls [`purge`](Self::purge) first.
+/// [`SyncOptions::with_thread_cache`](super::SyncOptions::with_thread_cache) turns this off.
 ///
 /// Its blocks stay where they are if the arena moves. Dropping an arena with a live block keeps the
 /// memory of the arena for ever, and [`losses`](super::losses) counts it.
@@ -3385,6 +3995,10 @@ impl<'a, C: Config> SyncArena<'a, C> {
 
   /// Gives cached memory that no block needs back to the pool of the arena, and on demand to the
   /// system.
+  ///
+  /// The blocks that this thread keeps at hand go back first, and those of threads that have ended. Every other
+  /// thread is asked to give its own back. It does so when it has none left of some size, or no room for one more. A
+  /// thread that sleeps keeps them.
   pub fn purge(&self, mode: PurgeMode) -> PurgeReport {
     self.cell.purge(mode)
   }
@@ -3476,7 +4090,7 @@ impl<'a, C: Config> SyncArena<'a, C> {
 // SAFETY: `SyncCell` synchronizes every shard and pool mutation across threads. Moving the arena
 // preserves all live allocation addresses.
 unsafe impl<C: Config> Allocator for SyncArena<'_, C> {
-  allocator_methods!(.cell: allocate_impl, deallocate_impl, resize_impl; false);
+  allocator_methods!(.cell: allocate, deallocate, resize_impl; false);
 }
 
 impl<C: Config> sealed::Sealed for SyncArena<'_, C> {}
@@ -3486,13 +4100,13 @@ where
 {
   #[inline(always)]
   fn allocate_epoch(&self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
-    self.cell.allocate_impl::<true>(layout, zeroed)
+    self.cell.allocate::<true>(layout, zeroed)
   }
 
   #[inline(always)]
   unsafe fn deallocate_epoch(&self, ptr: NonNull<u8>, old: Layout) {
     // SAFETY: Forwarded unchanged.
-    unsafe { self.cell.deallocate_impl(ptr, old) }
+    unsafe { self.cell.deallocate(ptr, old) }
   }
 
   #[inline(always)]

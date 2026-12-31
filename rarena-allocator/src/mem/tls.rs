@@ -334,7 +334,7 @@ fn handles_of_every_kind_reach_their_arena() {
   unsafe { SlabSlot.deallocate(block.cast(), layout) };
   SlabSlot
     .with(|arena| {
-      assert_eq!(arena.set_slab_empty_page_cache_limit(0), 2);
+      assert_eq!(arena.set_slab_empty_page_cache_limit(0), 8);
       assert_eq!(arena.set_slab_empty_page_cache_limit(0), 0);
       assert_eq!(arena.stats().slab().unwrap().empty_cached_pages(), 0);
     })

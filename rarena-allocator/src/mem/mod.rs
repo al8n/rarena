@@ -50,8 +50,7 @@ pub(crate) mod sealed {
 
 pub use crate::page_policy::{HugePageFallback, HugePagePolicy, PreFault};
 pub use config::{
-  CompactTlsf, Config, DEFAULT_SIZE_CLASSES, FullTlsf, OnExhausted, SlotTracker, TlsfProfile,
-  assert_config,
+  CompactTlsf, Config, DEFAULT_SIZE_CLASSES, FullTlsf, OnExhausted, TlsfProfile, assert_config,
 };
 pub use engine::{
   Engines, Epoch, HasEpoch, HasSlab, HasTlsf, Hybrid, Slab, SlabEpoch, SlabTlsf, Tlsf, TlsfEpoch,
