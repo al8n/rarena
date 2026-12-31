@@ -1,8 +1,9 @@
 #![allow(dead_code)]
 
 use super::*;
+use crate::offset::tests::place::{AllocIn, Lender};
 
-common_unit_tests!("unsync": Arena<'static> {
+common_unit_tests!("unsync": Arena<'_> {
   type Header = crate::offset::unsync::sealed::HeaderV0;
   type SegmentNode = super::SegmentNode;
 });
@@ -73,7 +74,7 @@ fn over_page_aligned_typed_allocation_rejected_on_disk() {
   ));
 }
 
-fn truncate(mut arena: Arena<'static>) {
+fn truncate(mut arena: Arena<'_>) {
   let mut b = arena.alloc_bytes(100).unwrap();
   b.set_len(100);
   b.fill(1);
@@ -84,8 +85,10 @@ fn truncate(mut arena: Arena<'static>) {
   drop(b);
 
   let allocated = arena.allocated();
+  let generation = arena.generation();
   let _ = arena.truncate(2048);
 
+  assert_eq!(arena.generation(), generation + 1);
   assert_eq!(arena.allocated(), allocated);
   assert_eq!(arena.capacity(), 2048);
 
@@ -105,6 +108,7 @@ fn truncate(mut arena: Arena<'static>) {
   assert!(matches!(err, Error::InsufficientSpace { .. }));
 
   let _ = arena.truncate(allocated + 100);
+  assert_eq!(arena.generation(), generation + 3);
   assert_eq!(arena.allocated(), allocated);
   assert_eq!(arena.capacity(), allocated + 100);
 
@@ -133,6 +137,21 @@ fn test_truncate_vec_unify() {
       .unwrap();
     truncate(arena);
   })
+}
+
+#[test]
+fn test_truncate_slice() {
+  crate::offset::tests::run(|| {
+    for unify in [false, true] {
+      let lender = Lender::default();
+      let arena = Options::new()
+        .with_capacity(1024)
+        .with_unify(unify)
+        .in_slice(lender.lend(2048))
+        .unwrap();
+      truncate(arena);
+    }
+  });
 }
 
 #[test]
@@ -186,25 +205,33 @@ fn tiny_tail_is_rejected_before_node_alignment() {
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_type_in_slow_path() {
-  crate::offset::tests::reuse::typed::<Arena<'static>>(Freelist::Optimistic);
+  crate::offset::tests::in_both_places(|place| {
+    crate::offset::tests::reuse::typed::<Arena<'_>>(place, Freelist::Optimistic)
+  });
 }
 
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_type_in_slow_path_pessimistic() {
-  crate::offset::tests::reuse::typed::<Arena<'static>>(Freelist::Pessimistic);
+  crate::offset::tests::in_both_places(|place| {
+    crate::offset::tests::reuse::typed::<Arena<'_>>(place, Freelist::Pessimistic)
+  });
 }
 
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_aligned_in_slow_path() {
-  crate::offset::tests::reuse::aligned::<Arena<'static>>(Freelist::Optimistic);
+  crate::offset::tests::in_both_places(|place| {
+    crate::offset::tests::reuse::aligned::<Arena<'_>>(place, Freelist::Optimistic)
+  });
 }
 
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_aligned_in_slow_path_pessimistic() {
-  crate::offset::tests::reuse::aligned::<Arena<'static>>(Freelist::Pessimistic);
+  crate::offset::tests::in_both_places(|place| {
+    crate::offset::tests::reuse::aligned::<Arena<'_>>(place, Freelist::Pessimistic)
+  });
 }
 
 #[test]

@@ -2,7 +2,7 @@
 use super::*;
 
 #[cfg(all(not(all(loom, test)), feature = "std"))]
-use crate::offset::tests::run;
+use crate::offset::tests::{everywhere, run};
 
 #[cfg(all(not(all(loom, test)), feature = "std"))]
 const OPTIONS: Options = Options::new()
@@ -12,8 +12,9 @@ const OPTIONS: Options = Options::new()
 #[test]
 #[cfg(all(not(all(loom, test)), feature = "std"))]
 fn allocate_slow_path_pessimistic_concurrent_create_segments_vec() {
-  run(|| {
-    allocate_slow_path_concurrent_create_segments(OPTIONS.alloc().unwrap());
+  everywhere(|place| {
+    let options = place.options().with_freelist(Freelist::Pessimistic);
+    allocate_slow_path_concurrent_create_segments(options.alloc_in(place).unwrap());
   });
 }
 
@@ -78,8 +79,9 @@ fn allocate_slow_path_pessimistic_concurrent_create_segments_mmap_anon_unify() {
 #[test]
 #[cfg(all(not(all(loom, test)), feature = "std"))]
 fn allocate_slow_path_pessimistic_concurrent_acquire_from_segment_vec() {
-  run(|| {
-    allocate_slow_path_concurrent_acquire_from_segment(OPTIONS.alloc().unwrap());
+  everywhere(|place| {
+    let options = place.options().with_freelist(Freelist::Pessimistic);
+    allocate_slow_path_concurrent_acquire_from_segment(options.alloc_in(place).unwrap());
   });
 }
 
@@ -146,8 +148,11 @@ fn allocate_slow_path_pessimistic_concurrent_acquire_from_segment_mmap_anon_unif
 #[test]
 #[cfg(all(not(all(loom, test)), feature = "std"))]
 fn allocate_slow_path_pessimistic_concurrent_create_segment_and_acquire_from_segment_vec() {
-  run(|| {
-    allocate_slow_path_concurrent_create_segment_and_acquire_from_segment(OPTIONS.alloc().unwrap());
+  everywhere(|place| {
+    let options = place.options().with_freelist(Freelist::Pessimistic);
+    allocate_slow_path_concurrent_create_segment_and_acquire_from_segment(
+      options.alloc_in(place).unwrap(),
+    );
   });
 }
 

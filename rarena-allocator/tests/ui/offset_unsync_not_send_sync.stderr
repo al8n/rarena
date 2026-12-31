@@ -1,0 +1,107 @@
+error[E0277]: `*mut u8` cannot be sent between threads safely
+ --> tests/ui/offset_unsync_not_send_sync.rs:9:10
+  |
+9 |   send::<Arena<'static>>();
+  |          ^^^^^^^^^^^^^^ `*mut u8` cannot be sent between threads safely
+  |
+  = help: within `rarena_allocator::offset::unsync::Arena<'static>`, the trait `Send` is not implemented for `*mut u8`
+note: required because it appears within the type `rarena_allocator::offset::unsync::Arena<'static>`
+ --> src/offset/unsync.rs
+  |
+  | pub struct Arena<'a> {
+  |            ^^^^^
+note: required by a bound in `send`
+ --> tests/ui/offset_unsync_not_send_sync.rs:5:12
+  |
+5 | fn send<T: Send>() {}
+  |            ^^^^ required by this bound in `send`
+
+error[E0277]: `NonNull<Cell<u32>>` cannot be sent between threads safely
+ --> tests/ui/offset_unsync_not_send_sync.rs:9:10
+  |
+9 |   send::<Arena<'static>>();
+  |          ^^^^^^^^^^^^^^ `NonNull<Cell<u32>>` cannot be sent between threads safely
+  |
+  = help: within `rarena_allocator::offset::unsync::Arena<'static>`, the trait `Send` is not implemented for `NonNull<Cell<u32>>`
+note: required because it appears within the type `rarena_allocator::offset::unsync::Arena<'static>`
+ --> src/offset/unsync.rs
+  |
+  | pub struct Arena<'a> {
+  |            ^^^^^
+note: required by a bound in `send`
+ --> tests/ui/offset_unsync_not_send_sync.rs:5:12
+  |
+5 | fn send<T: Send>() {}
+  |            ^^^^ required by this bound in `send`
+
+error[E0277]: `NonNull<offset::memory::Memory<UnsafeCell<usize>, Rc<PathBuf>, unsync::sealed::HeaderV0, unsync::sealed::HeaderV1, Cell<u64>>>` cannot be sent between threads safely
+ --> tests/ui/offset_unsync_not_send_sync.rs:9:10
+  |
+9 |   send::<Arena<'static>>();
+  |          ^^^^^^^^^^^^^^ `NonNull<offset::memory::Memory<UnsafeCell<usize>, Rc<PathBuf>, unsync::sealed::HeaderV0, unsync::sealed::HeaderV1, Cell<u64>>>` cannot be sent between threads safely
+  |
+  = help: within `rarena_allocator::offset::unsync::Arena<'static>`, the trait `Send` is not implemented for `NonNull<offset::memory::Memory<UnsafeCell<usize>, Rc<PathBuf>, unsync::sealed::HeaderV0, unsync::sealed::HeaderV1, Cell<u64>>>`
+note: required because it appears within the type `rarena_allocator::offset::unsync::Arena<'static>`
+ --> src/offset/unsync.rs
+  |
+  | pub struct Arena<'a> {
+  |            ^^^^^
+note: required by a bound in `send`
+ --> tests/ui/offset_unsync_not_send_sync.rs:5:12
+  |
+5 | fn send<T: Send>() {}
+  |            ^^^^ required by this bound in `send`
+
+error[E0277]: `*mut u8` cannot be shared between threads safely
+  --> tests/ui/offset_unsync_not_send_sync.rs:10:10
+   |
+10 |   sync::<Arena<'static>>();
+   |          ^^^^^^^^^^^^^^ `*mut u8` cannot be shared between threads safely
+   |
+   = help: within `rarena_allocator::offset::unsync::Arena<'static>`, the trait `Sync` is not implemented for `*mut u8`
+note: required because it appears within the type `rarena_allocator::offset::unsync::Arena<'static>`
+  --> src/offset/unsync.rs
+   |
+   | pub struct Arena<'a> {
+   |            ^^^^^
+note: required by a bound in `sync`
+  --> tests/ui/offset_unsync_not_send_sync.rs:6:12
+   |
+ 6 | fn sync<T: Sync>() {}
+   |            ^^^^ required by this bound in `sync`
+
+error[E0277]: `NonNull<Cell<u32>>` cannot be shared between threads safely
+  --> tests/ui/offset_unsync_not_send_sync.rs:10:10
+   |
+10 |   sync::<Arena<'static>>();
+   |          ^^^^^^^^^^^^^^ `NonNull<Cell<u32>>` cannot be shared between threads safely
+   |
+   = help: within `rarena_allocator::offset::unsync::Arena<'static>`, the trait `Sync` is not implemented for `NonNull<Cell<u32>>`
+note: required because it appears within the type `rarena_allocator::offset::unsync::Arena<'static>`
+  --> src/offset/unsync.rs
+   |
+   | pub struct Arena<'a> {
+   |            ^^^^^
+note: required by a bound in `sync`
+  --> tests/ui/offset_unsync_not_send_sync.rs:6:12
+   |
+ 6 | fn sync<T: Sync>() {}
+   |            ^^^^ required by this bound in `sync`
+
+error[E0277]: `NonNull<offset::memory::Memory<UnsafeCell<usize>, Rc<PathBuf>, unsync::sealed::HeaderV0, unsync::sealed::HeaderV1, Cell<u64>>>` cannot be shared between threads safely
+  --> tests/ui/offset_unsync_not_send_sync.rs:10:10
+   |
+10 |   sync::<Arena<'static>>();
+   |          ^^^^^^^^^^^^^^ `NonNull<offset::memory::Memory<UnsafeCell<usize>, Rc<PathBuf>, unsync::sealed::HeaderV0, unsync::sealed::HeaderV1, Cell<u64>>>` cannot be shared between threads safely
+   |
+   = help: within `rarena_allocator::offset::unsync::Arena<'static>`, the trait `Sync` is not implemented for `NonNull<offset::memory::Memory<UnsafeCell<usize>, Rc<PathBuf>, unsync::sealed::HeaderV0, unsync::sealed::HeaderV1, Cell<u64>>>`
+note: required because it appears within the type `rarena_allocator::offset::unsync::Arena<'static>`
+  --> src/offset/unsync.rs
+   |
+   | pub struct Arena<'a> {
+   |            ^^^^^
+note: required by a bound in `sync`
+  --> tests/ui/offset_unsync_not_send_sync.rs:6:12
+   |
+ 6 | fn sync<T: Sync>() {}
+   |            ^^^^ required by this bound in `sync`

@@ -9,8 +9,13 @@ use std::{
 #[cfg(target_has_atomic = "64")]
 use rarena_allocator::offset::sync;
 use rarena_allocator::offset::{
-  Allocator, ContiguousLayout, Error, Freelist, LayoutError, Options, unsync,
+  Allocator, Borrows, ContiguousLayout, Error, Freelist, LayoutError, Options, unsync,
 };
+
+#[path = "support/place.rs"]
+mod place;
+
+use place::{AllocIn, Place, every_kind, everywhere};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,18 +36,19 @@ struct TowerLink {
   prev: u32,
 }
 
-fn exercise_uninit_and_wrappers<A: Allocator + Clone + core::fmt::Debug>() {
+fn exercise_uninit_and_wrappers<'m, A: Borrows<'m> + Clone + core::fmt::Debug>(place: Place<'m>) {
   for freelist in [
     Freelist::None,
     Freelist::Discard,
     Freelist::Optimistic,
     Freelist::Pessimistic,
   ] {
-    let arena = Options::new()
+    let arena = place
+      .options()
       .with_capacity(64 * 1024)
       .with_freelist(freelist)
       .with_minimum_segment_size(16)
-      .alloc::<A>()
+      .alloc_in::<A>(place)
       .unwrap();
 
     // 1. VacantBuffer: put_*, spare_capacity_mut + advance_init, commit, commit_and_trim, commit_full, abort.
@@ -286,13 +292,17 @@ fn exercise_uninit_and_wrappers<A: Allocator + Clone + core::fmt::Debug>() {
 
 #[test]
 fn unsync_uninit_msan_positive() {
-  exercise_uninit_and_wrappers::<unsync::Arena<'static>>();
+  everywhere(&every_kind(Options::new()), |place| {
+    exercise_uninit_and_wrappers::<unsync::Arena<'_>>(place);
+  });
 }
 
 #[cfg(target_has_atomic = "64")]
 #[test]
 fn sync_uninit_msan_positive() {
-  exercise_uninit_and_wrappers::<sync::Arena<'static>>();
+  everywhere(&every_kind(Options::new()), |place| {
+    exercise_uninit_and_wrappers::<sync::Arena<'_>>(place);
+  });
 }
 
 #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(miri)))]
