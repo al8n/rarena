@@ -1,6 +1,6 @@
 use core::{
+  arena::{self, MaybeUninit},
   marker::PhantomData,
-  mem::{self, MaybeUninit},
   ptr::{self, NonNull},
   slice,
 };
@@ -42,7 +42,7 @@ enum MemoryBackend<P: PathRefCounter> {
     path: P,
     buf: *mut memmap2::MmapMut,
     file: Option<std::fs::File>,
-    opts: Options,
+    opts: SegmentOptions,
     remove_on_drop: AtomicBool,
     /// The file never gets what is written to a copy, so there is nothing to flush. Windows refuses
     /// it if the file was opened for reading alone.
@@ -56,7 +56,7 @@ enum MemoryBackend<P: PathRefCounter> {
     remove_on_drop: AtomicBool,
   },
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  AnonymousMmap { map: AnonMap, opts: Options },
+  AnonymousMmap { map: AnonMap, opts: SegmentOptions },
 }
 
 pub(crate) struct Memory<R, P: PathRefCounter, H0, H1, G> {
@@ -149,7 +149,7 @@ fn mmap_copy_read_only(
 
 /// Refuses options that the map of a file cannot meet, before the file is touched.
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-fn check_file_options(opts: &Options) -> std::io::Result<()> {
+fn check_file_options(opts: &SegmentOptions) -> std::io::Result<()> {
   if cfg!(windows) && (opts.lock_meta() || opts.mlock()) {
     return Err(unsupported(LOCK_ON_WINDOWS));
   }
@@ -327,10 +327,10 @@ pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
         reserved_zero,
       ) = {
         let hdr = &existing[header_offset..data_offset];
-        if hdr.len() < mem::size_of::<H1>() {
+        if hdr.len() < arena::size_of::<H1>() {
           return Err(invalid_input("file is not in a valid layout"));
         }
-        if mem::size_of::<H1>() == 48 {
+        if arena::size_of::<H1>() == 48 {
           let mut rz = [0u8; 8];
           rz.copy_from_slice(&hdr[40..48]);
           (
@@ -354,7 +354,7 @@ pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
         }
       };
 
-      let expected_header_size = mem::size_of::<H1>() as u32;
+      let expected_header_size = arena::size_of::<H1>() as u32;
       if header_size != expected_header_size {
         return Err(IoError::new(
           ErrorKind::InvalidData,
@@ -435,7 +435,7 @@ pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
         version: FormatVersion::V1,
         freelist: stored_freelist,
         header_offset,
-        header_align: mem::align_of::<H1>(),
+        header_align: arena::align_of::<H1>(),
         data_offset,
         allocated: allocated_usize,
         all_free_head: if freelist_discarded {
@@ -481,7 +481,7 @@ pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
       #[cfg(all(loom, test))]
       let (sentinel, allocated) = {
         let hdr = &existing[header_offset..data_offset];
-        if mem::size_of::<H0>() == 24 {
+        if arena::size_of::<H0>() == 24 {
           (read_u64_ne(hdr, 0), read_u32_ne(hdr, 8) as usize)
         } else {
           let hptr = hdr.as_ptr().cast::<H0>();
@@ -515,7 +515,7 @@ pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
         version: FormatVersion::V0,
         freelist: stored_freelist,
         header_offset,
-        header_align: mem::align_of::<H0>(),
+        header_align: arena::align_of::<H0>(),
         data_offset,
         allocated,
         all_free_head: SENTINEL_SEGMENT_NODE_OFFSET,
@@ -1168,7 +1168,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     }
   }
 
-  pub(crate) fn alloc(opts: Options) -> Result<Self, Error> {
+  pub(crate) fn alloc(opts: SegmentOptions) -> Result<Self, Error> {
     let alignment = Self::alignment(&opts)?;
     let cap = opts.capacity();
     let offsets = Self::offsets(&opts, cap)?;
@@ -1189,7 +1189,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   /// as the arena lives.
   pub(crate) unsafe fn in_slice(
     memory: NonNull<[MaybeUninit<u8>]>,
-    opts: Options,
+    opts: SegmentOptions,
   ) -> Result<Self, Error> {
     let alignment = Self::alignment(&opts)?;
     let start = memory.cast::<u8>();
@@ -1220,20 +1220,20 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
 
   /// How an arena on the heap or in a slice is aligned: a power of two, and 8 at least. These have
   /// neither locks nor huge pages.
-  fn alignment(opts: &Options) -> Result<usize, Error> {
+  fn alignment(opts: &SegmentOptions) -> Result<usize, Error> {
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     if opts.mlock() || opts.insists_on_huge_pages() {
       return Err(Error::Io(std::io::ErrorKind::Unsupported));
     }
     let header = match opts.format_version() {
-      FormatVersion::V0 => mem::align_of::<H0>(),
-      FormatVersion::V1 => mem::align_of::<H1>(),
+      FormatVersion::V0 => arena::align_of::<H0>(),
+      FormatVersion::V1 => arena::align_of::<H1>(),
     };
     Ok(opts.maximum_alignment().max(header).max(8))
   }
 
   /// Where the header and the blocks of such an arena begin, if `cap` bytes hold its own data.
-  fn offsets(opts: &Options, cap: u32) -> Result<(usize, usize), Error> {
+  fn offsets(opts: &SegmentOptions, cap: u32) -> Result<(usize, usize), Error> {
     let reserved = opts.reserved() as usize;
     check_capacity_for_version::<H0, H1>(
       reserved,
@@ -1255,7 +1255,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     ptr: *mut u8,
     cap: u32,
     (header_offset, data_offset): (usize, usize),
-    opts: &Options,
+    opts: &SegmentOptions,
     backend: MemoryBackend<PR>,
   ) -> Self {
     let version = opts.format_version();
@@ -1337,7 +1337,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_mut<P: AsRef<std::path::Path>>(
     path: P,
-    opts: Options,
+    opts: SegmentOptions,
   ) -> std::io::Result<Self> {
     Self::map_mut_in(path.as_ref().to_path_buf(), opts, false, mmap_mut)
   }
@@ -1345,7 +1345,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_copy<P: AsRef<std::path::Path>>(
     path: P,
-    opts: Options,
+    opts: SegmentOptions,
   ) -> std::io::Result<Self> {
     Self::map_mut_in(path.as_ref().to_path_buf(), opts, true, mmap_copy)
   }
@@ -1353,7 +1353,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_mut_in(
     path: std::path::PathBuf,
-    opts: Options,
+    opts: SegmentOptions,
     is_copy: bool,
     f: impl FnOnce(MmapOptions, &std::fs::File) -> std::io::Result<memmap2::MmapMut>,
   ) -> std::io::Result<Self> {
@@ -1499,8 +1499,8 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
         ));
       }
       let hdr_align = match ver {
-        FormatVersion::V0 => mem::align_of::<H0>(),
-        FormatVersion::V1 => mem::align_of::<H1>(),
+        FormatVersion::V0 => arena::align_of::<H0>(),
+        FormatVersion::V1 => arena::align_of::<H1>(),
       };
       (
         ver,
@@ -1670,14 +1670,17 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  pub(crate) fn map<P: AsRef<std::path::Path>>(path: P, opts: Options) -> std::io::Result<Self> {
+  pub(crate) fn map<P: AsRef<std::path::Path>>(
+    path: P,
+    opts: SegmentOptions,
+  ) -> std::io::Result<Self> {
     Self::map_in(path.as_ref().to_path_buf(), opts, mmap)
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_copy_read_only<P: AsRef<std::path::Path>>(
     path: P,
-    opts: Options,
+    opts: SegmentOptions,
   ) -> std::io::Result<Self> {
     Self::map_in(path.as_ref().to_path_buf(), opts, mmap_copy_read_only)
   }
@@ -1685,7 +1688,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_in(
     path: std::path::PathBuf,
-    opts: Options,
+    opts: SegmentOptions,
     f: impl FnOnce(MmapOptions, &std::fs::File) -> std::io::Result<memmap2::Mmap>,
   ) -> std::io::Result<Self> {
     check_file_options(&opts)?;
@@ -1787,7 +1790,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  pub(crate) fn map_anon(opts: Options) -> std::io::Result<Self> {
+  pub(crate) fn map_anon(opts: SegmentOptions) -> std::io::Result<Self> {
     let unify = opts.unify();
     let reserved = opts.reserved() as usize;
     let version = opts.format_version();
@@ -2261,8 +2264,14 @@ pub(crate) fn header_meta_for_version<H0, H1>(
   let reserved = u64::try_from(reserved).ok()?;
   let (header_offset, prefix_size) = if unify {
     let (align, size) = match version {
-      FormatVersion::V0 => (mem::align_of::<H0>() as u64, mem::size_of::<H0>() as u64),
-      FormatVersion::V1 => (mem::align_of::<H1>() as u64, mem::size_of::<H1>() as u64),
+      FormatVersion::V0 => (
+        arena::align_of::<H0>() as u64,
+        arena::size_of::<H0>() as u64,
+      ),
+      FormatVersion::V1 => (
+        arena::align_of::<H1>() as u64,
+        arena::size_of::<H1>() as u64,
+      ),
     };
     let header_offset = reserved
       .checked_next_multiple_of(align)?

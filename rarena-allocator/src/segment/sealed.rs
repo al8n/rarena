@@ -3,7 +3,7 @@ use core::cell::Cell;
 #[cfg(target_has_atomic = "64")]
 use super::common::AtomicU64;
 use super::{
-  Allocator, BytesMut, BytesRefMut, Error, Freelist, Meta, Owned, RefMut,
+  AnySegment, BytesMut, BytesRefMut, Error, Freelist, Meta, Owned, RefMut,
   common::{AtomicUsize, Ordering, UnsafeCell, UnsafeCellExt},
   memory::Memory,
 };
@@ -162,12 +162,12 @@ pub trait HeaderV1Ops: Sized {
 /// Sealed trait preventing external implementations of [`Buffer`](super::Buffer).
 pub trait SealedBuffer {}
 
-impl<A: Allocator> SealedBuffer for BytesMut<A> {}
-impl<A: Allocator> SealedBuffer for BytesRefMut<'_, A> {}
-impl<T, A: Allocator> SealedBuffer for Owned<T, A> {}
-impl<T, A: Allocator> SealedBuffer for RefMut<'_, T, A> {}
+impl<A: AnySegment> SealedBuffer for BytesMut<A> {}
+impl<A: AnySegment> SealedBuffer for BytesRefMut<'_, A> {}
+impl<T, A: AnySegment> SealedBuffer for Owned<T, A> {}
+impl<T, A: AnySegment> SealedBuffer for RefMut<'_, T, A> {}
 
-/// Sealed trait preventing external implementations of [`Allocator`](super::Allocator).
+/// Sealed trait preventing external implementations of [`AnySegment`](super::AnySegment).
 #[allow(private_bounds)]
 pub trait Sealed:
   Sized

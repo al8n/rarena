@@ -1,11 +1,11 @@
 use core::{
-  mem::{self, MaybeUninit},
+  arena::{self, MaybeUninit},
   ptr::{self, NonNull},
   slice,
 };
 
 use super::{
-  Allocator, LayoutError, Meta, checked_align_up_u32,
+  AnySegment, LayoutError, Meta, checked_align_up_u32,
   vacant::{ReservationTarget, VacantSlice},
 };
 
@@ -93,8 +93,8 @@ impl ContiguousLayout {
   /// Appends a typed part sized and aligned for `T`.
   #[inline(always)]
   pub const fn push_typed<T>(self) -> Result<(Self, usize), LayoutError> {
-    let size = mem::size_of::<T>();
-    let align = mem::align_of::<T>();
+    let size = arena::size_of::<T>();
+    let align = arena::align_of::<T>();
     if size > u32::MAX as usize || align > u32::MAX as usize {
       return Err(LayoutError::SizeOverflow);
     }
@@ -104,11 +104,11 @@ impl ContiguousLayout {
   /// Appends a typed slice part for `len` contiguous elements of `T`.
   #[inline(always)]
   pub const fn push_slice<T>(self, len: u32) -> Result<(Self, usize), LayoutError> {
-    let elem_size = mem::size_of::<T>();
+    let elem_size = arena::size_of::<T>();
     if elem_size == 0 {
       return Err(LayoutError::ZeroSizedElement);
     }
-    let align = mem::align_of::<T>();
+    let align = arena::align_of::<T>();
     if elem_size > u32::MAX as usize || align > u32::MAX as usize {
       return Err(LayoutError::SizeOverflow);
     }
@@ -160,9 +160,9 @@ impl ContiguousLayout {
 pub struct ContiguousPublished {
   /// Accessible aligned base offset (`ptr_offset`) in the arena.
   base_offset: u32,
-  /// Backing allocation start offset (pass to [`Allocator::dealloc`]).
+  /// Backing allocation start offset (pass to [`AnySegment::dealloc`]).
   memory_offset: u32,
-  /// Exact owned backing byte length after any reclaimed trim (pass to [`Allocator::dealloc`]).
+  /// Exact owned backing byte length after any reclaimed trim (pass to [`AnySegment::dealloc`]).
   memory_size: u32,
   /// Number of parts in this allocation.
   part_count: u8,
@@ -201,14 +201,14 @@ impl ContiguousPublished {
 /// Dropping without calling [`commit`](Self::commit) or [`commit_trim_last`](Self::commit_trim_last)
 /// aborts the reservation and returns the entire backing range.
 #[must_use = "Uncommitted ContiguousReservation is aborted and returned on drop; call commit*() to publish."]
-pub struct ContiguousReservation<'a, A: Allocator> {
+pub struct ContiguousReservation<'a, A: AnySegment> {
   target: ReservationTarget<'a, A>,
   meta: Meta,
   layout: ContiguousLayout,
   zero_on_abort: bool,
 }
 
-impl<A: Allocator> core::fmt::Debug for ContiguousReservation<'_, A> {
+impl<A: AnySegment> core::fmt::Debug for ContiguousReservation<'_, A> {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     f.debug_struct("ContiguousReservation")
       .field("base_offset", &self.meta.ptr_offset)
@@ -219,7 +219,7 @@ impl<A: Allocator> core::fmt::Debug for ContiguousReservation<'_, A> {
   }
 }
 
-impl<'a, A: Allocator> ContiguousReservation<'a, A> {
+impl<'a, A: AnySegment> ContiguousReservation<'a, A> {
   #[inline(always)]
   pub(crate) fn new(
     target: ReservationTarget<'a, A>,
@@ -307,8 +307,8 @@ impl<'a, A: Allocator> ContiguousReservation<'a, A> {
     let Some(part) = self.layout.part(idx) else {
       return Err(LayoutError::PartOutOfBounds { index: idx, count });
     };
-    let actual_size = mem::size_of::<T>();
-    let actual_align = mem::align_of::<T>();
+    let actual_size = arena::size_of::<T>();
+    let actual_align = arena::align_of::<T>();
     if actual_size != part.size as usize
       || actual_align > part.align as usize
       || !(part.rel_offset as usize).is_multiple_of(actual_align)
@@ -346,7 +346,7 @@ impl<'a, A: Allocator> ContiguousReservation<'a, A> {
     &mut self,
     idx: usize,
   ) -> Result<&mut [MaybeUninit<T>], LayoutError> {
-    let actual_size = mem::size_of::<T>();
+    let actual_size = arena::size_of::<T>();
     if actual_size == 0 {
       return Err(LayoutError::ZeroSizedElement);
     }
@@ -354,7 +354,7 @@ impl<'a, A: Allocator> ContiguousReservation<'a, A> {
     let Some(part) = self.layout.part(idx) else {
       return Err(LayoutError::PartOutOfBounds { index: idx, count });
     };
-    let actual_align = mem::align_of::<T>();
+    let actual_align = arena::align_of::<T>();
     if !(part.size as usize).is_multiple_of(actual_size)
       || actual_align > part.align as usize
       || !(part.rel_offset as usize).is_multiple_of(actual_align)
@@ -420,7 +420,7 @@ impl<'a, A: Allocator> ContiguousReservation<'a, A> {
   #[inline(always)]
   pub fn commit(self) -> ContiguousPublished {
     let published = self.build_published(self.meta.memory_size, None);
-    core::mem::forget(self);
+    core::arena::forget(self);
     published
   }
 
@@ -457,12 +457,12 @@ impl<'a, A: Allocator> ContiguousReservation<'a, A> {
       self.meta.memory_size
     };
     let published = self.build_published(memory_size, Some(actual_last_len));
-    core::mem::forget(self);
+    core::arena::forget(self);
     Ok(published)
   }
 }
 
-impl<A: Allocator> Drop for ContiguousReservation<'_, A> {
+impl<A: AnySegment> Drop for ContiguousReservation<'_, A> {
   #[inline]
   fn drop(&mut self) {
     if self.meta.memory_size == 0 {

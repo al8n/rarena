@@ -5,14 +5,14 @@ use either::Either;
 use super::{vacant::ReservationTarget, *};
 
 /// An owned byte buffer allocated from an `offset` arena.
-pub struct BytesMut<A: Allocator> {
+pub struct BytesMut<A: AnySegment> {
   arena: Either<A, NonNull<u8>>,
   detach: bool,
   len: usize,
   allocated: Meta,
 }
 
-impl<A: Allocator> core::fmt::Debug for BytesMut<A> {
+impl<A: AnySegment> core::fmt::Debug for BytesMut<A> {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     f.debug_struct("BytesMut")
       .field("len", &self.len)
@@ -21,10 +21,10 @@ impl<A: Allocator> core::fmt::Debug for BytesMut<A> {
   }
 }
 
-unsafe impl<A: Allocator + Send> Send for BytesMut<A> {}
-unsafe impl<A: Allocator + Sync> Sync for BytesMut<A> {}
+unsafe impl<A: AnySegment + Send> Send for BytesMut<A> {}
+unsafe impl<A: AnySegment + Sync> Sync for BytesMut<A> {}
 
-impl<A: Allocator> ops::Deref for BytesMut<A> {
+impl<A: AnySegment> ops::Deref for BytesMut<A> {
   type Target = [u8];
 
   #[inline]
@@ -40,7 +40,7 @@ impl<A: Allocator> ops::Deref for BytesMut<A> {
   }
 }
 
-impl<A: Allocator> ops::DerefMut for BytesMut<A> {
+impl<A: AnySegment> ops::DerefMut for BytesMut<A> {
   #[inline]
   fn deref_mut(&mut self) -> &mut Self::Target {
     if self.len == 0 {
@@ -55,14 +55,14 @@ impl<A: Allocator> ops::DerefMut for BytesMut<A> {
   }
 }
 
-impl<A: Allocator> AsRef<[u8]> for BytesMut<A> {
+impl<A: AnySegment> AsRef<[u8]> for BytesMut<A> {
   #[inline]
   fn as_ref(&self) -> &[u8] {
     self
   }
 }
 
-impl<A: Allocator> AsMut<[u8]> for BytesMut<A> {
+impl<A: AnySegment> AsMut<[u8]> for BytesMut<A> {
   #[inline]
   fn as_mut(&mut self) -> &mut [u8] {
     self
@@ -71,7 +71,7 @@ impl<A: Allocator> AsMut<[u8]> for BytesMut<A> {
 
 impl_write!(BytesMut<A>);
 
-impl<A: Allocator> crate::offset::Buffer for BytesMut<A> {
+impl<A: AnySegment> crate::segment::Buffer for BytesMut<A> {
   #[inline]
   fn capacity(&self) -> usize {
     self.allocated.ptr_size as usize
@@ -120,7 +120,7 @@ impl<A: Allocator> crate::offset::Buffer for BytesMut<A> {
   }
 }
 
-impl<A: Allocator> BytesMut<A> {
+impl<A: AnySegment> BytesMut<A> {
   impl_bytes_mut_utils!(8);
   impl_bytes_mut_utils!(u16, u32, u64, usize, u128, i16, i32, i64, isize, i128);
   impl_bytes_mut_utils!(leb(u16, u32, u64, u128, i16, i32, i64, i128));
@@ -164,7 +164,7 @@ impl<A: Allocator> BytesMut<A> {
   }
 }
 
-impl<A: Allocator> Drop for BytesMut<A> {
+impl<A: AnySegment> Drop for BytesMut<A> {
   #[inline]
   fn drop(&mut self) {
     match self.arena {
@@ -179,14 +179,14 @@ impl<A: Allocator> Drop for BytesMut<A> {
 }
 
 /// A borrowed mutable byte buffer allocated from an `offset` arena or [`SubBump`](super::SubBump).
-pub struct BytesRefMut<'a, A: Allocator> {
+pub struct BytesRefMut<'a, A: AnySegment> {
   arena: ReservationTarget<'a, A>,
   len: usize,
   pub(super) allocated: Meta,
   pub(super) detach: bool,
 }
 
-impl<A: Allocator> core::fmt::Debug for BytesRefMut<'_, A> {
+impl<A: AnySegment> core::fmt::Debug for BytesRefMut<'_, A> {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     f.debug_struct("BytesRefMut")
       .field("len", &self.len)
@@ -195,7 +195,7 @@ impl<A: Allocator> core::fmt::Debug for BytesRefMut<'_, A> {
   }
 }
 
-impl<A: Allocator> ops::Deref for BytesRefMut<'_, A> {
+impl<A: AnySegment> ops::Deref for BytesRefMut<'_, A> {
   type Target = [u8];
 
   #[inline]
@@ -209,7 +209,7 @@ impl<A: Allocator> ops::Deref for BytesRefMut<'_, A> {
   }
 }
 
-impl<A: Allocator> ops::DerefMut for BytesRefMut<'_, A> {
+impl<A: AnySegment> ops::DerefMut for BytesRefMut<'_, A> {
   #[inline]
   fn deref_mut(&mut self) -> &mut Self::Target {
     if self.len == 0 || self.allocated.ptr_size == 0 {
@@ -222,14 +222,14 @@ impl<A: Allocator> ops::DerefMut for BytesRefMut<'_, A> {
   }
 }
 
-impl<A: Allocator> AsRef<[u8]> for BytesRefMut<'_, A> {
+impl<A: AnySegment> AsRef<[u8]> for BytesRefMut<'_, A> {
   #[inline]
   fn as_ref(&self) -> &[u8] {
     self
   }
 }
 
-impl<A: Allocator> AsMut<[u8]> for BytesRefMut<'_, A> {
+impl<A: AnySegment> AsMut<[u8]> for BytesRefMut<'_, A> {
   #[inline]
   fn as_mut(&mut self) -> &mut [u8] {
     self
@@ -238,7 +238,7 @@ impl<A: Allocator> AsMut<[u8]> for BytesRefMut<'_, A> {
 
 impl_write!(BytesRefMut<'a, A>);
 
-impl<A: Allocator> crate::offset::Buffer for BytesRefMut<'_, A> {
+impl<A: AnySegment> crate::segment::Buffer for BytesRefMut<'_, A> {
   #[inline]
   fn capacity(&self) -> usize {
     self.allocated.ptr_size as usize
@@ -281,7 +281,7 @@ impl<A: Allocator> crate::offset::Buffer for BytesRefMut<'_, A> {
   }
 }
 
-impl<'a, A: Allocator> BytesRefMut<'a, A> {
+impl<'a, A: AnySegment> BytesRefMut<'a, A> {
   impl_bytes_mut_utils!(8);
   impl_bytes_mut_utils!(u16, u32, u64, usize, u128, i16, i32, i64, isize, i128);
   impl_bytes_mut_utils!(leb(u16, u32, u64, u128, i16, i32, i64, i128));
@@ -384,7 +384,7 @@ impl<'a, A: Allocator> BytesRefMut<'a, A> {
   }
 }
 
-impl<A: Allocator> Drop for BytesRefMut<'_, A> {
+impl<A: AnySegment> Drop for BytesRefMut<'_, A> {
   #[inline]
   fn drop(&mut self) {
     if self.detach || self.allocated.memory_size == 0 {

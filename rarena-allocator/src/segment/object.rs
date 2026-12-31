@@ -9,7 +9,7 @@ use super::*;
 /// An owned reservation for a value `T` stored directly in arena memory.
 #[derive(Debug)]
 #[must_use = "The `T` is uninitialized, and must be initialized by `write` before it is used, if `T` is not a zero-sized type."]
-pub struct Owned<T, A: Allocator> {
+pub struct Owned<T, A: AnySegment> {
   ptr: NonNull<T>,
   arena: A,
   detached: bool,
@@ -18,10 +18,10 @@ pub struct Owned<T, A: Allocator> {
   _marker: PhantomData<T>,
 }
 
-unsafe impl<A: Allocator + Send, T: Send> Send for Owned<T, A> {}
-unsafe impl<A: Allocator + Sync, T: Sync> Sync for Owned<T, A> {}
+unsafe impl<A: AnySegment + Send, T: Send> Send for Owned<T, A> {}
+unsafe impl<A: AnySegment + Sync, T: Sync> Sync for Owned<T, A> {}
 
-impl<T, A: Allocator> crate::offset::Buffer for Owned<T, A> {
+impl<T, A: AnySegment> crate::segment::Buffer for Owned<T, A> {
   /// Returns how many bytes `T` occupies (`0` for ZST).
   #[inline]
   fn capacity(&self) -> usize {
@@ -68,11 +68,11 @@ impl<T, A: Allocator> crate::offset::Buffer for Owned<T, A> {
   }
 }
 
-impl<T, A: Allocator> Owned<T, A> {
+impl<T, A: AnySegment> Owned<T, A> {
   /// Writes `value` directly into the arena slot, dropping any previously written value first.
   #[inline]
   pub fn write(&mut self, value: T) {
-    if self.initialized && mem::needs_drop::<T>() {
+    if self.initialized && arena::needs_drop::<T>() {
       self.initialized = false;
       // SAFETY: `self.ptr` holds an initialized `T` exclusively owned by `self`.
       unsafe { ptr::drop_in_place(self.ptr.as_ptr()) };
@@ -120,13 +120,13 @@ impl<T, A: Allocator> Owned<T, A> {
   }
 }
 
-impl<T, A: Allocator> Drop for Owned<T, A> {
+impl<T, A: AnySegment> Drop for Owned<T, A> {
   fn drop(&mut self) {
     if self.detached {
       return;
     }
 
-    if self.initialized && mem::needs_drop::<T>() {
+    if self.initialized && arena::needs_drop::<T>() {
       self.initialized = false;
       // SAFETY: `self.ptr` holds an initialized `T` exclusively owned by `self`.
       unsafe { ptr::drop_in_place(self.ptr.as_ptr()) };
@@ -146,7 +146,7 @@ impl<T, A: Allocator> Drop for Owned<T, A> {
 /// A borrowed mutable reservation for a value `T` stored directly in arena memory.
 #[derive(Debug)]
 #[must_use = "The `T` is uninitialized, and must be initialized by `write` before it is used, if `T` is not a zero-sized type."]
-pub struct RefMut<'a, T, A: Allocator> {
+pub struct RefMut<'a, T, A: AnySegment> {
   ptr: NonNull<T>,
   arena: &'a A,
   detached: bool,
@@ -155,7 +155,7 @@ pub struct RefMut<'a, T, A: Allocator> {
   _marker: PhantomData<T>,
 }
 
-impl<T, A: Allocator> crate::offset::Buffer for RefMut<'_, T, A> {
+impl<T, A: AnySegment> crate::segment::Buffer for RefMut<'_, T, A> {
   #[inline]
   fn capacity(&self) -> usize {
     self.allocated.ptr_size as usize
@@ -180,7 +180,7 @@ impl<T, A: Allocator> crate::offset::Buffer for RefMut<'_, T, A> {
   /// and does not deallocate the backing range.
   ///
   /// # Safety
-  /// If `core::mem::needs_drop::<T>()` is `true`, the caller becomes responsible for dropping
+  /// If `core::arena::needs_drop::<T>()` is `true`, the caller becomes responsible for dropping
   /// the value before the arena is dropped.
   #[inline]
   unsafe fn detach(&mut self) {
@@ -204,11 +204,11 @@ impl<T, A: Allocator> crate::offset::Buffer for RefMut<'_, T, A> {
   }
 }
 
-impl<'a, T, A: Allocator> RefMut<'a, T, A> {
+impl<'a, T, A: AnySegment> RefMut<'a, T, A> {
   /// Writes `value` directly into the arena slot, dropping any previously written value first.
   #[inline]
   pub fn write(&mut self, value: T) {
-    if self.initialized && mem::needs_drop::<T>() {
+    if self.initialized && arena::needs_drop::<T>() {
       self.initialized = false;
       // SAFETY: `self.ptr` holds an initialized `T` exclusively owned by `self`.
       unsafe { ptr::drop_in_place(self.ptr.as_ptr()) };
@@ -297,13 +297,13 @@ impl<'a, T, A: Allocator> RefMut<'a, T, A> {
   }
 }
 
-impl<T, A: Allocator> Drop for RefMut<'_, T, A> {
+impl<T, A: AnySegment> Drop for RefMut<'_, T, A> {
   fn drop(&mut self) {
     if self.detached {
       return;
     }
 
-    if self.initialized && mem::needs_drop::<T>() {
+    if self.initialized && arena::needs_drop::<T>() {
       self.initialized = false;
       // SAFETY: `self.ptr` holds an initialized `T` exclusively owned by `self`.
       unsafe { ptr::drop_in_place(self.ptr.as_ptr()) };
