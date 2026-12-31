@@ -41,8 +41,8 @@ use std::{
   time::Instant,
 };
 
-use rarena_allocator::mem::{
-  Config, EpochOptions, Hybrid, MemoryOptions, Options, PurgeMode, SyncArena, SyncOptions,
+use rarena_allocator::arena::{
+  Arena, ArenaOptions, Config, EpochOptions, Hybrid, MemoryOptions, PurgeMode, SyncOptions,
   TlsfOptions,
 };
 
@@ -98,7 +98,7 @@ trait Target {
   unsafe fn free(&mut self, ptr: NonNull<u8>, layout: Layout);
 }
 
-type Arena<C = Hybrid> = SyncArena<'static, C>;
+type Arena<C = Hybrid> = Arena<'static, C>;
 
 pub struct Shared<'a, C: Config = Hybrid>(&'a Arena<C>);
 
@@ -710,7 +710,7 @@ impl<'a> Side<'a> {
     if row.starts_with("crowd") {
       sync = sync.with_max_shards(64);
     }
-    let opts = Options::new().with_sync(sync);
+    let opts = ArenaOptions::new().with_sync(sync);
     let is_arena = name == "rarena" || name == "locked";
     let has_arena =
       |used: bool| (used && is_arena).then(|| Arena::try_new(opts).expect("an arena of 64 MiB"));
@@ -944,8 +944,8 @@ pub fn rarena_w8_own_hot_detailed(row: &mut Own<'_, Detailed<Hybrid>>) {
 }
 
 /// A short arena, whose engines take little at once.
-fn short_options() -> Options {
-  Options::new()
+fn short_options() -> ArenaOptions {
+  ArenaOptions::new()
     .with_memory(MemoryOptions::new().with_virtual_capacity(8 << 20))
     .with_epoch(EpochOptions::new().with_chunk_size(64 << 10))
     .with_tlsf(TlsfOptions::new().with_span_size(256 << 10))

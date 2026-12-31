@@ -6,9 +6,9 @@ use core::{
 };
 use std::{alloc::Global, time::Instant};
 
-use rarena_allocator::mem::{
-  BackingKind, Config, EpochOptions, Hybrid, LocalArena, LocalHybridArena, LocalTlsfArena,
-  MemoryOptions, Options, Tlsf, TlsfOptions,
+use rarena_allocator::arena::{
+  ArenaOptions, BackingKind, Config, EpochOptions, Hybrid, LocalArena, LocalHybridArena,
+  LocalTlsfArena, MemoryOptions, Tlsf, TlsfOptions,
 };
 
 #[path = "../tests/support/mod.rs"]
@@ -388,16 +388,16 @@ fn run_w5_ops<T: W5Target>(
   Ok(acc)
 }
 
-fn make_rarena_opts() -> Options {
-  Options::new().with_memory(
+fn make_rarena_opts() -> ArenaOptions {
+  ArenaOptions::new().with_memory(
     MemoryOptions::new()
       .with_backing(BackingKind::AnonymousMmap)
       .with_virtual_capacity(W5_POOL_BYTES),
   )
 }
 
-fn make_hybrid_opts() -> Options {
-  Options::new()
+fn make_hybrid_opts() -> ArenaOptions {
+  ArenaOptions::new()
     .with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AnonymousMmap)
@@ -651,7 +651,7 @@ pub fn rarena_w5_hot_detailed(arena: &mut LocalArena<'_, Detailed<Tlsf>>) -> u64
 
 fn run_callgrind_nometrics() {
   let mut storage = vec![MaybeUninit::<u8>::uninit(); 1024 * 1024];
-  let mut arena = LocalTlsfArena::try_from_slice(&mut storage, Options::new()).expect("arena");
+  let mut arena = LocalTlsfArena::try_from_slice(&mut storage, ArenaOptions::new()).expect("arena");
   let cks = black_box(rarena_w5_hot_nometrics(&mut arena));
   assert_ne!(cks, 0);
 }
@@ -659,7 +659,7 @@ fn run_callgrind_nometrics() {
 fn run_callgrind_detailed() {
   let mut storage = vec![MaybeUninit::<u8>::uninit(); 1024 * 1024];
   let mut arena =
-    LocalArena::<Detailed<Tlsf>>::try_from_slice(&mut storage, Options::new()).expect("arena");
+    LocalArena::<Detailed<Tlsf>>::try_from_slice(&mut storage, ArenaOptions::new()).expect("arena");
   let cks = black_box(rarena_w5_hot_detailed(&mut arena));
   assert_ne!(cks, 0);
   println!(
@@ -682,7 +682,7 @@ pub fn rarena_w5_hybrid_hot_detailed(arena: &mut LocalArena<'_, Detailed<Hybrid>
 
 fn run_callgrind_hybrid(detailed: bool) {
   let mut storage = vec![MaybeUninit::<u8>::uninit(); 4 * 1024 * 1024 + 65536];
-  let opts = Options::new()
+  let opts = ArenaOptions::new()
     .with_epoch(
       EpochOptions::new()
         .with_chunk_size(64 * 1024)
