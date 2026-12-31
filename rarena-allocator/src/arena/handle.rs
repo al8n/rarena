@@ -319,7 +319,7 @@ pub use fixed::StaticSlot;
 /// serve anything, and that one lives as long as the process.
 ///
 /// ```
-/// use rarena_allocator::{mem::{Hybrid, ArenaOptions}, static_arena};
+/// use rarena_allocator::{arena::{Hybrid, ArenaOptions}, static_arena};
 /// # use rarena_allocator::arena::InitError;
 ///
 /// static_arena! {

@@ -1,7 +1,7 @@
 //! Only an arena with an epoch engine has an epoch view.
 
 use rarena_allocator::{
-  mem::{EpochView, LocalSlabArena, ArenaOptions, SlabTlsf, TlsfArena},
+  arena::{EpochView, LocalSlabArena, ArenaOptions, SlabTlsf, TlsfArena},
   static_arena, thread_local_arena,
 };
 use std::rc::Rc;

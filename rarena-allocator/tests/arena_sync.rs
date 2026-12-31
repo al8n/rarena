@@ -1027,7 +1027,7 @@ fn a_thread_that_only_grows_gets_a_shard_later() {
 /// thread that ends comes back with the next one.
 #[test]
 fn few_misses_make_a_pass_with_fallback() {
-  type Arena = Arena<'static, Fallback<Pages4K<Slab>>>;
+  type Arena = rarena_allocator::arena::Arena<'static, Fallback<Pages4K<Slab>>>;
   const MISSES: usize = 1_000;
 
   let l2k = Layout::from_size_align(2048, 8).unwrap();

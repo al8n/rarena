@@ -43,7 +43,7 @@ use std::sync::{
 };
 
 use rarena_allocator::{
-  mem::{
+  arena::{
     ArenaOptions, BackingKind, DestroyError, Epoch, EpochOptions, Hybrid, InitError, MemoryOptions,
     PurgeMode, Slab, SlabEpoch, SlabOptions, SlabTlsf, Tlsf, TlsfEpoch, TlsfOptions,
   },

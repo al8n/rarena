@@ -222,7 +222,7 @@ pub unsafe fn with_slot<C: Config, R>(
 /// [`LocalArena`](crate::arena::LocalArena) behind it, and each thread has to make its own.
 ///
 /// ```
-/// use rarena_allocator::{mem::{DestroyError, Hybrid, ArenaOptions}, thread_local_arena};
+/// use rarena_allocator::{arena::{DestroyError, Hybrid, ArenaOptions}, thread_local_arena};
 /// # use rarena_allocator::arena::InitError;
 ///
 /// thread_local_arena! {
