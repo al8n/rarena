@@ -1,0 +1,62 @@
+name: spike
+
+on:
+  push:
+    branches:
+      - test/gaps-0.7
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  MSRV: "1.100.0"
+
+jobs:
+  check-and-miri:
+    name: check and miri (test/gaps-0.7)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust MSRV and nightly + miri
+        run: |
+          rustup toolchain install ${{ env.MSRV }} --component rustfmt --component clippy --no-self-update
+          rustup toolchain install nightly --component miri --no-self-update
+          rustup default ${{ env.MSRV }}
+      - name: Cache cargo registry and target
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ubuntu-spike-gaps-0.7-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ubuntu-spike-gaps-0.7-
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy on new test targets
+        run: |
+          cargo clippy -p rarena-allocator --all-features --test offset_slice_gaps --test mem_drawers_gaps --test mem_teardown_gaps --test offset_teardown_gaps -- -D warnings
+          cargo clippy -p rarena-allocator --no-default-features --features offset,std --test offset_slice_gaps -- -D warnings
+      - name: Run new tests (all-features and offset tiers)
+        run: |
+          cargo test -p rarena-allocator --all-features --test offset_slice_gaps --test mem_drawers_gaps --test mem_teardown_gaps --test offset_teardown_gaps
+          cargo test -p rarena-allocator --no-default-features --features offset,std --test offset_slice_gaps
+          cargo test -p rarena-allocator --no-default-features --features offset,alloc --test offset_slice_gaps
+      - name: Miri Stacked Borrows on new tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +nightly miri setup
+          MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" \
+            cargo +nightly miri test -p rarena-allocator --test mem_drawers_gaps --test mem_teardown_gaps
+          MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check" \
+            cargo +nightly miri test -p rarena-allocator --no-default-features --features offset,std,allocator_api2 --test offset_slice_gaps
+      - name: Miri Tree Borrows on new tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows" \
+            cargo +nightly miri test -p rarena-allocator --test mem_drawers_gaps --test mem_teardown_gaps
+          MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows" \
+            cargo +nightly miri test -p rarena-allocator --no-default-features --features offset,std,allocator_api2 --test offset_slice_gaps
