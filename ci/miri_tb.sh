@@ -32,7 +32,7 @@ cargo miri test -p rarena-allocator --target "$TARGET" --test mem_slab -- --skip
 cargo miri test -p rarena-allocator --target "$TARGET" --test mem_composite -- --skip external_slice
 cargo miri test -p rarena-allocator --target "$TARGET" --test mem_room --test mem_footprint --test mem_zero_on_free --test mem_at_hand
 cargo miri test -p rarena-allocator --target "$TARGET" --test mem_sync -- --skip external_slice
-cargo miri test -p rarena-allocator --target "$TARGET" --test mem_reentry --test mem_tls
+cargo miri test -p rarena-allocator --target "$TARGET" --test mem_threads --test mem_reentry --test mem_tls
 cargo miri test -p rarena-allocator --target "$TARGET" --features std,mem,tracing --test mem_tracing
 cargo miri test -p rarena-allocator --target "$TARGET" --doc
 
