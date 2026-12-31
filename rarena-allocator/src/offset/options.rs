@@ -511,7 +511,7 @@ impl Options {
   ///
   /// It fails with [`Error::OutOfMemory`] if there is no memory for the capacity, and with
   /// [`Error::InsufficientSpace`] if the capacity does not hold the data of the arena itself, so a
-  /// capacity is required. Every arena also takes a small [`Box`] or two for itself: without memory
+  /// capacity is required. Every arena also takes a small `Box` or two for itself: without memory
   /// for these, the process ends.
   ///
   /// The heap can neither lock the arena in RAM (`with_mlock`) nor give it explicit huge pages: that
