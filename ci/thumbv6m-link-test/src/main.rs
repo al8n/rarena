@@ -10,30 +10,28 @@ use core::{
 
 use rarena_allocator::mem::{
   Config, Epoch, EpochOptions, Hybrid, LocalArena, LocalTlsfArena, NoMetrics, Options, PurgeMode,
-  Slab, SlotTracker, TlsfOptions,
+  Slab, TlsfOptions,
 };
 
 /// Granules of 4 KiB, and size classes that fit into them.
 const CLASSES: &[usize] = &[16, 32, 64, 128, 256, 512, 1024, 2048];
 
 macro_rules! bare_metal {
-  ($($name:ident: $engines:ty, $tracker:ident;)*) => {$(
+  ($($name:ident: $engines:ty;)*) => {$(
     struct $name;
     impl Config for $name {
       type Engines = $engines;
       type Metrics = NoMetrics;
       const GRANULE_SHIFT: u32 = 12;
       const SIZE_CLASSES: &'static [usize] = CLASSES;
-      const SLOT_TRACKER: SlotTracker = SlotTracker::$tracker;
     }
   )*};
 }
 
 bare_metal! {
-  SmallEpoch: Epoch, Freelist;
-  SmallSlab: Slab, Freelist;
-  SmallBitmapSlab: Slab, Bitmap;
-  SmallHybrid: Hybrid, Freelist;
+  SmallEpoch: Epoch;
+  SmallSlab: Slab;
+  SmallHybrid: Hybrid;
 }
 
 #[panic_handler]
@@ -72,32 +70,19 @@ pub extern "C" fn _start() -> ! {
     let _ = black_box(tlsf.stats());
     let _ = black_box(tlsf.purge(PurgeMode::ToPool));
   }
-  if let Ok(slab_fl) =
+  if let Ok(slab) =
     LocalArena::<SmallSlab>::try_from_slice(black_box(&mut backing), Options::new())
   {
     if let Ok(layout) = Layout::from_size_align(64, 8)
-      && let Ok(block) = slab_fl.allocate(layout)
+      && let Ok(block) = slab.allocate(layout)
     {
       let _ = black_box(block.len());
       // SAFETY: block is live and matches layout.
-      unsafe { slab_fl.deallocate(block.cast(), layout) };
+      unsafe { slab.deallocate(block.cast(), layout) };
     }
-    let _ = black_box(slab_fl.set_slab_empty_page_cache_limit(1));
-    let _ = black_box(slab_fl.stats());
-    let _ = black_box(slab_fl.purge(PurgeMode::ToPool));
-  }
-  if let Ok(slab_bm) =
-    LocalArena::<SmallBitmapSlab>::try_from_slice(black_box(&mut backing), Options::new())
-  {
-    if let Ok(layout) = Layout::from_size_align(64, 8)
-      && let Ok(block) = slab_bm.allocate(layout)
-    {
-      let _ = black_box(block.len());
-      // SAFETY: block is live and matches layout.
-      unsafe { slab_bm.deallocate(block.cast(), layout) };
-    }
-    let _ = black_box(slab_bm.stats());
-    let _ = black_box(slab_bm.purge(PurgeMode::ToPool));
+    let _ = black_box(slab.set_slab_empty_page_cache_limit(1));
+    let _ = black_box(slab.stats());
+    let _ = black_box(slab.purge(PurgeMode::ToPool));
   }
   let hyb_opts = Options::new()
     .with_epoch(EpochOptions::new().with_chunk_size(4096))

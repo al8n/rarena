@@ -49,12 +49,10 @@ class Row:
 # pull request the ceiling alone holds the row.
 ROWS = (
     Row("W1[Freelist]", "w1_slab", "rarena_w1_freelist_hot", "--callgrind", 142_000, 157_000),
-    Row("W1[Bitmap]", "w1_slab", "rarena_w1_bitmap_hot", "--callgrind-bitmap", 153_000, 164_000),
     Row("W1[Hybrid]", "w1_slab", "rarena_w1_hybrid_hot", "--callgrind-hybrid", 144_000, 159_000),
     # The bench has this one without metrics only, and it is not compared with the stripped copy.
     Row("W1[Hybrid, TLS handle]", "w1_slab", "rarena_w1_tls_hybrid_hot", "--callgrind-tls", 179_000, None),
     Row("W2[Freelist]", "w2_churn", "rarena_w2_freelist_hot", "--callgrind", 358_000, 399_000),
-    Row("W2[Bitmap]", "w2_churn", "rarena_w2_bitmap_hot", "--callgrind-bitmap", 387_000, 418_000),
     Row("W2[Hybrid]", "w2_churn", "rarena_w2_hybrid_hot", "--callgrind-hybrid", 380_000, 410_000),
     # An arena that is full, as a cache has it: it refuses again and again.
     Row("W2[Hybrid, full]", "w2_churn", "rarena_w2_full_hot", "--callgrind-full", 21_707_000, 23_444_000),
@@ -64,13 +62,19 @@ ROWS = (
     Row("W4[Hybrid]", "w4_tlsf", "rarena_w4_hybrid_hot", "--callgrind-hybrid", 103_000, 109_000),
     Row("W5", "w5_overaligned", "rarena_w5_hot", "--callgrind", 1_183_000, 1_282_000),
     Row("W5[Hybrid]", "w5_overaligned", "rarena_w5_hybrid_hot", "--callgrind-hybrid", 681_000, 768_000),
-    Row("W6[SyncHybrid 1T]", "w6_concurrent", "rarena_w6_sync_hybrid_hot", "--callgrind", 407_000, 420_000),
+    Row("W6[SyncHybrid 1T]", "w6_concurrent", "rarena_w6_sync_hybrid_hot", "--callgrind", 216_000, 286_000),
+    # One thread on a shared arena, with drawers and without.
+    Row("W8[own]", "w8_threads", "rarena_w8_own_hot", "--callgrind", 137_000, 227_000),
+    Row("W8[own, no drawers]", "w8_threads", "rarena_w8_own_hot", "--callgrind-locked", 355_000, 369_000),
+    # A full arena, in which another thread has a shard as well.
+    Row("W8[full]", "w8_threads", "rarena_w8_full_hot", "--callgrind-full", 47_200_000, 47_000_000),
+    # No granule is free, and the TLSF engine serves small blocks. The drawers do not look for a slot each time.
+    Row("W8[small, in spans]", "w8_threads", "rarena_w8_spans_hot", "--callgrind-spans", 897_000, 882_000),
 )
 
 # The arenas whose size metrics must not change: the label, the bench and the flag that prints it.
 SIZES = (
-    ("LocalSlabArena[Freelist]", "w1_slab", "--print-nometrics-size"),
-    ("LocalSlabArena[Bitmap]", "w1_slab", "--print-bitmap-nometrics-size"),
+    ("LocalSlabArena", "w1_slab", "--print-nometrics-size"),
     ("LocalHybridArena", "w1_slab", "--print-hybrid-nometrics-size"),
     ("LocalEpochArena", "w3_epoch", "--print-nometrics-size"),
     ("LocalTlsfArena", "w4_tlsf", "--print-nometrics-size"),
@@ -277,12 +281,18 @@ def strip_metrics_from_sync_rs(source: str) -> str:
         ),
         (
             "    let is_realloc = Self::METRICS_ENABLED && (raw_off & REMOTE_REALLOC_FLAG) != 0;\n"
+            "    let is_counted = Self::METRICS_ENABLED && (raw_off & REMOTE_COUNTED_FLAG) != 0;\n"
             "    let off = if Self::METRICS_ENABLED {\n"
-            "      raw_off & !REMOTE_REALLOC_FLAG\n"
+            "      raw_off & !REMOTE_FLAGS\n"
             "    } else {\n"
             "      raw_off\n"
             "    };\n",
             "    let off = raw_off;\n",
+            1,
+        ),
+        (
+            "    if Self::METRICS_ENABLED && !is_counted {\n",
+            "    if Self::METRICS_ENABLED {\n",
             1,
         ),
         (
@@ -339,6 +349,13 @@ def strip_metrics_from_sync_rs(source: str) -> str:
             1,
         ),
         ("    self.global_metrics.record_reset();\n", "", 1),
+        (
+            "        if let Some(acc) = shard_metrics.as_mut() {\n"
+            "          drawers.counts().add_to(acc);\n"
+            "        }\n",
+            "",
+            1,
+        ),
     ]
     for old, new, expected_count in replacements:
         if out.count(old) != expected_count:
@@ -412,8 +429,8 @@ def strip_metrics_from_sync_rs(source: str) -> str:
         r"(?P<body>(?:(?P=i) [^\n]*\n)+)(?P=i)\}\n(?!\s*else\b)"
     )
     out, n_guards = guard_pat.subn(remove_sync_guard, out)
-    if n_guards != 24:
-        raise ValueError(f"Expected 24 metrics guards in sync.rs, removed {n_guards}")
+    if n_guards != 26:
+        raise ValueError(f"Expected 26 metrics guards in sync.rs, removed {n_guards}")
 
     cell_start = out.index("impl<'a, C: Config> SyncCell<'a, C> {")
     cell_tail = out[cell_start:]
@@ -432,6 +449,46 @@ def strip_metrics_from_sync_rs(source: str) -> str:
         if out.count(required) != source.count(required):
             raise ValueError(f"Metrics stripping altered required sync.rs symbol count: {required}")
 
+    return out
+
+
+def strip_metrics_from_sync_drawers_rs(source: str) -> str:
+    """Produce the drawers of the threads without the calls that count. What is left of the counts has no size."""
+    out = source
+    replacements = (
+        (
+            "  const SHORT_WAY: bool = Self::SLAB && !Self::METRICS_ENABLED && !cfg!(rarena_asan_poison);\n",
+            "  const SHORT_WAY: bool = Self::SLAB && !cfg!(rarena_asan_poison);\n",
+        ),
+        (
+            "      first = if SyncCell::<C>::METRICS_ENABLED {\n"
+            "        link | REMOTE_COUNTED_FLAG\n"
+            "      } else {\n"
+            "        link\n"
+            "      };\n",
+            "      first = link;\n",
+        ),
+        (
+            "    if RECORD && Self::METRICS_ENABLED {\n"
+            "      drawers.counts.allocated(layout.size());\n"
+            "      self.global_metrics.add_live(size);\n"
+            "    }\n",
+            "",
+        ),
+        (
+            "    if RECORD && Self::METRICS_ENABLED {\n"
+            "      self.global_metrics.sub_live(size);\n"
+            "      drawers.counts.freed();\n"
+            "    }\n",
+            "",
+        ),
+    )
+    for old, new in replacements:
+        if out.count(old) != 1:
+            raise ValueError(f"Expected one occurrence in sync/drawers.rs for {old!r}, found {out.count(old)}")
+        out = out.replace(old, new)
+    if re.search(r"\bMETRICS_ENABLED\b|\bglobal_metrics\b|\.\s*(?:allocated|freed)\(", out):
+        raise ValueError("Residual metrics instrumentation remained after stripping sync/drawers.rs")
     return out
 
 
@@ -922,6 +979,20 @@ def run_selftest() -> int:
     else:
         raise AssertionError("sync stripper accepted unrelated statement inside metrics guard")
 
+    drawers = (sync_rs.parent / "sync/drawers.rs").read_text(encoding="utf-8")
+    assert "METRICS_ENABLED" in drawers and "METRICS_ENABLED" not in strip_metrics_from_sync_drawers_rs(drawers)
+    for bad_drawers in (
+        drawers.replace("      self.global_metrics.add_live(size);\n", "", 1),
+        drawers + "\nself.global_metrics.add_live(size);\n",
+    ):
+        assert bad_drawers != drawers
+        try:
+            strip_metrics_from_sync_drawers_rs(bad_drawers)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("stripper accepted unexpected instrumentation in sync/drawers.rs")
+
     run_judge_selftest(local_rs.parents[3])
     print("check_nometrics_parity.py selftest: OK")
     return 0
@@ -958,7 +1029,7 @@ def run_judge_selftest(repo_root: pathlib.Path) -> None:
 
     hybrid = ("W1[Hybrid]", "nometrics")
     slower = {hybrid: head[hybrid] * 1021 // 1000}
-    assert slower[hybrid] < ROWS[2].ceiling
+    assert slower[hybrid] < ceilings(ROWS)[hybrid]
     assert failures(slower, stripped=stripped | slower) == [(*hybrid, "base")]
     # Unless it has a new ceiling. That says nothing about the other rows, or about the ceiling itself.
     ours = ceilings_of_tree(repo_root)
@@ -1029,6 +1100,7 @@ def main(argv: Sequence[str]) -> int:
         ("local.rs", strip_metrics_from_local_rs),
         ("local/inner.rs", strip_metrics_from_inner_rs),
         ("sync.rs", strip_metrics_from_sync_rs),
+        ("sync/drawers.rs", strip_metrics_from_sync_drawers_rs),
     ):
         path = uninstr_dir / "rarena-allocator" / "src" / "mem" / name
         path.write_text(strip(path.read_text(encoding="utf-8")), encoding="utf-8")
@@ -1055,7 +1127,7 @@ def main(argv: Sequence[str]) -> int:
     }
 
     def out_file(tree: str, row: Row, variant: str) -> pathlib.Path:
-        return work_dir / f"cg.{row.symbol}.{variant}.{tree}.out"
+        return work_dir / f"cg.{row.symbol}{row.flag}.{variant}.{tree}.out"
 
     counts: dict[str, dict[tuple[str, str], int]] = {"head": {}, "stripped": {}, "base": {}}
     counted: dict[str, int] = {}
