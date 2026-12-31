@@ -101,6 +101,11 @@ harness = false
 required-features = ["std", "offset"]
 
 [[bench]]
+name = "icount"
+harness = false
+required-features = ["std", "mem", "offset"]
+
+[[bench]]
 name = "offset_perf"
 harness = false
 required-features = ["std", "offset"]
