@@ -1,4 +1,17 @@
 //! Offset-addressed lock-free and single-threaded arena allocators with persistence support.
+//!
+//! Threads share a [`sync::Arena`], and an [`unsync::Arena`] is for one thread. [`Options`] make
+//! either, in one of these places:
+//!
+//! | Memory     | Constructor                                                    | What it is                                       |
+//! |------------|----------------------------------------------------------------|--------------------------------------------------|
+//! | The heap   | [`Options::alloc`]                                             | One block of the global allocator                |
+//! | The system | `Options::map_anon`                                            | An anonymous memory map                          |
+//! | A file     | `Options::map_mut`, `map`, `map_copy` and `map_copy_read_only` | A map of the file, which can be opened again     |
+//! | Yours      | [`Options::in_slice`]                                          | A slice of any lifetime, which the arena borrows |
+//!
+//! The lifetime of an arena says how long its memory is there. The first three have memory of their
+//! own, so they are an `Arena<'static>`.
 
 mod allocator;
 mod bytes;
@@ -25,7 +38,7 @@ mod tests;
 use core::{mem, num::NonZeroUsize};
 
 pub use crate::page_policy::{HugePageFallback, HugePagePolicy, PreFault};
-pub use allocator::Allocator;
+pub use allocator::{Allocator, Borrows};
 pub use bytes::*;
 pub use contiguous::{
   ContiguousLayout, ContiguousPublished, ContiguousReservation, LayoutPart, MAX_CONTIGUOUS_PARTS,

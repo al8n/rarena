@@ -47,9 +47,9 @@ impl Drop for NewFile<'_> {
 impl Options {
   /// Sets whether to lock the metadata of the arena, `[reserved..data_offset)`, in RAM (`mlock`).
   ///
-  /// Defaults to `false`. Ignored for an arena on the heap and for an anonymous memory map without
-  /// the unified layout, because no metadata lies in the map there. On Windows, every other
-  /// constructor fails with `ErrorKind::Unsupported`.
+  /// Defaults to `false`. Ignored for an arena on the heap or in a slice, and for an anonymous
+  /// memory map without the unified layout, because no metadata lies in a map there. On Windows,
+  /// every other constructor fails with `ErrorKind::Unsupported`.
   #[inline]
   pub const fn with_lock_meta(mut self, lock_meta: bool) -> Self {
     self.lock_meta = lock_meta;
@@ -184,7 +184,7 @@ impl Options {
   ///   `ErrorKind::InvalidInput` for any other.
   ///
   /// An arena over a file has the pages of its file system. Transparent huge pages do nothing there
-  /// on ordinary file systems. The heap has its own pages, too.
+  /// on ordinary file systems. The heap and a slice have their own pages, too.
   ///
   /// [`Allocator::huge_pages`] tells what the arena got.
   #[inline]
@@ -226,7 +226,7 @@ impl Options {
   ///
   /// Explicit huge pages stay in RAM without a lock, and no limit counts them.
   ///
-  /// On Windows and on the heap, creating the arena fails with `ErrorKind::Unsupported`.
+  /// On Windows, on the heap and in a slice, creating the arena fails with `ErrorKind::Unsupported`.
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(

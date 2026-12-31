@@ -1,5 +1,7 @@
 //! The pages of an arena: brought into RAM beforehand, locked there, and huge ones.
 
+use core::mem::MaybeUninit;
+
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 pub(super) use map::{AnonMap, LOCK_ON_WINDOWS, lock, settle_file, unlock, unsupported};
 
@@ -58,6 +60,30 @@ unsafe fn populate(
 /// The range must be valid for writes and in use by nobody else. Any of its bytes can be 0 after
 /// this.
 pub(super) unsafe fn touch(ptr: *mut u8, len: usize) -> Result<(), TouchError> {
+  // SAFETY: The caller allows the write, and does not need the byte that is there.
+  unsafe { touch_each(ptr, len, |byte| byte.write_volatile(0)) }
+}
+
+/// As [`touch`], but no byte changes.
+///
+/// # Safety
+/// The range must be valid for reads and writes, and in use by nobody else.
+pub(super) unsafe fn touch_and_keep(ptr: *mut u8, len: usize) -> Result<(), TouchError> {
+  // SAFETY: The caller allows both. A `MaybeUninit` brings back what it has read, even no value.
+  unsafe {
+    touch_each(ptr, len, |byte| {
+      let byte = byte.cast::<MaybeUninit<u8>>();
+      byte.write_volatile(byte.read_volatile());
+    })
+  }
+}
+
+/// Asks the system for all pages at once, or else calls `write` for a byte in each of them. That has
+/// to be a volatile write, because nobody reads the byte.
+///
+/// # Safety
+/// The range must be valid for writes and in use by nobody else.
+unsafe fn touch_each(ptr: *mut u8, len: usize, write: impl Fn(*mut u8)) -> Result<(), TouchError> {
   #[cfg(all(
     feature = "std",
     any(target_os = "linux", target_os = "android"),
@@ -69,9 +95,8 @@ pub(super) unsafe fn touch(ptr: *mut u8, len: usize) -> Result<(), TouchError> {
   }
 
   for offset in one_in_each_page(ptr, len) {
-    // SAFETY: `offset < len`, and the caller does not need the byte that is there. The write is
-    // volatile because nobody has to read it.
-    unsafe { ptr.add(offset).write_volatile(0) };
+    // SAFETY: `offset < len`.
+    write(unsafe { ptr.add(offset) });
   }
   Ok(())
 }
