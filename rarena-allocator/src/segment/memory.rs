@@ -1,6 +1,6 @@
 use core::{
-  arena::{self, MaybeUninit},
   marker::PhantomData,
+  mem::{self, MaybeUninit},
   ptr::{self, NonNull},
   slice,
 };
@@ -327,10 +327,10 @@ pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
         reserved_zero,
       ) = {
         let hdr = &existing[header_offset..data_offset];
-        if hdr.len() < arena::size_of::<H1>() {
+        if hdr.len() < mem::size_of::<H1>() {
           return Err(invalid_input("file is not in a valid layout"));
         }
-        if arena::size_of::<H1>() == 48 {
+        if mem::size_of::<H1>() == 48 {
           let mut rz = [0u8; 8];
           rz.copy_from_slice(&hdr[40..48]);
           (
@@ -354,7 +354,7 @@ pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
         }
       };
 
-      let expected_header_size = arena::size_of::<H1>() as u32;
+      let expected_header_size = mem::size_of::<H1>() as u32;
       if header_size != expected_header_size {
         return Err(IoError::new(
           ErrorKind::InvalidData,
@@ -435,7 +435,7 @@ pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
         version: FormatVersion::V1,
         freelist: stored_freelist,
         header_offset,
-        header_align: arena::align_of::<H1>(),
+        header_align: mem::align_of::<H1>(),
         data_offset,
         allocated: allocated_usize,
         all_free_head: if freelist_discarded {
@@ -481,7 +481,7 @@ pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
       #[cfg(all(loom, test))]
       let (sentinel, allocated) = {
         let hdr = &existing[header_offset..data_offset];
-        if arena::size_of::<H0>() == 24 {
+        if mem::size_of::<H0>() == 24 {
           (read_u64_ne(hdr, 0), read_u32_ne(hdr, 8) as usize)
         } else {
           let hptr = hdr.as_ptr().cast::<H0>();
@@ -515,7 +515,7 @@ pub(crate) fn validate_existing_bytes<H0: HeaderV0Ops, H1: HeaderV1Ops>(
         version: FormatVersion::V0,
         freelist: stored_freelist,
         header_offset,
-        header_align: arena::align_of::<H0>(),
+        header_align: mem::align_of::<H0>(),
         data_offset,
         allocated,
         all_free_head: SENTINEL_SEGMENT_NODE_OFFSET,
@@ -1226,8 +1226,8 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       return Err(Error::Io(std::io::ErrorKind::Unsupported));
     }
     let header = match opts.format_version() {
-      FormatVersion::V0 => arena::align_of::<H0>(),
-      FormatVersion::V1 => arena::align_of::<H1>(),
+      FormatVersion::V0 => mem::align_of::<H0>(),
+      FormatVersion::V1 => mem::align_of::<H1>(),
     };
     Ok(opts.maximum_alignment().max(header).max(8))
   }
@@ -1499,8 +1499,8 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
         ));
       }
       let hdr_align = match ver {
-        FormatVersion::V0 => arena::align_of::<H0>(),
-        FormatVersion::V1 => arena::align_of::<H1>(),
+        FormatVersion::V0 => mem::align_of::<H0>(),
+        FormatVersion::V1 => mem::align_of::<H1>(),
       };
       (
         ver,
@@ -2264,14 +2264,8 @@ pub(crate) fn header_meta_for_version<H0, H1>(
   let reserved = u64::try_from(reserved).ok()?;
   let (header_offset, prefix_size) = if unify {
     let (align, size) = match version {
-      FormatVersion::V0 => (
-        arena::align_of::<H0>() as u64,
-        arena::size_of::<H0>() as u64,
-      ),
-      FormatVersion::V1 => (
-        arena::align_of::<H1>() as u64,
-        arena::size_of::<H1>() as u64,
-      ),
+      FormatVersion::V0 => (mem::align_of::<H0>() as u64, mem::size_of::<H0>() as u64),
+      FormatVersion::V1 => (mem::align_of::<H1>() as u64, mem::size_of::<H1>() as u64),
     };
     let header_offset = reserved
       .checked_next_multiple_of(align)?

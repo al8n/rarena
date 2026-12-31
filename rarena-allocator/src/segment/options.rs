@@ -1,4 +1,4 @@
-use core::{arena::MaybeUninit, ptr::NonNull};
+use core::{mem::MaybeUninit, ptr::NonNull};
 
 use super::{AnySegment, Borrows, Error, PreFault, memory::header_meta_for_version};
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -558,7 +558,7 @@ impl SegmentOptions {
   /// ## Example
   ///
   /// ```rust
-  /// use core::arena::MaybeUninit;
+  /// use core::mem::MaybeUninit;
   /// use rarena_allocator::segment::{AnySegment, SegmentOptions, Segment};
   ///
   /// let mut memory = [MaybeUninit::<u8>::uninit(); 4096];

@@ -13,7 +13,7 @@ fn aligned_pointer_offset<T>(base: *const u8, offset: usize, capacity: usize) ->
     align_offset_for_base::<T>(base, offset).expect("aligned offset exceeds arena range") as usize;
   assert!(
     aligned
-      .checked_add(arena::size_of::<T>())
+      .checked_add(mem::size_of::<T>())
       .is_some_and(|end| end <= capacity),
     "aligned pointer out of bounds"
   );
@@ -22,7 +22,7 @@ fn aligned_pointer_offset<T>(base: *const u8, offset: usize, capacity: usize) ->
 
 macro_rules! impl_bytes_utils_for_allocator {
   ($this:ident::$from:ident($ty:ident, $offset:ident)) => {{
-    const SIZE: usize = core::arena::size_of::<$ty>();
+    const SIZE: usize = core::mem::size_of::<$ty>();
 
     let allocated = $this.allocated();
     if $offset.checked_add(SIZE).is_none_or(|end| end > allocated) {
@@ -39,7 +39,7 @@ macro_rules! impl_bytes_utils_for_allocator {
     Ok($ty::$from(buf.try_into().unwrap()))
   }};
   (unsafe $this:ident::$from:ident($ty:ident, $offset:ident)) => {{
-    const SIZE: usize = core::arena::size_of::<$ty>();
+    const SIZE: usize = core::mem::size_of::<$ty>();
 
     // SAFETY: Caller guarantees `$offset..$offset + SIZE` is in-bounds, initialized, and race-free.
     let buf = unsafe {
@@ -546,7 +546,7 @@ pub trait AnySegment: sealed::Sealed {
       return core::ptr::null();
     }
     assert!(
-      !self.is_ondisk() || core::arena::align_of::<T>() <= self.effective_page_align_cap(),
+      !self.is_ondisk() || core::mem::align_of::<T>() <= self.effective_page_align_cap(),
       "alignment exceeds file-backed page alignment"
     );
 
@@ -570,7 +570,7 @@ pub trait AnySegment: sealed::Sealed {
       return NonNull::dangling();
     }
     assert!(
-      !self.is_ondisk() || core::arena::align_of::<T>() <= self.effective_page_align_cap(),
+      !self.is_ondisk() || core::mem::align_of::<T>() <= self.effective_page_align_cap(),
       "alignment exceeds file-backed page alignment"
     );
 

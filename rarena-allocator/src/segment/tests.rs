@@ -56,7 +56,7 @@ macro_rules! common_unit_tests {
     type Header = $header:ty;
     type SegmentNode = $segment_node:ty;
   }) => {
-    const MAX_SEGMENT_NODE_SIZE: u32 = (arena::size_of::<$segment_node>() * 2 - 1) as u32;
+    const MAX_SEGMENT_NODE_SIZE: u32 = (mem::size_of::<$segment_node>() * 2 - 1) as u32;
 
     #[test]
     fn test_construct_with_small_capacity_vec() {
@@ -586,8 +586,8 @@ macro_rules! common_unit_tests {
           }
         }
 
-        assert_eq!(core::arena::size_of::<$header>(), 24);
-        assert_eq!(core::arena::align_of::<$header>(), 8);
+        assert_eq!(core::mem::size_of::<$header>(), 24);
+        assert_eq!(core::mem::align_of::<$header>(), 8);
 
         for version in [
           $crate::segment::FormatVersion::V0,
@@ -804,7 +804,7 @@ macro_rules! common_unit_tests {
           unsafe { fill.detach() };
           drop(fill);
 
-          let node_size = core::arena::size_of::<$segment_node>() as u32;
+          let node_size = core::mem::size_of::<$segment_node>() as u32;
           let aligned1 = $crate::segment::align_offset::<$segment_node>(block_off);
           let overhead1 = aligned1 - block_off + node_size;
           let data1_off = aligned1 + node_size;
@@ -3220,8 +3220,8 @@ pub(crate) mod reuse {
       backing: usize,
       while_live: impl FnOnce(),
     ) {
-      let size = arena::size_of::<T>() + self.extra();
-      let offset = start.next_multiple_of(arena::align_of::<T>());
+      let size = mem::size_of::<T>() + self.extra();
+      let offset = start.next_multiple_of(mem::align_of::<T>());
       let capacity = match self {
         Self::Aligned => start + backing - offset,
         Self::Bytes | Self::Typed => size,
@@ -3270,8 +3270,8 @@ pub(crate) mod reuse {
     freelist: Freelist,
     request: Request,
   ) {
-    let padding = DATA.next_multiple_of(arena::align_of::<T>()) - DATA;
-    let reservation = padding + arena::size_of::<T>() + request.extra();
+    let padding = DATA.next_multiple_of(mem::align_of::<T>()) - DATA;
+    let reservation = padding + mem::size_of::<T>() + request.extra();
     for split in [false, true] {
       let arena = OPTIONS
         .with_freelist(freelist)
@@ -3734,9 +3734,9 @@ pub(crate) mod reuse {
       // inside uninitialized payload bytes, matching allocator_api2 deallocation.
       let _pad = arena.alloc_bytes(1).unwrap();
       // SAFETY: `MaybeUninit<[u8; 64]>` has no destructor and requires no initialization.
-      let mut slot = unsafe { arena.alloc::<core::arena::MaybeUninit<[u8; 64]>>() }.unwrap();
+      let mut slot = unsafe { arena.alloc::<core::mem::MaybeUninit<[u8; 64]>>() }.unwrap();
       let slot_offset = slot.offset();
-      slot.write(core::arena::MaybeUninit::uninit());
+      slot.write(core::mem::MaybeUninit::uninit());
       let _fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
       drop(slot);
 
@@ -3756,8 +3756,7 @@ pub(crate) mod reuse {
     drop(dirty);
     let start = arena.data_offset();
     assert_eq!(arena.allocated(), start);
-    let end =
-      start.next_multiple_of(arena::align_of::<T>()) + arena::size_of::<T>() + request.extra();
+    let end = start.next_multiple_of(mem::align_of::<T>()) + mem::size_of::<T>() + request.extra();
     request.check::<A, T>(arena, start, end - start, || {
       assert_eq!(arena.allocated(), end)
     });
@@ -3888,9 +3887,9 @@ pub(crate) mod reuse {
         + arena
           .raw_ptr()
           .wrapping_add(start)
-          .align_offset(arena::align_of::<Align16>());
+          .align_offset(mem::align_of::<Align16>());
       assert_eq!(bytes.offset(), expected);
-      assert!(bytes.capacity() >= arena::size_of::<Align16>());
+      assert!(bytes.capacity() >= mem::size_of::<Align16>());
       assert!(bytes.as_ptr().cast::<Align16>().is_aligned());
 
       // SAFETY: The aligned value and its padding lie within the live backing range.
@@ -3961,7 +3960,7 @@ pub(crate) mod reuse {
     use core::alloc::Layout;
 
     let layout = Layout::from_size_align(32, 8).unwrap();
-    let header = arena::size_of::<[u32; 2]>();
+    let header = mem::size_of::<[u32; 2]>();
     let available = header + layout.size() + layout.align() - 1 + 5;
     for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
       let arena = OPTIONS
@@ -4037,22 +4036,22 @@ pub(crate) fn alloc_offset_and_size<A: AnySegment>(a: A) {
   }
 
   let offset = a.data_offset();
-  let alignment = arena::align_of::<Meta>();
+  let alignment = mem::align_of::<Meta>();
   let meta_offset = offset + a.raw_ptr().wrapping_add(offset).align_offset(alignment);
-  let meta_end = meta_offset + arena::size_of::<Meta>();
+  let meta_end = meta_offset + mem::size_of::<Meta>();
 
   let meta = unsafe { a.alloc::<Meta>().unwrap() };
   assert_eq!(meta.offset(), meta_offset);
   assert_eq!(meta.capacity() + meta.offset(), meta_end);
 
   let head = a
-    .alloc_aligned_bytes::<Node<u64>>(20 * arena::size_of::<Link>() as u32)
+    .alloc_aligned_bytes::<Node<u64>>(20 * mem::size_of::<Link>() as u32)
     .unwrap();
   let head_offset = meta_end
     + a
       .raw_ptr()
       .wrapping_add(meta_end)
-      .align_offset(arena::align_of::<Node<u64>>());
+      .align_offset(mem::align_of::<Node<u64>>());
   assert_eq!(head.offset(), head_offset);
 }
 
@@ -5297,7 +5296,7 @@ mod persisted_freelist {
       // SAFETY: Fresh exclusive temporary file for this test.
       let arena = unsafe { opts.map_mut::<A, _>(&path) }.unwrap();
       assert!(arena.is_ondisk());
-      assert!(arena.page_size() < arena::align_of::<OverPageAligned>());
+      assert!(arena.page_size() < mem::align_of::<OverPageAligned>());
 
       assert!(matches!(
         arena.alloc_aligned_bytes::<OverPageAlignedZst>(16),
@@ -6574,9 +6573,9 @@ pub(crate) fn alloc_aligned_slow_path<A: AnySegment>(l: A, max_segment_node_size
   // Allocate aligned bytes from segments (slow path)
   for i in (1..=5).rev() {
     let size = i * 50 - max_segment_node_size;
-    if size > arena::size_of::<u32>() as u32 {
+    if size > mem::size_of::<u32>() as u32 {
       // Use small enough size that fits in segment after alignment
-      let alloc_size = (size / 2).min(size - arena::size_of::<u32>() as u32);
+      let alloc_size = (size / 2).min(size - mem::size_of::<u32>() as u32);
       if alloc_size > 0 {
         let _ = l.alloc_aligned_bytes::<u32>(alloc_size);
       }
@@ -6688,7 +6687,7 @@ pub(crate) fn bytes_align_and_put<A: AnySegment>(a: A) {
   // Test align_to
   let ptr = buf.align_to::<u64>().unwrap();
   assert_ne!(ptr.as_ptr().addr(), 0);
-  assert_eq!(ptr.as_ptr() as usize % arena::align_of::<u64>(), 0);
+  assert_eq!(ptr.as_ptr() as usize % mem::align_of::<u64>(), 0);
 
   // Test put
   let val = unsafe { buf.put::<u64>(0xDEADBEEF).unwrap() };

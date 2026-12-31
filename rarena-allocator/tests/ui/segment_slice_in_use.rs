@@ -1,6 +1,6 @@
 //! Nobody reads the slice while a handle of its arena is there.
 
-use core::arena::MaybeUninit;
+use core::mem::MaybeUninit;
 use rarena_allocator::segment::{SegmentOptions, Segment, LocalSegment};
 
 fn main() {

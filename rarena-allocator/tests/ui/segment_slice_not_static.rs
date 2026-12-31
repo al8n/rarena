@@ -1,6 +1,6 @@
 //! An arena cannot say that it lives longer than its slice.
 
-use core::arena::MaybeUninit;
+use core::mem::MaybeUninit;
 use rarena_allocator::segment::{Error, SegmentOptions, Segment, LocalSegment};
 
 fn lent(memory: &mut [MaybeUninit<u8>]) -> Result<LocalSegment<'static>, Error> {

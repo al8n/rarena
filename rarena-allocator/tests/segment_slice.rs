@@ -2,7 +2,7 @@
 
 //! Arenas in a slice that the caller lends.
 
-use std::{arena::MaybeUninit, fmt::Debug, ops::Range};
+use std::{fmt::Debug, mem::MaybeUninit, ops::Range};
 
 use rarena_allocator::segment::{
   AnySegment, Borrows, Buffer, Error, Freelist, LocalSegment, PreFault, PublishedSpan,

@@ -31,7 +31,7 @@ pub(crate) struct NewFile<'a>(Option<&'a Path>);
 
 impl NewFile<'_> {
   pub(crate) fn keep(self) {
-    core::arena::forget(self);
+    core::mem::forget(self);
   }
 }
 

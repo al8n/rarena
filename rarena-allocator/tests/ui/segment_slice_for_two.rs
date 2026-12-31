@@ -1,6 +1,6 @@
 //! A slice has room for one arena at a time.
 
-use core::arena::MaybeUninit;
+use core::mem::MaybeUninit;
 use rarena_allocator::segment::{SegmentOptions, Segment, LocalSegment};
 
 fn main() {

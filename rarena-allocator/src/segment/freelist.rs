@@ -36,12 +36,12 @@ pub(crate) struct NodeV1 {
 }
 
 const _: () = {
-  assert!(arena::size_of::<NodeV1>() == 16);
-  assert!(arena::align_of::<NodeV1>() == 8);
-  assert!(arena::offset_of!(NodeV1, total_size) == 0);
-  assert!(arena::offset_of!(NodeV1, prev_and_lead) == 4);
-  assert!(arena::offset_of!(NodeV1, next_all) == 8);
-  assert!(arena::offset_of!(NodeV1, next_bin) == 12);
+  assert!(mem::size_of::<NodeV1>() == 16);
+  assert!(mem::align_of::<NodeV1>() == 8);
+  assert!(mem::offset_of!(NodeV1, total_size) == 0);
+  assert!(mem::offset_of!(NodeV1, prev_and_lead) == 4);
+  assert!(mem::offset_of!(NodeV1, next_all) == 8);
+  assert!(mem::offset_of!(NodeV1, next_bin) == 12);
 };
 
 impl NodeV1 {
@@ -913,8 +913,7 @@ fn merge_neighbours_v1<H: V1HeaderOps>(
     stack = node.next_all;
     let end = node_off + node.total_size;
     // A released span may belong to another thread at once, so nothing here touches it again.
-    if arena::replace(&mut is_highest, false)
-      && header.try_release_tail(node_off - node.lead(), end)
+    if mem::replace(&mut is_highest, false) && header.try_release_tail(node_off - node.lead(), end)
     {
       continue;
     }

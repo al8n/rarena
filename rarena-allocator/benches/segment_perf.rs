@@ -316,7 +316,7 @@ fn verify_o2_reads(
     // `TowerSlot[0]`, and `node.key_off` / `node.val_off` point to initialized key and value tags.
     let (node_tag, height, tower0_tag, key_tag, val_tag) = unsafe {
       let node = &*base.add(node_off as usize).cast::<SklNode>();
-      let tower_off = node_off + core::arena::size_of::<SklNode>() as u32;
+      let tower_off = node_off + core::mem::size_of::<SklNode>() as u32;
       (
         node.tag,
         node.height,
@@ -507,7 +507,7 @@ fn insert_o2_v0_3way<const CORRUPT: bool>(
         .alloc_aligned_bytes::<SklNode>(spec.height * 8)
         .map_err(|e| err_alloc("O2 v0 node", e))?;
       let node_off = nb.offset() as u32;
-      let tower_off = node_off + core::arena::size_of::<SklNode>() as u32;
+      let tower_off = node_off + core::mem::size_of::<SklNode>() as u32;
       let tower0_tag = spec.tag ^ ((spec.height as u64) << 32) ^ O2_TOWER_XOR;
       // SAFETY: Exclusive aligned node+tower span (`32 + height * 8`).
       unsafe {

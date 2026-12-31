@@ -1,5 +1,5 @@
 use core::{
-  arena::{self, MaybeUninit},
+  mem::{self, MaybeUninit},
   ptr::{self, NonNull},
   slice,
 };
@@ -93,8 +93,8 @@ impl ContiguousLayout {
   /// Appends a typed part sized and aligned for `T`.
   #[inline(always)]
   pub const fn push_typed<T>(self) -> Result<(Self, usize), LayoutError> {
-    let size = arena::size_of::<T>();
-    let align = arena::align_of::<T>();
+    let size = mem::size_of::<T>();
+    let align = mem::align_of::<T>();
     if size > u32::MAX as usize || align > u32::MAX as usize {
       return Err(LayoutError::SizeOverflow);
     }
@@ -104,11 +104,11 @@ impl ContiguousLayout {
   /// Appends a typed slice part for `len` contiguous elements of `T`.
   #[inline(always)]
   pub const fn push_slice<T>(self, len: u32) -> Result<(Self, usize), LayoutError> {
-    let elem_size = arena::size_of::<T>();
+    let elem_size = mem::size_of::<T>();
     if elem_size == 0 {
       return Err(LayoutError::ZeroSizedElement);
     }
-    let align = arena::align_of::<T>();
+    let align = mem::align_of::<T>();
     if elem_size > u32::MAX as usize || align > u32::MAX as usize {
       return Err(LayoutError::SizeOverflow);
     }
@@ -307,8 +307,8 @@ impl<'a, A: AnySegment> ContiguousReservation<'a, A> {
     let Some(part) = self.layout.part(idx) else {
       return Err(LayoutError::PartOutOfBounds { index: idx, count });
     };
-    let actual_size = arena::size_of::<T>();
-    let actual_align = arena::align_of::<T>();
+    let actual_size = mem::size_of::<T>();
+    let actual_align = mem::align_of::<T>();
     if actual_size != part.size as usize
       || actual_align > part.align as usize
       || !(part.rel_offset as usize).is_multiple_of(actual_align)
@@ -346,7 +346,7 @@ impl<'a, A: AnySegment> ContiguousReservation<'a, A> {
     &mut self,
     idx: usize,
   ) -> Result<&mut [MaybeUninit<T>], LayoutError> {
-    let actual_size = arena::size_of::<T>();
+    let actual_size = mem::size_of::<T>();
     if actual_size == 0 {
       return Err(LayoutError::ZeroSizedElement);
     }
@@ -354,7 +354,7 @@ impl<'a, A: AnySegment> ContiguousReservation<'a, A> {
     let Some(part) = self.layout.part(idx) else {
       return Err(LayoutError::PartOutOfBounds { index: idx, count });
     };
-    let actual_align = arena::align_of::<T>();
+    let actual_align = mem::align_of::<T>();
     if !(part.size as usize).is_multiple_of(actual_size)
       || actual_align > part.align as usize
       || !(part.rel_offset as usize).is_multiple_of(actual_align)
@@ -420,7 +420,7 @@ impl<'a, A: AnySegment> ContiguousReservation<'a, A> {
   #[inline(always)]
   pub fn commit(self) -> ContiguousPublished {
     let published = self.build_published(self.meta.memory_size, None);
-    core::arena::forget(self);
+    core::mem::forget(self);
     published
   }
 
@@ -457,7 +457,7 @@ impl<'a, A: AnySegment> ContiguousReservation<'a, A> {
       self.meta.memory_size
     };
     let published = self.build_published(memory_size, Some(actual_last_len));
-    core::arena::forget(self);
+    core::mem::forget(self);
     Ok(published)
   }
 }

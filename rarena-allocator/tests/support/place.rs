@@ -2,7 +2,7 @@
 
 #![allow(dead_code, reason = "no test uses all of it")]
 
-use core::{arena::MaybeUninit, cell::RefCell, ptr::NonNull, slice};
+use core::{cell::RefCell, mem::MaybeUninit, ptr::NonNull, slice};
 use std::alloc::{Layout, alloc, dealloc};
 
 use rarena_allocator::segment::{Borrows, Error, FormatVersion, SegmentOptions};

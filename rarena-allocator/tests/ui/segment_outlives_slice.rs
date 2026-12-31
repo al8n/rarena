@@ -1,6 +1,6 @@
 //! Nothing with a handle of an arena outlives the slice that the arena has borrowed.
 
-use core::{arena::MaybeUninit, num::NonZeroU32};
+use core::{mem::MaybeUninit, num::NonZeroU32};
 use rarena_allocator::segment::{AnySegment, SegmentOptions, Segment, LocalSegment};
 
 fn main() {

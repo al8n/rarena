@@ -1,6 +1,6 @@
 //! The pages of an arena: brought into RAM beforehand, locked there, and huge ones.
 
-use core::arena::MaybeUninit;
+use core::mem::MaybeUninit;
 
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 pub(super) use map::{AnonMap, LOCK_ON_WINDOWS, lock, settle_file, unlock, unsupported};

@@ -410,7 +410,7 @@ impl SubBumpState {
       return Err(Error::ReadOnly);
     }
     let size = aligned_bytes_size::<T>(arena, extra)?;
-    let align_usize = arena::align_of::<T>();
+    let align_usize = mem::align_of::<T>();
     if arena.is_ondisk() && align_usize > arena.effective_page_align_cap() {
       return Err(Error::InsufficientSpace {
         requested: size,

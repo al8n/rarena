@@ -72,7 +72,7 @@ impl<T, A: AnySegment> Owned<T, A> {
   /// Writes `value` directly into the arena slot, dropping any previously written value first.
   #[inline]
   pub fn write(&mut self, value: T) {
-    if self.initialized && arena::needs_drop::<T>() {
+    if self.initialized && mem::needs_drop::<T>() {
       self.initialized = false;
       // SAFETY: `self.ptr` holds an initialized `T` exclusively owned by `self`.
       unsafe { ptr::drop_in_place(self.ptr.as_ptr()) };
@@ -126,7 +126,7 @@ impl<T, A: AnySegment> Drop for Owned<T, A> {
       return;
     }
 
-    if self.initialized && arena::needs_drop::<T>() {
+    if self.initialized && mem::needs_drop::<T>() {
       self.initialized = false;
       // SAFETY: `self.ptr` holds an initialized `T` exclusively owned by `self`.
       unsafe { ptr::drop_in_place(self.ptr.as_ptr()) };
@@ -180,7 +180,7 @@ impl<T, A: AnySegment> crate::segment::Buffer for RefMut<'_, T, A> {
   /// and does not deallocate the backing range.
   ///
   /// # Safety
-  /// If `core::arena::needs_drop::<T>()` is `true`, the caller becomes responsible for dropping
+  /// If `core::mem::needs_drop::<T>()` is `true`, the caller becomes responsible for dropping
   /// the value before the arena is dropped.
   #[inline]
   unsafe fn detach(&mut self) {
@@ -208,7 +208,7 @@ impl<'a, T, A: AnySegment> RefMut<'a, T, A> {
   /// Writes `value` directly into the arena slot, dropping any previously written value first.
   #[inline]
   pub fn write(&mut self, value: T) {
-    if self.initialized && arena::needs_drop::<T>() {
+    if self.initialized && mem::needs_drop::<T>() {
       self.initialized = false;
       // SAFETY: `self.ptr` holds an initialized `T` exclusively owned by `self`.
       unsafe { ptr::drop_in_place(self.ptr.as_ptr()) };
@@ -303,7 +303,7 @@ impl<T, A: AnySegment> Drop for RefMut<'_, T, A> {
       return;
     }
 
-    if self.initialized && arena::needs_drop::<T>() {
+    if self.initialized && mem::needs_drop::<T>() {
       self.initialized = false;
       // SAFETY: `self.ptr` holds an initialized `T` exclusively owned by `self`.
       unsafe { ptr::drop_in_place(self.ptr.as_ptr()) };

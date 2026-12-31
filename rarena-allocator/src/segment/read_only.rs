@@ -38,7 +38,7 @@ macro_rules! ro_get_endian {
     #[doc = " byte order at `offset`."]
     #[inline]
     pub fn $name(&self, offset: usize) -> Result<$ty, Error> {
-      const SIZE: usize = core::arena::size_of::<$ty>();
+      const SIZE: usize = core::mem::size_of::<$ty>();
       let allocated = self.arena.allocated();
       if offset.checked_add(SIZE).is_none_or(|end| end > allocated) {
         return Err(Error::OutOfBounds { offset, allocated });

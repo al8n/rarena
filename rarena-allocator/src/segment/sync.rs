@@ -1,7 +1,7 @@
 use core::{
-  arena::{self, MaybeUninit},
   fmt,
   marker::PhantomData,
+  mem::{self, MaybeUninit},
   ptr::{self, NonNull},
   slice,
 };
@@ -35,7 +35,7 @@ type Memory = super::memory::Memory<
   crossbeam_utils::CachePadded<AtomicU64>,
 >;
 
-const SEGMENT_NODE_SIZE: usize = arena::size_of::<SegmentNode>();
+const SEGMENT_NODE_SIZE: usize = mem::size_of::<SegmentNode>();
 const REMOVED_SEGMENT_NODE: u32 = 0;
 
 mod sealed {
@@ -70,29 +70,29 @@ mod sealed {
 
   #[cfg(not(all(loom, test)))]
   const _: () = {
-    assert!(arena::size_of::<SegmentNode>() == 8);
-    assert!(arena::align_of::<SegmentNode>() == 8);
-    assert!(arena::size_of::<HeaderV0>() == 24);
-    assert!(arena::align_of::<HeaderV0>() == 8);
-    assert!(arena::offset_of!(HeaderV0, sentinel) == 0);
-    assert!(arena::offset_of!(HeaderV0, allocated) == 8);
-    assert!(arena::offset_of!(HeaderV0, min_segment_size) == 12);
-    assert!(arena::offset_of!(HeaderV0, discarded) == 16);
-    assert!(arena::offset_of!(HeaderV0, _pad) == 20);
+    assert!(mem::size_of::<SegmentNode>() == 8);
+    assert!(mem::align_of::<SegmentNode>() == 8);
+    assert!(mem::size_of::<HeaderV0>() == 24);
+    assert!(mem::align_of::<HeaderV0>() == 8);
+    assert!(mem::offset_of!(HeaderV0, sentinel) == 0);
+    assert!(mem::offset_of!(HeaderV0, allocated) == 8);
+    assert!(mem::offset_of!(HeaderV0, min_segment_size) == 12);
+    assert!(mem::offset_of!(HeaderV0, discarded) == 16);
+    assert!(mem::offset_of!(HeaderV0, _pad) == 20);
 
-    assert!(arena::size_of::<HeaderV1>() == 48);
-    assert!(arena::align_of::<HeaderV1>() == 8);
-    assert!(arena::offset_of!(HeaderV1, allocated) == 0);
-    assert!(arena::offset_of!(HeaderV1, min_segment_size) == 4);
-    assert!(arena::offset_of!(HeaderV1, discarded) == 8);
-    assert!(arena::offset_of!(HeaderV1, all_free_head) == 12);
-    assert!(arena::offset_of!(HeaderV1, freelist_count) == 16);
-    assert!(arena::offset_of!(HeaderV1, freelist_bytes) == 20);
-    assert!(arena::offset_of!(HeaderV1, state_flags) == 24);
-    assert!(arena::offset_of!(HeaderV1, header_size) == 28);
-    assert!(arena::offset_of!(HeaderV1, data_offset) == 32);
-    assert!(arena::offset_of!(HeaderV1, page_alignment_cap) == 36);
-    assert!(arena::offset_of!(HeaderV1, reserved_zero) == 40);
+    assert!(mem::size_of::<HeaderV1>() == 48);
+    assert!(mem::align_of::<HeaderV1>() == 8);
+    assert!(mem::offset_of!(HeaderV1, allocated) == 0);
+    assert!(mem::offset_of!(HeaderV1, min_segment_size) == 4);
+    assert!(mem::offset_of!(HeaderV1, discarded) == 8);
+    assert!(mem::offset_of!(HeaderV1, all_free_head) == 12);
+    assert!(mem::offset_of!(HeaderV1, freelist_count) == 16);
+    assert!(mem::offset_of!(HeaderV1, freelist_bytes) == 20);
+    assert!(mem::offset_of!(HeaderV1, state_flags) == 24);
+    assert!(mem::offset_of!(HeaderV1, header_size) == 28);
+    assert!(mem::offset_of!(HeaderV1, data_offset) == 32);
+    assert!(mem::offset_of!(HeaderV1, page_alignment_cap) == 36);
+    assert!(mem::offset_of!(HeaderV1, reserved_zero) == 40);
   };
 
   impl HeaderV0Ops for HeaderV0 {
@@ -161,7 +161,7 @@ mod sealed {
         freelist_count: AtomicU32::new(0),
         freelist_bytes: AtomicU32::new(0),
         state_flags: AtomicU32::new(0),
-        header_size: arena::size_of::<Self>() as u32,
+        header_size: mem::size_of::<Self>() as u32,
         data_offset,
         page_alignment_cap,
         reserved_zero: [0; 8],
@@ -703,7 +703,7 @@ impl AnySegment for Segment<'_> {
       return Err(Error::ReadOnly);
     }
     let size = aligned_bytes_size::<T>(self, 0)?;
-    let align_usize = arena::align_of::<T>();
+    let align_usize = mem::align_of::<T>();
     if self.flag.contains(MemoryFlags::ON_DISK)
       && align_usize > self.effective_page_align_cap as usize
     {
@@ -736,7 +736,7 @@ impl AnySegment for Segment<'_> {
       return Err(Error::ReadOnly);
     }
     let total = aligned_bytes_size::<T>(self, size)?;
-    let align_usize = arena::align_of::<T>();
+    let align_usize = mem::align_of::<T>();
     if self.flag.contains(MemoryFlags::ON_DISK)
       && align_usize > self.effective_page_align_cap as usize
     {
@@ -1256,7 +1256,7 @@ impl Segment<'_> {
     let off = offset as usize;
     assert!(
       off >= self.data_offset as usize
-        && off.is_multiple_of(arena::align_of::<SegmentNode>())
+        && off.is_multiple_of(mem::align_of::<SegmentNode>())
         && off
           .checked_add(SEGMENT_NODE_SIZE)
           .is_some_and(|end| end <= self.cap as usize)
@@ -1510,7 +1510,7 @@ impl FreelistGuard<'_> {
     let off = offset as usize;
     assert!(
       off >= self.arena.data_offset as usize
-        && off.is_multiple_of(arena::align_of::<SegmentNode>())
+        && off.is_multiple_of(mem::align_of::<SegmentNode>())
         && off
           .checked_add(SEGMENT_NODE_SIZE)
           .is_some_and(|end| end <= self.arena.cap as usize)

@@ -66,7 +66,7 @@ fn over_page_aligned_typed_allocation_rejected_on_disk() {
   }
   .unwrap();
   assert!(arena.is_ondisk());
-  assert!(arena.page_size() < arena::align_of::<OverPageAligned>());
+  assert!(arena.page_size() < mem::align_of::<OverPageAligned>());
   // SAFETY: Over-page-aligned type fails validation before touching storage.
   assert!(matches!(
     unsafe { arena.alloc::<OverPageAligned>() },
@@ -781,7 +781,7 @@ mod loom_freelist {
           .with_freelist(freelist)
           .alloc::<Segment<'static>>()
           .unwrap();
-        let align = arena::align_of::<SegmentNode>() as u32;
+        let align = mem::align_of::<SegmentNode>() as u32;
         let block_size = 120 + NODE;
         let base_fill = arena.remaining() as u32 - block_size - 8;
         let block_start = (arena.allocated() as u32 + base_fill) & !(align - 1);
@@ -791,7 +791,7 @@ mod loom_freelist {
         unsafe { fill.detach() };
         drop(fill);
         let block = arena.alloc_bytes_owned(block_size).unwrap();
-        assert_eq!(block.buffer_offset() % arena::align_of::<SegmentNode>(), 0);
+        assert_eq!(block.buffer_offset() % mem::align_of::<SegmentNode>(), 0);
         let tail = arena.alloc_bytes_owned(arena.remaining() as u32).unwrap();
         assert_eq!(arena.remaining(), 0);
         // Saturate discarded ahead of the race so freelist insertion avoids CAS branches.
@@ -831,7 +831,7 @@ mod loom_freelist {
           .with_freelist(freelist)
           .alloc::<Segment<'static>>()
           .unwrap();
-        let align = arena::align_of::<SegmentNode>() as u32;
+        let align = mem::align_of::<SegmentNode>() as u32;
         let block_a_size = 56 + NODE;
         let base_fill = arena.remaining() as u32 - block_a_size - 32;
         let block_a_start = (arena.allocated() as u32 + base_fill) & !(align - 1);
@@ -841,10 +841,7 @@ mod loom_freelist {
         unsafe { fill.detach() };
         drop(fill);
         let block_a = arena.alloc_bytes_owned(block_a_size).unwrap();
-        assert_eq!(
-          block_a.buffer_offset() % arena::align_of::<SegmentNode>(),
-          0
-        );
+        assert_eq!(block_a.buffer_offset() % mem::align_of::<SegmentNode>(), 0);
         let tail_b_len = arena.remaining() as u32;
         let tail_b = arena.alloc_bytes_owned(tail_b_len).unwrap();
         assert_eq!(arena.remaining(), 0);
@@ -886,7 +883,7 @@ mod loom_freelist {
           .with_freelist(freelist)
           .alloc::<Segment<'static>>()
           .unwrap();
-        let align = arena::align_of::<SegmentNode>() as u32;
+        let align = mem::align_of::<SegmentNode>() as u32;
         let block_size = 56 + NODE;
         let pad_len = (align - (arena.allocated() as u32 % align)) % align;
         if pad_len > 0 {
@@ -895,7 +892,7 @@ mod loom_freelist {
           unsafe { pad.detach() };
         }
         let block = arena.alloc_bytes_owned(block_size).unwrap();
-        assert_eq!(block.buffer_offset() % arena::align_of::<SegmentNode>(), 0);
+        assert_eq!(block.buffer_offset() % mem::align_of::<SegmentNode>(), 0);
         let mut fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
         // SAFETY: Keep the tail live so `block` cannot roll back the bump cursor.
         unsafe { fill.detach() };
@@ -1023,7 +1020,7 @@ mod loom_freelist {
           .with_freelist(freelist)
           .alloc::<Segment<'static>>()
           .unwrap();
-        let align = arena::align_of::<SegmentNode>() as u32;
+        let align = mem::align_of::<SegmentNode>() as u32;
         let pad_len = (align - (arena.allocated() as u32 % align)) % align;
         if pad_len > 0 {
           let mut pad = arena.alloc_bytes(pad_len).unwrap();
@@ -1031,7 +1028,7 @@ mod loom_freelist {
           unsafe { pad.detach() };
         }
         let big = arena.alloc_bytes_owned(248 + NODE).unwrap();
-        assert_eq!(big.buffer_offset() % arena::align_of::<SegmentNode>(), 0);
+        assert_eq!(big.buffer_offset() % mem::align_of::<SegmentNode>(), 0);
         let sep_len = arena.remaining() as u32 - 64;
         let mut sep = arena.alloc_bytes(sep_len).unwrap();
         // SAFETY: Keep the separator live so `big` stays non-tail while `tail` rolls back.

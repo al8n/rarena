@@ -1,4 +1,4 @@
-use core::{arena::MaybeUninit, num::NonZeroUsize, ptr, slice};
+use core::{mem::MaybeUninit, num::NonZeroUsize, ptr, slice};
 
 use super::{AnySegment, InsufficientData, InsufficientSpace, Meta, sub_bump::SubBumpState};
 
@@ -557,7 +557,7 @@ impl<'a, A: AnySegment> VacantBuffer<'a, A> {
       memory_offset: self.meta.memory_offset,
       memory_size: self.meta.memory_size,
     };
-    core::arena::forget(self);
+    core::mem::forget(self);
     span
   }
 
@@ -584,7 +584,7 @@ impl<'a, A: AnySegment> VacantBuffer<'a, A> {
       memory_offset: self.meta.memory_offset,
       memory_size,
     };
-    core::arena::forget(self);
+    core::mem::forget(self);
     span
   }
 

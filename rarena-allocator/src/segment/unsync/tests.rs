@@ -63,7 +63,7 @@ fn over_page_aligned_typed_allocation_rejected_on_disk() {
   }
   .unwrap();
   assert!(arena.is_ondisk());
-  assert!(arena.page_size() < arena::align_of::<OverPageAligned>());
+  assert!(arena.page_size() < mem::align_of::<OverPageAligned>());
   // SAFETY: Over-page-aligned type fails validation before touching storage.
   assert!(matches!(
     unsafe { arena.alloc::<OverPageAligned>() },
