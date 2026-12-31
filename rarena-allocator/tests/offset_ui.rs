@@ -6,8 +6,19 @@
   not(coverage)
 ))]
 
+//! One file for each kind of mistake that the compiler catches.
+
 #[test]
-fn offset_sub_bump_not_sync_ui_test() {
+fn the_compiler_explains_the_mistake() {
   let t = trybuild::TestCases::new();
-  t.compile_fail("tests/ui/offset_sub_bump_not_sync.rs");
+  for name in [
+    "offset_outlives_slice",
+    "offset_slice_for_two",
+    "offset_slice_in_use",
+    "offset_slice_not_static",
+    "offset_sub_bump_not_sync",
+    "offset_unsync_not_send_sync",
+  ] {
+    t.compile_fail(format!("tests/ui/{name}.rs"));
+  }
 }

@@ -1,11 +1,12 @@
 #![allow(dead_code)]
 
 use super::*;
+use crate::offset::tests::place::AllocIn;
 
 mod optimistic_slow_path;
 mod pessimistic_slow_path;
 
-common_unit_tests!("sync": Arena<'static> {
+common_unit_tests!("sync": Arena<'_> {
   type Header = crate::offset::sync::sealed::HeaderV0;
   type SegmentNode = super::SegmentNode;
 });
@@ -79,50 +80,55 @@ fn over_page_aligned_typed_allocation_rejected_on_disk() {
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_type_in_slow_path_optimistic() {
-  crate::offset::tests::reuse::typed::<Arena<'static>>(Freelist::Optimistic);
+  crate::offset::tests::in_both_places(|place| {
+    crate::offset::tests::reuse::typed::<Arena<'_>>(place, Freelist::Optimistic)
+  });
 }
 
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_type_in_slow_path_pessimistic() {
-  crate::offset::tests::reuse::typed::<Arena<'static>>(Freelist::Pessimistic);
+  crate::offset::tests::in_both_places(|place| {
+    crate::offset::tests::reuse::typed::<Arena<'_>>(place, Freelist::Pessimistic)
+  });
 }
 
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_aligned_in_slow_path_optimistic() {
-  crate::offset::tests::reuse::aligned::<Arena<'static>>(Freelist::Optimistic);
+  crate::offset::tests::in_both_places(|place| {
+    crate::offset::tests::reuse::aligned::<Arena<'_>>(place, Freelist::Optimistic)
+  });
 }
 
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_aligned_in_slow_path_pessimistic() {
-  crate::offset::tests::reuse::aligned::<Arena<'static>>(Freelist::Pessimistic);
+  crate::offset::tests::in_both_places(|place| {
+    crate::offset::tests::reuse::aligned::<Arena<'_>>(place, Freelist::Pessimistic)
+  });
 }
 
 #[cfg(all(not(all(loom, test)), feature = "std"))]
-fn allocate_slow_path_concurrent_create_segments(l: Arena<'static>) {
+fn allocate_slow_path_concurrent_create_segments(l: Arena<'_>) {
   use std::sync::{Arc, Barrier};
 
   let b = Arc::new(Barrier::new(5));
   let allocated = Arc::new(crossbeam_queue::ArrayQueue::new(5));
-  let mut handles = std::vec::Vec::new();
 
   // make some segments
-  for i in 1..=5 {
-    let l = l.clone();
-    let b = b.clone();
-    let allocated = allocated.clone();
-    handles.push(std::thread::spawn(move || {
-      b.wait();
-      let bytes = l.alloc_bytes_owned(i * 50).unwrap();
-      let _ = allocated.push(bytes);
-    }));
-  }
-
-  for handle in handles {
-    handle.join().unwrap();
-  }
+  std::thread::scope(|scope| {
+    for i in 1..=5 {
+      let l = l.clone();
+      let b = b.clone();
+      let allocated = allocated.clone();
+      scope.spawn(move || {
+        b.wait();
+        let bytes = l.alloc_bytes_owned(i * 50).unwrap();
+        let _ = allocated.push(bytes);
+      });
+    }
+  });
 
   let remaining = l.remaining();
   let mut remaining = l.alloc_bytes(remaining as u32).unwrap();
@@ -138,14 +144,10 @@ fn allocate_slow_path_concurrent_create_segments(l: Arena<'static>) {
       b.detach();
     }
   }
-
-  while l.refs() > 1 {
-    std::thread::yield_now();
-  }
 }
 
 #[cfg(all(not(all(loom, test)), feature = "std"))]
-fn allocate_slow_path_concurrent_acquire_from_segment(l: Arena<'static>) {
+fn allocate_slow_path_concurrent_acquire_from_segment(l: Arena<'_>) {
   use std::sync::{Arc, Barrier};
 
   let b = Arc::new(Barrier::new(5));
@@ -165,47 +167,42 @@ fn allocate_slow_path_concurrent_acquire_from_segment(l: Arena<'static>) {
   drop(allocated);
 
   // allocate from segments
-  for _ in (1..=5).rev() {
-    let l = l.clone();
-    let b = b.clone();
-    std::thread::spawn(move || {
-      b.wait();
-      let mut b = l.alloc_bytes(50 - MAX_SEGMENT_NODE_SIZE).unwrap();
-      unsafe {
-        b.detach();
-      }
-      std::thread::yield_now();
-    });
-  }
-
-  while l.refs() > 1 {
-    std::thread::yield_now();
-  }
+  std::thread::scope(|scope| {
+    for _ in (1..=5).rev() {
+      let l = l.clone();
+      let b = b.clone();
+      scope.spawn(move || {
+        b.wait();
+        let mut b = l.alloc_bytes(50 - MAX_SEGMENT_NODE_SIZE).unwrap();
+        unsafe {
+          b.detach();
+        }
+        std::thread::yield_now();
+      });
+    }
+  });
 }
 
 #[cfg(all(not(all(loom, test)), feature = "std"))]
-fn allocate_slow_path_concurrent_create_segment_and_acquire_from_segment(l: Arena<'static>) {
+fn allocate_slow_path_concurrent_create_segment_and_acquire_from_segment(l: Arena<'_>) {
   use std::sync::{Arc, Barrier};
 
   let b = Arc::new(Barrier::new(5));
   let allocated = Arc::new(crossbeam_queue::ArrayQueue::new(5));
-  let mut handles = std::vec::Vec::new();
 
   // make some segments
-  for _ in 1..=5 {
-    let l = l.clone();
-    let b = b.clone();
-    let allocated = allocated.clone();
-    handles.push(std::thread::spawn(move || {
-      b.wait();
-      let bytes = l.alloc_bytes_owned(50).unwrap();
-      let _ = allocated.push(bytes);
-    }));
-  }
-
-  for handle in handles {
-    handle.join().unwrap();
-  }
+  std::thread::scope(|scope| {
+    for _ in 1..=5 {
+      let l = l.clone();
+      let b = b.clone();
+      let allocated = allocated.clone();
+      scope.spawn(move || {
+        b.wait();
+        let bytes = l.alloc_bytes_owned(50).unwrap();
+        let _ = allocated.push(bytes);
+      });
+    }
+  });
 
   let remaining = l.remaining();
   let mut remaining = l.alloc_bytes(remaining as u32).unwrap();
@@ -215,21 +212,19 @@ fn allocate_slow_path_concurrent_create_segment_and_acquire_from_segment(l: Aren
   drop(allocated);
 
   // allocate from segments
-  for _ in (1..=5).rev() {
-    let l = l.clone();
-    let b = b.clone();
-    std::thread::spawn(move || {
-      b.wait();
-      let mut b = l.alloc_bytes(50 - MAX_SEGMENT_NODE_SIZE).unwrap();
-      unsafe {
-        b.detach();
-      }
-    });
-  }
-
-  while l.refs() > 1 {
-    std::thread::yield_now();
-  }
+  std::thread::scope(|scope| {
+    for _ in (1..=5).rev() {
+      let l = l.clone();
+      let b = b.clone();
+      scope.spawn(move || {
+        b.wait();
+        let mut b = l.alloc_bytes(50 - MAX_SEGMENT_NODE_SIZE).unwrap();
+        unsafe {
+          b.detach();
+        }
+      });
+    }
+  });
 }
 
 #[test]
