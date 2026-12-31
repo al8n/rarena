@@ -115,35 +115,35 @@ fn a_capacity_of_zero_is_an_error<A: Allocator + Debug>() {
 
 #[test]
 fn no_memory_is_an_error_unsync() {
-  no_memory_is_an_error::<unsync::Arena>();
+  no_memory_is_an_error::<unsync::Arena<'static>>();
 }
 
 #[cfg(target_has_atomic = "64")]
 #[test]
 fn no_memory_is_an_error_sync() {
-  no_memory_is_an_error::<sync::Arena>();
+  no_memory_is_an_error::<sync::Arena<'static>>();
 }
 
 #[test]
 fn an_alignment_beyond_every_address_is_an_error_unsync() {
-  an_alignment_beyond_every_address_is_an_error::<unsync::Arena>();
+  an_alignment_beyond_every_address_is_an_error::<unsync::Arena<'static>>();
 }
 
 #[cfg(target_has_atomic = "64")]
 #[test]
 fn an_alignment_beyond_every_address_is_an_error_sync() {
-  an_alignment_beyond_every_address_is_an_error::<sync::Arena>();
+  an_alignment_beyond_every_address_is_an_error::<sync::Arena<'static>>();
 }
 
 #[test]
 fn a_capacity_of_zero_is_an_error_unsync() {
-  a_capacity_of_zero_is_an_error::<unsync::Arena>();
+  a_capacity_of_zero_is_an_error::<unsync::Arena<'static>>();
 }
 
 #[cfg(target_has_atomic = "64")]
 #[test]
 fn a_capacity_of_zero_is_an_error_sync() {
-  a_capacity_of_zero_is_an_error::<sync::Arena>();
+  a_capacity_of_zero_is_an_error::<sync::Arena<'static>>();
 }
 
 #[test]
@@ -156,7 +156,7 @@ fn a_refused_growth_leaves_the_arena_as_it_was() {
         .with_capacity(4 * KIB)
         .with_unify(unify)
         .with_zeroed(zeroed)
-        .alloc::<unsync::Arena>()
+        .alloc::<unsync::Arena<'static>>()
         .unwrap();
       let mut span = arena.alloc_uninit(TEXT.len() as u32).unwrap();
       span.put_slice(TEXT).unwrap();

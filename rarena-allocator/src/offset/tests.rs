@@ -3809,9 +3809,9 @@ pub(crate) mod reuse {
       }
     }
 
-    check_arena::<unsync::Arena>();
+    check_arena::<unsync::Arena<'static>>();
     #[cfg(target_has_atomic = "64")]
-    check_arena::<sync::Arena>();
+    check_arena::<sync::Arena<'static>>();
   }
 
   #[cfg(feature = "allocator_api2")]
@@ -4104,8 +4104,8 @@ mod persisted_freelist {
     }
 
     for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
-      check::<unsync::Arena, sync::Arena>(freelist);
-      check::<sync::Arena, unsync::Arena>(freelist);
+      check::<unsync::Arena<'static>, sync::Arena<'static>>(freelist);
+      check::<sync::Arena<'static>, unsync::Arena<'static>>(freelist);
     }
   }
 
@@ -4116,7 +4116,10 @@ mod persisted_freelist {
   const END: u32 = SENTINEL_SEGMENT_NODE_OFFSET;
 
   fn image(opts: Options) -> Vec<u8> {
-    let arena = opts.with_unify(true).alloc::<unsync::Arena>().unwrap();
+    let arena = opts
+      .with_unify(true)
+      .alloc::<unsync::Arena<'static>>()
+      .unwrap();
     let _live = arena.alloc_bytes(92).unwrap();
     assert_eq!(arena.allocated(), 124);
     // SAFETY: `OPTIONS` uses `zeroed = true` and `arena` is uniquely owned.
@@ -4156,9 +4159,9 @@ mod persisted_freelist {
     };
 
     fs::write(path, bytes).unwrap();
-    check::<unsync::Arena>(path, opts, verify);
+    check::<unsync::Arena<'static>>(path, opts, verify);
     #[cfg(target_has_atomic = "64")]
-    check::<sync::Arena>(path, opts, verify);
+    check::<sync::Arena<'static>>(path, opts, verify);
   }
 
   #[test]
@@ -4247,9 +4250,9 @@ mod persisted_freelist {
       link(&mut bytes, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
       link(&mut bytes, 32, 24, END);
       bytes[64..124].fill(0x5a);
-      check::<unsync::Arena>(&path, opts, &bytes);
+      check::<unsync::Arena<'static>>(&path, opts, &bytes);
       #[cfg(target_has_atomic = "64")]
-      check::<sync::Arena>(&path, opts, &bytes);
+      check::<sync::Arena<'static>>(&path, opts, &bytes);
     }
   }
 
@@ -4329,9 +4332,9 @@ mod persisted_freelist {
       (Freelist::Optimistic, Freelist::Pessimistic),
       (Freelist::Pessimistic, Freelist::Optimistic),
     ] {
-      check::<unsync::Arena>(&path, stored, opened);
+      check::<unsync::Arena<'static>>(&path, stored, opened);
       #[cfg(target_has_atomic = "64")]
-      check::<sync::Arena>(&path, stored, opened);
+      check::<sync::Arena<'static>>(&path, stored, opened);
     }
   }
 
@@ -4372,9 +4375,9 @@ mod persisted_freelist {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v0_ignored_list");
     for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
-      check::<unsync::Arena>(&path, policy);
+      check::<unsync::Arena<'static>>(&path, policy);
       #[cfg(target_has_atomic = "64")]
-      check::<sync::Arena>(&path, policy);
+      check::<sync::Arena<'static>>(&path, policy);
     }
   }
 
@@ -4425,7 +4428,7 @@ mod persisted_freelist {
       link(&mut bytes, 88, 24, END);
       fs::write(&path, &bytes).unwrap();
       // SAFETY: The file is private and no other mapping exists.
-      let arena = unsafe { opts.map_mut::<unsync::Arena, _>(&path) }.unwrap();
+      let arena = unsafe { opts.map_mut::<unsync::Arena<'static>, _>(&path) }.unwrap();
       assert_eq!(arena.discard_freelist().unwrap(), 48);
       // SAFETY: `OPTIONS` has `zeroed = true` and `arena` is uniquely owned.
       assert!(unsafe { arena.memory() }[124..].iter().all(|&b| b == 0));
@@ -4512,9 +4515,9 @@ mod persisted_freelist {
         link(&mut bytes, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, first);
         link(&mut bytes, first as usize, first_size, second);
         link(&mut bytes, second as usize, second_size, END);
-        check::<unsync::Arena>(&path, opts, &bytes);
+        check::<unsync::Arena<'static>>(&path, opts, &bytes);
         #[cfg(target_has_atomic = "64")]
-        check::<sync::Arena>(&path, opts, &bytes);
+        check::<sync::Arena<'static>>(&path, opts, &bytes);
       }
     }
   }
@@ -4522,7 +4525,10 @@ mod persisted_freelist {
   #[test]
   fn rejects_misordered_freelist_before_growth() {
     fn image_with_allocated(opts: Options, alloc_bytes: u32) -> Vec<u8> {
-      let arena = opts.with_unify(true).alloc::<unsync::Arena>().unwrap();
+      let arena = opts
+        .with_unify(true)
+        .alloc::<unsync::Arena<'static>>()
+        .unwrap();
       let _live = arena.alloc_bytes(alloc_bytes).unwrap();
       assert_eq!(arena.allocated(), 32 + alloc_bytes as usize);
       // SAFETY: `OPTIONS` has `zeroed = true` and `arena` is uniquely owned.
@@ -4636,7 +4642,7 @@ mod persisted_freelist {
       OPTIONS
         .with_capacity(256)
         .with_freelist(Freelist::Optimistic)
-        .map_mut::<unsync::Arena, _>(&path)
+        .map_mut::<unsync::Arena<'static>, _>(&path)
     }
     .unwrap();
     assert_eq!(arena.capacity(), 256);
@@ -4659,7 +4665,7 @@ mod persisted_freelist {
       OPTIONS
         .with_capacity(256)
         .with_freelist(Freelist::Pessimistic)
-        .map_mut::<unsync::Arena, _>(&path)
+        .map_mut::<unsync::Arena<'static>, _>(&path)
     }
     .unwrap();
     assert_eq!(arena.capacity(), 256);
@@ -4673,12 +4679,12 @@ mod persisted_freelist {
     let path = dir.path().join("cap_u32");
     let over_u32 = u32::MAX as usize + 1;
 
-    let mut vec_arena = OPTIONS.alloc::<unsync::Arena>().unwrap();
+    let mut vec_arena = OPTIONS.alloc::<unsync::Arena<'static>>().unwrap();
     let err = vec_arena.truncate(over_u32).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
     assert_eq!(vec_arena.capacity(), 256);
 
-    let mut anon_arena = OPTIONS.map_anon::<unsync::Arena>().unwrap();
+    let mut anon_arena = OPTIONS.map_anon::<unsync::Arena<'static>>().unwrap();
     let err = anon_arena.truncate(over_u32).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
     assert_eq!(anon_arena.capacity(), 256);
@@ -4687,7 +4693,7 @@ mod persisted_freelist {
     let mut mmap_arena = unsafe {
       OPTIONS
         .with_create_new(true)
-        .map_mut::<unsync::Arena, _>(&path)
+        .map_mut::<unsync::Arena<'static>, _>(&path)
     }
     .unwrap();
     let err = mmap_arena.truncate(over_u32).unwrap_err();
@@ -4710,18 +4716,18 @@ mod persisted_freelist {
 
       let uncapped = Options::new().with_read(true).with_write(true);
       // SAFETY: Private test file; rejected before mapping.
-      let err = unsafe { uncapped.map_mut::<unsync::Arena, _>(&sparse_path) }.unwrap_err();
+      let err = unsafe { uncapped.map_mut::<unsync::Arena<'static>, _>(&sparse_path) }.unwrap_err();
       assert_eq!(err.kind(), ErrorKind::InvalidInput);
       // SAFETY: Private test file; rejected before mapping.
-      let err = unsafe { uncapped.map::<unsync::Arena, _>(&sparse_path) }.unwrap_err();
+      let err = unsafe { uncapped.map::<unsync::Arena<'static>, _>(&sparse_path) }.unwrap_err();
       assert_eq!(err.kind(), ErrorKind::InvalidInput);
       #[cfg(target_has_atomic = "64")]
       {
         // SAFETY: Private test file; rejected before mapping.
-        let err = unsafe { uncapped.map_mut::<sync::Arena, _>(&sparse_path) }.unwrap_err();
+        let err = unsafe { uncapped.map_mut::<sync::Arena<'static>, _>(&sparse_path) }.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         // SAFETY: Private test file; rejected before mapping.
-        let err = unsafe { uncapped.map::<sync::Arena, _>(&sparse_path) }.unwrap_err();
+        let err = unsafe { uncapped.map::<sync::Arena<'static>, _>(&sparse_path) }.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
       }
     }
@@ -4802,18 +4808,18 @@ mod persisted_freelist {
       }
 
       for bad in [&oob, &legacy, &cyclic, &overlapping, &misordered] {
-        reject_ro::<unsync::Arena>(&path, bad);
+        reject_ro::<unsync::Arena<'static>>(&path, bad);
         #[cfg(target_has_atomic = "64")]
-        reject_ro::<sync::Arena>(&path, bad);
+        reject_ro::<sync::Arena<'static>>(&path, bad);
       }
 
       // Valid persisted freelist opens cleanly under both `map` and `map_copy_read_only`.
       let mut valid = image(opts);
       link(&mut valid, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
       link(&mut valid, 32, 32, END);
-      accept_ro::<unsync::Arena>(&path, policy, &valid);
+      accept_ro::<unsync::Arena<'static>>(&path, policy, &valid);
       #[cfg(target_has_atomic = "64")]
-      accept_ro::<sync::Arena>(&path, policy, &valid);
+      accept_ro::<sync::Arena<'static>>(&path, policy, &valid);
     }
   }
 
@@ -4938,20 +4944,20 @@ mod persisted_freelist {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("zero_size_nodes");
     for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
-      check_leading::<unsync::Arena>(&path, policy);
-      check_all_zero::<unsync::Arena>(&path, policy);
+      check_leading::<unsync::Arena<'static>>(&path, policy);
+      check_all_zero::<unsync::Arena<'static>>(&path, policy);
       #[cfg(target_has_atomic = "64")]
       {
-        check_leading::<sync::Arena>(&path, policy);
-        check_all_zero::<sync::Arena>(&path, policy);
+        check_leading::<sync::Arena<'static>>(&path, policy);
+        check_all_zero::<sync::Arena<'static>>(&path, policy);
       }
     }
-    check_interior_pessimistic::<unsync::Arena>(&path);
-    check_interior_optimistic::<unsync::Arena>(&path);
+    check_interior_pessimistic::<unsync::Arena<'static>>(&path);
+    check_interior_optimistic::<unsync::Arena<'static>>(&path);
     #[cfg(target_has_atomic = "64")]
     {
-      check_interior_pessimistic::<sync::Arena>(&path);
-      check_interior_optimistic::<sync::Arena>(&path);
+      check_interior_pessimistic::<sync::Arena<'static>>(&path);
+      check_interior_optimistic::<sync::Arena<'static>>(&path);
     }
   }
 
@@ -5004,9 +5010,9 @@ mod persisted_freelist {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rewind_reopen");
     for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
-      check::<unsync::Arena>(&path, policy);
+      check::<unsync::Arena<'static>>(&path, policy);
       #[cfg(target_has_atomic = "64")]
-      check::<sync::Arena>(&path, policy);
+      check::<sync::Arena<'static>>(&path, policy);
     }
   }
 
@@ -5114,9 +5120,9 @@ mod persisted_freelist {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    check::<unsync::Arena>(dir.path());
+    check::<unsync::Arena<'static>>(dir.path());
     #[cfg(target_has_atomic = "64")]
-    check::<sync::Arena>(dir.path());
+    check::<sync::Arena<'static>>(dir.path());
   }
 
   #[test]
@@ -5207,9 +5213,9 @@ mod persisted_freelist {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    check::<unsync::Arena>(dir.path(), "unsync");
+    check::<unsync::Arena<'static>>(dir.path(), "unsync");
     #[cfg(target_has_atomic = "64")]
-    check::<sync::Arena>(dir.path(), "sync");
+    check::<sync::Arena<'static>>(dir.path(), "sync");
   }
 }
 
@@ -6859,7 +6865,7 @@ pub(crate) fn truncate_anon_mmap() {
   // Test truncate on anonymous mmap using unsync::Arena directly
   let mut arena = Options::new()
     .with_capacity(1024)
-    .map_anon::<crate::offset::unsync::Arena>()
+    .map_anon::<crate::offset::unsync::Arena<'static>>()
     .unwrap();
 
   let mut b = arena.alloc_bytes(100).unwrap();
@@ -8811,7 +8817,7 @@ pub(crate) fn read_only_operations<A: Allocator + Debug>(prefix: &str) {
 fn varint_errors_tell_what_is_missing() {
   let arena = Options::new()
     .with_capacity(256)
-    .alloc::<unsync::Arena>()
+    .alloc::<unsync::Arena<'static>>()
     .unwrap();
   let numbers = |err: InsufficientSpace| (err.requested().get(), err.available());
 
@@ -8921,8 +8927,8 @@ fn in_memory_validate_existing_bytes_v1_and_v0_faults() {
   use crate::offset::memory::validate_existing_bytes;
   use std::io::ErrorKind;
 
-  type H0 = <unsync::Arena as sealed::Sealed>::HeaderV0;
-  type H1 = <unsync::Arena as sealed::Sealed>::HeaderV1;
+  type H0 = <unsync::Arena<'static> as sealed::Sealed>::HeaderV0;
+  type H1 = <unsync::Arena<'static> as sealed::Sealed>::HeaderV1;
 
   fn build_v1_image(freelist: Freelist, reserved: u32, allocated: u32) -> std::vec::Vec<u8> {
     let arena = Options::new()
@@ -8931,7 +8937,7 @@ fn in_memory_validate_existing_bytes_v1_and_v0_faults() {
       .with_reserved(reserved)
       .with_freelist(freelist)
       .with_zeroed(true)
-      .alloc::<unsync::Arena>()
+      .alloc::<unsync::Arena<'static>>()
       .unwrap();
     let extra = allocated as usize - arena.data_offset();
     if extra > 0 {

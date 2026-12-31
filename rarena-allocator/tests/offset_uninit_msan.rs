@@ -286,13 +286,13 @@ fn exercise_uninit_and_wrappers<A: Allocator + Clone + core::fmt::Debug>() {
 
 #[test]
 fn unsync_uninit_msan_positive() {
-  exercise_uninit_and_wrappers::<unsync::Arena>();
+  exercise_uninit_and_wrappers::<unsync::Arena<'static>>();
 }
 
 #[cfg(target_has_atomic = "64")]
 #[test]
 fn sync_uninit_msan_positive() {
-  exercise_uninit_and_wrappers::<sync::Arena>();
+  exercise_uninit_and_wrappers::<sync::Arena<'static>>();
 }
 
 #[cfg(all(feature = "memmap", not(target_family = "wasm"), not(miri)))]
@@ -309,7 +309,7 @@ fn read_only_view_msan_positive() {
         .with_create_new(true)
         .with_read(true)
         .with_write(true)
-        .map_mut::<unsync::Arena, _>(&path)
+        .map_mut::<unsync::Arena<'static>, _>(&path)
     }
     .unwrap();
     let mut vb = arena.alloc_uninit(32).unwrap();
@@ -323,7 +323,7 @@ fn read_only_view_msan_positive() {
   let ro = unsafe {
     Options::new()
       .with_read(true)
-      .map::<unsync::Arena, _>(&path)
+      .map::<unsync::Arena<'static>, _>(&path)
   }
   .unwrap();
   let view = ro.as_read_only().unwrap();
@@ -343,7 +343,7 @@ fn sync_multithreaded_sub_bump_and_freelist_stress() {
       .with_capacity(256 * 1024)
       .with_freelist(freelist)
       .with_minimum_segment_size(16)
-      .alloc::<sync::Arena>()
+      .alloc::<sync::Arena<'static>>()
       .unwrap();
 
     let threads = 4usize;

@@ -86,9 +86,9 @@ fn neighbours_are_joined<A: Allocator>() {
 
 #[test]
 fn neighbours_are_joined_before_an_allocation_fails() {
-  neighbours_are_joined::<unsync::Arena>();
+  neighbours_are_joined::<unsync::Arena<'static>>();
   #[cfg(target_has_atomic = "64")]
-  neighbours_are_joined::<sync::Arena>();
+  neighbours_are_joined::<sync::Arena<'static>>();
 }
 
 fn spans_apart_stay_apart<A: Allocator>() {
@@ -126,9 +126,9 @@ fn spans_apart_stay_apart<A: Allocator>() {
 
 #[test]
 fn a_live_block_of_a_few_bytes_keeps_its_neighbours_apart() {
-  spans_apart_stay_apart::<unsync::Arena>();
+  spans_apart_stay_apart::<unsync::Arena<'static>>();
   #[cfg(target_has_atomic = "64")]
-  spans_apart_stay_apart::<sync::Arena>();
+  spans_apart_stay_apart::<sync::Arena<'static>>();
 }
 
 fn last_span_returns<A: Allocator>() {
@@ -160,9 +160,9 @@ fn last_span_returns<A: Allocator>() {
 
 #[test]
 fn a_free_span_at_the_end_goes_back_to_the_bump_region() {
-  last_span_returns::<unsync::Arena>();
+  last_span_returns::<unsync::Arena<'static>>();
   #[cfg(target_has_atomic = "64")]
-  last_span_returns::<sync::Arena>();
+  last_span_returns::<sync::Arena<'static>>();
 }
 
 fn next(state: &mut u64) -> u64 {
@@ -227,13 +227,13 @@ fn an_arena_does_not_decay_under_steady_replacement() {
     (512 << 10, 10)
   };
   for freelist in LISTS {
-    ages::<unsync::Arena>(freelist, capacity, rounds);
+    ages::<unsync::Arena<'static>>(freelist, capacity, rounds);
     #[cfg(target_has_atomic = "64")]
-    ages::<sync::Arena>(freelist, capacity, rounds);
+    ages::<sync::Arena<'static>>(freelist, capacity, rounds);
   }
 
   if !cfg!(miri) {
-    let (requests, refused) = ages::<unsync::Arena>(Freelist::default(), capacity, rounds);
+    let (requests, refused) = ages::<unsync::Arena<'static>>(Freelist::default(), capacity, rounds);
     assert!(
       refused * 1000 <= requests,
       "{refused} of {requests} requests were refused with 30% of the arena free"
@@ -246,7 +246,7 @@ fn an_arena_does_not_decay_under_steady_replacement() {
 fn threads_share_what_a_merge_pass_gives_back() {
   let arena = Options::new()
     .with_capacity(if cfg!(miri) { 4 << 10 } else { 64 << 10 })
-    .alloc::<sync::Arena>()
+    .alloc::<sync::Arena<'static>>()
     .unwrap();
   let rounds = if cfg!(miri) { 40 } else { 20_000 };
   let live: u32 = std::thread::scope(|scope| {

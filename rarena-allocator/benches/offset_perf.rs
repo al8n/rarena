@@ -152,8 +152,8 @@ fn err_o3_mismatch(label: &str, tid: usize, idx: usize) -> String {
 }
 
 fn run_o1_v1_sub_bump<const CORRUPT: bool>(
-  arena: &sync::Arena,
-  sb: &mut rarena_allocator::offset::SubBump<'_, sync::Arena>,
+  arena: &sync::Arena<'static>,
+  sb: &mut rarena_allocator::offset::SubBump<'_, sync::Arena<'static>>,
   reqs: &[O1Req],
 ) -> Result<u64, String> {
   let base = arena.raw_mut_ptr();
@@ -186,7 +186,7 @@ fn run_o1_v1_sub_bump<const CORRUPT: bool>(
 }
 
 fn run_o1_v1_unsync<const CORRUPT: bool>(
-  arena: &unsync::Arena,
+  arena: &unsync::Arena<'static>,
   reqs: &[O1Req],
 ) -> Result<u64, String> {
   let base = arena.raw_mut_ptr();
@@ -221,7 +221,7 @@ fn run_o1_v1_unsync<const CORRUPT: bool>(
 }
 
 fn run_o1_v0_zeroed<const CORRUPT: bool>(
-  arena: &sync::Arena,
+  arena: &sync::Arena<'static>,
   reqs: &[O1Req],
 ) -> Result<u64, String> {
   let base = arena.raw_mut_ptr();
@@ -340,8 +340,8 @@ fn verify_o2_reads(
 }
 
 fn insert_o2_v1_sub_bump<const CORRUPT: bool>(
-  arena: &sync::Arena,
-  sb: &mut rarena_allocator::offset::SubBump<'_, sync::Arena>,
+  arena: &sync::Arena<'static>,
+  sb: &mut rarena_allocator::offset::SubBump<'_, sync::Arena<'static>>,
   specs: &[O2Spec],
   handles: &mut [u32; O2_NODES],
 ) -> Result<(), String> {
@@ -398,8 +398,8 @@ fn insert_o2_v1_sub_bump<const CORRUPT: bool>(
 }
 
 fn run_o2_v1_sub_bump<const CORRUPT: bool>(
-  arena: &sync::Arena,
-  sb: &mut rarena_allocator::offset::SubBump<'_, sync::Arena>,
+  arena: &sync::Arena<'static>,
+  sb: &mut rarena_allocator::offset::SubBump<'_, sync::Arena<'static>>,
   specs: &[O2Spec],
   reads: &[usize],
   handles: &mut [u32; O2_NODES],
@@ -409,7 +409,7 @@ fn run_o2_v1_sub_bump<const CORRUPT: bool>(
 }
 
 fn run_o2_v1_direct<const CORRUPT: bool>(
-  arena: &sync::Arena,
+  arena: &sync::Arena<'static>,
   specs: &[O2Spec],
   reads: &[usize],
   handles: &mut [u32; O2_NODES],
@@ -467,7 +467,7 @@ fn run_o2_v1_direct<const CORRUPT: bool>(
 }
 
 fn insert_o2_v0_3way<const CORRUPT: bool>(
-  arena: &sync::Arena,
+  arena: &sync::Arena<'static>,
   specs: &[O2Spec],
   handles: &mut [u32; O2_NODES],
 ) -> Result<(), String> {
@@ -532,7 +532,7 @@ fn insert_o2_v0_3way<const CORRUPT: bool>(
 }
 
 fn run_o2_v0_3way<const CORRUPT: bool>(
-  arena: &sync::Arena,
+  arena: &sync::Arena<'static>,
   specs: &[O2Spec],
   reads: &[usize],
   handles: &mut [u32; O2_NODES],
@@ -570,7 +570,7 @@ fn build_o3_thread_specs(tid: usize) -> Vec<O2Spec> {
 }
 
 fn run_o3_worker_once<const CORRUPT: bool>(
-  arena: &sync::Arena,
+  arena: &sync::Arena<'static>,
   mode: O3Mode,
   tid: usize,
   specs: &[O2Spec],
@@ -750,19 +750,19 @@ fn run_o3_worker_once<const CORRUPT: bool>(
   Ok(acc)
 }
 
-fn make_o3_arena(mode: O3Mode) -> sync::Arena {
+fn make_o3_arena(mode: O3Mode) -> sync::Arena<'static> {
   match mode {
     O3Mode::SubBump16k | O3Mode::DirectContiguous => Options::new()
       .with_capacity(O3_ARENA_CAP)
       .with_freelist(Freelist::Discard)
-      .alloc::<sync::Arena>()
+      .alloc::<sync::Arena<'static>>()
       .unwrap(),
     O3Mode::V0ThreeWayZeroed => Options::new()
       .with_capacity(O3_ARENA_CAP)
       .with_format_version(FormatVersion::V0)
       .with_zeroed(true)
       .with_freelist(Freelist::Discard)
-      .alloc::<sync::Arena>()
+      .alloc::<sync::Arena<'static>>()
       .unwrap(),
   }
 }
@@ -787,9 +787,9 @@ struct O3SyncState {
 /// park/ready/start/done synchronization: workers park with zero CPU during untimed 16 MiB
 /// arena clears, wake before the timer starts, and back off cleanly on preemption.
 struct O3AbbaPool {
-  arena_a: sync::Arena,
+  arena_a: sync::Arena<'static>,
   mode_a: O3Mode,
-  arena_b: sync::Arena,
+  arena_b: sync::Arena<'static>,
   mode_b: O3Mode,
   specs0: Vec<O2Spec>,
   state: Arc<O3SyncState>,
@@ -975,7 +975,7 @@ fn build_o4_workload() -> O4Workload {
 }
 
 fn prepopulate_o4(
-  arena: &unsync::Arena,
+  arena: &unsync::Arena<'static>,
   wl: &O4Workload,
   pre_spans: &mut Vec<(u32, u32)>,
   ring: &mut [O4Slot; O4_RING_LEN],
@@ -1035,7 +1035,7 @@ fn prepopulate_o4(
 }
 
 fn run_o4_churn_timed(
-  arena: &unsync::Arena,
+  arena: &unsync::Arena<'static>,
   churn_reqs: &[O4Req],
   ring: &mut [O4Slot; O4_RING_LEN],
 ) -> Result<u64, String> {
@@ -1082,7 +1082,7 @@ fn run_o4_churn_timed(
 }
 
 fn drain_o4(
-  arena: &unsync::Arena,
+  arena: &unsync::Arena<'static>,
   ring: &[O4Slot; O4_RING_LEN],
   mut acc: u64,
 ) -> Result<u64, String> {
@@ -1112,8 +1112,8 @@ fn drain_o4(
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn callgrind_o1_v1(
-  arena: &sync::Arena,
-  sb: &mut rarena_allocator::offset::SubBump<'_, sync::Arena>,
+  arena: &sync::Arena<'static>,
+  sb: &mut rarena_allocator::offset::SubBump<'_, sync::Arena<'static>>,
   reqs: &[O1Req],
 ) -> u64 {
   black_box(run_o1_v1_sub_bump::<false>(arena, sb, reqs).unwrap())
@@ -1121,15 +1121,15 @@ pub fn callgrind_o1_v1(
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub fn callgrind_o1_v0(arena: &sync::Arena, reqs: &[O1Req]) -> u64 {
+pub fn callgrind_o1_v0(arena: &sync::Arena<'static>, reqs: &[O1Req]) -> u64 {
   black_box(run_o1_v0_zeroed::<false>(arena, reqs).unwrap())
 }
 
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn callgrind_o2_insert_v1(
-  arena: &sync::Arena,
-  sb: &mut rarena_allocator::offset::SubBump<'_, sync::Arena>,
+  arena: &sync::Arena<'static>,
+  sb: &mut rarena_allocator::offset::SubBump<'_, sync::Arena<'static>>,
   specs: &[O2Spec],
   handles: &mut [u32; O2_NODES],
 ) -> u32 {
@@ -1140,7 +1140,7 @@ pub fn callgrind_o2_insert_v1(
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn callgrind_o2_insert_v0(
-  arena: &sync::Arena,
+  arena: &sync::Arena<'static>,
   specs: &[O2Spec],
   handles: &mut [u32; O2_NODES],
 ) -> u32 {
@@ -1151,8 +1151,8 @@ pub fn callgrind_o2_insert_v0(
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn callgrind_o2_v1(
-  arena: &sync::Arena,
-  sb: &mut rarena_allocator::offset::SubBump<'_, sync::Arena>,
+  arena: &sync::Arena<'static>,
+  sb: &mut rarena_allocator::offset::SubBump<'_, sync::Arena<'static>>,
   specs: &[O2Spec],
   reads: &[usize],
   handles: &mut [u32; O2_NODES],
@@ -1163,7 +1163,7 @@ pub fn callgrind_o2_v1(
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn callgrind_o2_v0(
-  arena: &sync::Arena,
+  arena: &sync::Arena<'static>,
   specs: &[O2Spec],
   reads: &[usize],
   handles: &mut [u32; O2_NODES],
@@ -1174,7 +1174,7 @@ pub fn callgrind_o2_v0(
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn callgrind_o4_opt_v1(
-  arena: &unsync::Arena,
+  arena: &unsync::Arena<'static>,
   reqs: &[O4Req],
   ring: &mut [O4Slot; O4_RING_LEN],
 ) -> u64 {
@@ -1184,7 +1184,7 @@ pub fn callgrind_o4_opt_v1(
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn callgrind_o4_opt_v0(
-  arena: &unsync::Arena,
+  arena: &unsync::Arena<'static>,
   reqs: &[O4Req],
   ring: &mut [O4Slot; O4_RING_LEN],
 ) -> u64 {
@@ -1194,7 +1194,7 @@ pub fn callgrind_o4_opt_v0(
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn callgrind_o4_pess_v1(
-  arena: &unsync::Arena,
+  arena: &unsync::Arena<'static>,
   reqs: &[O4Req],
   ring: &mut [O4Slot; O4_RING_LEN],
 ) -> u64 {
@@ -1204,7 +1204,7 @@ pub fn callgrind_o4_pess_v1(
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn callgrind_o4_pess_v0(
-  arena: &unsync::Arena,
+  arena: &unsync::Arena<'static>,
   reqs: &[O4Req],
   ring: &mut [O4Slot; O4_RING_LEN],
 ) -> u64 {
@@ -1219,7 +1219,7 @@ fn run_verify() {
   let o1_a = Options::new()
     .with_capacity(O1_ARENA_CAP)
     .with_freelist(Freelist::Discard)
-    .alloc::<sync::Arena>()
+    .alloc::<sync::Arena<'static>>()
     .unwrap();
   let mut o1_sb = o1_a.sub_bump(NonZeroU32::new(16 * 1024).unwrap()).unwrap();
   assert_eq!(
@@ -1238,7 +1238,7 @@ fn run_verify() {
   let o1_u = Options::new()
     .with_capacity(O1_ARENA_CAP)
     .with_freelist(Freelist::Discard)
-    .alloc::<unsync::Arena>()
+    .alloc::<unsync::Arena<'static>>()
     .unwrap();
   assert_eq!(
     run_o1_v1_unsync::<false>(&o1_u, &o1_reqs).unwrap(),
@@ -1250,7 +1250,7 @@ fn run_verify() {
     .with_format_version(FormatVersion::V0)
     .with_zeroed(true)
     .with_freelist(Freelist::Discard)
-    .alloc::<sync::Arena>()
+    .alloc::<sync::Arena<'static>>()
     .unwrap();
   assert_eq!(
     run_o1_v0_zeroed::<false>(&o1_v0, &o1_reqs).unwrap(),
@@ -1263,7 +1263,7 @@ fn run_verify() {
   let o2_a = Options::new()
     .with_capacity(O2_ARENA_CAP)
     .with_freelist(Freelist::Discard)
-    .alloc::<sync::Arena>()
+    .alloc::<sync::Arena<'static>>()
     .unwrap();
   let mut o2_sb = o2_a.sub_bump(NonZeroU32::new(16 * 1024).unwrap()).unwrap();
   assert_eq!(
@@ -1290,7 +1290,7 @@ fn run_verify() {
     .with_format_version(FormatVersion::V0)
     .with_zeroed(true)
     .with_freelist(Freelist::Discard)
-    .alloc::<sync::Arena>()
+    .alloc::<sync::Arena<'static>>()
     .unwrap();
   assert_eq!(
     run_o2_v0_3way::<false>(&o2_v0, &o2_specs, &o2_reads, &mut handles).unwrap(),
@@ -1311,7 +1311,7 @@ fn run_verify() {
     let a = Options::new()
       .with_capacity(O3_ARENA_CAP)
       .with_freelist(Freelist::Discard)
-      .alloc::<sync::Arena>()
+      .alloc::<sync::Arena<'static>>()
       .unwrap();
     let t0_specs = build_o3_thread_specs(0);
     assert!(
@@ -1331,7 +1331,7 @@ fn run_verify() {
         .with_format_version(ver)
         .with_minimum_segment_size(16)
         .with_freelist(fl)
-        .alloc::<unsync::Arena>()
+        .alloc::<unsync::Arena<'static>>()
         .unwrap();
       prepopulate_o4(&arena, &o4_wl, &mut pre_spans, &mut ring, false);
       let mid = run_o4_churn_timed(&arena, &o4_wl.churn_reqs, &mut ring).unwrap();
@@ -1450,7 +1450,7 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
       let a_arena = Options::new()
         .with_capacity(O1_ARENA_CAP)
         .with_freelist(Freelist::Discard)
-        .alloc::<sync::Arena>()
+        .alloc::<sync::Arena<'static>>()
         .unwrap();
       let mut a_sb = a_arena
         .sub_bump(NonZeroU32::new(16 * 1024).unwrap())
@@ -1460,7 +1460,7 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
         .with_format_version(FormatVersion::V0)
         .with_zeroed(true)
         .with_freelist(Freelist::Discard)
-        .alloc::<sync::Arena>()
+        .alloc::<sync::Arena<'static>>()
         .unwrap();
       collect_abba_json(
         O1_REF_CHECKSUM,
@@ -1498,14 +1498,14 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
       let a_arena = Options::new()
         .with_capacity(O1_ARENA_CAP)
         .with_freelist(Freelist::Discard)
-        .alloc::<unsync::Arena>()
+        .alloc::<unsync::Arena<'static>>()
         .unwrap();
       let b_arena = Options::new()
         .with_capacity(O1_ARENA_CAP)
         .with_format_version(FormatVersion::V0)
         .with_zeroed(true)
         .with_freelist(Freelist::Discard)
-        .alloc::<sync::Arena>()
+        .alloc::<sync::Arena<'static>>()
         .unwrap();
       collect_abba_json(
         O1_REF_CHECKSUM,
@@ -1544,7 +1544,7 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
       let a_arena = Options::new()
         .with_capacity(O2_ARENA_CAP)
         .with_freelist(Freelist::Discard)
-        .alloc::<sync::Arena>()
+        .alloc::<sync::Arena<'static>>()
         .unwrap();
       let mut a_sb = a_arena
         .sub_bump(NonZeroU32::new(16 * 1024).unwrap())
@@ -1554,7 +1554,7 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
         .with_format_version(FormatVersion::V0)
         .with_zeroed(true)
         .with_freelist(Freelist::Discard)
-        .alloc::<sync::Arena>()
+        .alloc::<sync::Arena<'static>>()
         .unwrap();
       collect_abba_json(
         O2_REF_CHECKSUM,
@@ -1596,7 +1596,7 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
       let a_arena = Options::new()
         .with_capacity(O2_ARENA_CAP)
         .with_freelist(Freelist::Discard)
-        .alloc::<sync::Arena>()
+        .alloc::<sync::Arena<'static>>()
         .unwrap();
       let mut a_sb = a_arena
         .sub_bump(NonZeroU32::new(16 * 1024).unwrap())
@@ -1606,7 +1606,7 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
         .with_format_version(FormatVersion::V0)
         .with_zeroed(true)
         .with_freelist(Freelist::Discard)
-        .alloc::<sync::Arena>()
+        .alloc::<sync::Arena<'static>>()
         .unwrap();
       collect_abba_json(
         O2_REF_CHECKSUM,
@@ -1642,14 +1642,14 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
       let a_arena = Options::new()
         .with_capacity(O2_ARENA_CAP)
         .with_freelist(Freelist::Discard)
-        .alloc::<sync::Arena>()
+        .alloc::<sync::Arena<'static>>()
         .unwrap();
       let b_arena = Options::new()
         .with_capacity(O2_ARENA_CAP)
         .with_format_version(FormatVersion::V0)
         .with_zeroed(true)
         .with_freelist(Freelist::Discard)
-        .alloc::<sync::Arena>()
+        .alloc::<sync::Arena<'static>>()
         .unwrap();
       collect_abba_json(
         O2_REF_CHECKSUM,
@@ -1735,14 +1735,14 @@ fn run_abba(contender: &str, max_blocks: usize, samples: usize) {
         .with_format_version(FormatVersion::V1)
         .with_minimum_segment_size(16)
         .with_freelist(fl)
-        .alloc::<unsync::Arena>()
+        .alloc::<unsync::Arena<'static>>()
         .unwrap();
       let b_arena = Options::new()
         .with_capacity(O4_ARENA_CAP)
         .with_format_version(FormatVersion::V0)
         .with_minimum_segment_size(16)
         .with_freelist(fl)
-        .alloc::<unsync::Arena>()
+        .alloc::<unsync::Arena<'static>>()
         .unwrap();
       collect_abba_json(
         O4_REF_CHECKSUM,
@@ -1785,7 +1785,7 @@ fn run_callgrind_case(case: &str) {
       let arena = Options::new()
         .with_capacity(O1_ARENA_CAP)
         .with_freelist(Freelist::Discard)
-        .alloc::<sync::Arena>()
+        .alloc::<sync::Arena<'static>>()
         .unwrap();
       let mut sb = arena.sub_bump(NonZeroU32::new(16 * 1024).unwrap()).unwrap();
       assert_eq!(callgrind_o1_v1(&arena, &mut sb, &reqs), O1_REF_CHECKSUM);
@@ -1797,7 +1797,7 @@ fn run_callgrind_case(case: &str) {
         .with_format_version(FormatVersion::V0)
         .with_zeroed(true)
         .with_freelist(Freelist::Discard)
-        .alloc::<sync::Arena>()
+        .alloc::<sync::Arena<'static>>()
         .unwrap();
       assert_eq!(callgrind_o1_v0(&arena, &reqs), O1_REF_CHECKSUM);
     }
@@ -1807,7 +1807,7 @@ fn run_callgrind_case(case: &str) {
       let arena = Options::new()
         .with_capacity(O2_ARENA_CAP)
         .with_freelist(Freelist::Discard)
-        .alloc::<sync::Arena>()
+        .alloc::<sync::Arena<'static>>()
         .unwrap();
       let mut sb = arena.sub_bump(NonZeroU32::new(16 * 1024).unwrap()).unwrap();
       let _ = callgrind_o2_insert_v1(&arena, &mut sb, &specs, &mut handles);
@@ -1824,7 +1824,7 @@ fn run_callgrind_case(case: &str) {
         .with_format_version(FormatVersion::V0)
         .with_zeroed(true)
         .with_freelist(Freelist::Discard)
-        .alloc::<sync::Arena>()
+        .alloc::<sync::Arena<'static>>()
         .unwrap();
       let _ = callgrind_o2_insert_v0(&arena, &specs, &mut handles);
       assert_eq!(
@@ -1838,7 +1838,7 @@ fn run_callgrind_case(case: &str) {
       let arena = Options::new()
         .with_capacity(O2_ARENA_CAP)
         .with_freelist(Freelist::Discard)
-        .alloc::<sync::Arena>()
+        .alloc::<sync::Arena<'static>>()
         .unwrap();
       let mut sb = arena.sub_bump(NonZeroU32::new(16 * 1024).unwrap()).unwrap();
       assert_eq!(
@@ -1854,7 +1854,7 @@ fn run_callgrind_case(case: &str) {
         .with_format_version(FormatVersion::V0)
         .with_zeroed(true)
         .with_freelist(Freelist::Discard)
-        .alloc::<sync::Arena>()
+        .alloc::<sync::Arena<'static>>()
         .unwrap();
       assert_eq!(
         callgrind_o2_v0(&arena, &specs, &reads, &mut handles),
@@ -1880,7 +1880,7 @@ fn run_callgrind_case(case: &str) {
         .with_format_version(ver)
         .with_minimum_segment_size(16)
         .with_freelist(fl)
-        .alloc::<unsync::Arena>()
+        .alloc::<unsync::Arena<'static>>()
         .unwrap();
       prepopulate_o4(&arena, &wl, &mut pre_spans, &mut ring, false);
       let mid = match case {
