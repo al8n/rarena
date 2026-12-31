@@ -26,15 +26,15 @@ use std::{
 };
 
 use rarena_allocator::arena::{
-  Arena, ArenaOptions, BackingKind, Config, EpochOptions, Hybrid, MemoryOptions, PurgeMode, Slab,
-  SlabStats, SlabTlsf, SyncOptions, TlsfOptions, losses,
+  Arena as SharedArena, ArenaOptions, BackingKind, Config, EpochOptions, Hybrid, MemoryOptions,
+  PurgeMode, Slab, SlabStats, SlabTlsf, SyncOptions, TlsfOptions, losses,
 };
 
 mod support;
 
 use support::config::{ClassList, Classes, Detailed, Pages4K};
 
-type Arena<C> = Arena<'static, C>;
+type Arena<C> = SharedArena<'static, C>;
 
 fn memory(capacity: usize) -> MemoryOptions {
   MemoryOptions::new()
@@ -834,7 +834,7 @@ fn an_arena_at_the_place_of_another_one_has_its_own_drawers() {
     // SAFETY: A page is nothing but its bytes.
     let memory =
       unsafe { core::slice::from_raw_parts_mut(memory.as_mut_ptr().cast(), size_of_val(&*memory)) };
-    let arena = Arena::<Pages4K<Slab>>::try_from_slice(memory, ArenaOptions::new()).unwrap();
+    let arena = SharedArena::<Pages4K<Slab>>::try_from_slice(memory, ArenaOptions::new()).unwrap();
     let bounds = arena.bounds();
     assert_eq!(*region.get_or_insert(bounds.clone()), bounds);
     assert_eq!(arena.stats().slab().unwrap().cached_slots(), 0);

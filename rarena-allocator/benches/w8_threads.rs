@@ -42,8 +42,8 @@ use std::{
 };
 
 use rarena_allocator::arena::{
-  Arena, ArenaOptions, Config, EpochOptions, Hybrid, MemoryOptions, PurgeMode, SyncOptions,
-  TlsfOptions,
+  Arena as SharedArena, ArenaOptions, Config, EpochOptions, Hybrid, MemoryOptions, PurgeMode,
+  SyncOptions, TlsfOptions,
 };
 
 #[path = "../tests/support/mod.rs"]
@@ -98,7 +98,7 @@ trait Target {
   unsafe fn free(&mut self, ptr: NonNull<u8>, layout: Layout);
 }
 
-type Arena<C = Hybrid> = Arena<'static, C>;
+type Arena<C = Hybrid> = SharedArena<'static, C>;
 
 pub struct Shared<'a, C: Config = Hybrid>(&'a Arena<C>);
 

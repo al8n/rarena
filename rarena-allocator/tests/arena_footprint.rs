@@ -10,9 +10,9 @@
 use core::{alloc::Allocator, alloc::Layout, ptr::NonNull};
 
 use rarena_allocator::arena::{
-  Arena, ArenaOptions, ArenaStats, BackingKind, Config, Epoch, EpochOptions, Footprint, Hybrid,
-  InitError, LocalArena, MemoryOptions, PreFault, Slab, SlabEpoch, SlabTlsf, SyncOptions, Tlsf,
-  TlsfEpoch, TlsfOptions,
+  Arena as SharedArena, ArenaOptions, ArenaStats, BackingKind, Config, Epoch, EpochOptions,
+  Footprint, Hybrid, InitError, LocalArena, MemoryOptions, PreFault, Slab, SlabEpoch, SlabTlsf,
+  SyncOptions, Tlsf, TlsfEpoch, TlsfOptions,
 };
 
 mod support;
@@ -72,7 +72,7 @@ macro_rules! arena {
 }
 
 arena!(LocalArena, false);
-arena!(Arena, true);
+arena!(SharedArena, true);
 
 /// Runs a test for both arenas with each of the seven combinations of engines.
 macro_rules! for_all {
@@ -81,7 +81,7 @@ macro_rules! for_all {
   };
   (@ $test:ident $with:ident $($engines:ident)*) => {$(
     $test::<LocalArena<'static, $with<$engines>>>();
-    $test::<Arena<'static, $with<$engines>>>();
+    $test::<SharedArena<'static, $with<$engines>>>();
   )*};
 }
 
@@ -140,7 +140,7 @@ fn a_footprint_finds_the_mistakes_too() {
   assert_eq!(bad_option(Arena::footprint(&no_chunk)), "epoch.chunk_size");
   let no_shard = options(1 << 20).with_sync(SyncOptions::new().with_max_shards(0));
   assert_eq!(
-    bad_option(Arena::<Pages4K<Hybrid>>::footprint(&no_shard)),
+    bad_option(SharedArena::<Pages4K<Hybrid>>::footprint(&no_shard)),
     "sync.max_shards"
   );
   assert_eq!(

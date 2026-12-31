@@ -19,11 +19,11 @@ use std::{
 };
 
 use rarena_allocator::arena::{
-  Arena, ArenaOptions, ArenaStats, BackingKind, DiagnosticsSnapshot, EpochArena, EpochOptions,
-  Hybrid, HybridArena, InitError, LocalArena, LocalEpochArena, LocalHybridArena, LocalSlabArena,
-  LocalSlabEpochArena, LocalSlabTlsfArena, LocalTlsfArena, LocalTlsfEpochArena, MemoryOptions,
-  PoolStats, PurgeMode, SlabArena, SlabEpochArena, SlabTlsfArena, SyncOptions, TlsfArena,
-  TlsfEpochArena, TlsfOptions,
+  Arena as SharedArena, ArenaOptions, ArenaStats, BackingKind, DiagnosticsSnapshot, EpochArena,
+  EpochOptions, Hybrid, HybridArena, InitError, LocalArena, LocalEpochArena, LocalHybridArena,
+  LocalSlabArena, LocalSlabEpochArena, LocalSlabTlsfArena, LocalTlsfArena, LocalTlsfEpochArena,
+  MemoryOptions, PoolStats, PurgeMode, SlabArena, SlabEpochArena, SlabTlsfArena, SyncOptions,
+  TlsfArena, TlsfEpochArena, TlsfOptions,
 };
 
 mod support;
@@ -32,7 +32,7 @@ use support::config::{Detailed, Fallback};
 
 /// These count everything, and what they cannot serve comes from the global allocator.
 type LocalFallbackArena<'a> = LocalArena<'a, Fallback<Detailed<Hybrid>>>;
-type SyncFallbackArena<'a> = Arena<'a, Fallback<Detailed<Hybrid>>>;
+type SyncFallbackArena<'a> = SharedArena<'a, Fallback<Detailed<Hybrid>>>;
 
 const KIB: usize = 1 << 10;
 const MIB: usize = 1 << 20;

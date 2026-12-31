@@ -15,9 +15,10 @@ use std::{
 };
 
 use rarena_allocator::arena::{
-  Arena, ArenaOptions, ArenaStats, BackingKind, Config, DestroyError, Epoch, EpochOptions, Hybrid,
-  InitError, LocalArena, LocalEpochArena, LocalHybridArena, LocalSlabArena, LocalTlsfArena,
-  MemoryOptions, PurgeMode, Slab, SlabEpoch, SlabTlsf, SyncOptions, Tlsf, TlsfEpoch, TlsfOptions,
+  Arena as SharedArena, ArenaOptions, ArenaStats, BackingKind, Config, DestroyError, Epoch,
+  EpochOptions, Hybrid, InitError, LocalArena, LocalEpochArena, LocalHybridArena, LocalSlabArena,
+  LocalTlsfArena, MemoryOptions, PurgeMode, Slab, SlabEpoch, SlabTlsf, SyncOptions, Tlsf,
+  TlsfEpoch, TlsfOptions,
 };
 
 mod support;
@@ -285,7 +286,7 @@ macro_rules! impl_stir {
   )+};
 }
 
-impl_stir!(LocalArena, Arena);
+impl_stir!(LocalArena, SharedArena);
 
 /// Runs `stir` each time that the arena asks `Global` for something or gives it something back: for a block that the
 /// region cannot hold, for one that leaves the region, and when both of them are freed.
@@ -357,8 +358,8 @@ fn a_nested_call_changes_what_lies_at_hand() {
     let opts = options(capacity);
     let arena = LocalArena::<C>::try_new(opts).unwrap();
     while_global_works(arena, || with_the_waiting(LocalArena::<C>::stir), || {});
-    let arena = Arena::<C>::try_new(opts).unwrap();
-    while_global_works(arena, || with_the_waiting(Arena::<C>::stir), || {});
+    let arena = SharedArena::<C>::try_new(opts).unwrap();
+    while_global_works(arena, || with_the_waiting(SharedArena::<C>::stir), || {});
   }
 
   check::<Fallback<Slab>>(256 * 1024);
@@ -370,7 +371,7 @@ fn a_nested_call_changes_what_lies_at_hand() {
 /// without them.
 #[test]
 fn a_nested_call_gives_the_shard_to_another_thread() {
-  type Arena<C> = Arena<'static, C>;
+  type Arena<C> = SharedArena<'static, C>;
 
   /// A thread that uses an arena until this is dropped.
   struct Taker {
@@ -494,7 +495,7 @@ fn a_shared_arena_allocates_nothing_after_the_start() {
       .with_memory(memory)
       .with_sync(drawers),
   ] {
-    let arena = Arena::<Classes<Pages4K<Slab>, Small4K>>::try_new(opts).unwrap();
+    let arena = SharedArena::<Classes<Pages4K<Slab>, Small4K>>::try_new(opts).unwrap();
     assert_eq!(work(&arena), 0);
     std::thread::scope(|scope| {
       let threads = [(); 3].map(|()| scope.spawn(|| work(&arena)));
@@ -945,7 +946,7 @@ fn an_arena_without_a_fallback_asks_nobody_for_memory() {
   macro_rules! check_all {
     ($($engines:ident),*) => {$(
       check!(LocalArena<$engines>);
-      check!(Arena<$engines>);
+      check!(SharedArena<$engines>);
     )*};
   }
   check_all!(Slab, Tlsf, Epoch, SlabTlsf, TlsfEpoch, SlabEpoch, Hybrid);

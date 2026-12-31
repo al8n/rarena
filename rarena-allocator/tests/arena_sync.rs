@@ -21,8 +21,9 @@ use std::{
 };
 
 use rarena_allocator::arena::{
-  Arena, ArenaOptions, BackingKind, Epoch, EpochOptions, EpochView, Hybrid, MemoryOptions,
-  PurgeMode, Slab, SlabEpoch, SlabOptions, SlabTlsf, SyncOptions, Tlsf, TlsfEpoch, TlsfOptions,
+  Arena as SharedArena, ArenaOptions, BackingKind, Epoch, EpochOptions, EpochView, Hybrid,
+  MemoryOptions, PurgeMode, Slab, SlabEpoch, SlabOptions, SlabTlsf, SyncOptions, Tlsf, TlsfEpoch,
+  TlsfOptions,
 };
 
 mod support;
@@ -249,23 +250,23 @@ fn all_seven_sync_arenas_14_row_allocator_contract_local_and_foreign() {
     .with_sync(SyncOptions::new().with_max_shards(4));
 
   // 1. The slab engine, with metrics and without
-  let slab = Arena::<Detailed<Pages4K<Slab>>>::try_new(base_opts).unwrap();
+  let slab = SharedArena::<Detailed<Pages4K<Slab>>>::try_new(base_opts).unwrap();
   exercise_14_rows_local_and_foreign(&slab, 24, 256, 16, 8);
   assert_eq!(slab.stats().region_live_allocs(), 0);
   assert!(slab.try_destroy().is_ok());
 
-  let slab = Arena::<Pages4K<Slab>>::try_new(base_opts).unwrap();
+  let slab = SharedArena::<Pages4K<Slab>>::try_new(base_opts).unwrap();
   exercise_14_rows_local_and_foreign(&slab, 32, 512, 16, 8);
   assert!(slab.try_destroy().is_ok());
 
   // 2. TlsfArena
-  let tlsf = Arena::<Detailed<Pages4K<Tlsf>>>::try_new(base_opts).unwrap();
+  let tlsf = SharedArena::<Detailed<Pages4K<Tlsf>>>::try_new(base_opts).unwrap();
   exercise_14_rows_local_and_foreign(&tlsf, 64, 512, 32, 16);
   assert_eq!(tlsf.stats().region_live_allocs(), 0);
   assert!(tlsf.try_destroy().is_ok());
 
   // 3. The epoch engine: the arena, its view, and both behind an `Arc` (one byte is a size, too)
-  let epoch = Arena::<Detailed<Pages4K<Epoch>>>::try_new(base_opts).unwrap();
+  let epoch = SharedArena::<Detailed<Pages4K<Epoch>>>::try_new(base_opts).unwrap();
   exercise_14_rows_local_and_foreign(&epoch, 1, 7, 1, 1);
   exercise_14_rows_local_and_foreign(&epoch.epoch(), 3, 64, 2, 1);
   let epoch_h = Arc::new(epoch);
@@ -278,13 +279,13 @@ fn all_seven_sync_arenas_14_row_allocator_contract_local_and_foreign() {
   assert!(Arc::into_inner(epoch_h).unwrap().try_destroy().is_ok());
 
   // 4. SlabTlsfArena
-  let st = Arena::<Detailed<Pages4K<SlabTlsf>>>::try_new(base_opts).unwrap();
+  let st = SharedArena::<Detailed<Pages4K<SlabTlsf>>>::try_new(base_opts).unwrap();
   exercise_14_rows_local_and_foreign(&st, 32, 3000, 24, 8);
   assert_eq!(st.stats().region_live_allocs(), 0);
   assert!(st.try_destroy().is_ok());
 
   // 5. TlsfEpochArena
-  let te = Arena::<Detailed<Pages4K<TlsfEpoch>>>::try_new(base_opts).unwrap();
+  let te = SharedArena::<Detailed<Pages4K<TlsfEpoch>>>::try_new(base_opts).unwrap();
   exercise_14_rows_local_and_foreign(&te, 64, 512, 32, 16);
   exercise_14_rows_local_and_foreign(&te.epoch(), 1, 9, 1, 1);
   te.try_reset_epochs().unwrap();
@@ -292,7 +293,7 @@ fn all_seven_sync_arenas_14_row_allocator_contract_local_and_foreign() {
   assert!(te.try_destroy().is_ok());
 
   // 6. SlabEpochArena (primary must NEVER fall through into Epoch for non-slab sizes!)
-  let se = Arena::<Detailed<Pages4K<SlabEpoch>>>::try_new(base_opts).unwrap();
+  let se = SharedArena::<Detailed<Pages4K<SlabEpoch>>>::try_new(base_opts).unwrap();
   assert!(
     se.allocate(Layout::from_size_align(3000, 8).unwrap())
       .is_err()
@@ -305,7 +306,7 @@ fn all_seven_sync_arenas_14_row_allocator_contract_local_and_foreign() {
   assert!(se.try_destroy().is_ok());
 
   // 7. All three engines, in the same four ways
-  let hyb = Arena::<Detailed<Pages4K<Hybrid>>>::try_new(base_opts).unwrap();
+  let hyb = SharedArena::<Detailed<Pages4K<Hybrid>>>::try_new(base_opts).unwrap();
   exercise_14_rows_local_and_foreign(&hyb, 32, 3000, 16, 8);
   exercise_14_rows_local_and_foreign(&hyb.epoch(), 1, 64, 1, 1);
   let hh = Arc::new(hyb);
@@ -334,7 +335,7 @@ fn cross_view_primary_and_epoch_foreign_relocation_and_accounting() {
     )
     .with_sync(SyncOptions::new().with_max_shards(4));
 
-  let arena = Arena::<Detailed<Pages4K<Hybrid>>>::try_new(opts).unwrap();
+  let arena = SharedArena::<Detailed<Pages4K<Hybrid>>>::try_new(opts).unwrap();
 
   let l64 = Layout::from_size_align(64, 8).unwrap();
   let l256 = Layout::from_size_align(256, 8).unwrap();
@@ -434,7 +435,7 @@ fn hugespan_four_path_concurrent_resize_and_zero_on_free() {
     )
     .with_sync(SyncOptions::new().with_max_shards(4));
 
-  let arena = Arena::<Detailed<Pages4K<Tlsf>>>::try_new(opts).unwrap();
+  let arena = SharedArena::<Detailed<Pages4K<Tlsf>>>::try_new(opts).unwrap();
   let l4k = Layout::from_size_align(4096, 4096).unwrap();
   let l5k = Layout::from_size_align(5000, 4096).unwrap();
   let l8k = Layout::from_size_align(8192, 4096).unwrap();
@@ -530,7 +531,7 @@ fn detailed_metrics_net_peak_remote_realloc_and_fallback_reentry() {
     )
     .with_sync(SyncOptions::new().with_max_shards(4));
 
-  let handle = Arc::new(Arena::<Detailed<Fallback<Pages4K<Hybrid>>>>::try_new(opts).unwrap());
+  let handle = Arc::new(SharedArena::<Detailed<Fallback<Pages4K<Hybrid>>>>::try_new(opts).unwrap());
 
   // 1. Net byte-delta peak on known-prev_phys local relocation (HugeSpan 8 KiB -> 4 KiB shrink
   //    or local slab grow 64 -> 128 must NOT double-count peak).
@@ -576,7 +577,7 @@ fn detailed_metrics_net_peak_remote_realloc_and_fallback_reentry() {
 
   // 3. Reentrant custom GlobalAlloc callback during a fallback proves ZERO locks are held
   //    across Global calls (zero deadlock!).
-  type HybHandle = Arc<Arena<'static, Detailed<Fallback<Pages4K<Hybrid>>>>>;
+  type HybHandle = Arc<SharedArena<'static, Detailed<Fallback<Pages4K<Hybrid>>>>>;
 
   thread_local! {
     static REENTRANT_HANDLE: RefCell<Option<HybHandle>> = const { RefCell::new(None) };
@@ -650,7 +651,7 @@ fn concurrent_cache_limit_updates_are_linearizable() {
     )
     .with_sync(SyncOptions::new().with_max_shards(4));
 
-  let arena = Arena::<Pages4K<SlabTlsf>>::try_new(opts).unwrap();
+  let arena = SharedArena::<Pages4K<SlabTlsf>>::try_new(opts).unwrap();
   let observed_slab = Mutex::new(Vec::new());
   let observed_tlsf = Mutex::new(Vec::new());
   let updates = [1usize, 3, 0, 4];
@@ -708,7 +709,7 @@ fn external_slice_scoped_threads_all_sync_arenas_and_non_poisoning() {
   let unaligned = &mut raw_slice[37..byte_len - 19];
 
   {
-    let arena = Arena::<Pages4K<Hybrid>>::try_from_slice(unaligned, opts).unwrap();
+    let arena = SharedArena::<Pages4K<Hybrid>>::try_from_slice(unaligned, opts).unwrap();
     let l64 = Layout::from_size_align(64, 8).unwrap();
     let l3000 = Layout::from_size_align(3000, 16).unwrap();
 
@@ -770,7 +771,7 @@ fn multithread_tsan_stress_all_seven_arenas() {
     )
     .with_sync(SyncOptions::new().with_max_shards(4));
 
-  let handle = Arc::new(Arena::<Detailed<Pages4K<Hybrid>>>::try_new(opts).unwrap());
+  let handle = Arc::new(SharedArena::<Detailed<Pages4K<Hybrid>>>::try_new(opts).unwrap());
 
   let inbox: Vec<Mutex<Vec<SendBlock>>> = (0..threads).map(|_| Mutex::new(Vec::new())).collect();
   let inbox = Arc::new(inbox);
@@ -872,7 +873,7 @@ fn many_threads_free_into_the_shard_of_one() {
         .with_span_size(8192)
         .with_huge_direct_threshold(16 * 1024),
     );
-  let arena = Arena::<Pages4K<Hybrid>>::try_new(opts).unwrap();
+  let arena = SharedArena::<Pages4K<Hybrid>>::try_new(opts).unwrap();
 
   // Every byte of a block has the same value. If a block were handed out twice, its bytes would mix.
   let fill = |round: usize| -> Vec<SendBlock> {
@@ -951,7 +952,8 @@ fn allocate_and_free(arena: &impl Allocator, layout: Layout) {
 #[test]
 fn a_thread_without_a_shard_rarely_looks_for_one() {
   let l64 = Layout::new::<[u64; 8]>();
-  let arenas = [(); 2].map(|()| Arena::<Pages4K<Slab>>::try_new(slab_options(16, 1)).unwrap());
+  let arenas =
+    [(); 2].map(|()| SharedArena::<Pages4K<Slab>>::try_new(slab_options(16, 1)).unwrap());
   // This thread has the only shard of both.
   for arena in &arenas {
     allocate_and_free(arena, l64);
@@ -975,7 +977,7 @@ fn a_thread_without_a_shard_rarely_looks_for_one() {
 /// allocations. It keeps the blocks of these or frees them at once.
 fn takes_a_shard_later(size: usize, keep: bool) {
   let layout = Layout::from_size_align(size, 8).unwrap();
-  let arena = Arena::<Pages4K<Slab>>::try_new(slab_options(64, 1)).unwrap();
+  let arena = SharedArena::<Pages4K<Slab>>::try_new(slab_options(64, 1)).unwrap();
   let step = Barrier::new(2);
   let shards = || {
     let sync = arena.stats().sync().unwrap();
@@ -1027,7 +1029,7 @@ fn a_thread_that_only_grows_gets_a_shard_later() {
 /// thread that ends comes back with the next one.
 #[test]
 fn few_misses_make_a_pass_with_fallback() {
-  type Arena = rarena_allocator::arena::Arena<'static, Fallback<Pages4K<Slab>>>;
+  type Arena = SharedArena<'static, Fallback<Pages4K<Slab>>>;
   const MISSES: usize = 1_000;
 
   let l2k = Layout::from_size_align(2048, 8).unwrap();
@@ -1115,7 +1117,7 @@ fn soak_idle_producer_reclamation_pool_and_max_chunks_scavenge() {
         .with_thread_cache(false),
     );
 
-  let arena = Arena::<Pages4K<Hybrid>>::try_new(opts).unwrap();
+  let arena = SharedArena::<Pages4K<Hybrid>>::try_new(opts).unwrap();
   let handoff = Mutex::new(Vec::with_capacity(count));
   let producer_parked = Barrier::new(2);
   let release_producer = AtomicBool::new(false);
@@ -1226,7 +1228,7 @@ fn soak_idle_producer_reclamation_pool_and_max_chunks_scavenge() {
         .with_scavenge_on_oom(true),
     );
 
-  let ep_arena = Arena::<Pages4K<Epoch>>::try_new(ep_opts).unwrap();
+  let ep_arena = SharedArena::<Pages4K<Epoch>>::try_new(ep_opts).unwrap();
   let ep_handoff = Mutex::new(None::<SendBlock>);
   let ep_parked = Barrier::new(2);
   let ep_release = AtomicBool::new(false);
@@ -1294,7 +1296,7 @@ fn soak_short_lived_worker_churn_and_oversubscription() {
     )
     .with_sync(SyncOptions::new().with_max_shards(max_shards));
 
-  let arena = Arena::<Pages4K<Hybrid>>::try_new(opts).unwrap();
+  let arena = SharedArena::<Pages4K<Hybrid>>::try_new(opts).unwrap();
   let l64 = Layout::from_size_align(64, 8).unwrap();
 
   // Short-lived worker waves (512 worker lifetimes natively).
@@ -1381,7 +1383,7 @@ fn soak_cross_size_class_phase_shift_and_span_retirement_unpoisoning() {
     )
     .with_sync(SyncOptions::new().with_max_shards(4));
 
-  let arena = Arena::<Pages4K<Hybrid>>::try_new(opts).unwrap();
+  let arena = SharedArena::<Pages4K<Hybrid>>::try_new(opts).unwrap();
   let phases = [
     Layout::from_size_align(32, 8).unwrap(),
     Layout::from_size_align(2048, 8).unwrap(),
@@ -1461,7 +1463,7 @@ fn a_free_takes_no_shard_with_pages() {
           .with_max_shards(4)
           .with_thread_cache(thread_cache),
       );
-    let slab = Arena::<Pages4K<Slab>>::try_new(opts).unwrap();
+    let slab = SharedArena::<Pages4K<Slab>>::try_new(opts).unwrap();
     let produced = thread::scope(|s| {
       s.spawn(|| {
         [(); 3].map(|()| SendBlock {
@@ -1526,7 +1528,7 @@ fn non_auto_reset_cursor_and_tls_lru_eviction() {
         .with_initial_chunks(1),
     )
     .with_sync(SyncOptions::new().with_max_shards(2));
-  let ep = Arena::<Reuse<Pages4K<Epoch>, true, false>>::try_new(ep_opts).unwrap();
+  let ep = SharedArena::<Reuse<Pages4K<Epoch>, true, false>>::try_new(ep_opts).unwrap();
   let mut ep_blocks = Vec::with_capacity(chunk_count);
   let l2k = Layout::from_size_align(2048, 8).unwrap();
   for _ in 0..chunk_count {
@@ -1562,7 +1564,7 @@ fn non_auto_reset_cursor_and_tls_lru_eviction() {
   //    abandonment + reaping of evicted shards.
   let arena_count = if cfg!(miri) { 10 } else { 12 };
   let arenas: Vec<_> = (0..arena_count)
-    .map(|_| Arena::<Pages4K<Slab>>::try_new(slab_opts).unwrap())
+    .map(|_| SharedArena::<Pages4K<Slab>>::try_new(slab_opts).unwrap())
     .collect();
   thread::scope(|s| {
     let arenas_ref = &arenas;
@@ -1598,7 +1600,7 @@ fn an_arena_behind_an_arc_is_destroyed_by_its_last_owner() {
     .with_epoch(EpochOptions::new().with_chunk_size(4096))
     .with_sync(SyncOptions::new().with_max_shards(2));
 
-  let first = Arc::new(Arena::<Pages4K<Epoch>>::try_new(opts).unwrap());
+  let first = Arc::new(SharedArena::<Pages4K<Epoch>>::try_new(opts).unwrap());
   let second = Arc::clone(&first);
   let view = EpochView::new(Arc::clone(&first));
   drop(second);
@@ -1796,7 +1798,7 @@ fn asan_sync_uaf_remote_and_redzone_negative_controls() {
 
     match mode.as_str() {
       "local_slab_uaf" => {
-        let arena = Arena::<Pages4K<Slab>>::try_new(opts).unwrap();
+        let arena = SharedArena::<Pages4K<Slab>>::try_new(opts).unwrap();
         let blk = arena.allocate(l32).unwrap();
         // SAFETY: Intentional negative control: read freed slab slot after poison.
         unsafe {
@@ -1806,7 +1808,7 @@ fn asan_sync_uaf_remote_and_redzone_negative_controls() {
         }
       }
       "remote_slab_uaf" => {
-        let arena = Arena::<Pages4K<Slab>>::try_new(opts).unwrap();
+        let arena = SharedArena::<Pages4K<Slab>>::try_new(opts).unwrap();
         let blk = arena.allocate(l32).unwrap();
         // SAFETY: Exclusive write before handing off to foreign thread.
         unsafe { blk.cast::<u8>().as_ptr().write_bytes(0x22, 32) };
@@ -1831,7 +1833,7 @@ fn asan_sync_uaf_remote_and_redzone_negative_controls() {
         }
       }
       "slab_redzone_overrun" => {
-        let arena = Arena::<Pages4K<Slab>>::try_new(opts).unwrap();
+        let arena = SharedArena::<Pages4K<Slab>>::try_new(opts).unwrap();
         let first = arena.allocate(l32).unwrap();
         // SAFETY: Intentional negative control: write 1 byte past first slot into poisoned neighbor.
         unsafe {
@@ -1843,7 +1845,7 @@ fn asan_sync_uaf_remote_and_redzone_negative_controls() {
         }
       }
       "slab_header_underrun" => {
-        let arena = Arena::<Pages4K<Slab>>::try_new(opts).unwrap();
+        let arena = SharedArena::<Pages4K<Slab>>::try_new(opts).unwrap();
         let first = arena.allocate(l32).unwrap();
         // SAFETY: Intentional negative control: write 1 byte before slot 0, into the bits of the page.
         unsafe {
@@ -1851,7 +1853,7 @@ fn asan_sync_uaf_remote_and_redzone_negative_controls() {
         }
       }
       "tlsf_uaf" => {
-        let arena = Arena::<Pages4K<Tlsf>>::try_new(opts).unwrap();
+        let arena = SharedArena::<Pages4K<Tlsf>>::try_new(opts).unwrap();
         let blk = arena.allocate(l128).unwrap();
         // SAFETY: Intentional negative control: read freed TLSF block after poison.
         unsafe {
