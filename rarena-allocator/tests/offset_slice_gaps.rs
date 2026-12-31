@@ -239,7 +239,10 @@ fn contiguous_layout_reservation_and_trim_in_slice<K: Kind>() {
 }
 
 #[cfg(feature = "allocator_api2")]
-fn allocator_api2_full_lifecycle_in_slice<K: Kind>() {
+fn allocator_api2_full_lifecycle_in_slice<K: Kind>()
+where
+  for<'a> K::Arena<'a>: allocator_api2::alloc::Allocator,
+{
   use allocator_api2::alloc::Allocator as Api2Alloc;
   use core::alloc::Layout;
 
@@ -338,7 +341,8 @@ fn owned_handles_block_slice_truncate_until_dropped() {
   // SAFETY: Plain `u64` has no drop glue.
   let mut owned = unsafe { arena.alloc_owned::<u64>() }.unwrap();
   owned.write(0xCAFE_BABE_DEAD_BEEFu64);
-  assert_eq!(*owned.as_ref(), 0xCAFE_BABE_DEAD_BEEFu64);
+  // SAFETY: `owned` was initialized via `write` above.
+  assert_eq!(unsafe { *owned.as_ref() }, 0xCAFE_BABE_DEAD_BEEFu64);
   assert_eq!(arena.refs(), 2);
   assert_eq!(
     arena.try_truncate(1024),
