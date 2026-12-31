@@ -54,6 +54,8 @@ for seed in 0 1 42; do
     cargo miri test -p rarena-allocator --target "$TARGET" --test mem_composite -- external_slice
   MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-seed=${seed}" \
     cargo miri test -p rarena-allocator --target "$TARGET" --test mem_sync -- external_slice
+  MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-seed=${seed}" \
+    cargo miri test -p rarena-allocator --target "$TARGET" --features offset --test offset_slice
 done
 
 echo "=== Miri Stacked Borrows: Job C (isolated leak tests) ==="
