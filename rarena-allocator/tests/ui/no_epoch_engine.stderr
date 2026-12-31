@@ -6,7 +6,7 @@ error[E0277]: `Slab` has no epoch engine
    |
    = help: the trait `HasEpoch` is not implemented for `Slab`
 help: the following other types implement trait `HasEpoch`
-  --> src/mem/engine.rs
+  --> src/arena/engine.rs
    |
    | impl HasEpoch for Epoch {}
    | ^^^^^^^^^^^^^^^^^^^^^^^ `Epoch`
@@ -20,7 +20,7 @@ help: the following other types implement trait `HasEpoch`
    | impl<P: TlsfProfile> HasEpoch for Hybrid<P> {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Hybrid<P>`
 note: required by a bound in `LocalArena::<'a, C>::epoch`
-  --> src/mem/local.rs
+  --> src/arena/local.rs
    |
    | impl<'a, C: Config> LocalArena<'a, C> {
 ...
@@ -37,7 +37,7 @@ error[E0277]: `Slab` has no epoch engine
    |
    = help: the trait `HasEpoch` is not implemented for `Slab`
 help: the following other types implement trait `HasEpoch`
-  --> src/mem/engine.rs
+  --> src/arena/engine.rs
    |
    | impl HasEpoch for Epoch {}
    | ^^^^^^^^^^^^^^^^^^^^^^^ `Epoch`
@@ -51,7 +51,7 @@ help: the following other types implement trait `HasEpoch`
    | impl<P: TlsfProfile> HasEpoch for Hybrid<P> {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Hybrid<P>`
 note: required by a bound in `LocalArena::<'a, C>::try_reset_epochs`
-  --> src/mem/local.rs
+  --> src/arena/local.rs
    |
    | impl<'a, C: Config> LocalArena<'a, C> {
 ...
@@ -70,7 +70,7 @@ error[E0277]: `Slab` has no epoch engine
    |
    = help: the trait `HasEpoch` is not implemented for `Slab`
 help: the following other types implement trait `HasEpoch`
-  --> src/mem/engine.rs
+  --> src/arena/engine.rs
    |
    | impl HasEpoch for Epoch {}
    | ^^^^^^^^^^^^^^^^^^^^^^^ `Epoch`
@@ -87,7 +87,7 @@ help: the following other types implement trait `HasEpoch`
    = note: 1 redundant requirement hidden
    = note: required for `Rc<LocalArena<'static, Slab>>` to implement `EpochAccess`
 note: required by a bound in `EpochView::<A>::new`
-  --> src/mem/view.rs
+  --> src/arena/view.rs
    |
    | impl<A: EpochAccess> EpochView<A> {
    |         ^^^^^^^^^^^ required by this bound in `EpochView::<A>::new`
@@ -98,12 +98,12 @@ note: required by a bound in `EpochView::<A>::new`
 error[E0277]: `Tlsf` has no epoch engine
   --> tests/ui/no_epoch_engine.rs:17:51
    |
-17 |   SyncTlsfArena::try_new(Options::new()).unwrap().epoch();
+17 |   TlsfArena::try_new(ArenaOptions::new()).unwrap().epoch();
    |                                                   ^^^^^ this needs `Epoch`, `TlsfEpoch`, `SlabEpoch` or `Hybrid`
    |
    = help: the trait `HasEpoch` is not implemented for `Tlsf`
 help: the following other types implement trait `HasEpoch`
-  --> src/mem/engine.rs
+  --> src/arena/engine.rs
    |
    | impl HasEpoch for Epoch {}
    | ^^^^^^^^^^^^^^^^^^^^^^^ `Epoch`
@@ -116,15 +116,15 @@ help: the following other types implement trait `HasEpoch`
 ...
    | impl<P: TlsfProfile> HasEpoch for Hybrid<P> {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Hybrid<P>`
-note: required by a bound in `SyncArena::<'a, C>::epoch`
-  --> src/mem/sync.rs
+note: required by a bound in `Arena::<'a, C>::epoch`
+  --> src/arena/sync.rs
    |
-   | impl<'a, C: Config> SyncArena<'a, C> {
+   | impl<'a, C: Config> Arena<'a, C> {
 ...
    |   pub fn epoch(&self) -> EpochView<&Self>
    |   where
    |     C::Engines: HasEpoch,
-   |                 ^^^^^^^^ required by this bound in `SyncArena::<'a, C>::epoch`
+   |                 ^^^^^^^^ required by this bound in `Arena::<'a, C>::epoch`
 
 error[E0277]: `SlabTlsf` has no epoch engine
   --> tests/ui/no_epoch_engine.rs:18:11
@@ -134,7 +134,7 @@ error[E0277]: `SlabTlsf` has no epoch engine
    |
    = help: the trait `HasEpoch` is not implemented for `SlabTlsf`
 help: the following other types implement trait `HasEpoch`
-  --> src/mem/engine.rs
+  --> src/arena/engine.rs
    |
    | impl HasEpoch for Epoch {}
    | ^^^^^^^^^^^^^^^^^^^^^^^ `Epoch`
@@ -154,11 +154,11 @@ note: required by a bound in `_::<impl Scratch>::epoch`
  9 | thread_local_arena! { struct Scratch: SlabTlsf; }
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `_::<impl Scratch>::epoch`
    |
-  ::: src/mem/handle.rs
+  ::: src/arena/handle.rs
    |
    |     impl $name {
 ...
-   |       $vis fn epoch<A>(self) -> $crate::mem::EpochView<$crate::mem::Behind<Self>>
+   |       $vis fn epoch<A>(self) -> $crate::arena::EpochView<$crate::arena::Behind<Self>>
    = note: this error originates in the macro `$crate::__arena_handle` which comes from the expansion of the macro `thread_local_arena` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0277]: `SlabTlsf` has no epoch engine
@@ -169,7 +169,7 @@ error[E0277]: `SlabTlsf` has no epoch engine
    |
    = help: the trait `HasEpoch` is not implemented for `SlabTlsf`
 help: the following other types implement trait `HasEpoch`
-  --> src/mem/engine.rs
+  --> src/arena/engine.rs
    |
    | impl HasEpoch for Epoch {}
    | ^^^^^^^^^^^^^^^^^^^^^^^ `Epoch`
@@ -182,16 +182,16 @@ help: the following other types implement trait `HasEpoch`
 ...
    | impl<P: TlsfProfile> HasEpoch for Hybrid<P> {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Hybrid<P>`
-   = note: required for `SyncArena<'static, SlabTlsf>` to implement `EpochAccess`
+   = note: required for `Arena<'static, SlabTlsf>` to implement `EpochAccess`
 note: required by a bound in `_::<impl Shared>::epoch`
   --> tests/ui/no_epoch_engine.rs:10:1
    |
 10 | static_arena! { struct Shared: SlabTlsf; }
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `_::<impl Shared>::epoch`
    |
-  ::: src/mem/handle.rs
+  ::: src/arena/handle.rs
    |
    |     impl $name {
 ...
-   |       $vis fn epoch<A>(self) -> $crate::mem::EpochView<$crate::mem::Behind<Self>>
+   |       $vis fn epoch<A>(self) -> $crate::arena::EpochView<$crate::arena::Behind<Self>>
    = note: this error originates in the macro `$crate::__arena_handle` which comes from the expansion of the macro `static_arena` (in Nightly builds, run with -Z macro-backtrace for more info)

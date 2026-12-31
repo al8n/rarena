@@ -778,7 +778,7 @@ fn a_transparent_window_begins_at_a_huge_page() {
   );
 }
 
-/// What the docs of `Options::strict` promise, for the system. Without the lock, because its limit is not
+/// What the docs of `ArenaOptions::strict` promise, for the system. Without the lock, because its limit is not
 /// the same everywhere.
 #[cfg(all(
   feature = "std",
@@ -809,7 +809,7 @@ fn a_strict_arena_asks_nothing_of_the_system() {
     }
   }
 
-  let strict = Options::strict(1 << 20);
+  let strict = ArenaOptions::strict(1 << 20);
   let opts = strict
     .with_memory(strict.memory().with_mlock(false))
     .with_epoch(EpochOptions::new().with_chunk_size(64 << 10))
@@ -838,7 +838,7 @@ fn a_strict_arena_asks_nothing_of_the_system() {
   }
   check!(LocalArena);
   #[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
-  check!(SyncArena);
+  check!(Arena);
 }
 
 #[test]
@@ -882,7 +882,7 @@ fn huge_page_policy_explicit_shift_validation() {
   }
 
   for shift in [0u8, 11, TOO_LARGE_SHIFT, 63, 255] {
-    let opts = Options::new().with_memory(
+    let opts = ArenaOptions::new().with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AnonymousMmap)
         .with_huge_pages(HugePagePolicy::ExplicitShift(shift))
@@ -896,7 +896,7 @@ fn huge_page_policy_explicit_shift_validation() {
   }
 
   for shift in [12u8, 16, 21, 25, 30, MAX_SHIFT] {
-    let opts = Options::new().with_memory(
+    let opts = ArenaOptions::new().with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AnonymousMmap)
         .with_huge_pages(HugePagePolicy::ExplicitShift(shift)),
@@ -908,7 +908,7 @@ fn huge_page_policy_explicit_shift_validation() {
     assert_eq!(opts.validate_config(16, true, true), expected);
   }
 
-  let heap_opts = Options::new().with_memory(
+  let heap_opts = ArenaOptions::new().with_memory(
     MemoryOptions::new()
       .with_backing(BackingKind::AlignedHeap)
       .with_huge_pages(HugePagePolicy::ExplicitShift(21)),
@@ -922,7 +922,7 @@ fn huge_page_policy_explicit_shift_validation() {
     Err(MemoryOptions::BAD_BACKING)
   );
 
-  let slice_opts = Options::new()
+  let slice_opts = ArenaOptions::new()
     .with_memory(MemoryOptions::new().with_huge_pages(HugePagePolicy::ExplicitShift(21)));
   assert_eq!(slice_opts.validate_config(16, false, true), Err(refusal));
 }
@@ -939,7 +939,7 @@ fn composite_tlsf_test_fl14_rejection_and_fresh_span_rollback() {
   }
 
   // On 64 KiB granules, a 16 KiB span rounds up to 64 KiB and exceeds TestTlsfFl14's limit.
-  let bad_opts = Options::new()
+  let bad_opts = ArenaOptions::new()
     .with_tlsf(TlsfOptions::new().with_span_size(16 * 1024))
     .with_epoch(EpochOptions::new().with_chunk_size(64 * 1024));
   let mut big = AlignedBacking::new(16 * 16, 0xA5);
@@ -957,7 +957,7 @@ fn composite_tlsf_test_fl14_rejection_and_fresh_span_rollback() {
   );
 
   // On 4 KiB granules, 16 KiB (4 granules) is valid across all three composite arenas.
-  let ok_opts = Options::new()
+  let ok_opts = ArenaOptions::new()
     .with_tlsf(
       TlsfOptions::new()
         .with_span_size(16 * 1024)
@@ -1052,7 +1052,7 @@ fn minimum_backing_sizes_all_seven_arenas() {
     const SIZES: &'static [usize] = &[16, 32, 64, 128, 256, 512, 1024, 2048];
   }
 
-  let opts = Options::new()
+  let opts = ArenaOptions::new()
     .with_epoch(
       EpochOptions::new()
         .with_chunk_size(4096)
@@ -1234,7 +1234,7 @@ fn an_arena_follows_its_configuration() {
   let small = Layout::from_size_align(40, 8).unwrap();
   let large = Layout::from_size_align(2000, 8).unwrap();
   let opts = |granule: usize| {
-    Options::new()
+    ArenaOptions::new()
       .with_epoch(EpochOptions::new().with_chunk_size(granule))
       .with_tlsf(
         TlsfOptions::new()
@@ -1379,7 +1379,7 @@ fn hybrid_cross_engine_shadow_fuzzer() {
 
   fn run_fuzz<M: Metrics>(seed: u64) {
     let mut backing = AlignedBacking::new(if cfg!(miri) { 32 } else { 64 }, 0xCC);
-    let opts = Options::new()
+    let opts = ArenaOptions::new()
       .with_memory(MemoryOptions::new().with_zero_on_free(true))
       .with_epoch(
         EpochOptions::new()
@@ -1636,7 +1636,7 @@ fn hybrid_forgotten_arena_leaves_borrowed_slice_accessible() {
 
   let mut backing = AlignedBacking::new(16, 0);
   {
-    let opts = Options::new()
+    let opts = ArenaOptions::new()
       .with_epoch(EpochOptions::new().with_chunk_size(4096))
       .with_tlsf(
         TlsfOptions::new()
@@ -1683,7 +1683,7 @@ fn hybrid_owned_hugespan_poison_and_clean_drop() {
     const SIZES: &'static [usize] = &[16, 32, 64, 128, 256, 512, 1024, 2048];
   }
 
-  let opts = Options::new()
+  let opts = ArenaOptions::new()
     .with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AlignedHeap)

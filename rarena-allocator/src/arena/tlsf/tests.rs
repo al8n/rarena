@@ -7,7 +7,7 @@ mod profile_tests {
     NONE, TlsfCore, TlsfSpanMeta, W, in_bin, mapping_insert, mapping_search, req_block_size,
     same_bin_from_raw,
   };
-  use crate::mem::{
+  use crate::arena::{
     config::{
       CompactTlsf, FullTlsf, TestTlsfFl14, TlsfProfile, tlsf_fl_shift, tlsf_max_block_size,
       tlsf_min_block_size,
@@ -227,9 +227,9 @@ mod profile_tests {
   #[cfg(any(feature = "std", feature = "alloc"))]
   #[test]
   fn compact_profile_rejects_two_gib_standalone_span() {
-    use crate::mem::options::{BackingKind, MemoryOptions, Options};
+    use crate::arena::options::{ArenaOptions, BackingKind, MemoryOptions};
 
-    let opts = Options::new().with_memory(
+    let opts = ArenaOptions::new().with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AlignedHeap)
         .with_virtual_capacity(2usize << 30),
@@ -455,8 +455,8 @@ mod invariants {
 mod span_tests {
   use super::super::*;
   use super::invariants::verify_composite_invariants;
-  use crate::mem::{
-    Hybrid, LocalTlsfArena, Options,
+  use crate::arena::{
+    ArenaOptions, Hybrid, LocalTlsfArena,
     granule::{FaultPoint, MetadataLayout},
     test_config::Pages4K,
   };
@@ -668,7 +668,7 @@ mod span_tests {
 
   #[test]
   fn c6_last_bin_lower_boundary_uses_step_b_instead_of_cached_span() {
-    use crate::mem::config::TestTlsfFl14;
+    use crate::arena::config::TestTlsfFl14;
 
     // Two 32 KiB spans (8 * 4 KiB each) + 1 metadata granule + 1 descriptor granule = 18 * G.
     let opts = TlsfOptions::new()
@@ -722,7 +722,7 @@ mod span_tests {
   fn c6_sole_2064_byte_free_block_reaches_step_b_with_no_higher_mask() {
     let mut bytes = Storage([MaybeUninit::uninit(); G]);
     let mut arena =
-      LocalTlsfArena::try_from_slice(&mut bytes.0[..2064 + A], Options::new()).unwrap();
+      LocalTlsfArena::try_from_slice(&mut bytes.0[..2064 + A], ArenaOptions::new()).unwrap();
     arena.verify_invariants();
     let stats = arena.stats().tlsf.unwrap();
     assert_eq!((stats.free_blocks, stats.free_bytes), (1, 2064));
@@ -763,7 +763,7 @@ mod span_tests {
     };
     let mut bytes = Storage([MaybeUninit::uninit(); BASE + M]);
     let mut arena =
-      LocalTlsfArena::try_from_slice(&mut bytes.0[..BASE + retained], Options::new()).unwrap();
+      LocalTlsfArena::try_from_slice(&mut bytes.0[..BASE + retained], ArenaOptions::new()).unwrap();
     let first = arena.allocate(left).unwrap();
     let second = arena.allocate(right).unwrap();
     let expected = addr(first) + retained;
@@ -840,7 +840,7 @@ mod span_tests {
     let m = tlsf_min_block_size::<FullTlsf>();
     let mut bytes = Storage([MaybeUninit::uninit(); G]);
     let mut arena =
-      LocalTlsfArena::try_from_slice(&mut bytes.0[..2 * m + A], Options::new()).unwrap();
+      LocalTlsfArena::try_from_slice(&mut bytes.0[..2 * m + A], ArenaOptions::new()).unwrap();
     let small = Layout::new::<u8>();
     let larger = Layout::from_size_align(m, 1).unwrap();
     let first = arena.allocate(small).unwrap();
@@ -882,7 +882,7 @@ mod span_tests {
     let mut bytes = Storage([MaybeUninit::uninit(); G]);
     for residue in [0, 16, 32, 48] {
       let mut arena =
-        LocalTlsfArena::try_from_slice(&mut bytes.0[residue..], Options::new()).unwrap();
+        LocalTlsfArena::try_from_slice(&mut bytes.0[residue..], ArenaOptions::new()).unwrap();
       let small = Layout::new::<u8>();
       let first = arena.allocate(small).unwrap();
       arena.verify_invariants();
@@ -955,7 +955,8 @@ mod span_tests {
   #[test]
   fn c6_failed_realign_preserves_all_returned_bytes_with_a_fitting_layout() {
     let mut bytes = Storage([MaybeUninit::uninit(); G]);
-    let options = Options::new().with_tlsf(TlsfOptions::new().with_split_threshold(usize::MAX));
+    let options =
+      ArenaOptions::new().with_tlsf(TlsfOptions::new().with_split_threshold(usize::MAX));
     let mut arena = LocalTlsfArena::try_from_slice(&mut bytes.0, options).unwrap();
     let block = arena.allocate(Layout::new::<u8>()).unwrap();
     arena.verify_invariants();
@@ -995,14 +996,14 @@ mod span_tests {
   #[cfg(all(rarena_asan_poison, any(feature = "std", feature = "alloc")))]
   #[test]
   fn c6_asan_live_payloads_headers_sentinel_and_freed_bytes() {
-    use crate::mem::{BackingKind, MemoryOptions};
+    use crate::arena::{BackingKind, MemoryOptions};
 
     unsafe extern "C" {
       fn __asan_address_is_poisoned(addr: *const u8) -> core::ffi::c_int;
     }
 
     let m = tlsf_min_block_size::<FullTlsf>();
-    let opts = Options::new().with_memory(
+    let opts = ArenaOptions::new().with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AlignedHeap)
         .with_virtual_capacity(2 * m + A),

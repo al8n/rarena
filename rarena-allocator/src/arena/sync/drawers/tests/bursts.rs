@@ -12,9 +12,9 @@ use std::{
   vec::Vec,
 };
 
-use crate::mem::{
-  BackingKind, Config, EpochOptions, Hybrid, MemoryOptions, Options, PreFault, PurgeMode, Slab,
-  SlabOptions, SyncArena, SyncOptions, TlsfOptions,
+use crate::arena::{
+  Arena, ArenaOptions, BackingKind, Config, EpochOptions, Hybrid, MemoryOptions, PreFault,
+  PurgeMode, Slab, SlabOptions, SyncOptions, TlsfOptions,
   config::{BitmapTier, ClassTable},
   test_config::{ClassList, Classes, Detailed, Pages4K},
 };
@@ -134,8 +134,8 @@ impl Drop for AbortOnPanic {
   }
 }
 
-fn options(capacity: usize) -> Options {
-  Options::new()
+fn options(capacity: usize) -> ArenaOptions {
+  ArenaOptions::new()
     .with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AlignedHeap)
@@ -153,9 +153,9 @@ fn options(capacity: usize) -> Options {
 /// four is freed by another thread. After each round, nobody has the arena, and everything is checked.
 ///
 /// The arena is so short that it refuses now and then, and there are fewer shards than threads if `shards` says so.
-fn bursts<C: Config>(opts: Options, threads: usize, shards: u16, seed: u64) {
+fn bursts<C: Config>(opts: ArenaOptions, threads: usize, shards: u16, seed: u64) {
   let opts = opts.with_sync(opts.sync().with_max_shards(shards));
-  let arena = SyncArena::<C>::try_new(opts).unwrap();
+  let arena = Arena::<C>::try_new(opts).unwrap();
   let fresh = arena.stats().pool().free_granules();
   let arena = RwLock::new(arena);
   let largest = C::SIZE_CLASSES.last().unwrap().ilog2() as usize;
@@ -328,8 +328,7 @@ fn a_page_of_each_tier_hands_out_each_slot_once() {
     assert_eq!(geom.tier, tier);
     let slots = geom.slot_cap as usize;
     let sync = SyncOptions::new().with_thread_cache(false);
-    let mut arena =
-      SyncArena::<C>::try_new(options(24 << C::GRANULE_SHIFT).with_sync(sync)).unwrap();
+    let mut arena = Arena::<C>::try_new(options(24 << C::GRANULE_SHIFT).with_sync(sync)).unwrap();
     let layout = Layout::from_size_align(size, 8).unwrap();
     let mut rng = Rng(size as u64);
     let mut blocks: Vec<Taken> = Vec::new();
@@ -373,9 +372,9 @@ fn a_strict_arena_writes_every_place_at_the_start() {
     .with_thread_cache(true);
   for opts in [
     options(capacity).with_memory(memory.with_prefault(PreFault::All)),
-    Options::strict(capacity).with_memory(memory),
+    ArenaOptions::strict(capacity).with_memory(memory),
   ] {
-    let arena = SyncArena::<Pages4K<Slab>>::try_new(opts.with_sync(on)).unwrap();
+    let arena = Arena::<Pages4K<Slab>>::try_new(opts.with_sync(on)).unwrap();
     let shards = arena.cell.shards.as_slice();
     let drawers: Vec<_> = shards.iter().filter_map(|slot| slot.drawers()).collect();
     assert_eq!(drawers.len(), 3);
@@ -443,8 +442,8 @@ fn around_an_alignment(len: usize, check: impl FnOnce(&mut [MaybeUninit<u8>], us
 #[test]
 fn a_block_without_bytes_is_none_of_the_page_at_its_address() {
   around_an_alignment(16 * 4096, |memory, middle| {
-    let opts = Options::new().with_sync(SyncOptions::new().with_max_shards(2));
-    let mut arena = SyncArena::<Pages4K<Slab>>::try_from_slice(memory, opts).unwrap();
+    let opts = ArenaOptions::new().with_sync(SyncOptions::new().with_max_shards(2));
+    let mut arena = Arena::<Pages4K<Slab>>::try_from_slice(memory, opts).unwrap();
     let layout = Layout::from_size_align(64, 8).unwrap();
     let mut blocks: Vec<Taken> = Vec::new();
     while blocks

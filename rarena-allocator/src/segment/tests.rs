@@ -8,7 +8,7 @@ pub(crate) mod place;
 use place::{AllocIn, Place, every_kind, in_slices};
 
 pub(crate) const RESERVED: u32 = 5;
-pub(crate) const DEFAULT_ARENA_OPTIONS: Options = Options::new().with_capacity(1024);
+pub(crate) const DEFAULT_ARENA_OPTIONS: SegmentOptions = SegmentOptions::new().with_capacity(1024);
 
 pub(crate) fn run(f: impl Fn() + Send + Sync + 'static) {
   #[cfg(not(all(loom, test)))]
@@ -28,7 +28,10 @@ pub(crate) fn in_both_places(suite: impl Fn(Place<'_>) + Send + Sync + 'static) 
   run_in([DEFAULT_ARENA_OPTIONS], suite);
 }
 
-fn run_in<const N: usize>(slices: [Options; N], suite: impl Fn(Place<'_>) + Send + Sync + 'static) {
+fn run_in<const N: usize>(
+  slices: [SegmentOptions; N],
+  suite: impl Fn(Place<'_>) + Send + Sync + 'static,
+) {
   let suite = std::sync::Arc::new(suite);
   let on_the_heap = suite.clone();
   run(move || on_the_heap(Place::heap(DEFAULT_ARENA_OPTIONS)));
@@ -53,60 +56,62 @@ macro_rules! common_unit_tests {
     type Header = $header:ty;
     type SegmentNode = $segment_node:ty;
   }) => {
-    const MAX_SEGMENT_NODE_SIZE: u32 = (mem::size_of::<$segment_node>() * 2 - 1) as u32;
+    const MAX_SEGMENT_NODE_SIZE: u32 = (arena::size_of::<$segment_node>() * 2 - 1) as u32;
 
     #[test]
     fn test_construct_with_small_capacity_vec() {
-      $crate::offset::tests::in_both_places(|place| {
-        $crate::offset::tests::small_capacity_vec::<$ty>(place, false)
+      $crate::segment::tests::in_both_places(|place| {
+        $crate::segment::tests::small_capacity_vec::<$ty>(place, false)
       });
     }
 
     #[test]
     fn test_construct_with_small_capacity_vec_unify() {
-      $crate::offset::tests::in_both_places(|place| {
-        $crate::offset::tests::small_capacity_vec::<$ty>(place, true)
+      $crate::segment::tests::in_both_places(|place| {
+        $crate::segment::tests::small_capacity_vec::<$ty>(place, true)
       });
     }
 
     #[test]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn test_construct_with_small_capacity_map_anon() {
-      $crate::offset::tests::run(|| $crate::offset::tests::small_capacity_map_anon::<$ty>(false));
+      $crate::segment::tests::run(|| $crate::segment::tests::small_capacity_map_anon::<$ty>(false));
     }
 
     #[test]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn test_construct_with_small_capacity_map_anon_unify() {
-      $crate::offset::tests::run(|| $crate::offset::tests::small_capacity_map_anon::<$ty>(true));
+      $crate::segment::tests::run(|| $crate::segment::tests::small_capacity_map_anon::<$ty>(true));
     }
 
     #[test]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     #[cfg_attr(miri, ignore)]
     fn test_construct_with_small_capacity_map_mut() {
-      $crate::offset::tests::run(|| $crate::offset::tests::small_capacity_map_mut::<$ty>($prefix));
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::small_capacity_map_mut::<$ty>($prefix)
+      });
     }
 
     #[test]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     #[cfg_attr(miri, ignore)]
     fn test_construct_with_small_capacity_map() {
-      $crate::offset::tests::run(|| $crate::offset::tests::small_capacity_map::<$ty>($prefix));
+      $crate::segment::tests::run(|| $crate::segment::tests::small_capacity_map::<$ty>($prefix));
     }
 
     #[test]
     fn alloc_bytes_vec() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_bytes(place.options().alloc_in::<$ty>(place).unwrap())
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_bytes(place.options().alloc_in::<$ty>(place).unwrap())
       });
     }
 
     #[test]
     fn alloc_bytes_vec_unify() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::alloc_bytes(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::alloc_bytes(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .alloc::<$ty>()
             .unwrap(),
@@ -117,9 +122,9 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_bytes_map_anon() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::alloc_bytes(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::alloc_bytes(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .map_anon::<$ty>()
             .unwrap(),
         )
@@ -129,9 +134,9 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_bytes_map_anon_unify() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::alloc_bytes(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::alloc_bytes(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .map_anon::<$ty>()
             .unwrap(),
@@ -143,26 +148,26 @@ macro_rules! common_unit_tests {
     #[cfg_attr(miri, ignore)]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_bytes_mmap_mut() {
-      $crate::offset::tests::run(|| unsafe {
+      $crate::segment::tests::run(|| unsafe {
         let dir = ::tempfile::tempdir().unwrap();
         let p = dir
           .path()
           .join(::std::format!("test_{}_bytes_mmap", $prefix));
-        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+        let arena = $crate::segment::tests::DEFAULT_ARENA_OPTIONS
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
           .map_mut::<$ty, _>(p)
           .unwrap();
-        $crate::offset::tests::alloc_bytes(arena);
+        $crate::segment::tests::alloc_bytes(arena);
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn alloc_offset_and_size_vec() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_offset_and_size(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_offset_and_size(
           place.options().alloc_in::<$ty>(place).unwrap(),
         );
       });
@@ -171,9 +176,9 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn alloc_offset_and_size_vec_unify() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::alloc_offset_and_size(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::alloc_offset_and_size(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .alloc::<$ty>()
             .unwrap(),
@@ -190,17 +195,17 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn alloc_offset_and_size_mmap() {
-      $crate::offset::tests::run(|| unsafe {
+      $crate::segment::tests::run(|| unsafe {
         let dir = ::tempfile::tempdir().unwrap();
         let p = dir.path().join("test_alloc_offset_and_size_mmap");
 
-        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+        let arena = $crate::segment::tests::DEFAULT_ARENA_OPTIONS
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
           .map_mut::<$ty, _>(p)
           .unwrap();
-        $crate::offset::tests::alloc_offset_and_size(arena);
+        $crate::segment::tests::alloc_offset_and_size(arena);
       });
     }
 
@@ -212,9 +217,9 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn alloc_offset_and_size_mmap_anon() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::alloc_offset_and_size(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::alloc_offset_and_size(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .map_anon::<$ty>()
             .unwrap(),
         );
@@ -229,9 +234,9 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn alloc_offset_and_size_mmap_anon_unify() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::alloc_offset_and_size(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::alloc_offset_and_size(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .map_anon::<$ty>()
             .unwrap(),
@@ -241,16 +246,16 @@ macro_rules! common_unit_tests {
 
     #[test]
     fn alloc_heap_vec() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_heap(place.options().alloc_in::<$ty>(place).unwrap());
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_heap(place.options().alloc_in::<$ty>(place).unwrap());
       });
     }
 
     #[test]
     fn alloc_heap_vec_unify() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::alloc_heap(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::alloc_heap(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .alloc::<$ty>()
             .unwrap(),
@@ -262,27 +267,27 @@ macro_rules! common_unit_tests {
     #[cfg_attr(miri, ignore)]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_heap_mmap_mut() {
-      $crate::offset::tests::run(|| unsafe {
+      $crate::segment::tests::run(|| unsafe {
         let dir = tempfile::tempdir().unwrap();
         let p = dir
           .path()
           .join(::std::format!("test_{}_alloc_heap_mmap_mut", $prefix));
-        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+        let arena = $crate::segment::tests::DEFAULT_ARENA_OPTIONS
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
           .map_mut::<$ty, _>(p)
           .unwrap();
-        $crate::offset::tests::alloc_heap(arena);
+        $crate::segment::tests::alloc_heap(arena);
       });
     }
 
     #[test]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_heap_mmap_anon() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::alloc_heap(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::alloc_heap(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .map_anon::<$ty>()
             .unwrap(),
         );
@@ -292,9 +297,9 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_heap_mmap_anon_unify() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::alloc_heap(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::alloc_heap(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .map_anon::<$ty>()
             .unwrap(),
@@ -304,16 +309,16 @@ macro_rules! common_unit_tests {
 
     #[test]
     fn alloc_inlined_vec() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_inlined(place.options().alloc_in::<$ty>(place).unwrap());
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_inlined(place.options().alloc_in::<$ty>(place).unwrap());
       });
     }
 
     #[test]
     fn alloc_inlined_vec_unify() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::alloc_heap(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::alloc_heap(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .alloc::<$ty>()
             .unwrap(),
@@ -325,27 +330,27 @@ macro_rules! common_unit_tests {
     #[cfg_attr(miri, ignore)]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_inlined_mmap_mut() {
-      $crate::offset::tests::run(|| unsafe {
+      $crate::segment::tests::run(|| unsafe {
         let dir = tempfile::tempdir().unwrap();
         let p = dir
           .path()
           .join(::std::format!("test_{}_alloc_inlined_mmap", $prefix));
-        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+        let arena = $crate::segment::tests::DEFAULT_ARENA_OPTIONS
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
           .map_mut::<$ty, _>(p)
           .unwrap();
-        $crate::offset::tests::alloc_inlined(arena);
+        $crate::segment::tests::alloc_inlined(arena);
       });
     }
 
     #[test]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_inlined_mmap_anon() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::alloc_inlined(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::alloc_inlined(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .map_anon::<$ty>()
             .unwrap(),
         );
@@ -355,9 +360,9 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_inlined_mmap_anon_unify() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::alloc_inlined(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::alloc_inlined(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .map_anon::<$ty>()
             .unwrap(),
@@ -367,16 +372,16 @@ macro_rules! common_unit_tests {
 
     #[test]
     fn alloc_zst_vec() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_zst(place.options().alloc_in::<$ty>(place).unwrap());
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_zst(place.options().alloc_in::<$ty>(place).unwrap());
       });
     }
 
     #[test]
     fn alloc_zst_vec_unify() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::alloc_zst(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::alloc_zst(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .alloc::<$ty>()
             .unwrap(),
@@ -388,27 +393,27 @@ macro_rules! common_unit_tests {
     #[cfg_attr(miri, ignore)]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_zst_mmap() {
-      $crate::offset::tests::run(|| unsafe {
+      $crate::segment::tests::run(|| unsafe {
         let dir = tempfile::tempdir().unwrap();
         let p = dir
           .path()
           .join(::std::format!("test_{}_alloc_zst_mmap", $prefix));
-        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+        let arena = $crate::segment::tests::DEFAULT_ARENA_OPTIONS
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
           .map_mut::<$ty, _>(p)
           .unwrap();
-        $crate::offset::tests::alloc_zst(arena);
+        $crate::segment::tests::alloc_zst(arena);
       });
     }
 
     #[test]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_zst_mmap_anon() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::alloc_zst(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::alloc_zst(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .map_anon::<$ty>()
             .unwrap(),
         );
@@ -418,9 +423,9 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn alloc_zst_mmap_anon_unify() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::alloc_zst(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::alloc_zst(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .map_anon::<$ty>()
             .unwrap(),
@@ -430,16 +435,16 @@ macro_rules! common_unit_tests {
 
     #[test]
     fn carefully_alloc() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::carefully_alloc(place.options().alloc_in::<$ty>(place).unwrap());
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::carefully_alloc(place.options().alloc_in::<$ty>(place).unwrap());
       });
     }
 
     #[test]
     fn carefully_alloc_unify() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::carefully_alloc(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::carefully_alloc(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .alloc::<$ty>()
             .unwrap(),
@@ -451,27 +456,27 @@ macro_rules! common_unit_tests {
     #[cfg_attr(miri, ignore)]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn carefully_alloc_mmap() {
-      $crate::offset::tests::run(|| unsafe {
+      $crate::segment::tests::run(|| unsafe {
         let dir = tempfile::tempdir().unwrap();
         let p = dir
           .path()
           .join(::std::format!("test_{}_carefully_alloc_mmap", $prefix));
-        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+        let arena = $crate::segment::tests::DEFAULT_ARENA_OPTIONS
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
           .map_mut::<$ty, _>(p)
           .unwrap();
-        $crate::offset::tests::carefully_alloc(arena);
+        $crate::segment::tests::carefully_alloc(arena);
       });
     }
 
     #[test]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn carefully_alloc_mmap_anon() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::carefully_alloc(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::carefully_alloc(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .map_anon::<$ty>()
             .unwrap(),
         );
@@ -481,9 +486,9 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn carefully_alloc_mmap_anon_unify() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::carefully_alloc(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::carefully_alloc(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .map_anon::<$ty>()
             .unwrap(),
@@ -495,7 +500,7 @@ macro_rules! common_unit_tests {
     #[cfg(not(all(loom, test)))]
     #[cfg_attr(miri, ignore)]
     fn checksum() {
-      $crate::offset::tests::everywhere(|place| {
+      $crate::segment::tests::everywhere(|place| {
         use core::hash::{BuildHasher, BuildHasherDefault, Hasher};
         use rand::RngExt;
 
@@ -526,7 +531,7 @@ macro_rules! common_unit_tests {
     #[cfg(not(all(loom, test)))]
     #[cfg_attr(miri, ignore)]
     fn checksum_with_reserved() {
-      $crate::offset::tests::everywhere(|place| {
+      $crate::segment::tests::everywhere(|place| {
         use core::hash::{BuildHasher, BuildHasherDefault, Hasher};
         use rand::RngExt;
 
@@ -557,7 +562,7 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn checksum_fresh_unified_arena() {
-      $crate::offset::tests::in_both_places(|place| {
+      $crate::segment::tests::in_both_places(|place| {
         use core::hash::{BuildHasher, BuildHasherDefault, Hasher};
 
         struct Fnv1a(u64);
@@ -581,15 +586,15 @@ macro_rules! common_unit_tests {
           }
         }
 
-        assert_eq!(core::mem::size_of::<$header>(), 24);
-        assert_eq!(core::mem::align_of::<$header>(), 8);
+        assert_eq!(core::arena::size_of::<$header>(), 24);
+        assert_eq!(core::arena::align_of::<$header>(), 8);
 
         for version in [
-          $crate::offset::FormatVersion::V0,
-          $crate::offset::FormatVersion::V1,
+          $crate::segment::FormatVersion::V0,
+          $crate::segment::FormatVersion::V1,
         ] {
           for reserved in [0u32, 5] {
-            let arena = $crate::offset::Options::new()
+            let arena = $crate::segment::SegmentOptions::new()
               .with_reserved(reserved)
               .with_unify(true)
               .with_format_version(version)
@@ -619,7 +624,7 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn readonly_mmap_rejects_capped_capacity() {
-      $crate::offset::tests::run(|| {
+      $crate::segment::tests::run(|| {
         use core::hash::BuildHasherDefault;
 
         let dir = tempfile::tempdir().unwrap();
@@ -630,7 +635,7 @@ macro_rules! common_unit_tests {
         {
           // SAFETY: fresh exclusive temporary file for this test.
           let arena = unsafe {
-            $crate::offset::Options::new()
+            $crate::segment::SegmentOptions::new()
               .with_create_new(true)
               .with_read(true)
               .with_write(true)
@@ -647,7 +652,7 @@ macro_rules! common_unit_tests {
 
         // SAFETY: mapping the persisted file read-only with a smaller cap than `allocated`.
         let err = unsafe {
-          $crate::offset::Options::new()
+          $crate::segment::SegmentOptions::new()
             .with_read(true)
             .with_capacity(4096)
             .map::<$ty, _>(&p)
@@ -657,7 +662,7 @@ macro_rules! common_unit_tests {
 
         // SAFETY: copy-on-write read-only mapping must enforce the same allocation boundary.
         let err = unsafe {
-          $crate::offset::Options::new()
+          $crate::segment::SegmentOptions::new()
             .with_read(true)
             .with_capacity(4096)
             .map_copy_read_only::<$ty, _>(&p)
@@ -667,7 +672,7 @@ macro_rules! common_unit_tests {
 
         // SAFETY: full read-only mapping matches the persisted allocation boundary.
         let ro = unsafe {
-          $crate::offset::Options::new()
+          $crate::segment::SegmentOptions::new()
             .with_read(true)
             .with_capacity(8192)
             .map::<$ty, _>(&p)
@@ -683,105 +688,105 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn freelist_byte_extents() {
-      $crate::offset::tests::in_both_places(|place| {
-        $crate::offset::tests::reuse::bytes::<$ty>(place)
+      $crate::segment::tests::in_both_places(|place| {
+        $crate::segment::tests::reuse::bytes::<$ty>(place)
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn aligned_writes_use_visible_range() {
-      $crate::offset::tests::in_both_places(|place| {
-        $crate::offset::tests::reuse::aligned_writes::<$ty>(place)
+      $crate::segment::tests::in_both_places(|place| {
+        $crate::segment::tests::reuse::aligned_writes::<$ty>(place)
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn over_aligned_zst_bytes_and_writes() {
-      $crate::offset::tests::in_both_places(|place| {
-        $crate::offset::tests::reuse::aligned_zst::<$ty>(place)
+      $crate::segment::tests::in_both_places(|place| {
+        $crate::segment::tests::reuse::aligned_zst::<$ty>(place)
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn exact_fit_aligned_freelist_allocation() {
-      $crate::offset::tests::in_both_places(|place| {
-        $crate::offset::tests::reuse::exact_fit_aligned::<$ty>(place)
+      $crate::segment::tests::in_both_places(|place| {
+        $crate::segment::tests::reuse::exact_fit_aligned::<$ty>(place)
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn rewind_prunes_reclaimed_freelist_nodes() {
-      $crate::offset::tests::in_both_places(|place| {
-        $crate::offset::tests::reuse::rewind_prunes_freelist::<$ty>(place)
+      $crate::segment::tests::in_both_places(|place| {
+        $crate::segment::tests::reuse::rewind_prunes_freelist::<$ty>(place)
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn discarded_counter_saturates_at_u32_max() {
-      $crate::offset::tests::in_both_places(|place| {
-        $crate::offset::tests::reuse::discarded_saturates_at_u32_max::<$ty>(place)
+      $crate::segment::tests::in_both_places(|place| {
+        $crate::segment::tests::reuse::discarded_saturates_at_u32_max::<$ty>(place)
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn overflowing_reserved_prefix_is_rejected() {
-      $crate::offset::tests::in_both_places(|place| {
-        $crate::offset::tests::reuse::rejects_overflowing_reserved_prefix::<$ty>(place)
+      $crate::segment::tests::in_both_places(|place| {
+        $crate::segment::tests::reuse::rejects_overflowing_reserved_prefix::<$ty>(place)
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn uninitialized_freelist_reuse_is_valid() {
-      $crate::offset::tests::in_both_places(|place| {
-        $crate::offset::tests::reuse::uninitialized_freelist_reuse::<$ty>(place)
+      $crate::segment::tests::in_both_places(|place| {
+        $crate::segment::tests::reuse::uninitialized_freelist_reuse::<$ty>(place)
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn zeroed_after_bump_rollback() {
-      $crate::offset::tests::in_both_places(|place| {
-        $crate::offset::tests::reuse::bump::<$ty>(place)
+      $crate::segment::tests::in_both_places(|place| {
+        $crate::segment::tests::reuse::bump::<$ty>(place)
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn aligned_bytes_overflow_preserves_arena() {
-      $crate::offset::tests::in_both_places(|place| {
-        $crate::offset::tests::reuse::overflow::<$ty>(place)
+      $crate::segment::tests::in_both_places(|place| {
+        $crate::segment::tests::reuse::overflow::<$ty>(place)
       });
     }
 
     #[test]
     #[cfg(all(feature = "allocator_api2", not(all(loom, test))))]
     fn allocator_api2_skips_freelist_node() {
-      $crate::offset::tests::in_both_places(|place| {
-        $crate::offset::tests::reuse::api2::<$ty>(place)
+      $crate::segment::tests::in_both_places(|place| {
+        $crate::segment::tests::reuse::api2::<$ty>(place)
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn freelist_discarded_accounts_for_alignment_padding_and_split() {
-      $crate::offset::tests::in_both_places(|place| {
+      $crate::segment::tests::in_both_places(|place| {
         for (unify, freelist) in [
-          (false, $crate::offset::Freelist::Optimistic),
-          (false, $crate::offset::Freelist::Pessimistic),
-          (true, $crate::offset::Freelist::Optimistic),
-          (true, $crate::offset::Freelist::Pessimistic),
+          (false, $crate::segment::Freelist::Optimistic),
+          (false, $crate::segment::Freelist::Pessimistic),
+          (true, $crate::segment::Freelist::Optimistic),
+          (true, $crate::segment::Freelist::Pessimistic),
         ] {
-          let arena = $crate::offset::Options::new()
+          let arena = $crate::segment::SegmentOptions::new()
             .with_capacity(512)
             .with_unify(unify)
-            .with_format_version($crate::offset::FormatVersion::V0)
+            .with_format_version($crate::segment::FormatVersion::V0)
             .with_freelist(freelist)
             .alloc_in::<$ty>(place)
             .unwrap();
@@ -799,8 +804,8 @@ macro_rules! common_unit_tests {
           unsafe { fill.detach() };
           drop(fill);
 
-          let node_size = core::mem::size_of::<$segment_node>() as u32;
-          let aligned1 = $crate::offset::align_offset::<$segment_node>(block_off);
+          let node_size = core::arena::size_of::<$segment_node>() as u32;
+          let aligned1 = $crate::segment::align_offset::<$segment_node>(block_off);
           let overhead1 = aligned1 - block_off + node_size;
           let data1_off = aligned1 + node_size;
           let data1_size = 100 - overhead1;
@@ -815,7 +820,7 @@ macro_rules! common_unit_tests {
           assert_eq!(sub.offset(), sub.buffer_offset());
           let rem_off = data1_off + 13;
           let rem_size = data1_size - 13;
-          let aligned2 = $crate::offset::align_offset::<$segment_node>(rem_off);
+          let aligned2 = $crate::segment::align_offset::<$segment_node>(rem_off);
           let overhead2 = aligned2 - rem_off + node_size;
           let expected_flushed = rem_size - overhead2;
           assert!(aligned2 > rem_off, "split remainder must be unaligned");
@@ -836,36 +841,39 @@ macro_rules! common_unit_tests {
     #[cfg_attr(miri, ignore)]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn recoverable() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::recoverable::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::recoverable::<$ty>($prefix);
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn check_data_offset_vec() {
-      $crate::offset::tests::everywhere(|place| {
+      $crate::segment::tests::everywhere(|place| {
         let opts = place
           .options()
-          .with_reserved($crate::offset::tests::RESERVED);
+          .with_reserved($crate::segment::tests::RESERVED);
         let data_offset = if opts.unify() {
           opts.data_offset_unify::<$ty>()
         } else {
           opts.data_offset::<$ty>()
         };
-        $crate::offset::tests::check_data_offset(opts.alloc_in::<$ty>(place).unwrap(), data_offset);
+        $crate::segment::tests::check_data_offset(
+          opts.alloc_in::<$ty>(place).unwrap(),
+          data_offset,
+        );
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn check_data_offset_vec_unify() {
-      $crate::offset::tests::run(|| {
-        let opts = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        let opts = $crate::segment::tests::DEFAULT_ARENA_OPTIONS
           .with_unify(true)
-          .with_reserved($crate::offset::tests::RESERVED);
+          .with_reserved($crate::segment::tests::RESERVED);
         let data_offset = opts.data_offset_unify::<$ty>();
-        $crate::offset::tests::check_data_offset(opts.alloc::<$ty>().unwrap(), data_offset);
+        $crate::segment::tests::check_data_offset(opts.alloc::<$ty>().unwrap(), data_offset);
       });
     }
 
@@ -878,19 +886,19 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn check_data_offset_mmap() {
-      $crate::offset::tests::run(|| unsafe {
+      $crate::segment::tests::run(|| unsafe {
         let dir = tempfile::tempdir().unwrap();
         let p = dir
           .path()
           .join(::std::format!("test_{}_check_data_offset_mmap", $prefix));
-        let opts = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+        let opts = $crate::segment::tests::DEFAULT_ARENA_OPTIONS
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
-          .with_reserved($crate::offset::tests::RESERVED);
+          .with_reserved($crate::segment::tests::RESERVED);
         let data_offset = opts.data_offset_unify::<$ty>();
         let arena = opts.map_mut::<$ty, _>(p).unwrap();
-        $crate::offset::tests::check_data_offset(arena, data_offset);
+        $crate::segment::tests::check_data_offset(arena, data_offset);
       });
     }
 
@@ -902,12 +910,12 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn check_data_offset_mmap_anon() {
-      $crate::offset::tests::run(|| {
-        let opts = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
-          .with_reserved($crate::offset::tests::RESERVED);
+      $crate::segment::tests::run(|| {
+        let opts = $crate::segment::tests::DEFAULT_ARENA_OPTIONS
+          .with_reserved($crate::segment::tests::RESERVED);
         let data_offset = opts.data_offset::<$ty>();
 
-        $crate::offset::tests::check_data_offset(opts.alloc::<$ty>().unwrap(), data_offset);
+        $crate::segment::tests::check_data_offset(opts.alloc::<$ty>().unwrap(), data_offset);
       });
     }
 
@@ -919,29 +927,29 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn check_data_offset_mmap_anon_unify() {
-      $crate::offset::tests::run(|| {
-        let opts = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
-          .with_reserved($crate::offset::tests::RESERVED)
+      $crate::segment::tests::run(|| {
+        let opts = $crate::segment::tests::DEFAULT_ARENA_OPTIONS
+          .with_reserved($crate::segment::tests::RESERVED)
           .with_unify(true);
         let data_offset = opts.data_offset_unify::<$ty>();
-        $crate::offset::tests::check_data_offset(opts.alloc::<$ty>().unwrap(), data_offset);
+        $crate::segment::tests::check_data_offset(opts.alloc::<$ty>().unwrap(), data_offset);
       });
     }
 
     #[cfg(all(not(all(loom, test)), feature = "std"))]
     #[test]
     fn discard_freelist_vec() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::discard_freelist(place.options().alloc_in::<$ty>(place).unwrap());
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::discard_freelist(place.options().alloc_in::<$ty>(place).unwrap());
       });
     }
 
     #[cfg(all(not(all(loom, test)), feature = "std"))]
     #[test]
     fn discard_freelist_vec_unify() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::discard_freelist(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::discard_freelist(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .alloc::<$ty>()
             .unwrap(),
@@ -958,18 +966,18 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn discard_freelist_mmap() {
-      $crate::offset::tests::run(|| unsafe {
+      $crate::segment::tests::run(|| unsafe {
         let dir = tempfile::tempdir().unwrap();
         let p = dir
           .path()
           .join(::std::format!("test_{}_discard_freelist_mmap", $prefix));
-        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+        let arena = $crate::segment::tests::DEFAULT_ARENA_OPTIONS
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
           .map_mut::<$ty, _>(p)
           .unwrap();
-        $crate::offset::tests::discard_freelist(arena);
+        $crate::segment::tests::discard_freelist(arena);
       });
     }
 
@@ -981,9 +989,9 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn discard_freelist_mmap_anon() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::discard_freelist(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::discard_freelist(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .map_anon::<$ty>()
             .unwrap(),
         );
@@ -998,9 +1006,9 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn discard_freelist_mmap_anon_unify() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::discard_freelist(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::discard_freelist(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
             .map_anon::<$ty>()
             .unwrap(),
@@ -1017,8 +1025,8 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn reopen() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::reopen::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::reopen::<$ty>($prefix);
       });
     }
 
@@ -1031,18 +1039,18 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn reopen_with_reserved() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::reopen_with_reserved::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::reopen_with_reserved::<$ty>($prefix);
       });
     }
 
     #[test]
     fn with_reserved_vec() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::with_reserved(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::with_reserved(
           place
             .options()
-            .with_reserved($crate::offset::tests::RESERVED)
+            .with_reserved($crate::segment::tests::RESERVED)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -1051,10 +1059,10 @@ macro_rules! common_unit_tests {
 
     #[test]
     fn with_reserved_vec_unify() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::with_reserved(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
-            .with_reserved($crate::offset::tests::RESERVED)
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::with_reserved(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
+            .with_reserved($crate::segment::tests::RESERVED)
             .with_unify(true)
             .alloc::<$ty>()
             .unwrap(),
@@ -1071,29 +1079,29 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn with_reserved_map_mut() {
-      $crate::offset::tests::run(|| unsafe {
+      $crate::segment::tests::run(|| unsafe {
         let dir = tempfile::tempdir().unwrap();
         let p = dir
           .path()
           .join(::std::format!("test_{}_with_reserved_mmap", $prefix));
-        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+        let arena = $crate::segment::tests::DEFAULT_ARENA_OPTIONS
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
-          .with_reserved($crate::offset::tests::RESERVED)
+          .with_reserved($crate::segment::tests::RESERVED)
           .map_mut::<$ty, _>(p)
           .unwrap();
-        $crate::offset::tests::with_reserved(arena);
+        $crate::segment::tests::with_reserved(arena);
       });
     }
 
     #[test]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn with_reserved_map_anon() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::with_reserved(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
-            .with_reserved($crate::offset::tests::RESERVED)
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::with_reserved(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
+            .with_reserved($crate::segment::tests::RESERVED)
             .map_anon::<$ty>()
             .unwrap(),
         );
@@ -1103,10 +1111,10 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     fn with_reserved_map_anon_unify() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::with_reserved(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
-            .with_reserved($crate::offset::tests::RESERVED)
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::with_reserved(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
+            .with_reserved($crate::segment::tests::RESERVED)
             .with_unify(true)
             .map_anon::<$ty>()
             .unwrap(),
@@ -1117,11 +1125,11 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn allocate_slow_path_optimistic_vec() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::allocate_slow_path(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::allocate_slow_path(
           place
             .options()
-            .with_freelist($crate::offset::Freelist::Optimistic)
+            .with_freelist($crate::segment::Freelist::Optimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1132,11 +1140,11 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn allocate_slow_path_optimistic_vec_unify() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::allocate_slow_path(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::allocate_slow_path(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
-            .with_freelist($crate::offset::Freelist::Optimistic)
+            .with_freelist($crate::segment::Freelist::Optimistic)
             .alloc::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1153,20 +1161,20 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn allocate_slow_path_optimistic_mmap() {
-      $crate::offset::tests::run(|| unsafe {
+      $crate::segment::tests::run(|| unsafe {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join(::std::format!(
           "test_{}_allocate_slow_path_optimistic_mmap",
           $prefix
         ));
-        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+        let arena = $crate::segment::tests::DEFAULT_ARENA_OPTIONS
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
-          .with_freelist($crate::offset::Freelist::Optimistic)
+          .with_freelist($crate::segment::Freelist::Optimistic)
           .map_mut::<$ty, _>(p)
           .unwrap();
-        $crate::offset::tests::allocate_slow_path(arena, MAX_SEGMENT_NODE_SIZE);
+        $crate::segment::tests::allocate_slow_path(arena, MAX_SEGMENT_NODE_SIZE);
       });
     }
 
@@ -1178,10 +1186,10 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn allocate_slow_path_optimistic_mmap_anon() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::allocate_slow_path(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
-            .with_freelist($crate::offset::Freelist::Optimistic)
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::allocate_slow_path(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
+            .with_freelist($crate::segment::Freelist::Optimistic)
             .map_anon::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1197,11 +1205,11 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn allocate_slow_path_optimistic_mmap_anon_unify() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::allocate_slow_path(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::allocate_slow_path(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
-            .with_freelist($crate::offset::Freelist::Optimistic)
+            .with_freelist($crate::segment::Freelist::Optimistic)
             .map_anon::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1212,16 +1220,16 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_error_display() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::error_display();
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::error_display();
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_read_write() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::bytes_read_write(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::bytes_read_write(
           place
             .options()
             .with_capacity(4096)
@@ -1234,8 +1242,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_owned() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::bytes_owned(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::bytes_owned(
           place
             .options()
             .with_capacity(4096)
@@ -1248,8 +1256,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_allocator_getters() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::allocator_getters(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::allocator_getters(
           place
             .options()
             .with_capacity(4096)
@@ -1262,8 +1270,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_allocator_properties() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::allocator_properties(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::allocator_properties(
           place
             .options()
             .with_capacity(4096)
@@ -1277,8 +1285,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_owned_bytes() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_owned_bytes(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_owned_bytes(
           place
             .options()
             .with_capacity(4096)
@@ -1291,8 +1299,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_object_owned() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::object_owned(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::object_owned(
           place
             .options()
             .with_capacity(4096)
@@ -1305,8 +1313,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_arena_clear() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::arena_clear(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::arena_clear(
           place
             .options()
             .with_capacity(4096)
@@ -1319,8 +1327,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_arena_rewind() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::arena_rewind(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::arena_rewind(
           place
             .options()
             .with_capacity(4096)
@@ -1333,8 +1341,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_insufficient_space() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_insufficient_space(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_insufficient_space(
           place.options().alloc_in::<$ty>(place).unwrap(),
         );
       });
@@ -1343,8 +1351,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_set_len() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::bytes_set_len(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::bytes_set_len(
           place
             .options()
             .with_capacity(4096)
@@ -1363,8 +1371,8 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn test_flush_operations() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::flush_operations::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::flush_operations::<$ty>($prefix);
       });
     }
 
@@ -1377,8 +1385,8 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn test_lock_operations() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::lock_operations::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::lock_operations::<$ty>($prefix);
       });
     }
 
@@ -1391,8 +1399,8 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn test_read_only() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::read_only::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::read_only::<$ty>($prefix);
       });
     }
 
@@ -1405,16 +1413,16 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn test_read_only_operations() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::read_only_operations::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::read_only_operations::<$ty>($prefix);
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_dealloc_paths() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::dealloc_paths(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::dealloc_paths(
           place
             .options()
             .with_capacity(4096)
@@ -1427,12 +1435,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_dealloc_with_freelist_optimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::dealloc_with_freelist(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::dealloc_with_freelist(
           place
             .options()
             .with_capacity(4096)
-            .with_freelist($crate::offset::Freelist::Optimistic)
+            .with_freelist($crate::segment::Freelist::Optimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -1442,12 +1450,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_dealloc_with_freelist_pessimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::dealloc_with_freelist(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::dealloc_with_freelist(
           place
             .options()
             .with_capacity(4096)
-            .with_freelist($crate::offset::Freelist::Pessimistic)
+            .with_freelist($crate::segment::Freelist::Pessimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -1457,8 +1465,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_rewind_all_positions() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::rewind_all_positions(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::rewind_all_positions(
           place
             .options()
             .with_capacity(4096)
@@ -1471,8 +1479,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_aligned(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_aligned(
           place
             .options()
             .with_capacity(4096)
@@ -1485,8 +1493,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(all(not(all(loom, test)), feature = "std"))]
     fn test_bytes_write_io() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::bytes_write_io(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::bytes_write_io(
           place
             .options()
             .with_capacity(4096)
@@ -1499,12 +1507,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_dealloc_freelist_none() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::dealloc_freelist_none(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::dealloc_freelist_none(
           place
             .options()
             .with_capacity(4096)
-            .with_freelist($crate::offset::Freelist::None)
+            .with_freelist($crate::segment::Freelist::None)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -1520,8 +1528,8 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn test_sanity_check_errors() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::sanity_check_errors::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::sanity_check_errors::<$ty>($prefix);
       });
     }
 
@@ -1534,16 +1542,16 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn test_map_copy() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::map_copy::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::map_copy::<$ty>($prefix);
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_write_methods() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::bytes_write_methods(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::bytes_write_methods(
           place
             .options()
             .with_capacity(4096)
@@ -1556,8 +1564,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_allocator_leb128() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::allocator_leb128(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::allocator_leb128(
           place
             .options()
             .with_capacity(4096)
@@ -1576,20 +1584,20 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn test_memmap_anon_operations() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::memmap_anon_operations::<$ty>();
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::memmap_anon_operations::<$ty>();
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_dealloc_interleaved_optimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::dealloc_interleaved(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::dealloc_interleaved(
           place
             .options()
             .with_capacity(8192)
-            .with_freelist($crate::offset::Freelist::Optimistic)
+            .with_freelist($crate::segment::Freelist::Optimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -1599,12 +1607,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_dealloc_interleaved_pessimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::dealloc_interleaved(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::dealloc_interleaved(
           place
             .options()
             .with_capacity(8192)
-            .with_freelist($crate::offset::Freelist::Pessimistic)
+            .with_freelist($crate::segment::Freelist::Pessimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -1614,12 +1622,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned_slow_path_optimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_aligned_slow_path(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_aligned_slow_path(
           place
             .options()
             .with_capacity(1024)
-            .with_freelist($crate::offset::Freelist::Optimistic)
+            .with_freelist($crate::segment::Freelist::Optimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1630,12 +1638,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned_slow_path_pessimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_aligned_slow_path(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_aligned_slow_path(
           place
             .options()
             .with_capacity(1024)
-            .with_freelist($crate::offset::Freelist::Pessimistic)
+            .with_freelist($crate::segment::Freelist::Pessimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1652,16 +1660,16 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn test_flush_header_operations() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::flush_header_operations::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::flush_header_operations::<$ty>($prefix);
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_debug_and_clone() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::debug_and_clone(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::debug_and_clone(
           place
             .options()
             .with_capacity(4096)
@@ -1674,16 +1682,16 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_error_variants() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::error_variants::<$ty>();
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::error_variants::<$ty>();
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_owned_detach_and_drop() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::bytes_owned_detach_and_drop(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::bytes_owned_detach_and_drop(
           place
             .options()
             .with_capacity(4096)
@@ -1696,8 +1704,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_reserved_bytes_zero() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::reserved_bytes_zero(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::reserved_bytes_zero(
           place
             .options()
             .with_capacity(4096)
@@ -1711,8 +1719,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_get_bytes_and_pointers() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::get_bytes_and_pointers(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::get_bytes_and_pointers(
           place
             .options()
             .with_capacity(4096)
@@ -1725,8 +1733,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_set_minimum_segment_size() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::set_minimum_segment_size(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::set_minimum_segment_size(
           place
             .options()
             .with_capacity(4096)
@@ -1739,12 +1747,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_in_slow_path_optimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_in_slow_path(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_in_slow_path(
           place
             .options()
             .with_capacity(1024)
-            .with_freelist($crate::offset::Freelist::Optimistic)
+            .with_freelist($crate::segment::Freelist::Optimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1755,12 +1763,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_in_slow_path_pessimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_in_slow_path(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_in_slow_path(
           place
             .options()
             .with_capacity(1024)
-            .with_freelist($crate::offset::Freelist::Pessimistic)
+            .with_freelist($crate::segment::Freelist::Pessimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1771,9 +1779,9 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_arena_clear_unify() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::arena_clear(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::arena_clear(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .with_unify(true)
             .alloc::<$ty>()
@@ -1785,8 +1793,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_slice_operations() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::bytes_slice_operations(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::bytes_slice_operations(
           place
             .options()
             .with_capacity(4096)
@@ -1799,8 +1807,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_align_and_put() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::bytes_align_and_put(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::bytes_align_and_put(
           place
             .options()
             .with_capacity(4096)
@@ -1813,8 +1821,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_refmut_write_read() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::refmut_write_read(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::refmut_write_read(
           place
             .options()
             .with_capacity(4096)
@@ -1827,8 +1835,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_leb128() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::bytes_leb128(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::bytes_leb128(
           place
             .options()
             .with_capacity(4096)
@@ -1841,24 +1849,24 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_options_getters() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::options_getters();
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::options_getters();
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_freelist_try_from() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::freelist_try_from();
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::freelist_try_from();
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_reserved_slice_operations() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::reserved_slice_operations(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::reserved_slice_operations(
           place
             .options()
             .with_capacity(4096)
@@ -1872,8 +1880,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_owned_write_io() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::bytes_owned_write_io(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::bytes_owned_write_io(
           place
             .options()
             .with_capacity(4096)
@@ -1891,16 +1899,16 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn test_mlock_operations() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::mlock_operations::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::mlock_operations::<$ty>($prefix);
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_read_write_more() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::bytes_read_write_more(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::bytes_read_write_more(
           place
             .options()
             .with_capacity(4096)
@@ -1918,16 +1926,16 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn test_truncate_anon_mmap() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::truncate_anon_mmap();
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::truncate_anon_mmap();
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_arena_remaining_and_data() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::arena_remaining_and_data(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::arena_remaining_and_data(
           place
             .options()
             .with_capacity(4096)
@@ -1941,8 +1949,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_object_ref_mut() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::object_ref_mut(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::object_ref_mut(
           place
             .options()
             .with_capacity(4096)
@@ -1955,12 +1963,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_allocate_slow_path_multiple_rounds() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::allocate_slow_path_multiple_rounds(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::allocate_slow_path_multiple_rounds(
           place
             .options()
             .with_capacity(2048)
-            .with_freelist($crate::offset::Freelist::Optimistic)
+            .with_freelist($crate::segment::Freelist::Optimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1971,12 +1979,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_allocate_slow_path_multiple_rounds_pessimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::allocate_slow_path_multiple_rounds(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::allocate_slow_path_multiple_rounds(
           place
             .options()
             .with_capacity(2048)
-            .with_freelist($crate::offset::Freelist::Pessimistic)
+            .with_freelist($crate::segment::Freelist::Pessimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -1992,20 +2000,20 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn test_flush_range_out_of_bounds() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::flush_range_out_of_bounds::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::flush_range_out_of_bounds::<$ty>($prefix);
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_dealloc_many_segments() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::dealloc_many_segments(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::dealloc_many_segments(
           place
             .options()
             .with_capacity(8192)
-            .with_freelist($crate::offset::Freelist::Optimistic)
+            .with_freelist($crate::segment::Freelist::Optimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -2015,12 +2023,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_dealloc_many_segments_pessimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::dealloc_many_segments(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::dealloc_many_segments(
           place
             .options()
             .with_capacity(8192)
-            .with_freelist($crate::offset::Freelist::Pessimistic)
+            .with_freelist($crate::segment::Freelist::Pessimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -2030,8 +2038,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_i8_operations() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::bytes_i8_operations(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::bytes_i8_operations(
           place
             .options()
             .with_capacity(4096)
@@ -2044,8 +2052,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_set_len_edge_cases() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::bytes_set_len_edge_cases(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::bytes_set_len_edge_cases(
           place
             .options()
             .with_capacity(4096)
@@ -2064,8 +2072,8 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn test_flush_header_overlap_cases() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::flush_header_overlap_cases::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::flush_header_overlap_cases::<$ty>($prefix);
       });
     }
 
@@ -2078,20 +2086,20 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn test_lock_on_mmap_file() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::lock_on_mmap_file::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::lock_on_mmap_file::<$ty>($prefix);
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned_in_slow_path_opt() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_aligned_in_slow_path(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_aligned_in_slow_path(
           place
             .options()
             .with_capacity(2048)
-            .with_freelist($crate::offset::Freelist::Optimistic)
+            .with_freelist($crate::segment::Freelist::Optimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -2102,12 +2110,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned_in_slow_path_pes() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_aligned_in_slow_path(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_aligned_in_slow_path(
           place
             .options()
             .with_capacity(2048)
-            .with_freelist($crate::offset::Freelist::Pessimistic)
+            .with_freelist($crate::segment::Freelist::Pessimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -2118,12 +2126,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_type_in_slow_path_opt() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_type_in_slow_path(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_type_in_slow_path(
           place
             .options()
             .with_capacity(2048)
-            .with_freelist($crate::offset::Freelist::Optimistic)
+            .with_freelist($crate::segment::Freelist::Optimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -2134,12 +2142,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_type_in_slow_path_pes() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_type_in_slow_path(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_type_in_slow_path(
           place
             .options()
             .with_capacity(2048)
-            .with_freelist($crate::offset::Freelist::Pessimistic)
+            .with_freelist($crate::segment::Freelist::Pessimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -2150,12 +2158,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_discard_freelist_operations_optimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::discard_freelist_operations(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::discard_freelist_operations(
           place
             .options()
             .with_capacity(8192)
-            .with_freelist($crate::offset::Freelist::Optimistic)
+            .with_freelist($crate::segment::Freelist::Optimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -2165,12 +2173,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_discard_freelist_operations_pessimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::discard_freelist_operations(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::discard_freelist_operations(
           place
             .options()
             .with_capacity(8192)
-            .with_freelist($crate::offset::Freelist::Pessimistic)
+            .with_freelist($crate::segment::Freelist::Pessimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -2180,12 +2188,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned_bytes_error_path() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_aligned_bytes_error_path(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_aligned_bytes_error_path(
           place
             .options()
             .with_capacity(4096)
-            .with_freelist($crate::offset::Freelist::None)
+            .with_freelist($crate::segment::Freelist::None)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -2195,11 +2203,11 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn allocate_slow_path_pessimistic_vec() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::allocate_slow_path(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::allocate_slow_path(
           place
             .options()
-            .with_freelist($crate::offset::Freelist::Pessimistic)
+            .with_freelist($crate::segment::Freelist::Pessimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -2210,11 +2218,11 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn allocate_slow_path_pessimistic_vec_unify() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::allocate_slow_path(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::allocate_slow_path(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
-            .with_freelist($crate::offset::Freelist::Pessimistic)
+            .with_freelist($crate::segment::Freelist::Pessimistic)
             .alloc::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -2231,20 +2239,20 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn allocate_slow_path_pessimistic_mmap() {
-      $crate::offset::tests::run(|| unsafe {
+      $crate::segment::tests::run(|| unsafe {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join(::std::format!(
           "test_{}_allocate_slow_path_pessimistic_mmap",
           $prefix
         ));
-        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+        let arena = $crate::segment::tests::DEFAULT_ARENA_OPTIONS
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
-          .with_freelist($crate::offset::Freelist::Pessimistic)
+          .with_freelist($crate::segment::Freelist::Pessimistic)
           .map_mut::<$ty, _>(p)
           .unwrap();
-        $crate::offset::tests::allocate_slow_path(arena, MAX_SEGMENT_NODE_SIZE);
+        $crate::segment::tests::allocate_slow_path(arena, MAX_SEGMENT_NODE_SIZE);
       });
     }
 
@@ -2256,10 +2264,10 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn allocate_slow_path_pessimistic_mmap_anon() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::allocate_slow_path(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
-            .with_freelist($crate::offset::Freelist::Pessimistic)
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::allocate_slow_path(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
+            .with_freelist($crate::segment::Freelist::Pessimistic)
             .map_anon::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -2275,11 +2283,11 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn allocate_slow_path_pessimistic_mmap_anon_unify() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::allocate_slow_path(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::allocate_slow_path(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .with_unify(true)
-            .with_freelist($crate::offset::Freelist::Pessimistic)
+            .with_freelist($crate::segment::Freelist::Pessimistic)
             .map_anon::<$ty>()
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
@@ -2290,12 +2298,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_slow_path_with_remainder_optimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::slow_path_with_remainder(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::slow_path_with_remainder(
           place
             .options()
             .with_capacity(8192)
-            .with_freelist($crate::offset::Freelist::Optimistic)
+            .with_freelist($crate::segment::Freelist::Optimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -2305,12 +2313,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_slow_path_with_remainder_pessimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::slow_path_with_remainder(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::slow_path_with_remainder(
           place
             .options()
             .with_capacity(8192)
-            .with_freelist($crate::offset::Freelist::Pessimistic)
+            .with_freelist($crate::segment::Freelist::Pessimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -2320,12 +2328,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_dealloc_tiny_segments_optimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::dealloc_tiny_segments(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::dealloc_tiny_segments(
           place
             .options()
             .with_capacity(4096)
-            .with_freelist($crate::offset::Freelist::Optimistic)
+            .with_freelist($crate::segment::Freelist::Optimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -2335,12 +2343,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_dealloc_tiny_segments_pessimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::dealloc_tiny_segments(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::dealloc_tiny_segments(
           place
             .options()
             .with_capacity(4096)
-            .with_freelist($crate::offset::Freelist::Pessimistic)
+            .with_freelist($crate::segment::Freelist::Pessimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -2350,12 +2358,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_type_slow_path_with_freelist_optimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_type_slow_path_with_freelist(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_type_slow_path_with_freelist(
           place
             .options()
             .with_capacity(8192)
-            .with_freelist($crate::offset::Freelist::Optimistic)
+            .with_freelist($crate::segment::Freelist::Optimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -2365,12 +2373,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_type_slow_path_with_freelist_pessimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_type_slow_path_with_freelist(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_type_slow_path_with_freelist(
           place
             .options()
             .with_capacity(8192)
-            .with_freelist($crate::offset::Freelist::Pessimistic)
+            .with_freelist($crate::segment::Freelist::Pessimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -2380,8 +2388,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(all(not(all(loom, test)), feature = "std"))]
     fn test_error_display_formats() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::error_display_formats::<$ty>(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::error_display_formats::<$ty>(
           place
             .options()
             .with_capacity(4096)
@@ -2394,8 +2402,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_zst_operations() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_zst_operations(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_zst_operations(
           place
             .options()
             .with_capacity(4096)
@@ -2408,12 +2416,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_segment_debug_and_list_ops_optimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::segment_debug_and_list_ops(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::segment_debug_and_list_ops(
           place
             .options()
             .with_capacity(8192)
-            .with_freelist($crate::offset::Freelist::Optimistic)
+            .with_freelist($crate::segment::Freelist::Optimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -2423,12 +2431,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_segment_debug_and_list_ops_pessimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::segment_debug_and_list_ops(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::segment_debug_and_list_ops(
           place
             .options()
             .with_capacity(8192)
-            .with_freelist($crate::offset::Freelist::Pessimistic)
+            .with_freelist($crate::segment::Freelist::Pessimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -2438,8 +2446,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_leb128_unchecked() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::bytes_leb128_unchecked(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::bytes_leb128_unchecked(
           place
             .options()
             .with_capacity(4096)
@@ -2452,8 +2460,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_align_to_error() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::bytes_align_to_error(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::bytes_align_to_error(
           place
             .options()
             .with_capacity(4096)
@@ -2466,8 +2474,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_owned_operations() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::bytes_owned_operations(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::bytes_owned_operations(
           place
             .options()
             .with_capacity(4096)
@@ -2486,16 +2494,16 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn test_bytes_owned_flush_mmap() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::bytes_owned_flush_mmap::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::bytes_owned_flush_mmap::<$ty>($prefix);
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_object_zst_alloc() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::object_zst_alloc(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::object_zst_alloc(
           place
             .options()
             .with_capacity(4096)
@@ -2508,8 +2516,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_object_owned_detach() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::object_owned_detach(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::object_owned_detach(
           place
             .options()
             .with_capacity(4096)
@@ -2522,8 +2530,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_allocator_is_methods() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::allocator_is_methods(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::allocator_is_methods(
           place
             .options()
             .with_capacity(4096)
@@ -2541,9 +2549,9 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn test_allocator_mmap_checks() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::allocator_mmap_checks(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::allocator_mmap_checks(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .map_anon::<$ty>()
             .unwrap(),
         );
@@ -2558,16 +2566,16 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn test_error_mmap_display() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::error_mmap_display();
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::error_mmap_display();
       });
     }
 
     #[test]
     #[cfg(all(not(all(loom, test)), feature = "std"))]
     fn test_error_varint_display() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::error_varint_display();
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::error_varint_display();
       });
     }
 
@@ -2580,8 +2588,8 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn test_mmap_set_remove_on_drop() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::mmap_set_remove_on_drop::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::mmap_set_remove_on_drop::<$ty>($prefix);
       });
     }
 
@@ -2594,20 +2602,20 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn test_mmap_read_only() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::mmap_read_only::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::mmap_read_only::<$ty>($prefix);
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned_freelist_slow_path_optimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_aligned_freelist_slow_path(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_aligned_freelist_slow_path(
           place
             .options()
             .with_capacity(8192)
-            .with_freelist($crate::offset::Freelist::Optimistic)
+            .with_freelist($crate::segment::Freelist::Optimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -2617,12 +2625,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned_freelist_slow_path_pessimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_aligned_freelist_slow_path(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_aligned_freelist_slow_path(
           place
             .options()
             .with_capacity(8192)
-            .with_freelist($crate::offset::Freelist::Pessimistic)
+            .with_freelist($crate::segment::Freelist::Pessimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -2632,12 +2640,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_typed_slow_path_optimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_typed_slow_path(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_typed_slow_path(
           place
             .options()
             .with_capacity(8192)
-            .with_freelist($crate::offset::Freelist::Optimistic)
+            .with_freelist($crate::segment::Freelist::Optimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -2647,12 +2655,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_typed_slow_path_pessimistic() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::alloc_typed_slow_path(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::alloc_typed_slow_path(
           place
             .options()
             .with_capacity(8192)
-            .with_freelist($crate::offset::Freelist::Pessimistic)
+            .with_freelist($crate::segment::Freelist::Pessimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -2662,12 +2670,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_segment_node_debug() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::segment_node_debug(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::segment_node_debug(
           place
             .options()
             .with_capacity(4096)
-            .with_freelist($crate::offset::Freelist::Optimistic)
+            .with_freelist($crate::segment::Freelist::Optimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -2683,16 +2691,16 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn test_flush_header_and_range_aligned() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::flush_header_and_range_aligned::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::flush_header_and_range_aligned::<$ty>($prefix);
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_rewind_operations() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::rewind_operations(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::rewind_operations(
           place
             .options()
             .with_capacity(4096)
@@ -2705,8 +2713,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_allocator_offset_method() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::allocator_offset_method(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::allocator_offset_method(
           place
             .options()
             .with_capacity(4096)
@@ -2719,8 +2727,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_reserved_and_clear_ops() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::reserved_and_clear_ops(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::reserved_and_clear_ops(
           place
             .options()
             .with_capacity(4096)
@@ -2734,12 +2742,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_dealloc_no_freelist() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::dealloc_no_freelist(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::dealloc_no_freelist(
           place
             .options()
             .with_capacity(4096)
-            .with_freelist($crate::offset::Freelist::None)
+            .with_freelist($crate::segment::Freelist::None)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -2755,8 +2763,8 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn test_allocator_map_type_checks() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::allocator_map_type_checks::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::allocator_map_type_checks::<$ty>($prefix);
       });
     }
 
@@ -2769,16 +2777,16 @@ macro_rules! common_unit_tests {
       not(all(loom, test))
     ))]
     fn test_mmap_mlock_munlock() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::mmap_mlock_munlock::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::mmap_mlock_munlock::<$ty>($prefix);
       });
     }
 
     #[test]
     #[cfg(all(feature = "std", not(all(loom, test))))]
     fn test_bytes_write_trait_flush() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::bytes_write_trait_flush(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::bytes_write_trait_flush(
           place
             .options()
             .with_capacity(4096)
@@ -2791,9 +2799,9 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_allocator_unify_check() {
-      $crate::offset::tests::in_both_places(|place| {
-        $crate::offset::tests::allocator_unify_check(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::segment::tests::in_both_places(|place| {
+        $crate::segment::tests::allocator_unify_check(
+          $crate::segment::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .with_unify(true)
             .alloc_in::<$ty>(place)
@@ -2805,8 +2813,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_owned_zst_vec() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::bytes_owned_zst(place.options().alloc_in::<$ty>(place).unwrap());
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::bytes_owned_zst(place.options().alloc_in::<$ty>(place).unwrap());
       });
     }
 
@@ -2819,8 +2827,8 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn test_mmap_corrupt_magic_version() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::mmap_corrupt_magic_version::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::mmap_corrupt_magic_version::<$ty>($prefix);
       });
     }
 
@@ -2833,8 +2841,8 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn test_mmap_corrupt_version() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::mmap_corrupt_version::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::mmap_corrupt_version::<$ty>($prefix);
       });
     }
 
@@ -2847,8 +2855,8 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn test_mmap_corrupt_magic_text() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::mmap_corrupt_magic_text::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::mmap_corrupt_magic_text::<$ty>($prefix);
       });
     }
 
@@ -2861,8 +2869,8 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn test_mmap_corrupt_freelist() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::mmap_corrupt_freelist::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::mmap_corrupt_freelist::<$ty>($prefix);
       });
     }
 
@@ -2875,20 +2883,20 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn test_mmap_flush_out_of_bounds() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::mmap_flush_out_of_bounds::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::mmap_flush_out_of_bounds::<$ty>($prefix);
       });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_slow_path_pessimistic_multi_segment() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::slow_path_pessimistic_multi_segment(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::slow_path_pessimistic_multi_segment(
           place
             .options()
             .with_capacity(8192)
-            .with_freelist(crate::offset::Freelist::Pessimistic)
+            .with_freelist(crate::segment::Freelist::Pessimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -2898,12 +2906,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_slow_path_optimistic_split_segment() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::slow_path_optimistic_split_segment(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::slow_path_optimistic_split_segment(
           place
             .options()
             .with_capacity(8192)
-            .with_freelist(crate::offset::Freelist::Optimistic)
+            .with_freelist(crate::segment::Freelist::Optimistic)
             .alloc_in::<$ty>(place)
             .unwrap(),
         );
@@ -2919,8 +2927,8 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn test_mmap_file_locking_readonly() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::mmap_file_locking_readonly::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::mmap_file_locking_readonly::<$ty>($prefix);
       });
     }
 
@@ -2933,16 +2941,16 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn test_mmap_flush_separate_pages() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::mmap_flush_separate_pages::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::mmap_flush_separate_pages::<$ty>($prefix);
       });
     }
 
     #[test]
     #[cfg(all(feature = "std", not(all(loom, test))))]
     fn test_bytes_owned_write_flush() {
-      $crate::offset::tests::everywhere(|place| {
-        $crate::offset::tests::bytes_owned_write_flush(
+      $crate::segment::tests::everywhere(|place| {
+        $crate::segment::tests::bytes_owned_write_flush(
           place
             .options()
             .with_capacity(4096)
@@ -2961,8 +2969,8 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn test_mmap_lock_meta() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::mmap_lock_meta::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::mmap_lock_meta::<$ty>($prefix);
       });
     }
 
@@ -2975,8 +2983,8 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn test_mmap_mlock_munlock_anon() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::mmap_mlock_munlock_anon::<$ty>();
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::mmap_mlock_munlock_anon::<$ty>();
       });
     }
 
@@ -2989,8 +2997,8 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn test_mmap_file_locking_exclusive() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::mmap_file_locking_exclusive::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::mmap_file_locking_exclusive::<$ty>($prefix);
       });
     }
 
@@ -3003,8 +3011,8 @@ macro_rules! common_unit_tests {
     ))]
     #[cfg_attr(miri, ignore)]
     fn test_mmap_flush_async_header_and_range() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::mmap_flush_async_header_and_range::<$ty>($prefix);
+      $crate::segment::tests::run(|| {
+        $crate::segment::tests::mmap_flush_async_header_and_range::<$ty>($prefix);
       });
     }
   };
@@ -3012,7 +3020,7 @@ macro_rules! common_unit_tests {
 
 pub(crate) fn small_capacity_vec<'m, A: Borrows<'m> + Debug>(place: Place<'m>, unify: bool) {
   if !unify {
-    let e = Options::new()
+    let e = SegmentOptions::new()
       .with_capacity(0)
       .with_unify(unify)
       .alloc_in::<A>(place)
@@ -3020,14 +3028,14 @@ pub(crate) fn small_capacity_vec<'m, A: Borrows<'m> + Debug>(place: Place<'m>, u
     assert!(matches!(e, Error::InsufficientSpace { available: 0, .. }));
 
     assert!(
-      Options::new()
+      SegmentOptions::new()
         .with_capacity(1)
         .with_unify(unify)
         .alloc_in::<A>(place)
         .is_ok()
     );
 
-    let e = Options::new()
+    let e = SegmentOptions::new()
       .with_capacity(40)
       .with_unify(unify)
       .with_reserved(40)
@@ -3035,14 +3043,14 @@ pub(crate) fn small_capacity_vec<'m, A: Borrows<'m> + Debug>(place: Place<'m>, u
       .unwrap_err();
     assert!(matches!(e, Error::InsufficientSpace { available: 40, .. }));
   } else {
-    let e = Options::new()
+    let e = SegmentOptions::new()
       .with_capacity(1)
       .with_unify(true)
       .alloc_in::<A>(place)
       .unwrap_err();
     assert!(matches!(e, Error::InsufficientSpace { available: 1, .. }));
 
-    let e = Options::new()
+    let e = SegmentOptions::new()
       .with_capacity(40)
       .with_reserved(40)
       .with_unify(true)
@@ -3053,45 +3061,45 @@ pub(crate) fn small_capacity_vec<'m, A: Borrows<'m> + Debug>(place: Place<'m>, u
 }
 
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-pub(crate) fn small_capacity_map_anon<A: Allocator + Debug>(unify: bool) {
+pub(crate) fn small_capacity_map_anon<A: AnySegment + Debug>(unify: bool) {
   if !unify {
-    let e = Options::new()
+    let e = SegmentOptions::new()
       .with_capacity(0)
       .with_unify(unify)
       .map_anon::<A>()
       .unwrap_err();
     assert!(matches!(e.kind(), std::io::ErrorKind::InvalidInput));
     assert!(
-      Options::new()
+      SegmentOptions::new()
         .with_capacity(1)
         .with_unify(unify)
         .map_anon::<A>()
         .is_ok()
     );
   } else {
-    let e = Options::new()
+    let e = SegmentOptions::new()
       .with_unify(true)
       .with_capacity(1)
       .map_anon::<A>()
       .unwrap_err();
     assert!(matches!(e.kind(), std::io::ErrorKind::InvalidInput));
-    let v1_min = Options::new().data_offset_unify::<A>() as u32;
+    let v1_min = SegmentOptions::new().data_offset_unify::<A>() as u32;
     #[cfg(not(all(loom, test)))]
     assert_eq!(v1_min, 56);
     assert!(
-      Options::new()
+      SegmentOptions::new()
         .with_unify(true)
         .with_capacity(v1_min)
         .map_anon::<A>()
         .is_ok()
     );
-    let v0_min = Options::new()
+    let v0_min = SegmentOptions::new()
       .data_offset_for_version::<A>(FormatVersion::V0)
       .unwrap() as u32;
     #[cfg(not(all(loom, test)))]
     assert_eq!(v0_min, 32);
     assert!(
-      Options::new()
+      SegmentOptions::new()
         .with_unify(true)
         .with_format_version(FormatVersion::V0)
         .with_capacity(v0_min.max(41))
@@ -3102,13 +3110,13 @@ pub(crate) fn small_capacity_map_anon<A: Allocator + Debug>(unify: bool) {
 }
 
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-pub(crate) fn small_capacity_map_mut<A: Allocator + Debug>(prefix: &str) {
+pub(crate) fn small_capacity_map_mut<A: AnySegment + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir.path().join(format!(
     "test_{prefix}_construct_with_small_capacity_map_mut"
   ));
   let e = unsafe {
-    Options::new()
+    SegmentOptions::new()
       .with_capacity(1)
       .with_create_new(true)
       .with_read(true)
@@ -3120,7 +3128,7 @@ pub(crate) fn small_capacity_map_mut<A: Allocator + Debug>(prefix: &str) {
 }
 
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-pub(crate) fn small_capacity_map<A: Allocator + Debug>(prefix: &str) {
+pub(crate) fn small_capacity_map<A: AnySegment + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
     .path()
@@ -3134,7 +3142,12 @@ pub(crate) fn small_capacity_map<A: Allocator + Debug>(prefix: &str) {
   fs.set_len(1).unwrap();
   drop(fs);
 
-  let _e = unsafe { Options::new().with_read(true).map::<A, _>(p).unwrap_err() };
+  let _e = unsafe {
+    SegmentOptions::new()
+      .with_read(true)
+      .map::<A, _>(p)
+      .unwrap_err()
+  };
 
   // assert!(
   //   matches!(e.kind(), std::io::ErrorKind::InvalidData),
@@ -3142,7 +3155,7 @@ pub(crate) fn small_capacity_map<A: Allocator + Debug>(prefix: &str) {
   // );
 }
 
-pub(crate) fn alloc_bytes<A: Allocator>(a: A) {
+pub(crate) fn alloc_bytes<A: AnySegment>(a: A) {
   let b = a.alloc_bytes(10).unwrap();
   assert_eq!(b.capacity(), 10);
 }
@@ -3153,7 +3166,7 @@ pub(crate) mod reuse {
 
   // The bump region starts at 12, so the first node needs four bytes of
   // padding and its data needs a further eight for a 16-byte alignment.
-  const OPTIONS: Options = Options::new()
+  const OPTIONS: SegmentOptions = SegmentOptions::new()
     .with_capacity(256)
     .with_reserved(11)
     .with_maximum_alignment(16)
@@ -3176,7 +3189,7 @@ pub(crate) mod reuse {
   #[derive(Clone, Copy, Default)]
   struct Align16Zst;
 
-  fn dirty_segment<A: Allocator>(arena: &A, available: usize) -> BytesRefMut<'_, A> {
+  fn dirty_segment<A: AnySegment>(arena: &A, available: usize) -> BytesRefMut<'_, A> {
     let overhead = DATA - arena.allocated();
     let mut block = arena.alloc_bytes((overhead + available) as u32).unwrap();
     block.set_len(block.capacity());
@@ -3200,15 +3213,15 @@ pub(crate) mod reuse {
       if matches!(self, Self::Aligned) { 8 } else { 0 }
     }
 
-    fn check<A: Allocator, T: Copy + Default>(
+    fn check<A: AnySegment, T: Copy + Default>(
       self,
       arena: &A,
       start: usize,
       backing: usize,
       while_live: impl FnOnce(),
     ) {
-      let size = mem::size_of::<T>() + self.extra();
-      let offset = start.next_multiple_of(mem::align_of::<T>());
+      let size = arena::size_of::<T>() + self.extra();
+      let offset = start.next_multiple_of(arena::align_of::<T>());
       let capacity = match self {
         Self::Aligned => start + backing - offset,
         Self::Bytes | Self::Typed => size,
@@ -3257,8 +3270,8 @@ pub(crate) mod reuse {
     freelist: Freelist,
     request: Request,
   ) {
-    let padding = DATA.next_multiple_of(mem::align_of::<T>()) - DATA;
-    let reservation = padding + mem::size_of::<T>() + request.extra();
+    let padding = DATA.next_multiple_of(arena::align_of::<T>()) - DATA;
+    let reservation = padding + arena::size_of::<T>() + request.extra();
     for split in [false, true] {
       let arena = OPTIONS
         .with_freelist(freelist)
@@ -3423,7 +3436,7 @@ pub(crate) mod reuse {
   pub(crate) fn exact_fit_aligned<'m, A: Borrows<'m>>(place: Place<'m>) {
     // Exact-fit 128-byte aligned ZST request into a 128-byte freed payload at offset 40.
     for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
-      let arena = Options::new()
+      let arena = SegmentOptions::new()
         .with_capacity(176)
         .with_unify(true)
         .with_format_version(FormatVersion::V0)
@@ -3445,7 +3458,7 @@ pub(crate) mod reuse {
 
     // Exact-fit 16-byte aligned ZST request when candidate data_offset is 16-byte aligned.
     for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
-      let arena = Options::new()
+      let arena = SegmentOptions::new()
         .with_capacity(256)
         .with_unify(true)
         .with_format_version(FormatVersion::V0)
@@ -3468,7 +3481,7 @@ pub(crate) mod reuse {
 
     // Pessimistic skips a smaller misaligned candidate (data_offset 40, needs 40B)
     // to take the next aligned candidate (data_offset 80, needs 32B).
-    let arena = Options::new()
+    let arena = SegmentOptions::new()
       .with_capacity(256)
       .with_unify(true)
       .with_format_version(FormatVersion::V0)
@@ -3490,7 +3503,7 @@ pub(crate) mod reuse {
 
     // Optimistic scans past an equal-size misaligned head (data_offset 40, needs 40B)
     // to take the aligned second candidate (data_offset 80, needs 32B) and keeps the head intact.
-    let arena = Options::new()
+    let arena = SegmentOptions::new()
       .with_capacity(256)
       .with_unify(true)
       .with_format_version(FormatVersion::V0)
@@ -3513,7 +3526,7 @@ pub(crate) mod reuse {
 
     // Optimistic also scans past a slightly larger misaligned head (36B at data_offset 40)
     // to take a smaller aligned second node (32B at data_offset 96).
-    let arena = Options::new()
+    let arena = SegmentOptions::new()
       .with_capacity(256)
       .with_unify(true)
       .with_format_version(FormatVersion::V0)
@@ -3545,7 +3558,7 @@ pub(crate) mod reuse {
 
   pub(crate) fn rewind_prunes_freelist<'m, A: Borrows<'m>>(place: Place<'m>) {
     for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
-      let arena = Options::new()
+      let arena = SegmentOptions::new()
         .with_capacity(256)
         .with_unify(true)
         .with_format_version(FormatVersion::V0)
@@ -3569,7 +3582,7 @@ pub(crate) mod reuse {
       assert_eq!(arena.discarded(), 24);
 
       // SAFETY: Exclusive quiescent access; no live references into `[96..176)` exist.
-      unsafe { arena.rewind(ArenaPosition::Start(96)) };
+      unsafe { arena.rewind(Position::Start(96)) };
       assert_eq!(arena.allocated(), 96);
       assert_eq!(arena.discarded(), 40);
 
@@ -3602,19 +3615,19 @@ pub(crate) mod reuse {
       // Rewinding all the way back with `Current(-allocated)` and saturating large positive offsets.
       let allocated = arena.allocated() as i64;
       // SAFETY: Exclusive quiescent access with no live allocations.
-      unsafe { arena.rewind(ArenaPosition::Current(-allocated)) };
+      unsafe { arena.rewind(Position::Current(-allocated)) };
       assert_eq!(arena.allocated(), arena.data_offset());
       assert_eq!(arena.discard_freelist().unwrap(), 0);
 
       // SAFETY: Exclusive quiescent access with no live allocations.
-      unsafe { arena.rewind(ArenaPosition::Current(i64::MAX)) };
+      unsafe { arena.rewind(Position::Current(i64::MAX)) };
       assert_eq!(arena.allocated(), arena.capacity());
     }
   }
 
   pub(crate) fn discarded_saturates_at_u32_max<'m, A: Borrows<'m>>(place: Place<'m>) {
     for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
-      let arena = Options::new()
+      let arena = SegmentOptions::new()
         .with_capacity(256)
         .with_unify(true)
         .with_format_version(FormatVersion::V0)
@@ -3638,7 +3651,7 @@ pub(crate) mod reuse {
 
       // Adding the 16-byte straddling prefix crosses u32::MAX; must saturate and commit cursor.
       // SAFETY: Exclusive quiescent access with no live references into `[96..128)`.
-      unsafe { arena.rewind(ArenaPosition::Start(96)) };
+      unsafe { arena.rewind(Position::Start(96)) };
       assert_eq!(arena.allocated(), 96);
       assert_eq!(arena.discarded(), u32::MAX);
 
@@ -3655,7 +3668,7 @@ pub(crate) mod reuse {
       drop(_live);
 
       // Also check discard_freelist crossing u32::MAX directly.
-      let arena2 = Options::new()
+      let arena2 = SegmentOptions::new()
         .with_capacity(256)
         .with_unify(true)
         .with_format_version(FormatVersion::V0)
@@ -3678,7 +3691,7 @@ pub(crate) mod reuse {
   ) {
     for unify in [false, true] {
       for reserved in [u32::MAX, u32::MAX - 8, u32::MAX - 24] {
-        let err = Options::new()
+        let err = SegmentOptions::new()
           .with_reserved(reserved)
           .with_unify(unify)
           .with_capacity(64)
@@ -3693,7 +3706,7 @@ pub(crate) mod reuse {
           not(miri)
         ))]
         {
-          let io_err = Options::new()
+          let io_err = SegmentOptions::new()
             .with_reserved(reserved)
             .with_unify(unify)
             .with_capacity(64)
@@ -3707,7 +3720,7 @@ pub(crate) mod reuse {
 
   pub(crate) fn uninitialized_freelist_reuse<'m, A: Borrows<'m>>(place: Place<'m>) {
     for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
-      let arena = Options::new()
+      let arena = SegmentOptions::new()
         .with_capacity(256)
         .with_unify(true)
         .with_format_version(FormatVersion::V0)
@@ -3721,9 +3734,9 @@ pub(crate) mod reuse {
       // inside uninitialized payload bytes, matching allocator_api2 deallocation.
       let _pad = arena.alloc_bytes(1).unwrap();
       // SAFETY: `MaybeUninit<[u8; 64]>` has no destructor and requires no initialization.
-      let mut slot = unsafe { arena.alloc::<core::mem::MaybeUninit<[u8; 64]>>() }.unwrap();
+      let mut slot = unsafe { arena.alloc::<core::arena::MaybeUninit<[u8; 64]>>() }.unwrap();
       let slot_offset = slot.offset();
-      slot.write(core::mem::MaybeUninit::uninit());
+      slot.write(core::arena::MaybeUninit::uninit());
       let _fill = arena.alloc_bytes(arena.remaining() as u32).unwrap();
       drop(slot);
 
@@ -3736,14 +3749,15 @@ pub(crate) mod reuse {
     }
   }
 
-  fn check_bump<A: Allocator, T: Copy + Default>(arena: &A, request: Request) {
+  fn check_bump<A: AnySegment, T: Copy + Default>(arena: &A, request: Request) {
     let mut dirty = arena.alloc_bytes(64).unwrap();
     dirty.set_len(64);
     dirty.fill(DIRTY);
     drop(dirty);
     let start = arena.data_offset();
     assert_eq!(arena.allocated(), start);
-    let end = start.next_multiple_of(mem::align_of::<T>()) + mem::size_of::<T>() + request.extra();
+    let end =
+      start.next_multiple_of(arena::align_of::<T>()) + arena::size_of::<T>() + request.extra();
     request.check::<A, T>(arena, start, end - start, || {
       assert_eq!(arena.allocated(), end)
     });
@@ -3814,7 +3828,7 @@ pub(crate) mod reuse {
     assert_eq!((bytes.ptr_offset, bytes.ptr_size), (24, 24));
   }
 
-  fn oversized_bytes<A: Allocator>(arena: &A) {
+  fn oversized_bytes<A: AnySegment>(arena: &A) {
     let allocated = arena.allocated();
     let discarded = arena.discarded();
     assert!(matches!(
@@ -3867,16 +3881,16 @@ pub(crate) mod reuse {
     not(miri)
   ))]
   fn skewed_mapping_aligns_bump_and_freelist_allocations() {
-    fn check_allocations<A: Allocator>(arena: &A) {
+    fn check_allocations<A: AnySegment>(arena: &A) {
       let mut bytes = arena.alloc_aligned_bytes::<Align16>(0).unwrap();
       let start = bytes.buffer_offset();
       let expected = start
         + arena
           .raw_ptr()
           .wrapping_add(start)
-          .align_offset(mem::align_of::<Align16>());
+          .align_offset(arena::align_of::<Align16>());
       assert_eq!(bytes.offset(), expected);
-      assert!(bytes.capacity() >= mem::size_of::<Align16>());
+      assert!(bytes.capacity() >= arena::size_of::<Align16>());
       assert!(bytes.as_ptr().cast::<Align16>().is_aligned());
 
       // SAFETY: The aligned value and its padding lie within the live backing range.
@@ -3910,11 +3924,11 @@ pub(crate) mod reuse {
       );
     }
 
-    fn check_arena<A: Allocator>() {
+    fn check_arena<A: AnySegment>() {
       for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("skewed");
-        let opts = Options::new()
+        let opts = SegmentOptions::new()
           .with_capacity(256)
           .with_read(true)
           .with_write(true)
@@ -3936,9 +3950,9 @@ pub(crate) mod reuse {
       }
     }
 
-    check_arena::<unsync::Arena<'static>>();
+    check_arena::<LocalSegment<'static>>();
     #[cfg(target_has_atomic = "64")]
-    check_arena::<sync::Arena<'static>>();
+    check_arena::<Segment<'static>>();
   }
 
   #[cfg(feature = "allocator_api2")]
@@ -3947,7 +3961,7 @@ pub(crate) mod reuse {
     use core::alloc::Layout;
 
     let layout = Layout::from_size_align(32, 8).unwrap();
-    let header = mem::size_of::<[u32; 2]>();
+    let header = arena::size_of::<[u32; 2]>();
     let available = header + layout.size() + layout.align() - 1 + 5;
     for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
       let arena = OPTIONS
@@ -3992,7 +4006,7 @@ pub(crate) mod reuse {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn alloc_offset_and_size<A: Allocator>(a: A) {
+pub(crate) fn alloc_offset_and_size<A: AnySegment>(a: A) {
   use core::marker::PhantomData;
 
   #[derive(Debug)]
@@ -4023,26 +4037,26 @@ pub(crate) fn alloc_offset_and_size<A: Allocator>(a: A) {
   }
 
   let offset = a.data_offset();
-  let alignment = mem::align_of::<Meta>();
+  let alignment = arena::align_of::<Meta>();
   let meta_offset = offset + a.raw_ptr().wrapping_add(offset).align_offset(alignment);
-  let meta_end = meta_offset + mem::size_of::<Meta>();
+  let meta_end = meta_offset + arena::size_of::<Meta>();
 
   let meta = unsafe { a.alloc::<Meta>().unwrap() };
   assert_eq!(meta.offset(), meta_offset);
   assert_eq!(meta.capacity() + meta.offset(), meta_end);
 
   let head = a
-    .alloc_aligned_bytes::<Node<u64>>(20 * mem::size_of::<Link>() as u32)
+    .alloc_aligned_bytes::<Node<u64>>(20 * arena::size_of::<Link>() as u32)
     .unwrap();
   let head_offset = meta_end
     + a
       .raw_ptr()
       .wrapping_add(meta_end)
-      .align_offset(mem::align_of::<Node<u64>>());
+      .align_offset(arena::align_of::<Node<u64>>());
   assert_eq!(head.offset(), head_offset);
 }
 
-pub(crate) fn alloc_heap<A: Allocator>(a: A) {
+pub(crate) fn alloc_heap<A: AnySegment>(a: A) {
   let mut b = unsafe { a.alloc::<Vec<u8>>().unwrap() };
   b.write(Vec::with_capacity(10));
 
@@ -4057,7 +4071,7 @@ pub(crate) fn alloc_heap<A: Allocator>(a: A) {
   }
 }
 
-pub(crate) fn alloc_inlined<A: Allocator>(a: A) {
+pub(crate) fn alloc_inlined<A: AnySegment>(a: A) {
   let mut b = unsafe { a.alloc::<u32>().unwrap() };
   b.write(10);
 
@@ -4068,7 +4082,7 @@ pub(crate) fn alloc_inlined<A: Allocator>(a: A) {
   }
 }
 
-pub(crate) fn alloc_zst<A: Allocator>(a: A) {
+pub(crate) fn alloc_zst<A: AnySegment>(a: A) {
   {
     let mut b = unsafe { a.alloc::<()>().unwrap() };
 
@@ -4085,7 +4099,7 @@ pub(crate) fn alloc_zst<A: Allocator>(a: A) {
   }
 }
 
-pub(crate) fn carefully_alloc<A: Allocator>(a: A) {
+pub(crate) fn carefully_alloc<A: AnySegment>(a: A) {
   unsafe {
     {
       let mut data = a.alloc::<Vec<u8>>().unwrap();
@@ -4101,8 +4115,8 @@ pub(crate) fn carefully_alloc<A: Allocator>(a: A) {
 }
 
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-pub(crate) fn recoverable<A: Allocator>(prefix: &str) {
-  use crate::offset::common::{AtomicU32, Ordering};
+pub(crate) fn recoverable<A: AnySegment>(prefix: &str) {
+  use crate::segment::common::{AtomicU32, Ordering};
 
   struct Recoverable {
     field1: u64,
@@ -4142,7 +4156,7 @@ pub(crate) fn recoverable<A: Allocator>(prefix: &str) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn check_data_offset<A: Allocator>(l: A, offset: usize) {
+pub(crate) fn check_data_offset<A: AnySegment>(l: A, offset: usize) {
   let data_offset = l.data_offset();
   assert_eq!(data_offset, offset);
 
@@ -4152,7 +4166,7 @@ pub(crate) fn check_data_offset<A: Allocator>(l: A, offset: usize) {
 }
 
 #[cfg(all(not(all(loom, test)), feature = "std"))]
-pub(crate) fn discard_freelist<A: Allocator>(l: A) {
+pub(crate) fn discard_freelist<A: AnySegment>(l: A) {
   let mut allocated = ::std::vec::Vec::new();
 
   // make some segments
@@ -4182,7 +4196,7 @@ mod persisted_freelist {
   use super::*;
   use std::{fs, io::ErrorKind, path::Path};
 
-  const OPTIONS: Options = Options::new()
+  const OPTIONS: SegmentOptions = SegmentOptions::new()
     .with_capacity(256)
     .with_read(true)
     .with_write(true)
@@ -4193,7 +4207,7 @@ mod persisted_freelist {
   #[test]
   #[cfg(target_has_atomic = "64")]
   fn split_reopens_in_the_other_arena() {
-    fn check<Writer: Allocator, Reader: Allocator>(freelist: Freelist) {
+    fn check<Writer: AnySegment, Reader: AnySegment>(freelist: Freelist) {
       let dir = tempfile::tempdir().unwrap();
       let path = dir.path().join("split");
       let opts = OPTIONS.with_reserved(5).with_freelist(freelist);
@@ -4234,8 +4248,8 @@ mod persisted_freelist {
     }
 
     for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
-      check::<unsync::Arena<'static>, sync::Arena<'static>>(freelist);
-      check::<sync::Arena<'static>, unsync::Arena<'static>>(freelist);
+      check::<LocalSegment<'static>, Segment<'static>>(freelist);
+      check::<Segment<'static>, LocalSegment<'static>>(freelist);
     }
   }
 
@@ -4245,10 +4259,10 @@ mod persisted_freelist {
   const ALLOCATED: usize = 16;
   const END: u32 = SENTINEL_SEGMENT_NODE_OFFSET;
 
-  fn image(opts: Options) -> Vec<u8> {
+  fn image(opts: SegmentOptions) -> Vec<u8> {
     let arena = opts
       .with_unify(true)
-      .alloc::<unsync::Arena<'static>>()
+      .alloc::<LocalSegment<'static>>()
       .unwrap();
     let _live = arena.alloc_bytes(92).unwrap();
     assert_eq!(arena.allocated(), 124);
@@ -4262,18 +4276,22 @@ mod persisted_freelist {
     bytes[offset..offset + 8].copy_from_slice(&encode_segment_node(size, next).to_ne_bytes());
   }
 
-  fn reject(path: &Path, opts: Options, bytes: &[u8]) {
+  fn reject(path: &Path, opts: SegmentOptions, bytes: &[u8]) {
     reject_with_error(path, opts, bytes, ErrorKind::InvalidData, None);
   }
 
   fn reject_with_error(
     path: &Path,
-    opts: Options,
+    opts: SegmentOptions,
     bytes: &[u8],
     kind: ErrorKind,
     expected: Option<&str>,
   ) {
-    fn check<A: Allocator + Debug>(path: &Path, opts: Options, verify: impl Fn(std::io::Error)) {
+    fn check<A: AnySegment + Debug>(
+      path: &Path,
+      opts: SegmentOptions,
+      verify: impl Fn(std::io::Error),
+    ) {
       // SAFETY: This private file is never modified while mapped.
       verify(unsafe { opts.map_mut::<A, _>(path) }.unwrap_err());
       // SAFETY: No mapping survived the failed open.
@@ -4289,9 +4307,9 @@ mod persisted_freelist {
     };
 
     fs::write(path, bytes).unwrap();
-    check::<unsync::Arena<'static>>(path, opts, verify);
+    check::<LocalSegment<'static>>(path, opts, verify);
     #[cfg(target_has_atomic = "64")]
-    check::<sync::Arena<'static>>(path, opts, verify);
+    check::<Segment<'static>>(path, opts, verify);
   }
 
   #[test]
@@ -4344,7 +4362,7 @@ mod persisted_freelist {
 
   #[test]
   fn grows_valid_image_preserving_allocations_and_freelist() {
-    fn check<A: Allocator>(path: &Path, opts: Options, bytes: &[u8]) {
+    fn check<A: AnySegment>(path: &Path, opts: SegmentOptions, bytes: &[u8]) {
       for copy in [false, true] {
         fs::write(path, bytes).unwrap();
         // SAFETY: The file is private and each mapping is dropped before reusing it.
@@ -4380,9 +4398,9 @@ mod persisted_freelist {
       link(&mut bytes, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
       link(&mut bytes, 32, 24, END);
       bytes[64..124].fill(0x5a);
-      check::<unsync::Arena<'static>>(&path, opts, &bytes);
+      check::<LocalSegment<'static>>(&path, opts, &bytes);
       #[cfg(target_has_atomic = "64")]
-      check::<sync::Arena<'static>>(&path, opts, &bytes);
+      check::<Segment<'static>>(&path, opts, &bytes);
     }
   }
 
@@ -4421,7 +4439,7 @@ mod persisted_freelist {
 
   #[test]
   fn a_v0_file_keeps_the_list_policy_that_it_was_made_with() {
-    fn check<A: Allocator>(path: &Path, stored: Freelist, opened: Freelist) {
+    fn check<A: AnySegment>(path: &Path, stored: Freelist, opened: Freelist) {
       let opts = OPTIONS.with_minimum_segment_size(1);
       let mut bytes = image(opts.with_freelist(stored));
       // Sorted as the stored policy demands: 40 and 16 bytes, or 16 and 40.
@@ -4452,7 +4470,7 @@ mod persisted_freelist {
 
       // The order of the list still is the one that the stored policy demands.
       // SAFETY: The arena above was dropped.
-      let arena = unsafe { Options::new().with_read(true).map::<A, _>(path) }.unwrap();
+      let arena = unsafe { SegmentOptions::new().with_read(true).map::<A, _>(path) }.unwrap();
       assert_eq!(arena.as_ref().freelist(), stored);
     }
 
@@ -4462,15 +4480,15 @@ mod persisted_freelist {
       (Freelist::Optimistic, Freelist::Pessimistic),
       (Freelist::Pessimistic, Freelist::Optimistic),
     ] {
-      check::<unsync::Arena<'static>>(&path, stored, opened);
+      check::<LocalSegment<'static>>(&path, stored, opened);
       #[cfg(target_has_atomic = "64")]
-      check::<sync::Arena<'static>>(&path, stored, opened);
+      check::<Segment<'static>>(&path, stored, opened);
     }
   }
 
   #[test]
   fn the_stored_list_of_a_v0_file_is_ignored_on_request() {
-    fn check<A: Allocator>(path: &Path, policy: Freelist) {
+    fn check<A: AnySegment>(path: &Path, policy: Freelist) {
       // The one live block of the image is `[32..124)`.
       let mut hostile = image(OPTIONS.with_freelist(policy));
       link(&mut hostile, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
@@ -4492,7 +4510,7 @@ mod persisted_freelist {
         assert_eq!(handed_out(file, RecoveryMode::DiscardFreelist), None);
 
         fs::write(path, file).unwrap();
-        let ignore = Options::new()
+        let ignore = SegmentOptions::new()
           .with_read(true)
           .with_recovery_mode(RecoveryMode::DiscardFreelist);
         // SAFETY: This private file is not accessed concurrently.
@@ -4505,9 +4523,9 @@ mod persisted_freelist {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v0_ignored_list");
     for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
-      check::<unsync::Arena<'static>>(&path, policy);
+      check::<LocalSegment<'static>>(&path, policy);
       #[cfg(target_has_atomic = "64")]
-      check::<sync::Arena<'static>>(&path, policy);
+      check::<Segment<'static>>(&path, policy);
     }
   }
 
@@ -4558,7 +4576,7 @@ mod persisted_freelist {
       link(&mut bytes, 88, 24, END);
       fs::write(&path, &bytes).unwrap();
       // SAFETY: The file is private and no other mapping exists.
-      let arena = unsafe { opts.map_mut::<unsync::Arena<'static>, _>(&path) }.unwrap();
+      let arena = unsafe { opts.map_mut::<LocalSegment<'static>, _>(&path) }.unwrap();
       assert_eq!(arena.discard_freelist().unwrap(), 48);
       // SAFETY: `OPTIONS` has `zeroed = true` and `arena` is uniquely owned.
       assert!(unsafe { arena.memory() }[124..].iter().all(|&b| b == 0));
@@ -4600,7 +4618,7 @@ mod persisted_freelist {
 
   #[test]
   fn accepts_adjacent_extents_in_either_link_order() {
-    fn check<A: Allocator>(path: &Path, opts: Options, bytes: &[u8]) {
+    fn check<A: AnySegment>(path: &Path, opts: SegmentOptions, bytes: &[u8]) {
       fs::write(path, bytes).unwrap();
       // SAFETY: This private file is not accessed while mapped.
       let arena = unsafe { opts.map_mut::<A, _>(path) }.unwrap();
@@ -4645,19 +4663,19 @@ mod persisted_freelist {
         link(&mut bytes, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, first);
         link(&mut bytes, first as usize, first_size, second);
         link(&mut bytes, second as usize, second_size, END);
-        check::<unsync::Arena<'static>>(&path, opts, &bytes);
+        check::<LocalSegment<'static>>(&path, opts, &bytes);
         #[cfg(target_has_atomic = "64")]
-        check::<sync::Arena<'static>>(&path, opts, &bytes);
+        check::<Segment<'static>>(&path, opts, &bytes);
       }
     }
   }
 
   #[test]
   fn rejects_misordered_freelist_before_growth() {
-    fn image_with_allocated(opts: Options, alloc_bytes: u32) -> Vec<u8> {
+    fn image_with_allocated(opts: SegmentOptions, alloc_bytes: u32) -> Vec<u8> {
       let arena = opts
         .with_unify(true)
-        .alloc::<unsync::Arena<'static>>()
+        .alloc::<LocalSegment<'static>>()
         .unwrap();
       let _live = arena.alloc_bytes(alloc_bytes).unwrap();
       assert_eq!(arena.allocated(), 32 + alloc_bytes as usize);
@@ -4772,7 +4790,7 @@ mod persisted_freelist {
       OPTIONS
         .with_capacity(256)
         .with_freelist(Freelist::Optimistic)
-        .map_mut::<unsync::Arena<'static>, _>(&path)
+        .map_mut::<LocalSegment<'static>, _>(&path)
     }
     .unwrap();
     assert_eq!(arena.capacity(), 256);
@@ -4795,7 +4813,7 @@ mod persisted_freelist {
       OPTIONS
         .with_capacity(256)
         .with_freelist(Freelist::Pessimistic)
-        .map_mut::<unsync::Arena<'static>, _>(&path)
+        .map_mut::<LocalSegment<'static>, _>(&path)
     }
     .unwrap();
     assert_eq!(arena.capacity(), 256);
@@ -4809,12 +4827,12 @@ mod persisted_freelist {
     let path = dir.path().join("cap_u32");
     let over_u32 = u32::MAX as usize + 1;
 
-    let mut vec_arena = OPTIONS.alloc::<unsync::Arena<'static>>().unwrap();
+    let mut vec_arena = OPTIONS.alloc::<LocalSegment<'static>>().unwrap();
     let err = vec_arena.truncate(over_u32).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
     assert_eq!(vec_arena.capacity(), 256);
 
-    let mut anon_arena = OPTIONS.map_anon::<unsync::Arena<'static>>().unwrap();
+    let mut anon_arena = OPTIONS.map_anon::<LocalSegment<'static>>().unwrap();
     let err = anon_arena.truncate(over_u32).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
     assert_eq!(anon_arena.capacity(), 256);
@@ -4823,7 +4841,7 @@ mod persisted_freelist {
     let mut mmap_arena = unsafe {
       OPTIONS
         .with_create_new(true)
-        .map_mut::<unsync::Arena<'static>, _>(&path)
+        .map_mut::<LocalSegment<'static>, _>(&path)
     }
     .unwrap();
     let err = mmap_arena.truncate(over_u32).unwrap_err();
@@ -4844,20 +4862,20 @@ mod persisted_freelist {
       file.set_len(u32::MAX as u64 + 4096).unwrap();
       drop(file);
 
-      let uncapped = Options::new().with_read(true).with_write(true);
+      let uncapped = SegmentOptions::new().with_read(true).with_write(true);
       // SAFETY: Private test file; rejected before mapping.
-      let err = unsafe { uncapped.map_mut::<unsync::Arena<'static>, _>(&sparse_path) }.unwrap_err();
+      let err = unsafe { uncapped.map_mut::<LocalSegment<'static>, _>(&sparse_path) }.unwrap_err();
       assert_eq!(err.kind(), ErrorKind::InvalidInput);
       // SAFETY: Private test file; rejected before mapping.
-      let err = unsafe { uncapped.map::<unsync::Arena<'static>, _>(&sparse_path) }.unwrap_err();
+      let err = unsafe { uncapped.map::<LocalSegment<'static>, _>(&sparse_path) }.unwrap_err();
       assert_eq!(err.kind(), ErrorKind::InvalidInput);
       #[cfg(target_has_atomic = "64")]
       {
         // SAFETY: Private test file; rejected before mapping.
-        let err = unsafe { uncapped.map_mut::<sync::Arena<'static>, _>(&sparse_path) }.unwrap_err();
+        let err = unsafe { uncapped.map_mut::<Segment<'static>, _>(&sparse_path) }.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         // SAFETY: Private test file; rejected before mapping.
-        let err = unsafe { uncapped.map::<sync::Arena<'static>, _>(&sparse_path) }.unwrap_err();
+        let err = unsafe { uncapped.map::<Segment<'static>, _>(&sparse_path) }.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
       }
     }
@@ -4865,9 +4883,9 @@ mod persisted_freelist {
 
   #[test]
   fn read_only_reopen_validates_freelist_and_rejects_mutators() {
-    fn reject_ro<A: Allocator + Debug>(path: &Path, bytes: &[u8]) {
+    fn reject_ro<A: AnySegment + Debug>(path: &Path, bytes: &[u8]) {
       fs::write(path, bytes).unwrap();
-      let ro_opts = Options::new().with_read(true);
+      let ro_opts = SegmentOptions::new().with_read(true);
       // SAFETY: This private file is never modified while mapped.
       let err = unsafe { ro_opts.map::<A, _>(path) }.unwrap_err();
       assert_eq!(err.kind(), ErrorKind::InvalidData);
@@ -4877,9 +4895,9 @@ mod persisted_freelist {
       assert_eq!(fs::read(path).unwrap(), bytes);
     }
 
-    fn accept_ro<A: Allocator + Debug>(path: &Path, expected_policy: Freelist, bytes: &[u8]) {
+    fn accept_ro<A: AnySegment + Debug>(path: &Path, expected_policy: Freelist, bytes: &[u8]) {
       fs::write(path, bytes).unwrap();
-      let ro_opts = Options::new().with_read(true);
+      let ro_opts = SegmentOptions::new().with_read(true);
       for copy_ro in [false, true] {
         // SAFETY: The file remains unchanged for the lifetime of this mapping.
         let arena = unsafe {
@@ -4926,7 +4944,7 @@ mod persisted_freelist {
       link(&mut overlapping, 32, 40, 48);
       link(&mut overlapping, 48, 40, END);
 
-      // Misordered live nodes under the stored policy (even when Options uses default policy).
+      // Misordered live nodes under the stored policy (even when SegmentOptions uses default policy).
       let mut misordered = image(opts);
       link(&mut misordered, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
       if policy == Freelist::Optimistic {
@@ -4938,24 +4956,24 @@ mod persisted_freelist {
       }
 
       for bad in [&oob, &legacy, &cyclic, &overlapping, &misordered] {
-        reject_ro::<unsync::Arena<'static>>(&path, bad);
+        reject_ro::<LocalSegment<'static>>(&path, bad);
         #[cfg(target_has_atomic = "64")]
-        reject_ro::<sync::Arena<'static>>(&path, bad);
+        reject_ro::<Segment<'static>>(&path, bad);
       }
 
       // Valid persisted freelist opens cleanly under both `map` and `map_copy_read_only`.
       let mut valid = image(opts);
       link(&mut valid, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
       link(&mut valid, 32, 32, END);
-      accept_ro::<unsync::Arena<'static>>(&path, policy, &valid);
+      accept_ro::<LocalSegment<'static>>(&path, policy, &valid);
       #[cfg(target_has_atomic = "64")]
-      accept_ro::<sync::Arena<'static>>(&path, policy, &valid);
+      accept_ro::<Segment<'static>>(&path, policy, &valid);
     }
   }
 
   #[test]
   fn zero_size_freelist_nodes_are_spliced_consistently_on_reopen() {
-    fn check_leading<A: Allocator>(path: &Path, policy: Freelist) {
+    fn check_leading<A: AnySegment>(path: &Path, policy: Freelist) {
       let opts = OPTIONS.with_freelist(policy);
       let mut bytes = image(opts);
       link(&mut bytes, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
@@ -4994,7 +5012,7 @@ mod persisted_freelist {
       assert_eq!(arena.discard_freelist().unwrap(), 0);
     }
 
-    fn check_all_zero<A: Allocator>(path: &Path, policy: Freelist) {
+    fn check_all_zero<A: AnySegment>(path: &Path, policy: Freelist) {
       let opts = OPTIONS.with_freelist(policy);
       let mut bytes = image(opts);
       link(&mut bytes, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
@@ -5015,7 +5033,7 @@ mod persisted_freelist {
       assert_eq!(arena.discard_freelist().unwrap(), 0);
     }
 
-    fn check_interior_pessimistic<A: Allocator>(path: &Path) {
+    fn check_interior_pessimistic<A: AnySegment>(path: &Path) {
       let opts = OPTIONS.with_freelist(Freelist::Pessimistic);
       let mut bytes = image(opts);
       link(&mut bytes, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
@@ -5048,7 +5066,7 @@ mod persisted_freelist {
       assert_eq!(arena.discard_freelist().unwrap(), 56);
     }
 
-    fn check_interior_optimistic<A: Allocator>(path: &Path) {
+    fn check_interior_optimistic<A: AnySegment>(path: &Path) {
       let opts = OPTIONS.with_freelist(Freelist::Optimistic);
       let mut bytes = image(opts);
       link(&mut bytes, SENTINEL, SENTINEL_SEGMENT_NODE_SIZE, 32);
@@ -5074,26 +5092,26 @@ mod persisted_freelist {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("zero_size_nodes");
     for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
-      check_leading::<unsync::Arena<'static>>(&path, policy);
-      check_all_zero::<unsync::Arena<'static>>(&path, policy);
+      check_leading::<LocalSegment<'static>>(&path, policy);
+      check_all_zero::<LocalSegment<'static>>(&path, policy);
       #[cfg(target_has_atomic = "64")]
       {
-        check_leading::<sync::Arena<'static>>(&path, policy);
-        check_all_zero::<sync::Arena<'static>>(&path, policy);
+        check_leading::<Segment<'static>>(&path, policy);
+        check_all_zero::<Segment<'static>>(&path, policy);
       }
     }
-    check_interior_pessimistic::<unsync::Arena<'static>>(&path);
-    check_interior_optimistic::<unsync::Arena<'static>>(&path);
+    check_interior_pessimistic::<LocalSegment<'static>>(&path);
+    check_interior_optimistic::<LocalSegment<'static>>(&path);
     #[cfg(target_has_atomic = "64")]
     {
-      check_interior_pessimistic::<sync::Arena<'static>>(&path);
-      check_interior_optimistic::<sync::Arena<'static>>(&path);
+      check_interior_pessimistic::<Segment<'static>>(&path);
+      check_interior_optimistic::<Segment<'static>>(&path);
     }
   }
 
   #[test]
   fn rewind_prunes_freelist_for_reopen_and_ignores_read_only() {
-    fn check<A: Allocator>(path: &Path, policy: Freelist) {
+    fn check<A: AnySegment>(path: &Path, policy: Freelist) {
       let opts = OPTIONS.with_freelist(policy).with_minimum_segment_size(1);
       {
         // SAFETY: Fresh exclusive temporary file for this test.
@@ -5109,7 +5127,7 @@ mod persisted_freelist {
         drop(keep);
 
         // SAFETY: Exclusive quiescent access with no live references into `[96..176)`.
-        unsafe { arena.rewind(ArenaPosition::Start(96)) };
+        unsafe { arena.rewind(Position::Start(96)) };
         assert_eq!(arena.allocated(), 96);
         arena.flush().unwrap();
       }
@@ -5120,7 +5138,7 @@ mod persisted_freelist {
       let before_discarded = ro.discarded();
       let before_min = ro.minimum_segment_size();
       // SAFETY: Read-only arena ignores `rewind`.
-      unsafe { ro.rewind(ArenaPosition::Start(ro.data_offset() as u32)) };
+      unsafe { ro.rewind(Position::Start(ro.data_offset() as u32)) };
       ro.increase_discarded(1);
       ro.set_minimum_segment_size(before_min.wrapping_add(16));
       assert_eq!(ro.allocated(), 96);
@@ -5140,43 +5158,43 @@ mod persisted_freelist {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rewind_reopen");
     for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
-      check::<unsync::Arena<'static>>(&path, policy);
+      check::<LocalSegment<'static>>(&path, policy);
       #[cfg(target_has_atomic = "64")]
-      check::<sync::Arena<'static>>(&path, policy);
+      check::<Segment<'static>>(&path, policy);
     }
   }
 
   #[test]
   fn rejects_invalid_mmap_capacity_without_modifying_file() {
     assert_eq!(
-      crate::offset::memory::validate_mmap_capacity_with_max(0x8000_0000, 32, i32::MAX as u64)
+      crate::segment::memory::validate_mmap_capacity_with_max(0x8000_0000, 32, i32::MAX as u64)
         .unwrap_err()
         .kind(),
       ErrorKind::InvalidInput
     );
     assert_eq!(
-      crate::offset::memory::validate_mmap_capacity_with_max(u32::MAX as u64 + 1, 32, u64::MAX)
+      crate::segment::memory::validate_mmap_capacity_with_max(u32::MAX as u64 + 1, 32, u64::MAX)
         .unwrap_err()
         .kind(),
       ErrorKind::InvalidInput
     );
     assert_eq!(
-      crate::offset::memory::validate_mmap_capacity_with_max(31, 32, i32::MAX as u64)
+      crate::segment::memory::validate_mmap_capacity_with_max(31, 32, i32::MAX as u64)
         .unwrap_err()
         .kind(),
       ErrorKind::InvalidInput
     );
     assert_eq!(
-      crate::offset::memory::validate_mmap_capacity_with_max(32, 32, i32::MAX as u64).unwrap(),
+      crate::segment::memory::validate_mmap_capacity_with_max(32, 32, i32::MAX as u64).unwrap(),
       32
     );
     assert_eq!(
-      crate::offset::memory::validate_mmap_capacity_with_max(i32::MAX as u64, 32, i32::MAX as u64)
+      crate::segment::memory::validate_mmap_capacity_with_max(i32::MAX as u64, 32, i32::MAX as u64)
         .unwrap(),
       i32::MAX as u32
     );
 
-    fn check<A: Allocator + core::fmt::Debug>(dir: &Path) {
+    fn check<A: AnySegment + core::fmt::Debug>(dir: &Path) {
       let existing = dir.join("existing");
       let bytes = image(OPTIONS);
       fs::write(&existing, &bytes).unwrap();
@@ -5250,9 +5268,9 @@ mod persisted_freelist {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    check::<unsync::Arena<'static>>(dir.path());
+    check::<LocalSegment<'static>>(dir.path());
     #[cfg(target_has_atomic = "64")]
-    check::<sync::Arena<'static>>(dir.path());
+    check::<Segment<'static>>(dir.path());
   }
 
   #[test]
@@ -5269,9 +5287,9 @@ mod persisted_freelist {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Align16Record([u8; 16]);
 
-    fn check<A: Allocator + core::fmt::Debug>(dir: &Path, name: &str) {
+    fn check<A: AnySegment + core::fmt::Debug>(dir: &Path, name: &str) {
       let path = dir.join(name);
-      let opts = Options::new()
+      let opts = SegmentOptions::new()
         .with_capacity(512 * 1024)
         .with_read(true)
         .with_write(true)
@@ -5279,7 +5297,7 @@ mod persisted_freelist {
       // SAFETY: Fresh exclusive temporary file for this test.
       let arena = unsafe { opts.map_mut::<A, _>(&path) }.unwrap();
       assert!(arena.is_ondisk());
-      assert!(arena.page_size() < mem::align_of::<OverPageAligned>());
+      assert!(arena.page_size() < arena::align_of::<OverPageAligned>());
 
       assert!(matches!(
         arena.alloc_aligned_bytes::<OverPageAlignedZst>(16),
@@ -5316,7 +5334,7 @@ mod persisted_freelist {
 
       // Types with align <= page_size persist and reopen to the exact same bytes even with offset 8.
       let skewed = dir.join(format!("{name}_skewed"));
-      let skewed_opts = Options::new()
+      let skewed_opts = SegmentOptions::new()
         .with_capacity(256)
         .with_offset(8)
         .with_read(true)
@@ -5343,9 +5361,9 @@ mod persisted_freelist {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    check::<unsync::Arena<'static>>(dir.path(), "unsync");
+    check::<LocalSegment<'static>>(dir.path(), "unsync");
     #[cfg(target_has_atomic = "64")]
-    check::<sync::Arena<'static>>(dir.path(), "sync");
+    check::<Segment<'static>>(dir.path(), "sync");
   }
 }
 
@@ -5355,7 +5373,7 @@ mod persisted_freelist {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn reopen<A: Allocator>(prefix: &str) {
+pub(crate) fn reopen<A: AnySegment>(prefix: &str) {
   unsafe {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join(format!("test_{prefix}_reopen"));
@@ -5395,7 +5413,7 @@ pub(crate) fn reopen<A: Allocator>(prefix: &str) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn reopen_with_reserved<A: Allocator>(prefix: &str) {
+pub(crate) fn reopen_with_reserved<A: AnySegment>(prefix: &str) {
   unsafe {
     let dir = ::tempfile::tempdir().unwrap();
     let p = dir
@@ -5454,7 +5472,7 @@ pub(crate) fn reopen_with_reserved<A: Allocator>(prefix: &str) {
   }
 }
 
-pub(crate) fn with_reserved<A: Allocator>(l: A) {
+pub(crate) fn with_reserved<A: AnySegment>(l: A) {
   unsafe {
     let reserved_slice = l.reserved_slice_mut();
     for i in 0..RESERVED {
@@ -5503,7 +5521,7 @@ pub(crate) fn error_display() {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn bytes_read_write<A: Allocator>(a: A) {
+pub(crate) fn bytes_read_write<A: AnySegment>(a: A) {
   let mut buf = a.alloc_bytes(128).unwrap();
   assert_eq!(buf.capacity(), 128);
 
@@ -5566,7 +5584,7 @@ pub(crate) fn bytes_read_write<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn bytes_owned<A: Allocator>(a: A) {
+pub(crate) fn bytes_owned<A: AnySegment>(a: A) {
   let b = a.alloc_bytes_owned(64).unwrap();
   assert_eq!(b.capacity(), 64);
 
@@ -5584,7 +5602,7 @@ pub(crate) fn bytes_owned<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn allocator_getters<A: Allocator>(a: A) {
+pub(crate) fn allocator_getters<A: AnySegment>(a: A) {
   // Write some data first
   let mut buf = a.alloc_bytes(64).unwrap();
   buf.set_len(64);
@@ -5631,7 +5649,7 @@ pub(crate) fn allocator_getters<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn allocator_properties<A: Allocator>(a: A) {
+pub(crate) fn allocator_properties<A: AnySegment>(a: A) {
   // Test is_inmemory / is_ondisk / is_map
   assert!(a.is_inmemory());
   assert!(!a.is_ondisk());
@@ -5690,7 +5708,7 @@ pub(crate) fn allocator_properties<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn alloc_owned_bytes<A: Allocator>(a: A) {
+pub(crate) fn alloc_owned_bytes<A: AnySegment>(a: A) {
   // Test alloc_bytes_owned
   let mut b = a.alloc_bytes_owned(32).unwrap();
   assert_eq!(b.capacity(), 32);
@@ -5714,7 +5732,7 @@ pub(crate) fn alloc_owned_bytes<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn object_owned<A: Allocator>(a: A) {
+pub(crate) fn object_owned<A: AnySegment>(a: A) {
   // Test alloc_owned for a type that doesn't need drop (inline)
   let mut owned = unsafe { a.alloc_owned::<u64>().unwrap() };
   owned.write(42u64);
@@ -5762,7 +5780,7 @@ pub(crate) fn object_owned<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn arena_clear<A: Allocator>(a: A) {
+pub(crate) fn arena_clear<A: AnySegment>(a: A) {
   let mut b = a.alloc_bytes(100).unwrap();
   unsafe { b.detach() };
   let allocated_before = a.allocated();
@@ -5774,22 +5792,22 @@ pub(crate) fn arena_clear<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn arena_rewind<A: Allocator>(a: A) {
+pub(crate) fn arena_rewind<A: AnySegment>(a: A) {
   let _ = a.alloc_bytes(100).unwrap();
 
   // Rewind to start
   unsafe {
-    a.rewind(ArenaPosition::Start(a.data_offset() as u32));
+    a.rewind(Position::Start(a.data_offset() as u32));
   }
 
   // Rewind to end
   unsafe {
-    a.rewind(ArenaPosition::End(0));
+    a.rewind(Position::End(0));
   }
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn alloc_insufficient_space<A: Allocator>(a: A) {
+pub(crate) fn alloc_insufficient_space<A: AnySegment>(a: A) {
   // Try to allocate more than available
   let remaining = a.remaining();
   let result = a.alloc_bytes(remaining as u32 + 1);
@@ -5797,7 +5815,7 @@ pub(crate) fn alloc_insufficient_space<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn bytes_set_len<A: Allocator>(a: A) {
+pub(crate) fn bytes_set_len<A: AnySegment>(a: A) {
   let mut buf = a.alloc_bytes(100).unwrap();
   assert_eq!(buf.len(), 0);
   assert!(buf.is_empty());
@@ -5818,7 +5836,7 @@ pub(crate) fn bytes_set_len<A: Allocator>(a: A) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn flush_operations<A: Allocator>(prefix: &str) {
+pub(crate) fn flush_operations<A: AnySegment>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
     .path()
@@ -5873,7 +5891,7 @@ pub(crate) fn flush_operations<A: Allocator>(prefix: &str) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn lock_operations<A: Allocator>(prefix: &str) {
+pub(crate) fn lock_operations<A: AnySegment>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
     .path()
@@ -5910,7 +5928,7 @@ pub(crate) fn lock_operations<A: Allocator>(prefix: &str) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn read_only<A: Allocator>(prefix: &str) {
+pub(crate) fn read_only<A: AnySegment>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir.path().join(std::format!("test_{prefix}_read_only"));
 
@@ -5944,7 +5962,7 @@ pub(crate) fn read_only<A: Allocator>(prefix: &str) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn dealloc_paths<A: Allocator>(a: A) {
+pub(crate) fn dealloc_paths<A: AnySegment>(a: A) {
   // Test the fast dealloc path: deallocating the most recently allocated block
   // (offset + size == allocated)
   let mut b1 = a.alloc_bytes(64).unwrap();
@@ -5958,7 +5976,7 @@ pub(crate) fn dealloc_paths<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn dealloc_with_freelist<A: Allocator>(a: A) {
+pub(crate) fn dealloc_with_freelist<A: AnySegment>(a: A) {
   // Allocate multiple blocks, then free non-most-recent ones
   // This forces the freelist slow path
   let mut b1 = a.alloc_bytes(64).unwrap();
@@ -5986,7 +6004,7 @@ pub(crate) fn dealloc_with_freelist<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn dealloc_freelist_none<A: Allocator>(a: A) {
+pub(crate) fn dealloc_freelist_none<A: AnySegment>(a: A) {
   // With Freelist::None, non-recent deallocs go to discarded
   let mut b1 = a.alloc_bytes(64).unwrap();
   unsafe { b1.detach() };
@@ -6003,7 +6021,7 @@ pub(crate) fn dealloc_freelist_none<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn rewind_all_positions<A: Allocator>(a: A) {
+pub(crate) fn rewind_all_positions<A: AnySegment>(a: A) {
   // Allocate some data
   let mut buf = a.alloc_bytes(100).unwrap();
   unsafe { buf.detach() };
@@ -6012,9 +6030,9 @@ pub(crate) fn rewind_all_positions<A: Allocator>(a: A) {
   let data_offset = a.data_offset() as u32;
   let _allocated = a.allocated();
 
-  // Test ArenaPosition::Start
+  // Test Position::Start
   unsafe {
-    a.rewind(ArenaPosition::Start(data_offset));
+    a.rewind(Position::Start(data_offset));
   }
   assert_eq!(a.allocated(), data_offset as usize);
 
@@ -6022,26 +6040,26 @@ pub(crate) fn rewind_all_positions<A: Allocator>(a: A) {
   let mut buf = a.alloc_bytes(50).unwrap();
   unsafe { buf.detach() };
 
-  // Test ArenaPosition::Current with positive offset
+  // Test Position::Current with positive offset
   unsafe {
-    a.rewind(ArenaPosition::Current(10));
+    a.rewind(Position::Current(10));
   }
 
-  // Test ArenaPosition::Current with negative offset
+  // Test Position::Current with negative offset
   unsafe {
-    a.rewind(ArenaPosition::Current(-5));
+    a.rewind(Position::Current(-5));
   }
 
-  // Test ArenaPosition::Current with zero (should be no-op)
+  // Test Position::Current with zero (should be no-op)
   let before = a.allocated();
   unsafe {
-    a.rewind(ArenaPosition::Current(0));
+    a.rewind(Position::Current(0));
   }
   assert_eq!(a.allocated(), before);
 
-  // Test ArenaPosition::Current with very negative (clamp to data_offset)
+  // Test Position::Current with very negative (clamp to data_offset)
   unsafe {
-    a.rewind(ArenaPosition::Current(-(cap as i64 * 2)));
+    a.rewind(Position::Current(-(cap as i64 * 2)));
   }
   assert_eq!(a.allocated(), data_offset as usize);
 
@@ -6049,27 +6067,27 @@ pub(crate) fn rewind_all_positions<A: Allocator>(a: A) {
   let mut buf = a.alloc_bytes(50).unwrap();
   unsafe { buf.detach() };
 
-  // Test ArenaPosition::End
+  // Test Position::End
   unsafe {
-    a.rewind(ArenaPosition::End(0));
+    a.rewind(Position::End(0));
   }
   assert_eq!(a.allocated(), cap as usize);
 
-  // Test ArenaPosition::End with offset
+  // Test Position::End with offset
   unsafe {
-    a.rewind(ArenaPosition::End(10));
+    a.rewind(Position::End(10));
   }
   assert_eq!(a.allocated(), (cap - 10) as usize);
 
-  // Test ArenaPosition::End with overflow (should clamp)
+  // Test Position::End with overflow (should clamp)
   unsafe {
-    a.rewind(ArenaPosition::End(cap + 100));
+    a.rewind(Position::End(cap + 100));
   }
   assert_eq!(a.allocated(), data_offset as usize);
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn alloc_aligned<A: Allocator>(a: A) {
+pub(crate) fn alloc_aligned<A: AnySegment>(a: A) {
   // Test alloc_aligned_bytes with various types
   let b = a.alloc_aligned_bytes::<u64>(32).unwrap();
   assert!(b.as_ptr().cast::<u64>().is_aligned());
@@ -6089,7 +6107,7 @@ pub(crate) fn alloc_aligned<A: Allocator>(a: A) {
 }
 
 #[cfg(all(not(all(loom, test)), feature = "std"))]
-pub(crate) fn bytes_write_io<A: Allocator>(a: A) {
+pub(crate) fn bytes_write_io<A: AnySegment>(a: A) {
   use std::io::Write;
 
   let mut buf = a.alloc_bytes(128).unwrap();
@@ -6112,7 +6130,7 @@ pub(crate) fn bytes_write_io<A: Allocator>(a: A) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn sanity_check_errors<A: Allocator>(prefix: &str) {
+pub(crate) fn sanity_check_errors<A: AnySegment>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
 
   // Create arena with a specific magic_version
@@ -6172,7 +6190,7 @@ pub(crate) fn sanity_check_errors<A: Allocator>(prefix: &str) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn map_copy<A: Allocator>(prefix: &str) {
+pub(crate) fn map_copy<A: AnySegment>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir.path().join(std::format!("test_{prefix}_map_copy"));
 
@@ -6213,7 +6231,7 @@ pub(crate) fn map_copy<A: Allocator>(prefix: &str) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn alloc_in_slow_path<A: Allocator>(l: A, max_segment_node_size: u32) {
+pub(crate) fn alloc_in_slow_path<A: AnySegment>(l: A, max_segment_node_size: u32) {
   // Exercise alloc_in (generic T allocation) through slow paths
   // First fill up the main memory
   for i in 1..=5 {
@@ -6234,7 +6252,7 @@ pub(crate) fn alloc_in_slow_path<A: Allocator>(l: A, max_segment_node_size: u32)
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn error_variants<A: Allocator>() {
+pub(crate) fn error_variants<A: AnySegment>() {
   // Test all Error Display variants
   let e = Error::InsufficientSpace {
     requested: 100,
@@ -6256,7 +6274,10 @@ pub(crate) fn error_variants<A: Allocator>() {
 
   // Bytes that are no LEB128 value.
   {
-    let a = Options::new().with_capacity(1024).alloc::<A>().unwrap();
+    let a = SegmentOptions::new()
+      .with_capacity(1024)
+      .alloc::<A>()
+      .unwrap();
     let mut buf = a.alloc_bytes(10).unwrap();
     // Write invalid LEB128 (all high bits set, no terminator)
     for i in 0..10 {
@@ -6290,7 +6311,7 @@ pub(crate) fn error_variants<A: Allocator>() {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn bytes_owned_detach_and_drop<A: Allocator>(a: A) {
+pub(crate) fn bytes_owned_detach_and_drop<A: AnySegment>(a: A) {
   // Test BytesMut (owned) with detach - exercises Drop::drop for detached path
   let mut b = a.alloc_bytes_owned(32).unwrap();
   b.set_len(10);
@@ -6329,7 +6350,7 @@ pub(crate) fn bytes_owned_detach_and_drop<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn debug_and_clone<A: Allocator + core::fmt::Debug + Clone>(a: A) {
+pub(crate) fn debug_and_clone<A: AnySegment + core::fmt::Debug + Clone>(a: A) {
   // Test Debug impl on Arena
   let debug_str = std::format!("{a:?}");
   assert!(!debug_str.is_empty());
@@ -6348,14 +6369,14 @@ pub(crate) fn debug_and_clone<A: Allocator + core::fmt::Debug + Clone>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn reserved_bytes_zero<A: Allocator>(a: A) {
+pub(crate) fn reserved_bytes_zero<A: AnySegment>(a: A) {
   // With zero reserved bytes, these should return empty slices
   assert_eq!(a.reserved_bytes(), 0);
   assert_eq!(a.reserved_slice().len(), 0);
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn get_bytes_and_pointers<A: Allocator>(a: A) {
+pub(crate) fn get_bytes_and_pointers<A: AnySegment>(a: A) {
   // Allocate and detach a buffer
   let mut buf = a.alloc_bytes(64).unwrap();
   buf.set_len(64);
@@ -6404,7 +6425,7 @@ pub(crate) fn get_bytes_and_pointers<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn bytes_write_methods<A: Allocator>(a: A) {
+pub(crate) fn bytes_write_methods<A: AnySegment>(a: A) {
   let mut buf = a.alloc_bytes(128).unwrap();
 
   // All get_* methods use from_be_bytes internally (regardless of name),
@@ -6439,7 +6460,7 @@ pub(crate) fn bytes_write_methods<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn allocator_leb128<A: Allocator>(a: A) {
+pub(crate) fn allocator_leb128<A: AnySegment>(a: A) {
   let mut buf = a.alloc_bytes(128).unwrap();
 
   // Write some LEB128 values
@@ -6480,7 +6501,7 @@ pub(crate) fn allocator_leb128<A: Allocator>(a: A) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn memmap_anon_operations<A: Allocator>() {
+pub(crate) fn memmap_anon_operations<A: AnySegment>() {
   // Test map_anon with various options
   let a = DEFAULT_ARENA_OPTIONS
     .with_capacity(4096)
@@ -6510,7 +6531,7 @@ pub(crate) fn memmap_anon_operations<A: Allocator>() {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn dealloc_interleaved<A: Allocator>(a: A) {
+pub(crate) fn dealloc_interleaved<A: AnySegment>(a: A) {
   // Allocate multiple blocks and deallocate in different order
   // This exercises the freelist insertion logic more thoroughly
   let mut blocks = std::vec::Vec::new();
@@ -6541,7 +6562,7 @@ pub(crate) fn dealloc_interleaved<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn alloc_aligned_slow_path<A: Allocator>(l: A, max_segment_node_size: u32) {
+pub(crate) fn alloc_aligned_slow_path<A: AnySegment>(l: A, max_segment_node_size: u32) {
   // Fill main memory to force slow path for aligned allocations
   for i in 1..=5 {
     let _ = l.alloc_bytes(i * 50).unwrap();
@@ -6553,9 +6574,9 @@ pub(crate) fn alloc_aligned_slow_path<A: Allocator>(l: A, max_segment_node_size:
   // Allocate aligned bytes from segments (slow path)
   for i in (1..=5).rev() {
     let size = i * 50 - max_segment_node_size;
-    if size > mem::size_of::<u32>() as u32 {
+    if size > arena::size_of::<u32>() as u32 {
       // Use small enough size that fits in segment after alignment
-      let alloc_size = (size / 2).min(size - mem::size_of::<u32>() as u32);
+      let alloc_size = (size / 2).min(size - arena::size_of::<u32>() as u32);
       if alloc_size > 0 {
         let _ = l.alloc_aligned_bytes::<u32>(alloc_size);
       }
@@ -6569,7 +6590,7 @@ pub(crate) fn alloc_aligned_slow_path<A: Allocator>(l: A, max_segment_node_size:
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn flush_header_operations<A: Allocator>(prefix: &str) {
+pub(crate) fn flush_header_operations<A: AnySegment>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir.path().join(std::format!("test_{prefix}_flush_header"));
 
@@ -6602,7 +6623,7 @@ pub(crate) fn flush_header_operations<A: Allocator>(prefix: &str) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn set_minimum_segment_size<A: Allocator>(a: A) {
+pub(crate) fn set_minimum_segment_size<A: AnySegment>(a: A) {
   let old = a.minimum_segment_size();
   a.set_minimum_segment_size(old * 2);
   assert_eq!(a.minimum_segment_size(), old * 2);
@@ -6611,7 +6632,7 @@ pub(crate) fn set_minimum_segment_size<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn allocate_slow_path<A: Allocator>(l: A, max_segment_node_size: u32) {
+pub(crate) fn allocate_slow_path<A: AnySegment>(l: A, max_segment_node_size: u32) {
   // make some segments
   for i in 1..=5 {
     let _ = l.alloc_bytes(i * 50).unwrap();
@@ -6629,7 +6650,7 @@ pub(crate) fn allocate_slow_path<A: Allocator>(l: A, max_segment_node_size: u32)
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn bytes_slice_operations<A: Allocator>(a: A) {
+pub(crate) fn bytes_slice_operations<A: AnySegment>(a: A) {
   // Test put_slice
   let mut buf = a.alloc_bytes(128).unwrap();
   buf.put_slice(&[1, 2, 3, 4, 5]).unwrap();
@@ -6661,13 +6682,13 @@ pub(crate) fn bytes_slice_operations<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn bytes_align_and_put<A: Allocator>(a: A) {
+pub(crate) fn bytes_align_and_put<A: AnySegment>(a: A) {
   let mut buf = a.alloc_bytes(256).unwrap();
 
   // Test align_to
   let ptr = buf.align_to::<u64>().unwrap();
   assert_ne!(ptr.as_ptr().addr(), 0);
-  assert_eq!(ptr.as_ptr() as usize % mem::align_of::<u64>(), 0);
+  assert_eq!(ptr.as_ptr() as usize % arena::align_of::<u64>(), 0);
 
   // Test put
   let val = unsafe { buf.put::<u64>(0xDEADBEEF).unwrap() };
@@ -6683,7 +6704,7 @@ pub(crate) fn bytes_align_and_put<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn refmut_write_read<A: Allocator>(a: A) {
+pub(crate) fn refmut_write_read<A: AnySegment>(a: A) {
   // Test RefMut with different types
   // Inline type (u64 - no drop needed)
   {
@@ -6734,7 +6755,7 @@ pub(crate) fn refmut_write_read<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn bytes_leb128<A: Allocator>(a: A) {
+pub(crate) fn bytes_leb128<A: AnySegment>(a: A) {
   let mut buf = a.alloc_bytes(128).unwrap();
 
   // Test put/get LEB128 on BytesRefMut
@@ -6774,8 +6795,8 @@ pub(crate) fn bytes_leb128<A: Allocator>(a: A) {
 
 #[cfg(not(all(loom, test)))]
 pub(crate) fn options_getters() {
-  // Test all Options getters with memmap features
-  let opts = Options::new()
+  // Test all SegmentOptions getters with memmap features
+  let opts = SegmentOptions::new()
     .with_capacity(4096)
     .with_reserved(16)
     .with_maximum_alignment(16)
@@ -6804,7 +6825,7 @@ pub(crate) fn options_getters() {
   assert_eq!(opts3.capacity(), 2048);
 
   // Test Default
-  let default_opts = Options::default();
+  let default_opts = SegmentOptions::default();
   assert_eq!(default_opts.capacity(), 0);
   assert_eq!(default_opts.reserved(), 0);
   assert!(!default_opts.unify());
@@ -6812,7 +6833,7 @@ pub(crate) fn options_getters() {
   // Test memmap-specific options
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   {
-    let opts = Options::new()
+    let opts = SegmentOptions::new()
       .with_lock_meta(true)
       .with_read(true)
       .with_write(true)
@@ -6844,12 +6865,14 @@ pub(crate) fn options_getters() {
     assert!(!default_opts.mlock());
 
     // Only what is switched on has to write.
-    let off = Options::new().with_append(false).with_truncate(false);
+    let off = SegmentOptions::new()
+      .with_append(false)
+      .with_truncate(false);
     assert!(!off.write());
     assert!(off.with_append(true).write() && off.with_truncate(true).write());
   }
 
-  // Test Debug impl on Options
+  // Test Debug impl on SegmentOptions
   let _ = std::format!("{:?}", opts);
 }
 
@@ -6869,7 +6892,7 @@ pub(crate) fn freelist_try_from() {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn reserved_slice_operations<A: Allocator>(a: A) {
+pub(crate) fn reserved_slice_operations<A: AnySegment>(a: A) {
   // Test reserved_bytes with actual reserved space
   let reserved = a.reserved_bytes();
   assert_eq!(reserved, 16);
@@ -6890,7 +6913,7 @@ pub(crate) fn reserved_slice_operations<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn bytes_owned_write_io<A: Allocator>(a: A) {
+pub(crate) fn bytes_owned_write_io<A: AnySegment>(a: A) {
   let _ = &a;
   // Test std::io::Write on BytesMut (owned)
   #[cfg(feature = "std")]
@@ -6909,9 +6932,9 @@ pub(crate) fn bytes_owned_write_io<A: Allocator>(a: A) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn mlock_operations<A: Allocator + Debug>(prefix: &str) {
+pub(crate) fn mlock_operations<A: AnySegment + Debug>(prefix: &str) {
   // The metadata lies in the map, and is locked or the constructor fails.
-  fn check<A: Allocator + Debug>(opened: std::io::Result<A>) {
+  fn check<A: AnySegment + Debug>(opened: std::io::Result<A>) {
     if cfg!(windows) {
       assert_eq!(opened.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
     } else {
@@ -6922,7 +6945,7 @@ pub(crate) fn mlock_operations<A: Allocator + Debug>(prefix: &str) {
 
   let dir = tempfile::tempdir().unwrap();
   let p = dir.path().join(std::format!("test_{prefix}_mlock"));
-  let opts = Options::new()
+  let opts = SegmentOptions::new()
     .with_capacity(4096)
     .with_read(true)
     .with_write(true);
@@ -6947,7 +6970,7 @@ pub(crate) fn mlock_operations<A: Allocator + Debug>(prefix: &str) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn bytes_read_write_more<A: Allocator>(a: A) {
+pub(crate) fn bytes_read_write_more<A: AnySegment>(a: A) {
   // Exercise more of the write_byte_order (io::Write wrappers) and unchecked paths
   let mut buf = a.alloc_bytes(256).unwrap();
 
@@ -6992,10 +7015,10 @@ pub(crate) fn bytes_read_write_more<A: Allocator>(a: A) {
   not(all(loom, test))
 ))]
 pub(crate) fn truncate_anon_mmap() {
-  // Test truncate on anonymous mmap using unsync::Arena directly
-  let mut arena = Options::new()
+  // Test truncate on anonymous mmap using LocalSegment directly
+  let mut arena = SegmentOptions::new()
     .with_capacity(1024)
-    .map_anon::<crate::offset::unsync::Arena<'static>>()
+    .map_anon::<crate::segment::LocalSegment<'static>>()
     .unwrap();
 
   let mut b = arena.alloc_bytes(100).unwrap();
@@ -7019,7 +7042,7 @@ pub(crate) fn truncate_anon_mmap() {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn arena_remaining_and_data<A: Allocator>(a: A) {
+pub(crate) fn arena_remaining_and_data<A: AnySegment>(a: A) {
   let cap = a.capacity();
   let data_offset = a.data_offset();
   let remaining_before = a.remaining();
@@ -7050,7 +7073,7 @@ pub(crate) fn arena_remaining_and_data<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn object_ref_mut<A: Allocator + core::fmt::Debug>(a: A) {
+pub(crate) fn object_ref_mut<A: AnySegment + core::fmt::Debug>(a: A) {
   // Test Buffer trait on RefMut
   {
     let r = unsafe { a.alloc::<u64>().unwrap() };
@@ -7103,7 +7126,7 @@ pub(crate) fn object_ref_mut<A: Allocator + core::fmt::Debug>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn allocate_slow_path_multiple_rounds<A: Allocator>(l: A, max_segment_node_size: u32) {
+pub(crate) fn allocate_slow_path_multiple_rounds<A: AnySegment>(l: A, max_segment_node_size: u32) {
   // Create segments and allocate from them, then dealloc and allocate again
   // This exercises the freelist more thoroughly
   for i in 1..=5 {
@@ -7144,7 +7167,7 @@ pub(crate) fn allocate_slow_path_multiple_rounds<A: Allocator>(l: A, max_segment
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn flush_range_out_of_bounds<A: Allocator>(prefix: &str) {
+pub(crate) fn flush_range_out_of_bounds<A: AnySegment>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir.path().join(std::format!("test_{prefix}_flush_oob"));
 
@@ -7178,7 +7201,7 @@ pub(crate) fn flush_range_out_of_bounds<A: Allocator>(prefix: &str) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn dealloc_many_segments<A: Allocator>(a: A) {
+pub(crate) fn dealloc_many_segments<A: AnySegment>(a: A) {
   // Allocate many blocks, detach them, dealloc in various orders
   // Then allocate from freelist - exercises find_position / find_prev_and_next
   let mut blocks = std::vec::Vec::new();
@@ -7205,7 +7228,7 @@ pub(crate) fn dealloc_many_segments<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn bytes_i8_operations<A: Allocator>(a: A) {
+pub(crate) fn bytes_i8_operations<A: AnySegment>(a: A) {
   let mut buf = a.alloc_bytes(64).unwrap();
 
   // Test put_i8 and put_i8_unchecked
@@ -7243,7 +7266,7 @@ pub(crate) fn bytes_i8_operations<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn bytes_set_len_edge_cases<A: Allocator>(a: A) {
+pub(crate) fn bytes_set_len_edge_cases<A: AnySegment>(a: A) {
   let mut buf = a.alloc_bytes(64).unwrap();
 
   // Test set_len to same value (no-op path)
@@ -7269,7 +7292,7 @@ pub(crate) fn bytes_set_len_edge_cases<A: Allocator>(a: A) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn flush_header_overlap_cases<A: Allocator>(prefix: &str) {
+pub(crate) fn flush_header_overlap_cases<A: AnySegment>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
     .path()
@@ -7319,7 +7342,7 @@ pub(crate) fn flush_header_overlap_cases<A: Allocator>(prefix: &str) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn lock_on_mmap_file<A: Allocator>(prefix: &str) {
+pub(crate) fn lock_on_mmap_file<A: AnySegment>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir.path().join(std::format!("test_{prefix}_file_lock"));
 
@@ -7347,7 +7370,12 @@ pub(crate) fn lock_on_mmap_file<A: Allocator>(prefix: &str) {
   }
 
   // Test on read-only mmap
-  let arena = unsafe { Options::new().with_read(true).map::<A, _>(&p).unwrap() };
+  let arena = unsafe {
+    SegmentOptions::new()
+      .with_read(true)
+      .map::<A, _>(&p)
+      .unwrap()
+  };
   arena.lock_shared().unwrap();
   arena.unlock().unwrap();
   let _ = arena.try_lock_shared().unwrap();
@@ -7355,7 +7383,7 @@ pub(crate) fn lock_on_mmap_file<A: Allocator>(prefix: &str) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn alloc_aligned_in_slow_path<A: Allocator>(l: A, max_segment_node_size: u32) {
+pub(crate) fn alloc_aligned_in_slow_path<A: AnySegment>(l: A, max_segment_node_size: u32) {
   // Fill up main memory with segments, then allocate aligned from freelist
   // This exercises alloc_aligned_bytes_in slow path
   for i in 1..=5 {
@@ -7376,7 +7404,7 @@ pub(crate) fn alloc_aligned_in_slow_path<A: Allocator>(l: A, max_segment_node_si
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn alloc_type_in_slow_path<A: Allocator>(l: A, _max_segment_node_size: u32) {
+pub(crate) fn alloc_type_in_slow_path<A: AnySegment>(l: A, _max_segment_node_size: u32) {
   // Fill up main memory, then allocate typed from freelist
   // This exercises alloc_in slow path
   for i in 1..=5 {
@@ -7396,7 +7424,7 @@ pub(crate) fn alloc_type_in_slow_path<A: Allocator>(l: A, _max_segment_node_size
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn discard_freelist_operations<A: Allocator>(a: A) {
+pub(crate) fn discard_freelist_operations<A: AnySegment>(a: A) {
   // Test discard_freelist with populated freelist
   let mut blocks = std::vec::Vec::new();
   for _ in 0..10 {
@@ -7421,7 +7449,7 @@ pub(crate) fn discard_freelist_operations<A: Allocator>(a: A) {
 }
 
 #[cfg(not(all(loom, test)))]
-pub(crate) fn alloc_aligned_bytes_error_path<A: Allocator>(a: A) {
+pub(crate) fn alloc_aligned_bytes_error_path<A: AnySegment>(a: A) {
   // Fill arena completely - detach allocations so they don't get freed on drop
   loop {
     let remaining = a.remaining();
@@ -7449,7 +7477,7 @@ pub(crate) fn alloc_aligned_bytes_error_path<A: Allocator>(a: A) {
 /// Exercises the slow path allocation deeply: fill main, create segments via dealloc,
 /// then allocate smaller amounts from those segments to trigger the "give back remaining" path.
 #[cfg(not(all(loom, test)))]
-pub(crate) fn slow_path_with_remainder<A: Allocator>(a: A) {
+pub(crate) fn slow_path_with_remainder<A: AnySegment>(a: A) {
   // Create large segments by allocating and detaching
   let mut blocks = std::vec::Vec::new();
   for _ in 0..5 {
@@ -7491,7 +7519,7 @@ pub(crate) fn slow_path_with_remainder<A: Allocator>(a: A) {
 
 /// Exercises dealloc creating segments that are too small to be valid segment nodes.
 #[cfg(not(all(loom, test)))]
-pub(crate) fn dealloc_tiny_segments<A: Allocator>(a: A) {
+pub(crate) fn dealloc_tiny_segments<A: AnySegment>(a: A) {
   // Allocate small blocks - when deallocated, the memory may be too small
   // to form a valid segment node, exercising the try_new_segment failure path
   let mut blocks = std::vec::Vec::new();
@@ -7514,7 +7542,7 @@ pub(crate) fn dealloc_tiny_segments<A: Allocator>(a: A) {
 
 /// Exercises the alloc_in slow path (typed allocation through freelist).
 #[cfg(not(all(loom, test)))]
-pub(crate) fn alloc_type_slow_path_with_freelist<A: Allocator>(a: A) {
+pub(crate) fn alloc_type_slow_path_with_freelist<A: AnySegment>(a: A) {
   // Create segments by allocating and detaching large blocks
   let mut blocks = std::vec::Vec::new();
   for _ in 0..5 {
@@ -7550,9 +7578,12 @@ pub(crate) fn alloc_type_slow_path_with_freelist<A: Allocator>(a: A) {
 
 /// Exercises error Display implementations.
 #[cfg(all(not(all(loom, test)), feature = "std"))]
-pub(crate) fn error_display_formats<A: Allocator + core::fmt::Debug>(_a: A) {
+pub(crate) fn error_display_formats<A: AnySegment + core::fmt::Debug>(_a: A) {
   // Test InsufficientSpace error Display
-  let err = Options::new().with_capacity(0).alloc::<A>().unwrap_err();
+  let err = SegmentOptions::new()
+    .with_capacity(0)
+    .alloc::<A>()
+    .unwrap_err();
   let display = std::format!("{err}");
   assert!(!display.is_empty());
 
@@ -7588,7 +7619,7 @@ pub(crate) fn error_display_formats<A: Allocator + core::fmt::Debug>(_a: A) {
 
 /// Exercises the alloc_aligned_bytes_in slow path with zero-sized types.
 #[cfg(not(all(loom, test)))]
-pub(crate) fn alloc_zst_operations<A: Allocator>(a: A) {
+pub(crate) fn alloc_zst_operations<A: AnySegment>(a: A) {
   // Allocate a ZST - should return immediately without slow path
   let result = a.alloc_aligned_bytes::<()>(0);
   assert!(result.is_ok());
@@ -7600,7 +7631,7 @@ pub(crate) fn alloc_zst_operations<A: Allocator>(a: A) {
 
 /// Exercises the SegmentNode Debug impl and various segment list operations.
 #[cfg(not(all(loom, test)))]
-pub(crate) fn segment_debug_and_list_ops<A: Allocator>(a: A) {
+pub(crate) fn segment_debug_and_list_ops<A: AnySegment>(a: A) {
   // Create some segments
   let mut blocks = std::vec::Vec::new();
   for _ in 0..5 {
@@ -7648,7 +7679,7 @@ pub(crate) fn segment_debug_and_list_ops<A: Allocator>(a: A) {
 
 /// Exercises bytes LEB128 unchecked paths and more byte operations.
 #[cfg(not(all(loom, test)))]
-pub(crate) fn bytes_leb128_unchecked<A: Allocator>(a: A) {
+pub(crate) fn bytes_leb128_unchecked<A: AnySegment>(a: A) {
   // Test each LEB128 unchecked variant individually (write one, read one)
   {
     let mut buf = a.alloc_bytes(32).unwrap();
@@ -7702,7 +7733,7 @@ pub(crate) fn bytes_leb128_unchecked<A: Allocator>(a: A) {
 
 /// Exercises set_len edge cases and align_to error path on BytesRefMut.
 #[cfg(not(all(loom, test)))]
-pub(crate) fn bytes_align_to_error<A: Allocator>(a: A) {
+pub(crate) fn bytes_align_to_error<A: AnySegment>(a: A) {
   // It ends at an odd offset, so a `u64` behind it needs padding.
   let mut buf = a.alloc_bytes(129 - a.allocated() as u32 % 2).unwrap();
 
@@ -7718,7 +7749,7 @@ pub(crate) fn bytes_align_to_error<A: Allocator>(a: A) {
 
 /// Exercises BytesMut (owned) code paths - deref, buffer, as_ptr, as_mut_ptr, flush.
 #[cfg(not(all(loom, test)))]
-pub(crate) fn bytes_owned_operations<A: Allocator>(a: A) {
+pub(crate) fn bytes_owned_operations<A: AnySegment>(a: A) {
   let mut buf = a.alloc_bytes_owned(64).unwrap();
 
   // Test put through owned buffer
@@ -7774,7 +7805,7 @@ pub(crate) fn bytes_owned_operations<A: Allocator>(a: A) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn bytes_owned_flush_mmap<A: Allocator>(prefix: &str) {
+pub(crate) fn bytes_owned_flush_mmap<A: AnySegment>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
     .path()
@@ -7793,14 +7824,14 @@ pub(crate) fn bytes_owned_flush_mmap<A: Allocator>(prefix: &str) {
   buf.put_u64_le(42).unwrap();
 
   // Test flush and flush_async on owned bytes
-  use crate::offset::Buffer;
+  use crate::segment::Buffer;
   buf.flush().unwrap();
   buf.flush_async().unwrap();
 }
 
 /// Exercises object ZST allocation (Kind::Dangling path).
 #[cfg(not(all(loom, test)))]
-pub(crate) fn object_zst_alloc<A: Allocator>(a: A) {
+pub(crate) fn object_zst_alloc<A: AnySegment>(a: A) {
   // Allocating a ZST produces Kind::Dangling
   let mut obj = unsafe { a.alloc::<()>().unwrap() };
 
@@ -7824,7 +7855,7 @@ pub(crate) fn object_zst_alloc<A: Allocator>(a: A) {
 
 /// Exercises object Owned with detach (tests drop paths).
 #[cfg(not(all(loom, test)))]
-pub(crate) fn object_owned_detach<A: Allocator>(a: A) {
+pub(crate) fn object_owned_detach<A: AnySegment>(a: A) {
   // Normal typed alloc - produces Kind::Slot with proper drop
   let mut obj = unsafe { a.alloc_owned::<u64>().unwrap() };
   obj.write(42u64);
@@ -7844,7 +7875,7 @@ pub(crate) fn object_owned_detach<A: Allocator>(a: A) {
 
 /// Exercises allocator is_* methods and ZST paths.
 #[cfg(not(all(loom, test)))]
-pub(crate) fn allocator_is_methods<A: Allocator>(a: A) {
+pub(crate) fn allocator_is_methods<A: AnySegment>(a: A) {
   // Test is_ondisk, is_map_anon, read_only
   let _ = a.is_ondisk();
   let _ = a.read_only();
@@ -7866,7 +7897,7 @@ pub(crate) fn allocator_is_methods<A: Allocator>(a: A) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn allocator_mmap_checks<A: Allocator>(a: A) {
+pub(crate) fn allocator_mmap_checks<A: AnySegment>(a: A) {
   // These should not panic for mmap arenas
   let _ = a.is_ondisk();
   let _ = a.read_only();
@@ -7882,21 +7913,21 @@ pub(crate) fn allocator_mmap_checks<A: Allocator>(a: A) {
 ))]
 pub(crate) fn error_mmap_display() {
   // Test MagicVersionMismatch Display
-  let err = crate::offset::error::MagicVersionMismatch::new(1, 2);
+  let err = crate::segment::error::MagicVersionMismatch::new(1, 2);
   let display = std::format!("{err}");
   assert!(display.contains("1"));
   assert!(display.contains("2"));
 
   // Test VersionMismatch Display
-  let err = crate::offset::error::VersionMismatch::new(3, 4);
+  let err = crate::segment::error::VersionMismatch::new(3, 4);
   let display = std::format!("{err}");
   assert!(display.contains("3"));
   assert!(display.contains("4"));
 
   // Test std::error::Error impls
-  let err: &dyn std::error::Error = &crate::offset::error::MagicVersionMismatch::new(1, 2);
+  let err: &dyn std::error::Error = &crate::segment::error::MagicVersionMismatch::new(1, 2);
   let _ = std::format!("{err}");
-  let err: &dyn std::error::Error = &crate::offset::error::VersionMismatch::new(1, 2);
+  let err: &dyn std::error::Error = &crate::segment::error::VersionMismatch::new(1, 2);
   let _ = std::format!("{err}");
 }
 
@@ -7915,7 +7946,7 @@ pub(crate) fn error_varint_display() {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn mmap_set_remove_on_drop<A: Allocator>(prefix: &str) {
+pub(crate) fn mmap_set_remove_on_drop<A: AnySegment>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
     .path()
@@ -7952,7 +7983,7 @@ pub(crate) fn mmap_set_remove_on_drop<A: Allocator>(prefix: &str) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn mmap_read_only<A: Allocator + core::fmt::Debug>(prefix: &str) {
+pub(crate) fn mmap_read_only<A: AnySegment + core::fmt::Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir.path().join(std::format!("test_{prefix}_read_only"));
 
@@ -7969,7 +8000,12 @@ pub(crate) fn mmap_read_only<A: Allocator + core::fmt::Debug>(prefix: &str) {
   }
 
   // Open read-only
-  let a = unsafe { Options::new().with_read(true).map::<A, _>(&p).unwrap() };
+  let a = unsafe {
+    SegmentOptions::new()
+      .with_read(true)
+      .map::<A, _>(&p)
+      .unwrap()
+  };
 
   assert!(a.read_only());
 
@@ -7989,7 +8025,7 @@ pub(crate) fn mmap_read_only<A: Allocator + core::fmt::Debug>(prefix: &str) {
 /// Exercises the alloc_aligned_bytes_in slow path for both optimistic and pessimistic.
 /// This fills the main arena, creates segments, then allocates aligned bytes from freelist.
 #[cfg(not(all(loom, test)))]
-pub(crate) fn alloc_aligned_freelist_slow_path<A: Allocator>(a: A) {
+pub(crate) fn alloc_aligned_freelist_slow_path<A: AnySegment>(a: A) {
   // Create large segments
   let mut blocks = std::vec::Vec::new();
   for _ in 0..5 {
@@ -8023,7 +8059,7 @@ pub(crate) fn alloc_aligned_freelist_slow_path<A: Allocator>(a: A) {
 
 /// Exercises the alloc_in slow path for typed allocation through freelist.
 #[cfg(not(all(loom, test)))]
-pub(crate) fn alloc_typed_slow_path<A: Allocator>(a: A) {
+pub(crate) fn alloc_typed_slow_path<A: AnySegment>(a: A) {
   // Create segments
   let mut blocks = std::vec::Vec::new();
   for _ in 0..5 {
@@ -8060,7 +8096,7 @@ pub(crate) fn alloc_typed_slow_path<A: Allocator>(a: A) {
 
 /// Exercises the SegmentNode Debug impl.
 #[cfg(not(all(loom, test)))]
-pub(crate) fn segment_node_debug<A: Allocator>(a: A) {
+pub(crate) fn segment_node_debug<A: AnySegment>(a: A) {
   // Create segments by filling and freeing
   let mut b = a.alloc_bytes(128).unwrap();
   unsafe { b.detach() };
@@ -8082,7 +8118,7 @@ pub(crate) fn segment_node_debug<A: Allocator>(a: A) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn flush_header_and_range_aligned<A: Allocator>(prefix: &str) {
+pub(crate) fn flush_header_and_range_aligned<A: AnySegment>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir.path().join(std::format!("test_{prefix}_flush_aligned"));
 
@@ -8116,52 +8152,52 @@ pub(crate) fn flush_header_and_range_aligned<A: Allocator>(prefix: &str) {
   }
 }
 
-/// Exercises rewind with various ArenaPosition variants.
+/// Exercises rewind with various Position variants.
 #[cfg(not(all(loom, test)))]
-pub(crate) fn rewind_operations<A: Allocator>(a: A) {
+pub(crate) fn rewind_operations<A: AnySegment>(a: A) {
   let data_offset = a.data_offset() as u32;
 
   // Test Start - rewind to data_offset
   let _ = a.alloc_bytes(32).unwrap();
-  unsafe { a.rewind(ArenaPosition::Start(data_offset)) };
+  unsafe { a.rewind(Position::Start(data_offset)) };
   assert_eq!(a.allocated(), data_offset as usize);
 
   // Test Start with value beyond capacity (capped at cap)
-  unsafe { a.rewind(ArenaPosition::Start(u32::MAX)) };
+  unsafe { a.rewind(Position::Start(u32::MAX)) };
   assert_eq!(a.allocated(), a.capacity());
 
   // Test End(0) - should go to cap
-  unsafe { a.rewind(ArenaPosition::Start(data_offset)) };
-  unsafe { a.rewind(ArenaPosition::End(0)) };
+  unsafe { a.rewind(Position::Start(data_offset)) };
+  unsafe { a.rewind(Position::End(0)) };
   assert_eq!(a.allocated(), a.capacity());
 
   // Test End with large offset (goes to data_offset)
-  unsafe { a.rewind(ArenaPosition::End(u32::MAX)) };
+  unsafe { a.rewind(Position::End(u32::MAX)) };
   assert_eq!(a.allocated(), data_offset as usize);
 
   // Test Current with negative offset
-  unsafe { a.rewind(ArenaPosition::Start(data_offset)) };
+  unsafe { a.rewind(Position::Start(data_offset)) };
   let _ = a.alloc_bytes(64).unwrap();
   let before = a.allocated();
-  unsafe { a.rewind(ArenaPosition::Current(-16)) };
+  unsafe { a.rewind(Position::Current(-16)) };
   assert!(a.allocated() <= before);
 
   // Test Current with large positive (capped at capacity)
-  unsafe { a.rewind(ArenaPosition::Start(data_offset)) };
+  unsafe { a.rewind(Position::Start(data_offset)) };
   let _ = a.alloc_bytes(32).unwrap();
-  unsafe { a.rewind(ArenaPosition::Current(100_000)) };
+  unsafe { a.rewind(Position::Current(100_000)) };
   assert_eq!(a.allocated(), a.capacity());
 
   // Test Current with very negative (goes to data_offset)
-  unsafe { a.rewind(ArenaPosition::Start(data_offset)) };
+  unsafe { a.rewind(Position::Start(data_offset)) };
   let _ = a.alloc_bytes(32).unwrap();
-  unsafe { a.rewind(ArenaPosition::Current(-100_000)) };
+  unsafe { a.rewind(Position::Current(-100_000)) };
   assert_eq!(a.allocated(), data_offset as usize);
 }
 
 /// Exercises the offset() method on the allocator.
 #[cfg(not(all(loom, test)))]
-pub(crate) fn allocator_offset_method<A: Allocator>(a: A) {
+pub(crate) fn allocator_offset_method<A: AnySegment>(a: A) {
   let buf = a.alloc_bytes(32).unwrap();
   let ptr = buf.as_ptr();
   let offset = unsafe { a.offset(ptr) };
@@ -8171,7 +8207,7 @@ pub(crate) fn allocator_offset_method<A: Allocator>(a: A) {
 
 /// Exercises reserved_slice_mut and clear operations.
 #[cfg(not(all(loom, test)))]
-pub(crate) fn reserved_and_clear_ops<A: Allocator>(a: A) {
+pub(crate) fn reserved_and_clear_ops<A: AnySegment>(a: A) {
   // Test reserved_slice_mut (needs non-zero reserved)
   let reserved = a.reserved_bytes();
   if reserved > 0 {
@@ -8189,7 +8225,7 @@ pub(crate) fn reserved_and_clear_ops<A: Allocator>(a: A) {
 
 /// Exercises allocator discarded() and dealloc with Freelist::None.
 #[cfg(not(all(loom, test)))]
-pub(crate) fn dealloc_no_freelist<A: Allocator>(a: A) {
+pub(crate) fn dealloc_no_freelist<A: AnySegment>(a: A) {
   // Allocate two blocks and detach both
   let mut b1 = a.alloc_bytes(64).unwrap();
   unsafe { b1.detach() };
@@ -8216,7 +8252,7 @@ pub(crate) fn dealloc_no_freelist<A: Allocator>(a: A) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn allocator_map_type_checks<A: Allocator>(prefix: &str) {
+pub(crate) fn allocator_map_type_checks<A: AnySegment>(prefix: &str) {
   // Test anonymous mmap
   let anon = DEFAULT_ARENA_OPTIONS.map_anon::<A>().unwrap();
   assert!(anon.is_map_anon());
@@ -8251,7 +8287,7 @@ pub(crate) fn allocator_map_type_checks<A: Allocator>(prefix: &str) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn mmap_mlock_munlock<A: Allocator>(prefix: &str) {
+pub(crate) fn mmap_mlock_munlock<A: AnySegment>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir.path().join(std::format!("test_{prefix}_mlock_munlock"));
   let a = unsafe {
@@ -8268,7 +8304,12 @@ pub(crate) fn mmap_mlock_munlock<A: Allocator>(prefix: &str) {
 
   // Also test on read-only mmap
   drop(a);
-  let a = unsafe { Options::new().with_read(true).map::<A, _>(&p).unwrap() };
+  let a = unsafe {
+    SegmentOptions::new()
+      .with_read(true)
+      .map::<A, _>(&p)
+      .unwrap()
+  };
   check_mlock(&a, a.data_offset(), 64);
 }
 
@@ -8279,7 +8320,7 @@ pub(crate) fn mmap_mlock_munlock<A: Allocator>(prefix: &str) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-fn check_mlock<A: Allocator>(a: &A, offset: usize, len: usize) {
+fn check_mlock<A: AnySegment>(a: &A, offset: usize, len: usize) {
   use std::io::ErrorKind;
 
   let kind = |res: std::io::Result<()>| res.err().map(|err| err.kind());
@@ -8297,7 +8338,7 @@ fn check_mlock<A: Allocator>(a: &A, offset: usize, len: usize) {
 
 /// Exercises the Write trait flush on BytesRefMut (lib.rs Write impl).
 #[cfg(all(feature = "std", not(all(loom, test))))]
-pub(crate) fn bytes_write_trait_flush<A: Allocator>(a: A) {
+pub(crate) fn bytes_write_trait_flush<A: AnySegment>(a: A) {
   let mut buf = a.alloc_bytes(64).unwrap();
 
   use std::io::Write;
@@ -8306,16 +8347,16 @@ pub(crate) fn bytes_write_trait_flush<A: Allocator>(a: A) {
   assert_eq!(buf.len(), 3);
 }
 
-/// Exercises the unify() accessor through the Allocator trait.
+/// Exercises the unify() accessor through the AnySegment trait.
 #[cfg(not(all(loom, test)))]
-pub(crate) fn allocator_unify_check<A: Allocator>(a: A) {
+pub(crate) fn allocator_unify_check<A: AnySegment>(a: A) {
   // Just exercise the unify() method
   let _ = a.unify();
 }
 
 /// Exercises BytesMut with a zero-size allocation (Either::Right / dangling pointer paths).
 #[cfg(not(all(loom, test)))]
-pub(crate) fn bytes_owned_zst<A: Allocator>(a: A) {
+pub(crate) fn bytes_owned_zst<A: AnySegment>(a: A) {
   // alloc_bytes(0) creates a BytesRefMut with memory_size == 0
   // to_owned() on it creates BytesMut::null() with Either::Right(NonNull::dangling())
   let mut buf = a.alloc_bytes_owned(0).unwrap();
@@ -8338,7 +8379,7 @@ pub(crate) fn bytes_owned_zst<A: Allocator>(a: A) {
   // flush and flush_async go through Either::Right path
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   {
-    use crate::offset::Buffer;
+    use crate::segment::Buffer;
     buf.flush().unwrap();
     buf.flush_async().unwrap();
   }
@@ -8354,7 +8395,7 @@ pub(crate) fn bytes_owned_zst<A: Allocator>(a: A) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn mmap_corrupt_magic_version<A: Allocator + Debug>(prefix: &str) {
+pub(crate) fn mmap_corrupt_magic_version<A: AnySegment + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
     .path()
@@ -8362,7 +8403,7 @@ pub(crate) fn mmap_corrupt_magic_version<A: Allocator + Debug>(prefix: &str) {
 
   // Create a valid arena
   unsafe {
-    let arena = Options::new()
+    let arena = SegmentOptions::new()
       .with_capacity(1024)
       .with_create_new(true)
       .with_read(true)
@@ -8385,7 +8426,7 @@ pub(crate) fn mmap_corrupt_magic_version<A: Allocator + Debug>(prefix: &str) {
 
   // Try to reopen - should get MagicVersionMismatch error
   let result = unsafe {
-    Options::new()
+    SegmentOptions::new()
       .with_read(true)
       .with_write(true)
       .map_mut::<A, _>(&p)
@@ -8400,7 +8441,7 @@ pub(crate) fn mmap_corrupt_magic_version<A: Allocator + Debug>(prefix: &str) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn mmap_corrupt_version<A: Allocator + Debug>(prefix: &str) {
+pub(crate) fn mmap_corrupt_version<A: AnySegment + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
     .path()
@@ -8408,7 +8449,7 @@ pub(crate) fn mmap_corrupt_version<A: Allocator + Debug>(prefix: &str) {
 
   // Create a valid arena
   unsafe {
-    let arena = Options::new()
+    let arena = SegmentOptions::new()
       .with_capacity(1024)
       .with_create_new(true)
       .with_read(true)
@@ -8430,7 +8471,7 @@ pub(crate) fn mmap_corrupt_version<A: Allocator + Debug>(prefix: &str) {
 
   // Try to reopen - should get VersionMismatch error
   let result = unsafe {
-    Options::new()
+    SegmentOptions::new()
       .with_read(true)
       .with_write(true)
       .map_mut::<A, _>(&p)
@@ -8445,7 +8486,7 @@ pub(crate) fn mmap_corrupt_version<A: Allocator + Debug>(prefix: &str) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn mmap_corrupt_magic_text<A: Allocator + Debug>(prefix: &str) {
+pub(crate) fn mmap_corrupt_magic_text<A: AnySegment + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
     .path()
@@ -8453,7 +8494,7 @@ pub(crate) fn mmap_corrupt_magic_text<A: Allocator + Debug>(prefix: &str) {
 
   // Create a valid arena
   unsafe {
-    let arena = Options::new()
+    let arena = SegmentOptions::new()
       .with_capacity(1024)
       .with_create_new(true)
       .with_read(true)
@@ -8475,7 +8516,7 @@ pub(crate) fn mmap_corrupt_magic_text<A: Allocator + Debug>(prefix: &str) {
 
   // Try to reopen - should get bad_magic error
   let result = unsafe {
-    Options::new()
+    SegmentOptions::new()
       .with_read(true)
       .with_write(true)
       .map_mut::<A, _>(&p)
@@ -8490,7 +8531,7 @@ pub(crate) fn mmap_corrupt_magic_text<A: Allocator + Debug>(prefix: &str) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn mmap_corrupt_freelist<A: Allocator + Debug>(prefix: &str) {
+pub(crate) fn mmap_corrupt_freelist<A: AnySegment + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
     .path()
@@ -8498,9 +8539,9 @@ pub(crate) fn mmap_corrupt_freelist<A: Allocator + Debug>(prefix: &str) {
 
   // Create a valid arena with Optimistic freelist
   unsafe {
-    let arena = Options::new()
+    let arena = SegmentOptions::new()
       .with_capacity(1024)
-      .with_freelist(crate::offset::Freelist::Optimistic)
+      .with_freelist(crate::segment::Freelist::Optimistic)
       .with_create_new(true)
       .with_read(true)
       .with_write(true)
@@ -8512,11 +8553,11 @@ pub(crate) fn mmap_corrupt_freelist<A: Allocator + Debug>(prefix: &str) {
 
   // A file that has a free list cannot be opened without one.
   for freelist in [
-    crate::offset::Freelist::None,
-    crate::offset::Freelist::Discard,
+    crate::segment::Freelist::None,
+    crate::segment::Freelist::Discard,
   ] {
     let result = unsafe {
-      Options::new()
+      SegmentOptions::new()
         .with_freelist(freelist)
         .with_read(true)
         .with_write(true)
@@ -8537,14 +8578,14 @@ pub(crate) fn mmap_corrupt_freelist<A: Allocator + Debug>(prefix: &str) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn mmap_flush_out_of_bounds<A: Allocator + Debug>(prefix: &str) {
+pub(crate) fn mmap_flush_out_of_bounds<A: AnySegment + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
     .path()
     .join(std::format!("test_{prefix}_mmap_flush_out_of_bounds"));
 
   let arena = unsafe {
-    Options::new()
+    SegmentOptions::new()
       .with_capacity(1024)
       .with_create_new(true)
       .with_read(true)
@@ -8561,7 +8602,7 @@ pub(crate) fn mmap_flush_out_of_bounds<A: Allocator + Debug>(prefix: &str) {
 /// Exercises pessimistic slow path with multiple segments of varying sizes.
 /// This creates a scenario where find_prev_and_next traverses the list.
 #[cfg(not(all(loom, test)))]
-pub(crate) fn slow_path_pessimistic_multi_segment<A: Allocator>(a: A) {
+pub(crate) fn slow_path_pessimistic_multi_segment<A: AnySegment>(a: A) {
   // Allocate blocks of different sizes and detach them
   let mut blocks = std::vec::Vec::new();
   for i in 1..=6 {
@@ -8605,7 +8646,7 @@ pub(crate) fn slow_path_pessimistic_multi_segment<A: Allocator>(a: A) {
 /// Exercises optimistic slow path with large segments and small allocations
 /// to trigger the "give back remaining" path where segments are split.
 #[cfg(not(all(loom, test)))]
-pub(crate) fn slow_path_optimistic_split_segment<A: Allocator>(a: A) {
+pub(crate) fn slow_path_optimistic_split_segment<A: AnySegment>(a: A) {
   // Create a few large segments
   let mut blocks = std::vec::Vec::new();
   for _ in 0..4 {
@@ -8652,7 +8693,7 @@ pub(crate) fn slow_path_optimistic_split_segment<A: Allocator>(a: A) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn mmap_file_locking_readonly<A: Allocator + Debug>(prefix: &str) {
+pub(crate) fn mmap_file_locking_readonly<A: AnySegment + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
     .path()
@@ -8660,7 +8701,7 @@ pub(crate) fn mmap_file_locking_readonly<A: Allocator + Debug>(prefix: &str) {
 
   // Create a valid arena file
   unsafe {
-    let arena = Options::new()
+    let arena = SegmentOptions::new()
       .with_capacity(1024)
       .with_create_new(true)
       .with_read(true)
@@ -8672,7 +8713,12 @@ pub(crate) fn mmap_file_locking_readonly<A: Allocator + Debug>(prefix: &str) {
   }
 
   // Open read-only and exercise locking on Mmap backend
-  let a = unsafe { Options::new().with_read(true).map::<A, _>(&p).unwrap() };
+  let a = unsafe {
+    SegmentOptions::new()
+      .with_read(true)
+      .map::<A, _>(&p)
+      .unwrap()
+  };
 
   // Exercise lock_exclusive / unlock on Mmap variant
   a.lock_exclusive().unwrap();
@@ -8697,14 +8743,14 @@ pub(crate) fn mmap_file_locking_readonly<A: Allocator + Debug>(prefix: &str) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn mmap_flush_separate_pages<A: Allocator + Debug>(prefix: &str) {
+pub(crate) fn mmap_flush_separate_pages<A: AnySegment + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
     .path()
     .join(std::format!("test_{prefix}_mmap_flush_separate_pages"));
 
   let arena = unsafe {
-    Options::new()
+    SegmentOptions::new()
       .with_capacity(64 * 1024)
       .with_create_new(true)
       .with_read(true)
@@ -8743,7 +8789,7 @@ pub(crate) fn mmap_flush_separate_pages<A: Allocator + Debug>(prefix: &str) {
 
 /// Exercises the Write trait on BytesMut (owned) to cover flush for BytesMut specifically.
 #[cfg(all(feature = "std", not(all(loom, test))))]
-pub(crate) fn bytes_owned_write_flush<A: Allocator>(a: A) {
+pub(crate) fn bytes_owned_write_flush<A: AnySegment>(a: A) {
   let mut buf = a.alloc_bytes_owned(64).unwrap();
 
   use std::io::Write;
@@ -8760,14 +8806,14 @@ pub(crate) fn bytes_owned_write_flush<A: Allocator>(a: A) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn mmap_lock_meta<A: Allocator + Debug>(prefix: &str) {
+pub(crate) fn mmap_lock_meta<A: AnySegment + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
     .path()
     .join(std::format!("test_{prefix}_mmap_lock_meta"));
 
   let arena = unsafe {
-    Options::new()
+    SegmentOptions::new()
       .with_capacity(1024)
       .with_create_new(true)
       .with_read(true)
@@ -8789,14 +8835,20 @@ pub(crate) fn mmap_lock_meta<A: Allocator + Debug>(prefix: &str) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn mmap_mlock_munlock_anon<A: Allocator + Debug>() {
-  let arena = Options::new().with_capacity(4096).map_anon::<A>().unwrap();
+pub(crate) fn mmap_mlock_munlock_anon<A: AnySegment + Debug>() {
+  let arena = SegmentOptions::new()
+    .with_capacity(4096)
+    .map_anon::<A>()
+    .unwrap();
 
   let b = arena.alloc_bytes(100).unwrap();
   check_mlock(&arena, b.offset(), b.capacity());
 
   // An arena on the heap is locked nowhere.
-  let arena = Options::new().with_capacity(4096).alloc::<A>().unwrap();
+  let arena = SegmentOptions::new()
+    .with_capacity(4096)
+    .alloc::<A>()
+    .unwrap();
   // SAFETY: The arena belongs to this test.
   let refused = unsafe { [arena.mlock(1, 100), arena.munlock(1, 100)] };
   for res in refused {
@@ -8811,14 +8863,14 @@ pub(crate) fn mmap_mlock_munlock_anon<A: Allocator + Debug>() {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn mmap_file_locking_exclusive<A: Allocator + Debug>(prefix: &str) {
+pub(crate) fn mmap_file_locking_exclusive<A: AnySegment + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
     .path()
     .join(std::format!("test_{prefix}_mmap_file_locking_exclusive"));
 
   let arena = unsafe {
-    Options::new()
+    SegmentOptions::new()
       .with_capacity(4096)
       .with_create_new(true)
       .with_read(true)
@@ -8848,14 +8900,14 @@ pub(crate) fn mmap_file_locking_exclusive<A: Allocator + Debug>(prefix: &str) {
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn mmap_flush_async_header_and_range<A: Allocator + Debug>(prefix: &str) {
+pub(crate) fn mmap_flush_async_header_and_range<A: AnySegment + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir
     .path()
     .join(std::format!("test_{prefix}_mmap_flush_async"));
 
   let arena = unsafe {
-    Options::new()
+    SegmentOptions::new()
       .with_capacity(65536)
       .with_create_new(true)
       .with_read(true)
@@ -8888,25 +8940,30 @@ pub(crate) fn mmap_flush_async_header_and_range<A: Allocator + Debug>(prefix: &s
   not(target_family = "wasm"),
   not(all(loom, test))
 ))]
-pub(crate) fn read_only_operations<A: Allocator + Debug>(prefix: &str) {
+pub(crate) fn read_only_operations<A: AnySegment + Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let p = dir.path().join(std::format!("test_{prefix}_read_only_ops"));
 
   // Create arena with data first
   unsafe {
-    let a = Options::new()
+    let a = SegmentOptions::new()
       .with_capacity(4096)
       .with_create_new(true)
       .with_read(true)
       .with_write(true)
-      .with_freelist(crate::offset::Freelist::Optimistic)
+      .with_freelist(crate::segment::Freelist::Optimistic)
       .map_mut::<A, _>(&p)
       .unwrap();
     let _ = a.alloc_bytes(100).unwrap();
   }
 
   // Open as read-only
-  let a = unsafe { Options::new().with_read(true).map::<A, _>(&p).unwrap() };
+  let a = unsafe {
+    SegmentOptions::new()
+      .with_read(true)
+      .map::<A, _>(&p)
+      .unwrap()
+  };
   assert!(a.read_only());
 
   // alloc_bytes should fail
@@ -8946,9 +9003,9 @@ pub(crate) fn read_only_operations<A: Allocator + Debug>(prefix: &str) {
 #[cfg(not(all(loom, test)))]
 #[test]
 fn varint_errors_tell_what_is_missing() {
-  let arena = Options::new()
+  let arena = SegmentOptions::new()
     .with_capacity(256)
-    .alloc::<unsync::Arena<'static>>()
+    .alloc::<LocalSegment<'static>>()
     .unwrap();
   let numbers = |err: InsufficientSpace| (err.requested().get(), err.available());
 
@@ -9010,7 +9067,7 @@ fn varint_errors_tell_what_is_missing() {
 #[cfg(not(all(loom, test)))]
 #[test]
 fn segregated_freelist_224_bins_partition_and_search() {
-  use crate::offset::freelist::{
+  use crate::segment::freelist::{
     FL_COUNT, NODE_V1_SIZE, SL_LEN, bin_bounds, mapping_insert, mapping_search,
   };
 
@@ -9055,20 +9112,20 @@ fn segregated_freelist_224_bins_partition_and_search() {
 #[cfg(all(feature = "std", not(all(loom, test))))]
 #[test]
 fn in_memory_validate_existing_bytes_v1_and_v0_faults() {
-  use crate::offset::memory::validate_existing_bytes;
+  use crate::segment::memory::validate_existing_bytes;
   use std::io::ErrorKind;
 
-  type H0 = <unsync::Arena<'static> as sealed::Sealed>::HeaderV0;
-  type H1 = <unsync::Arena<'static> as sealed::Sealed>::HeaderV1;
+  type H0 = <LocalSegment<'static> as sealed::Sealed>::HeaderV0;
+  type H1 = <LocalSegment<'static> as sealed::Sealed>::HeaderV1;
 
   fn build_v1_image(freelist: Freelist, reserved: u32, allocated: u32) -> std::vec::Vec<u8> {
-    let arena = Options::new()
+    let arena = SegmentOptions::new()
       .with_capacity(512)
       .with_unify(true)
       .with_reserved(reserved)
       .with_freelist(freelist)
       .with_zeroed(true)
-      .alloc::<unsync::Arena<'static>>()
+      .alloc::<LocalSegment<'static>>()
       .unwrap();
     let extra = allocated as usize - arena.data_offset();
     if extra > 0 {

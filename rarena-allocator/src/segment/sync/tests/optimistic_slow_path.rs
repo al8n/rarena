@@ -2,10 +2,10 @@
 use super::*;
 
 #[cfg(all(not(all(loom, test)), feature = "std"))]
-use crate::offset::tests::{everywhere, run};
+use crate::segment::tests::{everywhere, run};
 
 #[cfg(all(not(all(loom, test)), feature = "std"))]
-const OPTIONS: Options = Options::new()
+const OPTIONS: SegmentOptions = SegmentOptions::new()
   .with_capacity(1024)
   .with_freelist(Freelist::Optimistic);
 

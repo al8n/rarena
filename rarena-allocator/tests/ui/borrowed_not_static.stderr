@@ -3,7 +3,7 @@ error: lifetime may not live long enough
   |
 6 | fn local(buf: &mut [MaybeUninit<u8>]) -> Result<LocalHybridArena<'static>, InitError> {
   |               - let's call the lifetime of this reference `'1`
-7 |   LocalHybridArena::try_from_slice(buf, Options::new())
+7 |   LocalHybridArena::try_from_slice(buf, ArenaOptions::new())
   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ returning this value requires that `'1` must outlive `'static`
   |
   = note: requirement occurs because of the type `LocalArena<'_>`, which makes the generic argument `'_` invariant
@@ -13,11 +13,11 @@ error: lifetime may not live long enough
 error: lifetime may not live long enough
   --> tests/ui/borrowed_not_static.rs:11:3
    |
-10 | fn shared(buf: &mut [MaybeUninit<u8>]) -> Result<SyncHybridArena<'static>, InitError> {
+10 | fn shared(buf: &mut [MaybeUninit<u8>]) -> Result<HybridArena<'static>, InitError> {
    |                - let's call the lifetime of this reference `'1`
-11 |   SyncHybridArena::try_from_slice(buf, Options::new())
+11 |   HybridArena::try_from_slice(buf, ArenaOptions::new())
    |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ returning this value requires that `'1` must outlive `'static`
    |
-   = note: requirement occurs because of the type `SyncArena<'_>`, which makes the generic argument `'_` invariant
-   = note: the struct `SyncArena<'a, C>` is invariant over the parameter `'a`
+   = note: requirement occurs because of the type `Arena<'_>`, which makes the generic argument `'_` invariant
+   = note: the struct `Arena<'a, C>` is invariant over the parameter `'a`
    = help: see <https://doc.rust-lang.org/nomicon/subtyping.html> for more information about variance

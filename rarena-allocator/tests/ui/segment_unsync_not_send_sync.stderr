@@ -1,0 +1,107 @@
+error[E0277]: `*mut u8` cannot be sent between threads safely
+ --> tests/ui/segment_unsync_not_send_sync.rs:9:10
+  |
+9 |   send::<LocalSegment<'static>>();
+  |          ^^^^^^^^^^^^^^ `*mut u8` cannot be sent between threads safely
+  |
+  = help: within `rarena_allocator::segment::LocalSegment<'static>`, the trait `Send` is not implemented for `*mut u8`
+note: required because it appears within the type `rarena_allocator::segment::LocalSegment<'static>`
+ --> src/segment/unsync.rs
+  |
+  | pub struct LocalSegment<'a> {
+  |            ^^^^^
+note: required by a bound in `send`
+ --> tests/ui/segment_unsync_not_send_sync.rs:5:12
+  |
+5 | fn send<T: Send>() {}
+  |            ^^^^ required by this bound in `send`
+
+error[E0277]: `NonNull<Cell<u32>>` cannot be sent between threads safely
+ --> tests/ui/segment_unsync_not_send_sync.rs:9:10
+  |
+9 |   send::<LocalSegment<'static>>();
+  |          ^^^^^^^^^^^^^^ `NonNull<Cell<u32>>` cannot be sent between threads safely
+  |
+  = help: within `rarena_allocator::segment::LocalSegment<'static>`, the trait `Send` is not implemented for `NonNull<Cell<u32>>`
+note: required because it appears within the type `rarena_allocator::segment::LocalSegment<'static>`
+ --> src/segment/unsync.rs
+  |
+  | pub struct LocalSegment<'a> {
+  |            ^^^^^
+note: required by a bound in `send`
+ --> tests/ui/segment_unsync_not_send_sync.rs:5:12
+  |
+5 | fn send<T: Send>() {}
+  |            ^^^^ required by this bound in `send`
+
+error[E0277]: `NonNull<segment::memory::Memory<UnsafeCell<usize>, Rc<PathBuf>, unsync::sealed::HeaderV0, unsync::sealed::HeaderV1, Cell<u64>>>` cannot be sent between threads safely
+ --> tests/ui/segment_unsync_not_send_sync.rs:9:10
+  |
+9 |   send::<LocalSegment<'static>>();
+  |          ^^^^^^^^^^^^^^ `NonNull<segment::memory::Memory<UnsafeCell<usize>, Rc<PathBuf>, unsync::sealed::HeaderV0, unsync::sealed::HeaderV1, Cell<u64>>>` cannot be sent between threads safely
+  |
+  = help: within `rarena_allocator::segment::LocalSegment<'static>`, the trait `Send` is not implemented for `NonNull<segment::memory::Memory<UnsafeCell<usize>, Rc<PathBuf>, unsync::sealed::HeaderV0, unsync::sealed::HeaderV1, Cell<u64>>>`
+note: required because it appears within the type `rarena_allocator::segment::LocalSegment<'static>`
+ --> src/segment/unsync.rs
+  |
+  | pub struct LocalSegment<'a> {
+  |            ^^^^^
+note: required by a bound in `send`
+ --> tests/ui/segment_unsync_not_send_sync.rs:5:12
+  |
+5 | fn send<T: Send>() {}
+  |            ^^^^ required by this bound in `send`
+
+error[E0277]: `*mut u8` cannot be shared between threads safely
+  --> tests/ui/segment_unsync_not_send_sync.rs:10:10
+   |
+10 |   sync::<LocalSegment<'static>>();
+   |          ^^^^^^^^^^^^^^ `*mut u8` cannot be shared between threads safely
+   |
+   = help: within `rarena_allocator::segment::LocalSegment<'static>`, the trait `Sync` is not implemented for `*mut u8`
+note: required because it appears within the type `rarena_allocator::segment::LocalSegment<'static>`
+  --> src/segment/unsync.rs
+   |
+   | pub struct LocalSegment<'a> {
+   |            ^^^^^
+note: required by a bound in `sync`
+  --> tests/ui/segment_unsync_not_send_sync.rs:6:12
+   |
+ 6 | fn sync<T: Sync>() {}
+   |            ^^^^ required by this bound in `sync`
+
+error[E0277]: `NonNull<Cell<u32>>` cannot be shared between threads safely
+  --> tests/ui/segment_unsync_not_send_sync.rs:10:10
+   |
+10 |   sync::<LocalSegment<'static>>();
+   |          ^^^^^^^^^^^^^^ `NonNull<Cell<u32>>` cannot be shared between threads safely
+   |
+   = help: within `rarena_allocator::segment::LocalSegment<'static>`, the trait `Sync` is not implemented for `NonNull<Cell<u32>>`
+note: required because it appears within the type `rarena_allocator::segment::LocalSegment<'static>`
+  --> src/segment/unsync.rs
+   |
+   | pub struct LocalSegment<'a> {
+   |            ^^^^^
+note: required by a bound in `sync`
+  --> tests/ui/segment_unsync_not_send_sync.rs:6:12
+   |
+ 6 | fn sync<T: Sync>() {}
+   |            ^^^^ required by this bound in `sync`
+
+error[E0277]: `NonNull<segment::memory::Memory<UnsafeCell<usize>, Rc<PathBuf>, unsync::sealed::HeaderV0, unsync::sealed::HeaderV1, Cell<u64>>>` cannot be shared between threads safely
+  --> tests/ui/segment_unsync_not_send_sync.rs:10:10
+   |
+10 |   sync::<LocalSegment<'static>>();
+   |          ^^^^^^^^^^^^^^ `NonNull<segment::memory::Memory<UnsafeCell<usize>, Rc<PathBuf>, unsync::sealed::HeaderV0, unsync::sealed::HeaderV1, Cell<u64>>>` cannot be shared between threads safely
+   |
+   = help: within `rarena_allocator::segment::LocalSegment<'static>`, the trait `Sync` is not implemented for `NonNull<segment::memory::Memory<UnsafeCell<usize>, Rc<PathBuf>, unsync::sealed::HeaderV0, unsync::sealed::HeaderV1, Cell<u64>>>`
+note: required because it appears within the type `rarena_allocator::segment::LocalSegment<'static>`
+  --> src/segment/unsync.rs
+   |
+   | pub struct LocalSegment<'a> {
+   |            ^^^^^
+note: required by a bound in `sync`
+  --> tests/ui/segment_unsync_not_send_sync.rs:6:12
+   |
+ 6 | fn sync<T: Sync>() {}
+   |            ^^^^ required by this bound in `sync`

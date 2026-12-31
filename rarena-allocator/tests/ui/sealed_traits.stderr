@@ -9,18 +9,18 @@ error[E0046]: not all trait items implemented, missing: `Slab`, `Spans`, `Epoch`
   = help: implement the missing item: `type Epoch<C> = /* Type */ where C: Config;`
   = help: implement the missing item: `type Local<'a, C> = /* Type */ where C: Config;`
 
-error[E0277]: the trait bound `Mine: rarena_allocator::mem::sealed::Sealed` is not satisfied
+error[E0277]: the trait bound `Mine: rarena_allocator::arena::sealed::Sealed` is not satisfied
  --> tests/ui/sealed_traits.rs:7:18
   |
 7 | impl Engines for Mine {}
   |                  ^^^^ unsatisfied trait bound
   |
-help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `Mine`
+help: the trait `rarena_allocator::arena::sealed::Sealed` is not implemented for `Mine`
  --> tests/ui/sealed_traits.rs:5:1
   |
 5 | struct Mine;
   | ^^^^^^^^^^^
-  = help: the following other types implement trait `rarena_allocator::mem::sealed::Sealed`:
+  = help: the following other types implement trait `rarena_allocator::arena::sealed::Sealed`:
             &A
             Arc<A>
             Behind<H>
@@ -31,34 +31,34 @@ help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `
             Hybrid<P>
           and $N others
 note: required by a bound in `Engines`
- --> src/mem/engine.rs
+ --> src/arena/engine.rs
   |
   | pub trait Engines: sealed::Sealed + Sized + 'static {
   |                    ^^^^^^^^^^^^^^ required by this bound in `Engines`
-  = note: `Engines` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::mem::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+  = note: `Engines` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::arena::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
   = help: the following types implement the trait:
-            rarena_allocator::mem::FullTlsf
-            rarena_allocator::mem::CompactTlsf
-            rarena_allocator::mem::Slab
-            rarena_allocator::mem::Tlsf<P>
-            rarena_allocator::mem::Epoch
-            rarena_allocator::mem::SlabTlsf<P>
-            rarena_allocator::mem::TlsfEpoch<P>
-            rarena_allocator::mem::SlabEpoch
+            rarena_allocator::arena::FullTlsf
+            rarena_allocator::arena::CompactTlsf
+            rarena_allocator::arena::Slab
+            rarena_allocator::arena::Tlsf<P>
+            rarena_allocator::arena::Epoch
+            rarena_allocator::arena::SlabTlsf<P>
+            rarena_allocator::arena::TlsfEpoch<P>
+            rarena_allocator::arena::SlabEpoch
           and $N others
 
-error[E0277]: the trait bound `Mine: rarena_allocator::mem::sealed::Sealed` is not satisfied
+error[E0277]: the trait bound `Mine: rarena_allocator::arena::sealed::Sealed` is not satisfied
  --> tests/ui/sealed_traits.rs:8:18
   |
 8 | impl HasSlab for Mine {}
   |                  ^^^^ unsatisfied trait bound
   |
-help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `Mine`
+help: the trait `rarena_allocator::arena::sealed::Sealed` is not implemented for `Mine`
  --> tests/ui/sealed_traits.rs:5:1
   |
 5 | struct Mine;
   | ^^^^^^^^^^^
-  = help: the following other types implement trait `rarena_allocator::mem::sealed::Sealed`:
+  = help: the following other types implement trait `rarena_allocator::arena::sealed::Sealed`:
             &A
             Arc<A>
             Behind<H>
@@ -70,7 +70,7 @@ help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `
           and $N others
   = note: required for `Mine` to implement `Engines`
 note: required by a bound in `HasSlab`
- --> src/mem/engine.rs
+ --> src/arena/engine.rs
   |
   | pub trait HasSlab: Engines {}
   |                    ^^^^^^^ required by this bound in `HasSlab`
@@ -84,18 +84,18 @@ error[E0046]: not all trait items implemented, missing: `ENABLED`, `Storage`
   = help: implement the missing item: `const ENABLED: bool = false;`
   = help: implement the missing item: `type Storage = /* Type */;`
 
-error[E0277]: the trait bound `Mine: rarena_allocator::mem::sealed::Sealed` is not satisfied
+error[E0277]: the trait bound `Mine: rarena_allocator::arena::sealed::Sealed` is not satisfied
  --> tests/ui/sealed_traits.rs:9:18
   |
 9 | impl Metrics for Mine {}
   |                  ^^^^ unsatisfied trait bound
   |
-help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `Mine`
+help: the trait `rarena_allocator::arena::sealed::Sealed` is not implemented for `Mine`
  --> tests/ui/sealed_traits.rs:5:1
   |
 5 | struct Mine;
   | ^^^^^^^^^^^
-  = help: the following other types implement trait `rarena_allocator::mem::sealed::Sealed`:
+  = help: the following other types implement trait `rarena_allocator::arena::sealed::Sealed`:
             &A
             Arc<A>
             Behind<H>
@@ -106,20 +106,20 @@ help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `
             Hybrid<P>
           and $N others
 note: required by a bound in `Metrics`
- --> src/mem/options.rs
+ --> src/arena/options.rs
   |
   | pub trait Metrics: sealed::Sealed + 'static {
   |                    ^^^^^^^^^^^^^^ required by this bound in `Metrics`
-  = note: `Metrics` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::mem::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+  = note: `Metrics` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::arena::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
   = help: the following types implement the trait:
-            rarena_allocator::mem::FullTlsf
-            rarena_allocator::mem::CompactTlsf
-            rarena_allocator::mem::Slab
-            rarena_allocator::mem::Tlsf<P>
-            rarena_allocator::mem::Epoch
-            rarena_allocator::mem::SlabTlsf<P>
-            rarena_allocator::mem::TlsfEpoch<P>
-            rarena_allocator::mem::SlabEpoch
+            rarena_allocator::arena::FullTlsf
+            rarena_allocator::arena::CompactTlsf
+            rarena_allocator::arena::Slab
+            rarena_allocator::arena::Tlsf<P>
+            rarena_allocator::arena::Epoch
+            rarena_allocator::arena::SlabTlsf<P>
+            rarena_allocator::arena::TlsfEpoch<P>
+            rarena_allocator::arena::SlabEpoch
           and $N others
 
 error[E0046]: not all trait items implemented, missing: `SL_BITS`, `SL_LEN`, `MIN_ALIGN`, `FL_MAX`, `FL_COUNT`, `SlBitmap`, `BlockRow`, `BlockRows`, `zero_sl_bitmap`, `empty_blocks`
@@ -139,18 +139,18 @@ error[E0046]: not all trait items implemented, missing: `SL_BITS`, `SL_LEN`, `MI
    = help: implement the missing item: `fn zero_sl_bitmap() -> <Self as TlsfProfile>::SlBitmap { todo!() }`
    = help: implement the missing item: `fn empty_blocks() -> <Self as TlsfProfile>::BlockRows { todo!() }`
 
-error[E0277]: the trait bound `Mine: rarena_allocator::mem::sealed::Sealed` is not satisfied
+error[E0277]: the trait bound `Mine: rarena_allocator::arena::sealed::Sealed` is not satisfied
   --> tests/ui/sealed_traits.rs:10:22
    |
 10 | impl TlsfProfile for Mine {}
    |                      ^^^^ unsatisfied trait bound
    |
-help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `Mine`
+help: the trait `rarena_allocator::arena::sealed::Sealed` is not implemented for `Mine`
   --> tests/ui/sealed_traits.rs:5:1
    |
  5 | struct Mine;
    | ^^^^^^^^^^^
-   = help: the following other types implement trait `rarena_allocator::mem::sealed::Sealed`:
+   = help: the following other types implement trait `rarena_allocator::arena::sealed::Sealed`:
              &A
              Arc<A>
              Behind<H>
@@ -161,18 +161,18 @@ help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `
              Hybrid<P>
            and $N others
 note: required by a bound in `TlsfProfile`
-  --> src/mem/config.rs
+  --> src/arena/config.rs
    |
    | pub trait TlsfProfile: sealed::Sealed + 'static {
    |                        ^^^^^^^^^^^^^^ required by this bound in `TlsfProfile`
-   = note: `TlsfProfile` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::mem::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+   = note: `TlsfProfile` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::arena::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
    = help: the following types implement the trait:
-             rarena_allocator::mem::FullTlsf
-             rarena_allocator::mem::CompactTlsf
-             rarena_allocator::mem::Slab
-             rarena_allocator::mem::Tlsf<P>
-             rarena_allocator::mem::Epoch
-             rarena_allocator::mem::SlabTlsf<P>
-             rarena_allocator::mem::TlsfEpoch<P>
-             rarena_allocator::mem::SlabEpoch
+             rarena_allocator::arena::FullTlsf
+             rarena_allocator::arena::CompactTlsf
+             rarena_allocator::arena::Slab
+             rarena_allocator::arena::Tlsf<P>
+             rarena_allocator::arena::Epoch
+             rarena_allocator::arena::SlabTlsf<P>
+             rarena_allocator::arena::TlsfEpoch<P>
+             rarena_allocator::arena::SlabEpoch
            and $N others

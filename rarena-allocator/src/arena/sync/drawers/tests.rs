@@ -12,7 +12,7 @@ use super::{
 
 impl<C: Config> SyncCell<'_, C> {
   /// Checks the drawers, the pages and the two maps against each other. Returns how many blocks lie at hand.
-  pub(in crate::mem::sync) fn verify_invariants(&mut self) -> usize {
+  pub(in crate::arena::sync) fn verify_invariants(&mut self) -> usize {
     let mut at_hand = BTreeSet::new();
     let mut reserved = 0;
     for slot in self.shards.as_slice() {
