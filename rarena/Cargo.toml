@@ -23,6 +23,18 @@ tracing = ["rarena-allocator/tracing"]
 [dependencies]
 rarena-allocator.workspace = true
 
+[[example]]
+name = "vec_and_box"
+required-features = ["std", "mem"]
+
+[[example]]
+name = "plain_array"
+required-features = ["mem"]
+
+[[example]]
+name = "file_reopen"
+required-features = ["std", "offset", "memmap"]
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
