@@ -40,7 +40,7 @@ jobs:
           cargo clippy -p rarena-allocator --no-default-features --features offset,std --test offset_slice_gaps -- -D warnings
       - name: Run new tests (all-features and offset tiers)
         run: |
-          cargo test -p rarena-allocator --all-features --test offset_slice_gaps --test mem_drawers_gaps --test mem_teardown_gaps --test offset_teardown_gaps
+          cargo test --no-fail-fast -p rarena-allocator --all-features --test offset_slice_gaps --test mem_drawers_gaps --test mem_teardown_gaps --test offset_teardown_gaps
           cargo test -p rarena-allocator --no-default-features --features offset,std --test offset_slice_gaps
           cargo test -p rarena-allocator --no-default-features --features offset,alloc --test offset_slice_gaps
       - name: Miri Stacked Borrows on new tests
