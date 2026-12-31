@@ -8,13 +8,17 @@ use std::{alloc::Global, time::Instant};
 
 use rarena_allocator::mem::{
   BackingKind, Config, EpochOptions, Hybrid, LocalArena, LocalHybridArena, LocalSlabArena,
-  MemoryOptions, MetricsSnapshot, Options, Slab, TlsfOptions,
+  MemoryOptions, MetricsSnapshot, NoMetrics, Options, Slab, TlsfOptions,
 };
 
 #[path = "../tests/support/mod.rs"]
 mod support;
 
-use support::config::{Bits, Detailed, Tracked};
+use support::config::{Counting, Detailed};
+
+/// The arenas that Callgrind does not measure have another type than those that it does. If the measured loop had a
+/// second caller, the compiler would not inline it there.
+type Plain<C> = Counting<C, NoMetrics>;
 
 const W1_SEED: u64 = 0x5241_5245_4E41_0001;
 const W1_ACC_INIT: u64 = 0xCAFE_BABE_DEAD_BEEF;
@@ -236,9 +240,8 @@ fn make_rarena_opts() -> Options {
   )
 }
 
-fn verify_slab_variant<const BITMAP: bool>(name: &str, stack: &mut Vec<W1Entry>) {
-  let mut arena =
-    LocalArena::<Tracked<Slab, BITMAP>>::try_new(make_rarena_opts()).expect("rarena slab init");
+fn verify_slab(name: &str, stack: &mut Vec<W1Entry>) {
+  let mut arena = LocalArena::<Plain<Slab>>::try_new(make_rarena_opts()).expect("rarena slab init");
   let cks = run_w1_iter::<_, W1_DEPTH, false>(&mut arena, stack).expect("rarena W1 run");
   assert_eq!(cks, W1_REF_CHECKSUM, "{name} W1 checksum mismatch");
   let st = arena.stats();
@@ -253,8 +256,8 @@ fn verify_slab_variant<const BITMAP: bool>(name: &str, stack: &mut Vec<W1Entry>)
   assert!(neg.is_err(), "{name} corrupted W1 trace MUST be rejected");
   assert_eq!(arena.stats().region_live_allocs(), 0);
 
-  let sz_no = size_of::<LocalArena<'static, Tracked<Slab, BITMAP>>>();
-  let sz_det = size_of::<LocalArena<'static, Detailed<Tracked<Slab, BITMAP>>>>();
+  let sz_no = size_of::<LocalSlabArena<'static>>();
+  let sz_det = size_of::<LocalArena<'static, Detailed<Slab>>>();
   assert_eq!(
     sz_det - sz_no,
     size_of::<MetricsSnapshot>(),
@@ -277,9 +280,9 @@ fn make_hybrid_opts() -> Options {
     .with_tlsf(TlsfOptions::new().with_span_size(1024 * 1024))
 }
 
-fn verify_hybrid_variant<const BITMAP: bool>(name: &str, stack: &mut Vec<W1Entry>) {
+fn verify_hybrid(name: &str, stack: &mut Vec<W1Entry>) {
   let mut arena =
-    LocalArena::<Tracked<Hybrid, BITMAP>>::try_new(make_hybrid_opts()).expect("rarena hybrid init");
+    LocalArena::<Plain<Hybrid>>::try_new(make_hybrid_opts()).expect("rarena hybrid init");
   let cks = run_w1_iter::<_, W1_DEPTH, false>(&mut arena, stack).expect("rarena hybrid W1 run");
   assert_eq!(cks, W1_REF_CHECKSUM, "{name} W1 checksum mismatch");
   let st = arena.stats();
@@ -293,8 +296,8 @@ fn verify_hybrid_variant<const BITMAP: bool>(name: &str, stack: &mut Vec<W1Entry
   assert!(neg.is_err(), "{name} corrupted W1 trace MUST be rejected");
   assert_eq!(arena.stats().region_live_allocs(), 0);
 
-  let sz_no = size_of::<LocalArena<'static, Tracked<Hybrid, BITMAP>>>();
-  let sz_det = size_of::<LocalArena<'static, Detailed<Tracked<Hybrid, BITMAP>>>>();
+  let sz_no = size_of::<LocalHybridArena<'static>>();
+  let sz_det = size_of::<LocalArena<'static, Detailed<Hybrid>>>();
   assert_eq!(
     sz_det - sz_no,
     size_of::<MetricsSnapshot>(),
@@ -305,10 +308,8 @@ fn verify_hybrid_variant<const BITMAP: bool>(name: &str, stack: &mut Vec<W1Entry
 fn run_verify() {
   let mut stack = Vec::with_capacity(W1_DEPTH);
 
-  verify_slab_variant::<false>("LocalSlab[Freelist]", &mut stack);
-  verify_slab_variant::<true>("LocalSlab[Bitmap]", &mut stack);
-  verify_hybrid_variant::<false>("LocalHybrid[Freelist]", &mut stack);
-  verify_hybrid_variant::<true>("LocalHybrid[Bitmap]", &mut stack);
+  verify_slab("LocalSlab", &mut stack);
+  verify_hybrid("LocalHybrid", &mut stack);
 
   #[cfg(all(not(miri), not(target_family = "wasm"), any(unix, windows)))]
   {
@@ -343,11 +344,8 @@ fn run_verify() {
   let cks = run_w1_iter::<_, W1_DEPTH, false>(&mut sys, &mut stack).expect("system W1 run");
   assert_eq!(cks, W1_REF_CHECKSUM, "system W1 checksum mismatch");
 
-  let sz_fl = size_of::<LocalSlabArena<'static>>();
-  let sz_bm = size_of::<LocalArena<'static, Bits<Slab>>>();
-  println!(
-    "w1_slab --verify: PASS (checksum={W1_REF_CHECKSUM:#018X}, size_of(Freelist)={sz_fl}, size_of(Bitmap)={sz_bm})"
-  );
+  let size = size_of::<LocalSlabArena<'static>>();
+  println!("w1_slab --verify: PASS (checksum={W1_REF_CHECKSUM:#018X}, size_of={size})");
 }
 
 fn time_half_block<T: W1Target>(
@@ -491,9 +489,9 @@ fn run_abba_target<A: W1Target>(
   println!("{json}");
 }
 
-fn run_abba_for_tracker<const BITMAP: bool>(contender: &str, max_blocks: usize, samples: usize) {
+fn run_abba_for_slab(contender: &str, max_blocks: usize, samples: usize) {
   let mut rarena =
-    LocalArena::<Tracked<Slab, BITMAP>>::try_new(make_rarena_opts()).expect("rarena slab init");
+    LocalArena::<Plain<Slab>>::try_new(make_rarena_opts()).expect("rarena slab init");
   run_abba_target(
     &mut rarena,
     |a| {
@@ -510,9 +508,9 @@ fn run_abba_for_tracker<const BITMAP: bool>(contender: &str, max_blocks: usize, 
   );
 }
 
-fn run_abba_for_hybrid<const BITMAP: bool>(contender: &str, max_blocks: usize, samples: usize) {
+fn run_abba_for_hybrid(contender: &str, max_blocks: usize, samples: usize) {
   let mut rarena =
-    LocalArena::<Tracked<Hybrid, BITMAP>>::try_new(make_hybrid_opts()).expect("rarena hybrid init");
+    LocalArena::<Plain<Hybrid>>::try_new(make_hybrid_opts()).expect("rarena hybrid init");
   run_abba_target(
     &mut rarena,
     |a| {
@@ -558,24 +556,6 @@ pub fn rarena_w1_freelist_hot_detailed(
   run_w1_iter::<_, 1_000, false>(arena, stack).expect("callgrind detailed W1 freelist")
 }
 
-#[unsafe(no_mangle)]
-#[inline(never)]
-pub fn rarena_w1_bitmap_hot_nometrics(
-  arena: &mut LocalArena<'_, Bits<Slab>>,
-  stack: &mut Vec<W1Entry>,
-) -> u64 {
-  run_w1_iter::<_, 1_000, false>(arena, stack).expect("callgrind nometrics W1 bitmap")
-}
-
-#[unsafe(no_mangle)]
-#[inline(never)]
-pub fn rarena_w1_bitmap_hot_detailed(
-  arena: &mut LocalArena<'_, Detailed<Bits<Slab>>>,
-  stack: &mut Vec<W1Entry>,
-) -> u64 {
-  run_w1_iter::<_, 1_000, false>(arena, stack).expect("callgrind detailed W1 bitmap")
-}
-
 fn run_callgrind_freelist(detailed: bool) {
   let mut storage = vec![MaybeUninit::<u8>::uninit(); 4 * 1024 * 1024 + 65536];
   let mut stack = Vec::with_capacity(1_000);
@@ -591,27 +571,6 @@ fn run_callgrind_freelist(detailed: bool) {
   } else {
     let mut arena = LocalSlabArena::try_from_slice(&mut storage, Options::new()).expect("arena");
     let cks = black_box(rarena_w1_freelist_hot_nometrics(&mut arena, &mut stack));
-    assert_ne!(cks, 0);
-  }
-}
-
-fn run_callgrind_bitmap(detailed: bool) {
-  let mut storage = vec![MaybeUninit::<u8>::uninit(); 4 * 1024 * 1024 + 65536];
-  let mut stack = Vec::with_capacity(1_000);
-  if detailed {
-    let mut arena =
-      LocalArena::<Detailed<Bits<Slab>>>::try_from_slice(&mut storage, Options::new())
-        .expect("arena");
-    let cks = black_box(rarena_w1_bitmap_hot_detailed(&mut arena, &mut stack));
-    assert_ne!(cks, 0);
-    println!(
-      "counted {} allocations",
-      arena.stats().metrics().unwrap().alloc_count()
-    );
-  } else {
-    let mut arena =
-      LocalArena::<Bits<Slab>>::try_from_slice(&mut storage, Options::new()).expect("arena");
-    let cks = black_box(rarena_w1_bitmap_hot_nometrics(&mut arena, &mut stack));
     assert_ne!(cks, 0);
   }
 }
@@ -724,10 +683,6 @@ fn main() {
     println!("{}", size_of::<LocalSlabArena<'static>>());
     return;
   }
-  if args.iter().any(|a| a == "--print-bitmap-nometrics-size") {
-    println!("{}", size_of::<LocalArena<'static, Bits<Slab>>>());
-    return;
-  }
   if args.iter().any(|a| a == "--print-hybrid-nometrics-size") {
     println!("{}", size_of::<LocalHybridArena<'static>>());
     return;
@@ -738,14 +693,6 @@ fn main() {
   }
   if args.iter().any(|a| a == "--callgrind-detailed") {
     run_callgrind_freelist(true);
-    return;
-  }
-  if args.iter().any(|a| a == "--callgrind-bitmap-nometrics") {
-    run_callgrind_bitmap(false);
-    return;
-  }
-  if args.iter().any(|a| a == "--callgrind-bitmap-detailed") {
-    run_callgrind_bitmap(true);
     return;
   }
   if args.iter().any(|a| a == "--callgrind-hybrid-nometrics") {
@@ -795,10 +742,8 @@ fn main() {
       i += 1;
     }
     match variant.as_str() {
-      "freelist" => run_abba_for_tracker::<false>(&contender, max_blocks, samples),
-      "bitmap" => run_abba_for_tracker::<true>(&contender, max_blocks, samples),
-      "hybrid" => run_abba_for_hybrid::<false>(&contender, max_blocks, samples),
-      "hybrid-bitmap" => run_abba_for_hybrid::<true>(&contender, max_blocks, samples),
+      "freelist" => run_abba_for_slab(&contender, max_blocks, samples),
+      "hybrid" => run_abba_for_hybrid(&contender, max_blocks, samples),
       other => panic!("unsupported variant: {other}"),
     }
     return;

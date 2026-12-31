@@ -140,6 +140,11 @@ name = "w7_reuse"
 harness = false
 required-features = ["std", "mem"]
 
+[[bench]]
+name = "w8_threads"
+harness = false
+required-features = ["std", "mem"]
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
