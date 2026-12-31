@@ -63,7 +63,7 @@ An arena has up to three engines over the same memory. The seven combinations ar
 ### Key Features
 
 - **Lock-free allocation**: New blocks come from the end of the arena by an atomic operation. Only the free list has a guard, which one thread holds at a time
-- **Multiple memory backends**: `AlignedVec`, file-backed mmap, or anonymous mmap
+- **Memory from anywhere**: The heap, the system, a file, or a slice of yours
 - **Reuse**: Freed segments are kept in lists by size, so that finding one is `O(1)`, and neighbours are joined before an allocation fails
 - **Persistence**: File-backed arenas can be reopened and recovered
 - **`no_std` support**: Works without the standard library (with the `alloc` feature)
@@ -97,6 +97,40 @@ std::thread::spawn(move || {
     let _ = arena2.alloc_bytes(128).unwrap();
 });
 ```
+
+### Where an Arena Lies
+
+| Memory     | Constructor                                                    | What it is                                                                                |
+|------------|----------------------------------------------------------------|-------------------------------------------------------------------------------------------|
+| The heap   | `Options::alloc`                                               | One block of the global allocator                                                         |
+| The system | `Options::map_anon`                                            | An anonymous memory map. It can have huge pages and be locked in RAM                      |
+| A file     | `Options::map_mut`, `map`, `map_copy` and `map_copy_read_only` | A map of the file, which can be opened again after a restart                              |
+| Yours      | `Options::in_slice`                                            | A slice that the arena borrows: an array, a part of a `Vec`, or a block of another arena  |
+
+An array on the stack, for example:
+
+```rust
+use std::mem::MaybeUninit;
+use rarena_allocator::offset::{Allocator, Options, sync::Arena};
+
+let mut memory = [MaybeUninit::<u8>::uninit(); 4096];
+let arena = Options::new().in_slice::<Arena>(&mut memory).unwrap();
+
+// The threads of a scope share it like any other.
+std::thread::scope(|scope| {
+    let arena = arena.clone();
+    scope.spawn(move || {
+        let mut bytes = arena.alloc_bytes(5).unwrap();
+        bytes.put_slice(b"hello").unwrap();
+    });
+});
+drop(arena);
+
+// The array is yours again.
+memory[0].write(1);
+```
+
+**The type of an arena says how long its memory is there.** One with memory of its own is an `Arena<'static>`, and that is what to write as the type of a field. One in a slice is an `Arena<'a>`. The compiler holds the slice until the last handle is gone: every clone, and every buffer that has one.
 
 ### File-backed Arena (Persistence)
 
@@ -166,7 +200,7 @@ Remaining segments are reinserted only if they are larger than `Options::minimum
 
 ### Memory Layout
 
-- **Pure layout** -- Used by `AlignedVec` and anonymous mmap. Cannot be recovered across restarts.
+- **Pure layout** -- Used on the heap, in an anonymous mmap and in a slice. Cannot be recovered across restarts.
 
   ```text
   +---------------------------+--------+
