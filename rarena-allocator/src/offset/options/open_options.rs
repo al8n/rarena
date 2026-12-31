@@ -80,7 +80,7 @@ impl Options {
     self
   }
 
-  /// Sets the option for append mode (implies write access).
+  /// Sets the option for append mode. `true` implies write access.
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
@@ -88,12 +88,12 @@ impl Options {
     doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
   )]
   pub const fn with_append(mut self, append: bool) -> Self {
-    self.write = true;
+    self.write |= append;
     self.append = append;
     self
   }
 
-  /// Sets the option for truncating a previous file (implies write access).
+  /// Sets the option for truncating a previous file. `true` implies write access.
   ///
   /// Requires [`Options::with_capacity`] to be configured before opening.
   #[inline]
@@ -104,7 +104,7 @@ impl Options {
   )]
   pub const fn with_truncate(mut self, truncate: bool) -> Self {
     self.truncate = truncate;
-    self.write = true;
+    self.write |= truncate;
     self
   }
 
@@ -414,6 +414,10 @@ impl Options {
   }
 
   /// Opens a writable copy-on-write allocator backed by a file memory map.
+  ///
+  /// What the arena writes never goes into the file, so the right to read the file is enough. An arena
+  /// whose capacity goes beyond the end of the file ends there, unless
+  /// [`with_write(true)`](Self::with_write) is set. Then the file is made longer first.
   ///
   /// ## Safety
   /// See [`Options::map_mut`].

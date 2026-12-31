@@ -33,6 +33,8 @@ enum MemoryBackend<P: PathRefCounter> {
     file: Option<std::fs::File>,
     opts: Options,
     remove_on_drop: AtomicBool,
+    /// The file never gets what is written to a copy, so there is nothing to flush. Windows refuses
+    /// it if the file was opened for reading alone.
     is_copy: bool,
   },
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -1830,7 +1832,11 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn flush(&self) -> std::io::Result<()> {
     match &self.backend {
-      MemoryBackend::MmapMut { buf: mmap, .. } if !mmap.is_null() => {
+      MemoryBackend::MmapMut {
+        buf: mmap,
+        is_copy: false,
+        ..
+      } if !mmap.is_null() => {
         // SAFETY: Live `MmapMut` owned by `self`.
         unsafe { (&**mmap).flush() }
       }
@@ -1861,7 +1867,11 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn flush_async(&self) -> std::io::Result<()> {
     match &self.backend {
-      MemoryBackend::MmapMut { buf: mmap, .. } if !mmap.is_null() => {
+      MemoryBackend::MmapMut {
+        buf: mmap,
+        is_copy: false,
+        ..
+      } if !mmap.is_null() => {
         // SAFETY: Live `MmapMut` owned by `self`.
         unsafe { (&**mmap).flush_async() }
       }
@@ -1872,7 +1882,11 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn flush_range(&self, offset: usize, len: usize) -> std::io::Result<()> {
     match &self.backend {
-      MemoryBackend::MmapMut { buf: mmap, .. } if !mmap.is_null() => {
+      MemoryBackend::MmapMut {
+        buf: mmap,
+        is_copy: false,
+        ..
+      } if !mmap.is_null() => {
         // SAFETY: Live `MmapMut` owned by `self`.
         let mmap = unsafe { &**mmap };
         let mmap_len = mmap.len();
@@ -1888,7 +1902,11 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn flush_async_range(&self, offset: usize, len: usize) -> std::io::Result<()> {
     match &self.backend {
-      MemoryBackend::MmapMut { buf: mmap, .. } if !mmap.is_null() => {
+      MemoryBackend::MmapMut {
+        buf: mmap,
+        is_copy: false,
+        ..
+      } if !mmap.is_null() => {
         // SAFETY: Live `MmapMut` owned by `self`.
         let mmap = unsafe { &**mmap };
         let mmap_len = mmap.len();
@@ -1908,7 +1926,12 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     len: usize,
     is_async: bool,
   ) -> std::io::Result<()> {
-    let MemoryBackend::MmapMut { buf: mmap, .. } = &self.backend else {
+    let MemoryBackend::MmapMut {
+      buf: mmap,
+      is_copy: false,
+      ..
+    } = &self.backend
+    else {
       return Ok(());
     };
     if mmap.is_null() {
