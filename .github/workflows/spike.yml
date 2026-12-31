@@ -1,0 +1,68 @@
+name: spike
+
+on:
+  push:
+    branches: ['try/names']
+
+concurrency:
+  group: spike-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+  MSRV: "1.100.0"
+
+jobs:
+  try-names-check:
+    name: try-names-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust MSRV
+        run: |
+          rustup toolchain install ${{ env.MSRV }} --component rustfmt,clippy --no-self-update
+          rustup default ${{ env.MSRV }}
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ubuntu-try-names-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ubuntu-try-names-
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Feature matrix check (rarena-allocator and rarena)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pkg in rarena-allocator rarena; do
+            for flags in               "--no-default-features"               "--no-default-features --features alloc"               "--no-default-features --features arena"               "--no-default-features --features arena,serde"               "--no-default-features --features arena,alloc"               "--no-default-features --features arena,alloc,tracing"               "--no-default-features --features arena,std"               "--no-default-features --features segment,alloc"               "--no-default-features --features segment,alloc,serde"               "--no-default-features --features segment,alloc,tracing"               "--no-default-features --features segment,std"               "--no-default-features --features segment,std,memmap"               "--no-default-features --features segment,std,allocator_api2"               "--all-features"
+            do
+              echo "=== check -p $pkg --lib $flags ==="
+              cargo check -p "$pkg" --lib $flags
+            done
+          done
+      - name: Workspace clippy (--all-targets --all-features)
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Workspace unit, integration, UI, and doc tests
+        if: ${{ !cancelled() }}
+        run: cargo test --workspace --all-features --no-fail-fast
+      - name: Docs with -Dwarnings (MSRV)
+        if: ${{ !cancelled() }}
+        env:
+          RUSTDOCFLAGS: -Dwarnings
+        run: cargo doc --workspace --exclude no-panic-shims --lib --no-deps --all-features
+      - name: Python CI script selftests
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -m py_compile ci/abba_w3.py ci/check_nometrics_parity.py ci/check_segment_callgrind.py ci/check_tls_targets.py
+          python3 ci/check_nometrics_parity.py --selftest
+          python3 ci/check_segment_callgrind.py --selftest
