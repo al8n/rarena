@@ -10,7 +10,7 @@ use super::{
     config::{ClassTable, Config},
     granule::MetadataLayout,
     options::EpochOptions,
-    test_config::{Bits, ClassList, Classes, Pages4K},
+    test_config::{ClassList, Classes, Pages4K},
   },
   DRAWERS, Drawer, Drawers, LARGEST, STEP,
 };
@@ -281,7 +281,6 @@ fn bursts_keep_the_drawers_and_the_pages_in_step() {
 
   let long = if cfg!(miri) { 24 } else { 256 };
   check::<Pages4K<Hybrid>>(long, 1);
-  check::<Bits<Pages4K<Hybrid>>>(long, 2);
   if cfg!(miri) {
     return;
   }
@@ -322,11 +321,4 @@ fn a_drawer_does_not_hold_a_page_back_for_long() {
   assert_eq!(burst(&mut arena, 32), (0, 0));
   assert_eq!(burst(&mut arena, 1), (1, 1));
   assert_eq!(burst(&mut arena, 320), (0, 0));
-
-  // With bits, a page is as good with a few used slots as without.
-  let mut backing = pages(16);
-  let mut arena =
-    LocalArena::<Bits<Pages4K<Slab>>>::try_from_slice(bytes(&mut backing), options()).unwrap();
-  assert_eq!(burst(&mut arena, 24), (16, 1));
-  assert_eq!(burst(&mut arena, 32), (16, 1));
 }

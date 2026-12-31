@@ -18,7 +18,7 @@ mod support;
 use rarena_allocator::mem::BackingKind;
 #[cfg(any(feature = "std", feature = "alloc"))]
 use support::config::Fallback;
-use support::config::{Bits, Counting, Detailed, Pages4K, Tracked};
+use support::config::{Counting, Detailed, Pages4K};
 
 #[repr(C, align(4096))]
 struct Aligned4K([MaybeUninit<u8>; 4096]);
@@ -164,15 +164,13 @@ fn composite_four_arenas_allocator_contract_matrix() {
     size_of::<MetricsSnapshot>()
   );
 
-  fn run_matrix<const BITMAP: bool, M: Metrics>(zero_on_free: bool) {
+  fn run_matrix<M: Metrics>(zero_on_free: bool) {
     let opts = composite_4k_opts(zero_on_free);
 
     let mut b1 = AlignedBacking::new(32 * 4096, 0xA5);
-    let slab_tlsf = LocalArena::<Counting<Tracked<Pages4K<SlabTlsf>, BITMAP>, M>>::try_from_slice(
-      b1.as_mut_slice(),
-      opts,
-    )
-    .unwrap();
+    let slab_tlsf =
+      LocalArena::<Counting<Pages4K<SlabTlsf>, M>>::try_from_slice(b1.as_mut_slice(), opts)
+        .unwrap();
     exercise_allocator_contract(&slab_tlsf, 64, 3000, 10_000);
     let st = slab_tlsf.stats();
     assert_eq!(st.region_live_allocs(), 0);
@@ -190,11 +188,8 @@ fn composite_four_arenas_allocator_contract_matrix() {
 
     let mut b3 = AlignedBacking::new(32 * 4096, 0xA5);
     let slab_epoch =
-      LocalArena::<Counting<Tracked<Pages4K<SlabEpoch>, BITMAP>, M>>::try_from_slice(
-        b3.as_mut_slice(),
-        opts,
-      )
-      .unwrap();
+      LocalArena::<Counting<Pages4K<SlabEpoch>, M>>::try_from_slice(b3.as_mut_slice(), opts)
+        .unwrap();
     exercise_allocator_contract(&slab_epoch, 32, 256, 1024);
     exercise_allocator_contract(&slab_epoch.epoch(), 64, 3000, 10_000);
     let st = slab_epoch.stats();
@@ -202,11 +197,8 @@ fn composite_four_arenas_allocator_contract_matrix() {
     assert!(st.slab().is_some() && st.tlsf().is_none() && st.epoch().is_some());
 
     let mut b4 = AlignedBacking::new(40 * 4096, 0xA5);
-    let hybrid = LocalArena::<Counting<Tracked<Pages4K<Hybrid>, BITMAP>, M>>::try_from_slice(
-      b4.as_mut_slice(),
-      opts,
-    )
-    .unwrap();
+    let hybrid =
+      LocalArena::<Counting<Pages4K<Hybrid>, M>>::try_from_slice(b4.as_mut_slice(), opts).unwrap();
     exercise_allocator_contract(&hybrid, 64, 3000, 10_000);
     exercise_allocator_contract(&hybrid.epoch(), 64, 3000, 10_000);
     let st = hybrid.stats();
@@ -219,9 +211,8 @@ fn composite_four_arenas_allocator_contract_matrix() {
   }
 
   for zof in [false, true] {
-    run_matrix::<false, NoMetrics>(zof);
-    run_matrix::<false, DetailedMetrics>(zof);
-    run_matrix::<true, DetailedMetrics>(zof);
+    run_matrix::<NoMetrics>(zof);
+    run_matrix::<DetailedMetrics>(zof);
   }
 
   #[cfg(any(feature = "std", feature = "alloc"))]
@@ -977,8 +968,7 @@ fn external_slice_composite_all_four_arenas() {
   }
 
   {
-    let arena =
-      LocalArena::<Bits<Pages4K<SlabEpoch>>>::try_from_slice(&mut raw[17..], opts).unwrap();
+    let arena = LocalArena::<Pages4K<SlabEpoch>>::try_from_slice(&mut raw[17..], opts).unwrap();
     let s = arena.allocate(l64).unwrap();
     let e = arena.epoch().allocate(l3000).unwrap();
     // SAFETY: s and e are live; cross-view free exercises unified PageMap dispatch.

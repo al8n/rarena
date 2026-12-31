@@ -2,20 +2,28 @@
 
 use core::{
   alloc::{Allocator, GlobalAlloc, Layout},
+  any::Any,
   cell::{Cell, RefCell},
   ptr::{self, NonNull},
+  sync::atomic::{AtomicBool, Ordering},
 };
-use std::{alloc::System, rc::Rc};
+use std::{
+  alloc::System,
+  rc::Rc,
+  sync::{Arc, mpsc},
+  thread::JoinHandle,
+};
 
 use rarena_allocator::mem::{
-  BackingKind, Config, DestroyError, Epoch, EpochOptions, Hybrid, InitError, LocalArena,
-  LocalEpochArena, LocalHybridArena, LocalSlabArena, LocalTlsfArena, MemoryOptions, Options,
-  PurgeMode, Slab, SlabEpoch, SlabTlsf, SyncArena, Tlsf, TlsfEpoch, TlsfOptions,
+  ArenaStats, BackingKind, Config, DestroyError, Epoch, EpochOptions, Hybrid, InitError,
+  LocalArena, LocalEpochArena, LocalHybridArena, LocalSlabArena, LocalTlsfArena, MemoryOptions,
+  Options, PurgeMode, Slab, SlabEpoch, SlabTlsf, SyncArena, SyncOptions, Tlsf, TlsfEpoch,
+  TlsfOptions,
 };
 
 mod support;
 
-use support::config::{Bits, ClassList, Classes, Detailed, Fallback, Pages4K};
+use support::config::{ClassList, Classes, Detailed, Fallback, Pages4K};
 
 struct HookAllocator;
 
@@ -240,88 +248,263 @@ fn small_blocks(arena: &impl Allocator, numbers: core::ops::Range<u64>) -> Vec<N
     .collect()
 }
 
+/// An arena whose drawers the code that `Global` calls stirs up.
+trait Stir: Allocator {
+  fn purge(&self);
+  fn stats(&self) -> ArenaStats;
+  fn destroy(self) -> bool;
+
+  fn stir(&self) {
+    // More than lie at hand, and in between the drawers go back to the pages.
+    let blocks = small_blocks(&self, 100..120);
+    for (number, block) in (100..).zip(blocks) {
+      if number == 110 {
+        self.purge();
+      }
+      // SAFETY: The block is live and has its number in it.
+      unsafe {
+        assert_eq!(block.cast::<[u64; 8]>().read(), [number; 8]);
+        self.deallocate(block.cast(), SMALL);
+      }
+    }
+  }
+}
+
+macro_rules! impl_stir {
+  ($($arena:ident),+) => {$(
+    impl<C: Config> Stir for $arena<'static, C> {
+      fn purge(&self) {
+        let _ = $arena::purge(self, PurgeMode::ToPool);
+      }
+      fn stats(&self) -> ArenaStats {
+        $arena::stats(self)
+      }
+      fn destroy(self) -> bool {
+        self.try_destroy().is_ok()
+      }
+    }
+  )+};
+}
+
+impl_stir!(LocalArena, SyncArena);
+
+/// Runs `stir` each time that the arena asks `Global` for something or gives it something back: for a block that the
+/// region cannot hold, for one that leaves the region, and when both of them are freed.
+///
+/// Runs `settle` in between. After that, nobody else uses the arena.
+fn while_global_works<A: Stir + 'static>(arena: A, stir: fn(), settle: fn()) {
+  let arena = Rc::new(arena);
+  WAITING.set(Some(Rc::clone(&arena) as Rc<dyn Any>));
+  let mut live = small_blocks(&*arena, 0..10);
+  let grown = small_blocks(&*arena, 10..11).remove(0);
+  for block in small_blocks(&*arena, 11..16) {
+    // SAFETY: The block is live, and nobody else frees it.
+    unsafe { arena.deallocate(block.cast(), SMALL) };
+  }
+  assert!(arena.stats().slab().unwrap().cached_slots() >= 5);
+
+  ON_ALLOC_HOOK.set(Some(stir));
+  let large = arena.allocate(LARGE).unwrap().cast::<u8>();
+  assert!(ON_ALLOC_HOOK.get().is_none(), "nobody has called the hook");
+  settle();
+  // This block leaves the arena, and its slot comes back after the nested call.
+  ON_ALLOC_HOOK.set(Some(stir));
+  // SAFETY: The block is live with the old layout.
+  let grown = unsafe { arena.grow(grown.cast(), SMALL, LARGE) }.unwrap();
+  assert!(ON_ALLOC_HOOK.get().is_none(), "nobody has called the hook");
+  settle();
+  // SAFETY: Both blocks are live with this layout. The first bytes of the second have come along.
+  unsafe {
+    assert_eq!(grown.cast::<[u64; 8]>().read(), [10; 8]);
+    for block in [large, grown.cast()] {
+      ON_DEALLOC_HOOK.set(Some(stir));
+      arena.deallocate(block, LARGE);
+      assert!(
+        ON_DEALLOC_HOOK.get().is_none(),
+        "nobody has called the hook"
+      );
+      settle();
+    }
+  }
+  assert_eq!(arena.stats().total_live_allocs(), 10);
+
+  // A block that lay at hand twice would have two numbers now.
+  live.extend(small_blocks(&*arena, 10..60));
+  for (number, block) in (0..).zip(live) {
+    // SAFETY: The block is live and has its number in it.
+    unsafe {
+      assert_eq!(block.cast::<[u64; 8]>().read(), [number; 8]);
+      arena.deallocate(block.cast(), SMALL);
+    }
+  }
+  WAITING.take();
+  assert!(Rc::into_inner(arena).unwrap().destroy());
+}
+
+thread_local! {
+  /// The arena that waits for `Global`.
+  static WAITING: RefCell<Option<Rc<dyn Any>>> = const { RefCell::new(None) };
+}
+
+fn with_the_waiting<A: 'static>(f: impl FnOnce(&A)) {
+  WAITING.with_borrow(|arena| f(arena.as_ref().unwrap().downcast_ref().unwrap()));
+}
+
 /// While an operation waits for `Global`, code that `Global` calls takes blocks out of the drawers of the
 /// same arena, puts others in, and empties them. The operation finds the drawers as they are then.
 #[test]
 fn a_nested_call_changes_what_lies_at_hand() {
-  trait Stir {
-    fn stir(&self);
-  }
-
-  impl<C: Config> Stir for LocalArena<'static, C> {
-    fn stir(&self) {
-      // More than lie at hand, and in between the drawers go back to the pages.
-      let blocks = small_blocks(self, 100..120);
-      for (number, block) in (100..).zip(blocks) {
-        if number == 110 {
-          self.purge(PurgeMode::ToPool);
-        }
-        // SAFETY: The block is live and has its number in it.
-        unsafe {
-          assert_eq!(block.cast::<[u64; 8]>().read(), [number; 8]);
-          self.deallocate(block.cast(), SMALL);
-        }
-      }
-    }
-  }
-
-  thread_local! {
-    static STIRRED: RefCell<Option<Rc<dyn Stir>>> = const { RefCell::new(None) };
-  }
-
-  fn hook() {
-    STIRRED.with_borrow(|arena| arena.as_ref().unwrap().stir());
-  }
-
   fn check<C: Config>(capacity: usize) {
-    let arena = Rc::new(LocalArena::<C>::try_new(options(capacity)).unwrap());
-    STIRRED.set(Some(Rc::clone(&arena) as Rc<dyn Stir>));
-    let mut live = small_blocks(&*arena, 0..10);
-    let grown = small_blocks(&*arena, 10..11).remove(0);
-    for block in small_blocks(&*arena, 11..16) {
-      // SAFETY: The block is live, and nobody else frees it.
-      unsafe { arena.deallocate(block.cast(), SMALL) };
-    }
-    assert_eq!(arena.stats().slab().unwrap().cached_slots(), 5);
-
-    ON_ALLOC_HOOK.set(Some(hook));
-    let large = arena.allocate(LARGE).unwrap().cast::<u8>();
-    assert!(ON_ALLOC_HOOK.get().is_none(), "nobody has called the hook");
-    // This block leaves the arena, and its slot comes back after the nested call.
-    ON_ALLOC_HOOK.set(Some(hook));
-    // SAFETY: The block is live with the old layout.
-    let grown = unsafe { arena.grow(grown.cast(), SMALL, LARGE) }.unwrap();
-    assert!(ON_ALLOC_HOOK.get().is_none(), "nobody has called the hook");
-    // SAFETY: Both blocks are live with this layout. The first bytes of the second have come along.
-    unsafe {
-      assert_eq!(grown.cast::<[u64; 8]>().read(), [10; 8]);
-      for block in [large, grown.cast()] {
-        ON_DEALLOC_HOOK.set(Some(hook));
-        arena.deallocate(block, LARGE);
-        assert!(
-          ON_DEALLOC_HOOK.get().is_none(),
-          "nobody has called the hook"
-        );
-      }
-    }
-    assert_eq!(arena.stats().total_live_allocs(), 10);
-
-    // A block that lay at hand twice would have two numbers now.
-    live.extend(small_blocks(&*arena, 10..60));
-    for (number, block) in (0..).zip(live) {
-      // SAFETY: The block is live and has its number in it.
-      unsafe {
-        assert_eq!(block.cast::<[u64; 8]>().read(), [number; 8]);
-        arena.deallocate(block.cast(), SMALL);
-      }
-    }
-    STIRRED.take();
-    assert!(Rc::into_inner(arena).unwrap().try_destroy().is_ok());
+    let opts = options(capacity);
+    let arena = LocalArena::<C>::try_new(opts).unwrap();
+    while_global_works(arena, || with_the_waiting(LocalArena::<C>::stir), || {});
+    let arena = SyncArena::<C>::try_new(opts).unwrap();
+    while_global_works(arena, || with_the_waiting(SyncArena::<C>::stir), || {});
   }
 
   check::<Fallback<Slab>>(256 * 1024);
   check::<Fallback<Classes<Pages4K<Hybrid>, Small4K>>>(12 * 4096);
-  check::<Fallback<Bits<Slab>>>(256 * 1024);
+}
+
+/// While an operation of a shared arena waits for `Global`, code that `Global` calls uses eight other arenas. So this
+/// thread loses its shard, and another thread takes it, with the drawers. What the operation still has to do, it does
+/// without them.
+#[test]
+fn a_nested_call_gives_the_shard_to_another_thread() {
+  type Arena<C> = SyncArena<'static, C>;
+
+  /// A thread that uses an arena until this is dropped.
+  struct Taker {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+  }
+
+  impl Taker {
+    fn new<C: Config>(arena: &Arena<C>) -> Self {
+      struct SendPtr<T>(*const T);
+      // SAFETY: Threads share an arena.
+      unsafe impl<T: Sync> Send for SendPtr<T> {}
+      impl<T> SendPtr<T> {
+        fn get(&self) -> *const T {
+          self.0
+        }
+      }
+
+      let stop = Arc::new(AtomicBool::new(false));
+      let (begins, has_begun) = mpsc::channel();
+      let (arena, stopped) = (SendPtr(ptr::from_ref(arena)), Arc::clone(&stop));
+      let thread = std::thread::spawn(move || {
+        // SAFETY: The arena is there for as long as this thread runs.
+        let arena = unsafe { &*arena.get() };
+        while !stopped.load(Ordering::Relaxed) {
+          for (number, block) in (200..).zip(small_blocks(arena, 200..207)) {
+            // SAFETY: The block is live and has its number in it.
+            unsafe {
+              assert_eq!(block.cast::<[u64; 8]>().read(), [number; 8]);
+              arena.deallocate(block.cast(), SMALL);
+            }
+          }
+          let _ = begins.send(());
+          std::thread::yield_now();
+        }
+      });
+      has_begun.recv().unwrap();
+      Self {
+        stop,
+        thread: Some(thread),
+      }
+    }
+  }
+
+  impl Drop for Taker {
+    fn drop(&mut self) {
+      self.stop.store(true, Ordering::Relaxed);
+      self.thread.take().unwrap().join().unwrap();
+    }
+  }
+
+  thread_local! {
+    static OTHERS: RefCell<Vec<Arena<Pages4K<Slab>>>> = const { RefCell::new(Vec::new()) };
+    static TAKER: RefCell<Option<Taker>> = const { RefCell::new(None) };
+  }
+
+  fn check<C: Config>(capacity: usize) {
+    let stir = || {
+      OTHERS.with_borrow(|others| {
+        for arena in others {
+          for block in small_blocks(arena, 0..3) {
+            // SAFETY: The block is live, and nobody else frees it.
+            unsafe { arena.deallocate(block.cast(), SMALL) };
+          }
+        }
+      });
+      with_the_waiting(|arena: &Arena<C>| {
+        TAKER.set(Some(Taker::new(arena)));
+        let sync = arena.stats().sync().unwrap();
+        assert!(sync.active_shards() == 1 || sync.free_shards() == 1);
+      });
+    };
+    let others = || Arena::try_new(options(64 * 1024)).unwrap();
+    OTHERS.set(std::iter::repeat_with(others).take(8).collect());
+    // A thread that has found no shard looks for one again with every block.
+    let sync = SyncOptions::new()
+      .with_max_shards(1)
+      .with_remote_drain_batch(0);
+    let arena = Arena::<C>::try_new(options(capacity).with_sync(sync)).unwrap();
+    while_global_works(arena, stir, || drop(TAKER.take()));
+    OTHERS.take();
+  }
+
+  check::<Fallback<Slab>>(256 * 1024);
+  check::<Fallback<Classes<Pages4K<Hybrid>, Small4K>>>(16 * 4096);
+}
+
+/// A shared arena asks `Global` for nothing once it is there: not for its drawers, not when a thread takes a shard, and
+/// not when it refuses something.
+#[test]
+fn a_shared_arena_allocates_nothing_after_the_start() {
+  const COUNT: usize = if cfg!(miri) { 40 } else { 200 };
+
+  fn work(arena: &impl Allocator) -> usize {
+    let before = THREAD_ALLOC_CALLS.get();
+    let mut taken = [None; COUNT];
+    for round in 0..if cfg!(miri) { 1 } else { 6 } {
+      for (at, place) in taken.iter_mut().enumerate() {
+        let layout = Layout::from_size_align(8 << ((at + round) % 9), 8).unwrap();
+        *place = arena.allocate(layout).ok().map(|block| (block, layout));
+      }
+      for (block, layout) in taken.iter_mut().filter_map(Option::take) {
+        // SAFETY: The block is live, and nobody else frees it.
+        unsafe { arena.deallocate(block.cast(), layout) };
+      }
+      assert!(arena.allocate(LARGE).is_err());
+    }
+    THREAD_ALLOC_CALLS.get() - before
+  }
+
+  let capacity = 48 * 4096;
+  let memory = options(capacity).memory();
+  let drawers = SyncOptions::new()
+    .with_max_shards(2)
+    .with_thread_cache(true);
+  for opts in [
+    options(capacity),
+    // `strict` locks the memory, and not every system lets a test do that.
+    Options::strict(capacity).with_memory(memory),
+    Options::strict(capacity)
+      .with_memory(memory)
+      .with_sync(drawers),
+  ] {
+    let arena = SyncArena::<Classes<Pages4K<Slab>, Small4K>>::try_new(opts).unwrap();
+    assert_eq!(work(&arena), 0);
+    std::thread::scope(|scope| {
+      let threads = [(); 3].map(|()| scope.spawn(|| work(&arena)));
+      for thread in threads {
+        assert_eq!(thread.join().unwrap(), 0);
+      }
+    });
+    assert_eq!(arena.stats().region_live_allocs(), 0);
+  }
 }
 
 #[test]
@@ -648,50 +831,26 @@ fn c10_w4_w5_zero_harness_allocations_rarena_and_rlsf() {
 
 #[test]
 fn slab_zero_harness_allocs() {
-  let opts = options(256 * 1024);
-  for is_bitmap in [false, true] {
-    let mut stack: Vec<(NonNull<u8>, Layout)> = Vec::with_capacity(64);
-    let l128 = Layout::from_size_align(128, 8).unwrap();
-    if is_bitmap {
-      let arena = LocalArena::<Bits<Slab>>::try_new(opts).unwrap();
-      let before = THREAD_ALLOC_CALLS.with(Cell::get);
-      for _ in 0..4 {
-        stack.clear();
-        for _ in 0..32 {
-          stack.push((arena.allocate(l128).unwrap().cast(), l128));
-        }
-        while let Some((p, l)) = stack.pop() {
-          // SAFETY: p is live with l.
-          unsafe { arena.deallocate(p, l) };
-        }
-      }
-      let after = THREAD_ALLOC_CALLS.with(Cell::get);
-      assert_eq!(
-        after - before,
-        0,
-        "W1/W2 hot loop on LocalSlabArena[Bitmap] must perform 0 Global allocations"
-      );
-    } else {
-      let arena = LocalSlabArena::try_new(opts).unwrap();
-      let before = THREAD_ALLOC_CALLS.with(Cell::get);
-      for _ in 0..4 {
-        stack.clear();
-        for _ in 0..32 {
-          stack.push((arena.allocate(l128).unwrap().cast(), l128));
-        }
-        while let Some((p, l)) = stack.pop() {
-          // SAFETY: p is live with l.
-          unsafe { arena.deallocate(p, l) };
-        }
-      }
-      let after = THREAD_ALLOC_CALLS.with(Cell::get);
-      assert_eq!(
-        after - before,
-        0,
-        "W1/W2 hot loop on LocalSlabArena[Freelist] must perform 0 Global allocations"
-      );
+  let mut stack: Vec<(NonNull<u8>, Layout)> = Vec::with_capacity(64);
+  let l128 = Layout::from_size_align(128, 8).unwrap();
+  let arena = LocalSlabArena::try_new(options(256 * 1024)).unwrap();
+  let before = THREAD_ALLOC_CALLS.with(Cell::get);
+  for _ in 0..4 {
+    stack.clear();
+    for _ in 0..32 {
+      stack.push((arena.allocate(l128).unwrap().cast(), l128));
+    }
+    while let Some((p, l)) = stack.pop() {
+      // SAFETY: p is live with l.
+      unsafe { arena.deallocate(p, l) };
     }
   }
+  let after = THREAD_ALLOC_CALLS.with(Cell::get);
+  assert_eq!(
+    after - before,
+    0,
+    "W1/W2 hot loop on LocalSlabArena must perform 0 Global allocations"
+  );
 }
 
 #[test]

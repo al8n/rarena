@@ -18,7 +18,7 @@ mod support;
 
 #[cfg(any(feature = "std", feature = "alloc"))]
 use support::config::Fallback;
-use support::config::{Bits, ClassList, Classes, Counting, Detailed, Pages4K, Tracked};
+use support::config::{ClassList, Classes, Counting, Detailed, Pages4K};
 
 #[repr(C, align(4096))]
 struct Aligned4K([MaybeUninit<u8>; 4096]);
@@ -56,12 +56,12 @@ impl ClassList for SparseCustomClasses {
   const SIZES: &'static [usize] = &[64, 512, 2048];
 }
 
-fn check_allocator_contract_matrix<const BITMAP: bool, M: Metrics>(zero_on_free: bool) {
+fn check_allocator_contract_matrix<M: Metrics>(zero_on_free: bool) {
   let mut backing = AlignedBacking::new(64 * 1024, 0xCC);
   let opts = Options::new()
     .with_memory(MemoryOptions::new().with_zero_on_free(zero_on_free))
     .with_slab(SlabOptions::new().with_empty_page_cache_limit(2));
-  let arena = LocalArena::<Counting<Tracked<Classes<Pages4K<Slab>, Small4KClasses>, BITMAP>, M>>::try_from_slice(
+  let arena = LocalArena::<Counting<Classes<Pages4K<Slab>, Small4KClasses>, M>>::try_from_slice(
     backing.as_mut_slice(),
     opts,
   )
@@ -223,10 +223,8 @@ fn check_allocator_contract_matrix<const BITMAP: bool, M: Metrics>(zero_on_free:
 #[test]
 fn slab_allocator_contract_matrix() {
   for zero_on_free in [false, true] {
-    check_allocator_contract_matrix::<false, NoMetrics>(zero_on_free);
-    check_allocator_contract_matrix::<false, DetailedMetrics>(zero_on_free);
-    check_allocator_contract_matrix::<true, NoMetrics>(zero_on_free);
-    check_allocator_contract_matrix::<true, DetailedMetrics>(zero_on_free);
+    check_allocator_contract_matrix::<NoMetrics>(zero_on_free);
+    check_allocator_contract_matrix::<DetailedMetrics>(zero_on_free);
   }
 }
 
@@ -243,7 +241,7 @@ fn slab_alignment_escalation_sparse_table_and_fallback() {
   unsafe { arena.deallocate(p.cast(), l9_a16) };
 
   let mut sparse_buf = AlignedBacking::new(32 * 1024, 0x00);
-  let sparse = LocalArena::<Bits<Classes<Pages4K<Slab>, SparseCustomClasses>>>::try_from_slice(
+  let sparse = LocalArena::<Classes<Pages4K<Slab>, SparseCustomClasses>>::try_from_slice(
     sparse_buf.as_mut_slice(),
     Options::new(),
   )
@@ -278,7 +276,7 @@ fn slab_alignment_escalation_sparse_table_and_fallback() {
         .with_backing(BackingKind::AlignedHeap)
         .with_virtual_capacity(256 * 1024),
     );
-    let fb = LocalArena::<Detailed<Fallback<Bits<Slab>>>>::try_new(opts).unwrap();
+    let fb = LocalArena::<Detailed<Fallback<Slab>>>::try_new(opts).unwrap();
     let l16k = Layout::from_size_align(16 * 1024, 64).unwrap();
     let l32k = Layout::from_size_align(32 * 1024, 64).unwrap();
     let p = fb.allocate_zeroed(l16k).expect("fallback alloc");
@@ -300,53 +298,45 @@ fn slab_alignment_escalation_sparse_table_and_fallback() {
 
 #[test]
 fn slab_external_slice_handles_moves_and_forgotten_allocation() {
-  fn exercise_external_slice<const BITMAP: bool>() {
-    // Unaligned slice prefix exercises inward PAGE_SHIFT alignment under Miri.
-    let mut raw = vec![MaybeUninit::<u8>::new(0xDD); 36 * 1024 + 137];
-    let slice = &mut raw[137..];
-    let arena =
-      LocalArena::<Tracked<Classes<Pages4K<Slab>, Small4KClasses>, BITMAP>>::try_from_slice(
-        slice,
-        Options::new(),
-      )
+  // Unaligned slice prefix exercises inward PAGE_SHIFT alignment under Miri.
+  let mut raw = vec![MaybeUninit::<u8>::new(0xDD); 36 * 1024 + 137];
+  let slice = &mut raw[137..];
+  let arena =
+    LocalArena::<Classes<Pages4K<Slab>, Small4KClasses>>::try_from_slice(slice, Options::new())
       .unwrap();
 
-    let l32 = Layout::from_size_align(32, 8).unwrap();
-    let p1 = arena.allocate(l32).unwrap();
-    // SAFETY: p1 is live over 0..32.
-    unsafe { p1.cast::<u8>().as_ptr().write_bytes(0x42, 32) };
+  let l32 = Layout::from_size_align(32, 8).unwrap();
+  let p1 = arena.allocate(l32).unwrap();
+  // SAFETY: p1 is live over 0..32.
+  unsafe { p1.cast::<u8>().as_ptr().write_bytes(0x42, 32) };
 
-    let moved = arena;
-    let p2 = moved.allocate(l32).unwrap();
-    // SAFETY: p1 survived arena move; p2 is live.
-    unsafe {
-      assert!(
-        core::slice::from_raw_parts(p1.cast::<u8>().as_ptr(), 32)
-          .iter()
-          .all(|&b| b == 0x42)
-      );
-      moved.deallocate(p1.cast(), l32);
-      moved.deallocate(p2.cast(), l32);
-    }
-
-    #[cfg(any(feature = "std", feature = "alloc"))]
-    {
-      let handle = Rc::new(moved);
-      let clone = Rc::clone(&handle);
-      let p3 = clone.allocate_zeroed(l32).unwrap();
-      // Forgotten allocation on borrowed MaybeUninit external slice remains valid after arena drop.
-      let _ = p3;
-      handle.set_slab_empty_page_cache_limit(0);
-      let _ = handle.purge(PurgeMode::ToPool);
-      drop(clone);
-      drop(handle);
-    }
-    #[cfg(not(any(feature = "std", feature = "alloc")))]
-    drop(moved);
+  let moved = arena;
+  let p2 = moved.allocate(l32).unwrap();
+  // SAFETY: p1 survived arena move; p2 is live.
+  unsafe {
+    assert!(
+      core::slice::from_raw_parts(p1.cast::<u8>().as_ptr(), 32)
+        .iter()
+        .all(|&b| b == 0x42)
+    );
+    moved.deallocate(p1.cast(), l32);
+    moved.deallocate(p2.cast(), l32);
   }
 
-  exercise_external_slice::<false>();
-  exercise_external_slice::<true>();
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  {
+    let handle = Rc::new(moved);
+    let clone = Rc::clone(&handle);
+    let p3 = clone.allocate_zeroed(l32).unwrap();
+    // Forgotten allocation on borrowed MaybeUninit external slice remains valid after arena drop.
+    let _ = p3;
+    handle.set_slab_empty_page_cache_limit(0);
+    let _ = handle.purge(PurgeMode::ToPool);
+    drop(clone);
+    drop(handle);
+  }
+  #[cfg(not(any(feature = "std", feature = "alloc")))]
+  drop(moved);
 }
 
 #[test]
@@ -360,7 +350,7 @@ fn slab_options_stats_accessors_and_serde() {
 
   const OPTS: Options = build_opts();
   assert_eq!(OPTS.slab().empty_page_cache_limit(), 5);
-  assert_eq!(Options::new().slab().empty_page_cache_limit(), 2);
+  assert_eq!(Options::new().slab().empty_page_cache_limit(), 8);
 
   #[cfg(any(feature = "std", feature = "alloc"))]
   {
@@ -532,277 +522,265 @@ const fn log_uniform(u: u64, min_exp: u32) -> usize {
 fn slab_w1_w2_portable_checksums_and_index_2131_negative_control() {
   use core::ptr::NonNull;
 
-  fn check_w1_w2<const BITMAP: bool>() {
-    let opts = Options::new().with_memory(
-      MemoryOptions::new()
-        .with_backing(BackingKind::AlignedHeap)
-        .with_virtual_capacity(32 * 1024 * 1024),
-    );
-    let arena = LocalArena::<Tracked<Slab, BITMAP>>::try_new(opts).unwrap();
+  let opts = Options::new().with_memory(
+    MemoryOptions::new()
+      .with_backing(BackingKind::AlignedHeap)
+      .with_virtual_capacity(32 * 1024 * 1024),
+  );
+  let arena = LocalSlabArena::try_new(opts).unwrap();
 
-    let sizes = [16usize, 32, 64, 128, 256, 512];
-    let mut rng = SplitMix64(0x5241_5245_4E41_0001);
-    let mut acc = 0xCAFE_BABE_DEAD_BEEFu64;
-    let mut stack: Vec<(NonNull<u8>, Layout, u64)> = Vec::with_capacity(10_000);
-    for seq in 1u64..=10_000 {
-      let sz = sizes[(rng.next() % 6) as usize];
-      let layout = Layout::from_size_align(sz, 8).unwrap();
-      let tag = seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_5A5A_A5A5;
-      let ptr = arena.allocate(layout).unwrap().cast::<u8>();
-      // SAFETY: ptr is live with sz >= 16 aligned to 8.
-      unsafe { ptr.cast::<u64>().as_ptr().write(tag) };
-      stack.push((ptr, layout, tag));
-    }
-    while let Some((ptr, layout, tag)) = stack.pop() {
-      // SAFETY: ptr is live with written tag at 0..8.
-      unsafe {
-        assert_eq!(ptr.cast::<u64>().as_ptr().read(), tag);
-        arena.deallocate(ptr, layout);
-      }
-      acc = fold(acc, tag);
-    }
-    assert_eq!(acc, 0xDF29_BC3E_D126_0E49);
-    assert_eq!(arena.stats().region_live_allocs(), 0);
-
-    let mut rng = SplitMix64(0x5241_5245_4E41_0002);
-    let mut acc = 0xCAFE_BABE_DEAD_BEEFu64;
-    let mut table: Vec<(NonNull<u8>, Layout, u64)> = Vec::with_capacity(4_096);
-    for _ in 0..4_096 {
-      let sz = log_uniform(rng.next(), 4);
-      let layout = Layout::from_size_align(sz, 8).unwrap();
-      let tag = rng.next();
-      let ptr = arena.allocate(layout).unwrap().cast::<u8>();
-      // SAFETY: ptr is live with sz >= 16 aligned to 8.
-      unsafe {
-        ptr.cast::<u64>().as_ptr().write(tag);
-        ptr
-          .byte_add(sz - 8)
-          .cast::<u64>()
-          .as_ptr()
-          .write(tag.rotate_left(13));
-      }
-      table.push((ptr, layout, tag));
-    }
-    for _ in 0..50_000 {
-      let i = (rng.next() & 4095) as usize;
-      let (old_ptr, old_layout, old_tag) = table[i];
-      let old_sz = old_layout.size();
-      // SAFETY: old_ptr is live with both endpoints initialized.
-      unsafe {
-        assert_eq!(old_ptr.cast::<u64>().as_ptr().read(), old_tag);
-        assert_eq!(
-          old_ptr.byte_add(old_sz - 8).cast::<u64>().as_ptr().read(),
-          old_tag.rotate_left(13)
-        );
-        arena.deallocate(old_ptr, old_layout);
-      }
-      acc = fold(acc, old_tag);
-      let new_sz = log_uniform(rng.next(), 4);
-      let new_layout = Layout::from_size_align(new_sz, 8).unwrap();
-      let new_tag = rng.next();
-      let new_ptr = arena.allocate(new_layout).unwrap().cast::<u8>();
-      // SAFETY: new_ptr is live with new_sz >= 16 aligned to 8.
-      unsafe {
-        new_ptr.cast::<u64>().as_ptr().write(new_tag);
-        new_ptr
-          .byte_add(new_sz - 8)
-          .cast::<u64>()
-          .as_ptr()
-          .write(new_tag.rotate_left(13));
-      }
-      table[i] = (new_ptr, new_layout, new_tag);
-    }
-    for (ptr, layout, tag) in table.drain(..) {
-      let sz = layout.size();
-      // SAFETY: survivor is live with both endpoints initialized.
-      unsafe {
-        assert_eq!(ptr.cast::<u64>().as_ptr().read(), tag);
-        assert_eq!(
-          ptr.byte_add(sz - 8).cast::<u64>().as_ptr().read(),
-          tag.rotate_left(13)
-        );
-        arena.deallocate(ptr, layout);
-      }
-      acc = fold(acc, tag);
-    }
-    assert_eq!(acc, 0x02E9_E5F6_B45D_B003);
-
-    // Verify W2 index-2131 prepopulation-tail corruption is rejected before any victim deallocation.
-    let mut rng = SplitMix64(0x5241_5245_4E41_0002);
-    for _ in 0..4_096 {
-      let sz = log_uniform(rng.next(), 4);
-      let layout = Layout::from_size_align(sz, 8).unwrap();
-      let tag = rng.next();
-      let ptr = arena.allocate(layout).unwrap().cast::<u8>();
-      // SAFETY: ptr is live with sz >= 16 aligned to 8.
-      unsafe {
-        ptr.cast::<u64>().as_ptr().write(tag);
-        ptr
-          .byte_add(sz - 8)
-          .cast::<u64>()
-          .as_ptr()
-          .write(tag.rotate_left(13));
-      }
-      table.push((ptr, layout, tag));
-    }
-    let (vptr, vlayout, vtag) = table[2_131];
-    assert_eq!(vlayout.size(), 4_096);
-    assert_eq!(vtag, 0x83E6_CEED_E9B5_811A);
-    // SAFETY: vptr is live over 0..4096.
+  let sizes = [16usize, 32, 64, 128, 256, 512];
+  let mut rng = SplitMix64(0x5241_5245_4E41_0001);
+  let mut acc = 0xCAFE_BABE_DEAD_BEEFu64;
+  let mut stack: Vec<(NonNull<u8>, Layout, u64)> = Vec::with_capacity(10_000);
+  for seq in 1u64..=10_000 {
+    let sz = sizes[(rng.next() % 6) as usize];
+    let layout = Layout::from_size_align(sz, 8).unwrap();
+    let tag = seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_5A5A_A5A5;
+    let ptr = arena.allocate(layout).unwrap().cast::<u8>();
+    // SAFETY: ptr is live with sz >= 16 aligned to 8.
+    unsafe { ptr.cast::<u64>().as_ptr().write(tag) };
+    stack.push((ptr, layout, tag));
+  }
+  while let Some((ptr, layout, tag)) = stack.pop() {
+    // SAFETY: ptr is live with written tag at 0..8.
     unsafe {
-      vptr
-        .byte_add(4_088)
+      assert_eq!(ptr.cast::<u64>().as_ptr().read(), tag);
+      arena.deallocate(ptr, layout);
+    }
+    acc = fold(acc, tag);
+  }
+  assert_eq!(acc, 0xDF29_BC3E_D126_0E49);
+  assert_eq!(arena.stats().region_live_allocs(), 0);
+
+  let mut rng = SplitMix64(0x5241_5245_4E41_0002);
+  let mut acc = 0xCAFE_BABE_DEAD_BEEFu64;
+  let mut table: Vec<(NonNull<u8>, Layout, u64)> = Vec::with_capacity(4_096);
+  for _ in 0..4_096 {
+    let sz = log_uniform(rng.next(), 4);
+    let layout = Layout::from_size_align(sz, 8).unwrap();
+    let tag = rng.next();
+    let ptr = arena.allocate(layout).unwrap().cast::<u8>();
+    // SAFETY: ptr is live with sz >= 16 aligned to 8.
+    unsafe {
+      ptr.cast::<u64>().as_ptr().write(tag);
+      ptr
+        .byte_add(sz - 8)
         .cast::<u64>()
         .as_ptr()
-        .write(vtag.rotate_left(13) ^ 1);
+        .write(tag.rotate_left(13));
     }
-    let first_victim = (rng.next() & 4095) as usize;
-    assert_eq!(first_victim, 2_131);
-    let mut victim_deallocs = 0usize;
-    let (ptr, layout, tag) = table[first_victim];
-    // SAFETY: both endpoints are initialized and readable before deallocation.
-    let (head, tail) = unsafe {
-      (
-        ptr.cast::<u64>().as_ptr().read(),
-        ptr
-          .byte_add(layout.size() - 8)
-          .cast::<u64>()
-          .as_ptr()
-          .read(),
-      )
-    };
-    let rejected = head != tag || tail != tag.rotate_left(13);
-    if !rejected {
-      victim_deallocs += 1;
-    }
-    assert!(rejected);
-    assert_eq!(victim_deallocs, 0);
-    for (p, l, _) in table.drain(..) {
-      // SAFETY: p is live with l.
-      unsafe { arena.deallocate(p, l) };
-    }
-    assert_eq!(arena.stats().region_live_allocs(), 0);
+    table.push((ptr, layout, tag));
   }
+  for _ in 0..50_000 {
+    let i = (rng.next() & 4095) as usize;
+    let (old_ptr, old_layout, old_tag) = table[i];
+    let old_sz = old_layout.size();
+    // SAFETY: old_ptr is live with both endpoints initialized.
+    unsafe {
+      assert_eq!(old_ptr.cast::<u64>().as_ptr().read(), old_tag);
+      assert_eq!(
+        old_ptr.byte_add(old_sz - 8).cast::<u64>().as_ptr().read(),
+        old_tag.rotate_left(13)
+      );
+      arena.deallocate(old_ptr, old_layout);
+    }
+    acc = fold(acc, old_tag);
+    let new_sz = log_uniform(rng.next(), 4);
+    let new_layout = Layout::from_size_align(new_sz, 8).unwrap();
+    let new_tag = rng.next();
+    let new_ptr = arena.allocate(new_layout).unwrap().cast::<u8>();
+    // SAFETY: new_ptr is live with new_sz >= 16 aligned to 8.
+    unsafe {
+      new_ptr.cast::<u64>().as_ptr().write(new_tag);
+      new_ptr
+        .byte_add(new_sz - 8)
+        .cast::<u64>()
+        .as_ptr()
+        .write(new_tag.rotate_left(13));
+    }
+    table[i] = (new_ptr, new_layout, new_tag);
+  }
+  for (ptr, layout, tag) in table.drain(..) {
+    let sz = layout.size();
+    // SAFETY: survivor is live with both endpoints initialized.
+    unsafe {
+      assert_eq!(ptr.cast::<u64>().as_ptr().read(), tag);
+      assert_eq!(
+        ptr.byte_add(sz - 8).cast::<u64>().as_ptr().read(),
+        tag.rotate_left(13)
+      );
+      arena.deallocate(ptr, layout);
+    }
+    acc = fold(acc, tag);
+  }
+  assert_eq!(acc, 0x02E9_E5F6_B45D_B003);
 
-  check_w1_w2::<false>();
-  check_w1_w2::<true>();
+  // Verify W2 index-2131 prepopulation-tail corruption is rejected before any victim deallocation.
+  let mut rng = SplitMix64(0x5241_5245_4E41_0002);
+  for _ in 0..4_096 {
+    let sz = log_uniform(rng.next(), 4);
+    let layout = Layout::from_size_align(sz, 8).unwrap();
+    let tag = rng.next();
+    let ptr = arena.allocate(layout).unwrap().cast::<u8>();
+    // SAFETY: ptr is live with sz >= 16 aligned to 8.
+    unsafe {
+      ptr.cast::<u64>().as_ptr().write(tag);
+      ptr
+        .byte_add(sz - 8)
+        .cast::<u64>()
+        .as_ptr()
+        .write(tag.rotate_left(13));
+    }
+    table.push((ptr, layout, tag));
+  }
+  let (vptr, vlayout, vtag) = table[2_131];
+  assert_eq!(vlayout.size(), 4_096);
+  assert_eq!(vtag, 0x83E6_CEED_E9B5_811A);
+  // SAFETY: vptr is live over 0..4096.
+  unsafe {
+    vptr
+      .byte_add(4_088)
+      .cast::<u64>()
+      .as_ptr()
+      .write(vtag.rotate_left(13) ^ 1);
+  }
+  let first_victim = (rng.next() & 4095) as usize;
+  assert_eq!(first_victim, 2_131);
+  let mut victim_deallocs = 0usize;
+  let (ptr, layout, tag) = table[first_victim];
+  // SAFETY: both endpoints are initialized and readable before deallocation.
+  let (head, tail) = unsafe {
+    (
+      ptr.cast::<u64>().as_ptr().read(),
+      ptr
+        .byte_add(layout.size() - 8)
+        .cast::<u64>()
+        .as_ptr()
+        .read(),
+    )
+  };
+  let rejected = head != tag || tail != tag.rotate_left(13);
+  if !rejected {
+    victim_deallocs += 1;
+  }
+  assert!(rejected);
+  assert_eq!(victim_deallocs, 0);
+  for (p, l, _) in table.drain(..) {
+    // SAFETY: p is live with l.
+    unsafe { arena.deallocate(p, l) };
+  }
+  assert_eq!(arena.stats().region_live_allocs(), 0);
 }
 
 #[test]
 fn slab_mixed_lifetime_churn_and_cross_class_phase_shift() {
-  fn run_phase_shift<const BITMAP: bool>() {
-    let mut backing = AlignedBacking::new(1024 * 1024, 0x00);
-    let opts = Options::new().with_slab(SlabOptions::new().with_empty_page_cache_limit(2));
-    let arena =
-      LocalArena::<Detailed<Tracked<Slab, BITMAP>>>::try_from_slice(backing.as_mut_slice(), opts)
-        .unwrap();
-    let granules = arena.stats().pool().granules() as usize;
+  let mut backing = AlignedBacking::new(1024 * 1024, 0x00);
+  let opts = Options::new().with_slab(SlabOptions::new().with_empty_page_cache_limit(2));
+  let arena = LocalArena::<Detailed<Slab>>::try_from_slice(backing.as_mut_slice(), opts).unwrap();
+  let granules = arena.stats().pool().granules() as usize;
 
-    let l64 = Layout::from_size_align(64, 8).unwrap();
-    let l256 = Layout::from_size_align(256, 8).unwrap();
-    let l1024 = Layout::from_size_align(1024, 8).unwrap();
-    let mut anchors = Vec::new();
-    let mut max_pages_seen = 0usize;
-    let waves = if cfg!(miri) { 2 } else { 6 };
-    let burst_n = if cfg!(miri) { 16 } else { 128 };
+  let l64 = Layout::from_size_align(64, 8).unwrap();
+  let l256 = Layout::from_size_align(256, 8).unwrap();
+  let l1024 = Layout::from_size_align(1024, 8).unwrap();
+  let mut anchors = Vec::new();
+  let mut max_pages_seen = 0usize;
+  let waves = if cfg!(miri) { 2 } else { 6 };
+  let burst_n = if cfg!(miri) { 16 } else { 128 };
 
-    for wave in 0..waves {
-      let anchor = arena.allocate(l256).unwrap();
-      // SAFETY: anchor is live over 0..256.
-      unsafe { anchor.cast::<u8>().as_ptr().write_bytes(wave as u8, 256) };
-      anchors.push(anchor);
+  for wave in 0..waves {
+    let anchor = arena.allocate(l256).unwrap();
+    // SAFETY: anchor is live over 0..256.
+    unsafe { anchor.cast::<u8>().as_ptr().write_bytes(wave as u8, 256) };
+    anchors.push(anchor);
 
-      let mut burst = Vec::new();
-      for i in 0..burst_n {
-        let layout = match i % 3 {
-          0 => l64,
-          1 => l256,
-          _ => l1024,
-        };
-        burst.push((arena.allocate(layout).unwrap(), layout));
-      }
-      let s = arena.stats().slab().unwrap();
-      max_pages_seen = max_pages_seen.max(s.partial_pages() + s.full_pages());
-      for (p, l) in burst.drain(..) {
-        // SAFETY: p is live with l.
-        unsafe { arena.deallocate(p.cast(), l) };
-      }
+    let mut burst = Vec::new();
+    for i in 0..burst_n {
+      let layout = match i % 3 {
+        0 => l64,
+        1 => l256,
+        _ => l1024,
+      };
+      burst.push((arena.allocate(layout).unwrap(), layout));
     }
-    assert!(max_pages_seen <= granules);
-
-    for (wave, anchor) in anchors.drain(..).enumerate() {
-      // SAFETY: anchor survived all bursts intact.
-      unsafe {
-        assert!(
-          core::slice::from_raw_parts(anchor.cast::<u8>().as_ptr(), 256)
-            .iter()
-            .all(|&b| b == wave as u8)
-        );
-        arena.deallocate(anchor.cast(), l256);
-      }
-    }
-    let st = arena.stats();
-    assert_eq!(st.region_live_allocs(), 0);
-    assert_eq!(st.slab().unwrap().live_slots(), 0);
-    assert_eq!(st.slab().unwrap().live_slot_bytes(), 0);
-    assert_eq!(st.metrics().unwrap().live_returned_bytes(), 0);
-    let _ = arena.purge(PurgeMode::ToPool);
-
-    // Cycle 32 B, 4 KiB, and 8 KiB waves with purge(ToPool) to ensure prior classes do not hoard granules.
-    let l32 = Layout::from_size_align(32, 8).unwrap();
-    let l4k = Layout::from_size_align(4096, 8).unwrap();
-    let l8k = Layout::from_size_align(8192, 8).unwrap();
-    let phase_cycles = if cfg!(miri) { 2 } else { 4 };
-    let target_pages = granules - 1;
-    assert!(target_pages >= 10);
-
-    for _ in 0..phase_cycles {
-      for (layout, slots_per_page_est) in [
-        (l32, if cfg!(miri) { 64 } else { 1900 }),
-        (l4k, 16),
-        (l8k, 8),
-      ] {
-        let mut live = Vec::new();
-        let target_count = target_pages * slots_per_page_est;
-        for _ in 0..target_count {
-          match arena.allocate(layout) {
-            Ok(p) => live.push(p),
-            Err(_) => break,
-          }
-        }
-        let st_peak = arena.stats();
-        let slab_peak = st_peak.slab().unwrap();
-        if !cfg!(miri) {
-          assert!(
-            slab_peak.partial_pages() + slab_peak.full_pages() >= target_pages - 1,
-            "phase shift hoarded pages: active={} target={}",
-            slab_peak.partial_pages() + slab_peak.full_pages(),
-            target_pages
-          );
-        }
-        assert!(!live.is_empty());
-
-        for p in live.drain(..) {
-          // SAFETY: p is live with layout.
-          unsafe { arena.deallocate(p.cast(), layout) };
-        }
-        let rep1 = arena.purge(PurgeMode::ToPool);
-        let rep2 = arena.purge(PurgeMode::ToPool);
-        assert_eq!(rep2.returned_to_pool_bytes(), 0);
-        assert!(rep1.returned_to_pool_bytes() <= target_pages * 65_536);
-
-        let st_post = arena.stats();
-        assert_eq!(st_post.region_live_allocs(), 0);
-        assert_eq!(st_post.slab().unwrap().empty_cached_pages(), 0);
-        assert_eq!(st_post.slab().unwrap().partial_pages(), 0);
-        assert_eq!(st_post.slab().unwrap().full_pages(), 0);
-        assert_eq!(st_post.pool().free_granules(), st_post.pool().granules());
-      }
+    let s = arena.stats().slab().unwrap();
+    max_pages_seen = max_pages_seen.max(s.partial_pages() + s.full_pages());
+    for (p, l) in burst.drain(..) {
+      // SAFETY: p is live with l.
+      unsafe { arena.deallocate(p.cast(), l) };
     }
   }
+  assert!(max_pages_seen <= granules);
 
-  run_phase_shift::<false>();
-  run_phase_shift::<true>();
+  for (wave, anchor) in anchors.drain(..).enumerate() {
+    // SAFETY: anchor survived all bursts intact.
+    unsafe {
+      assert!(
+        core::slice::from_raw_parts(anchor.cast::<u8>().as_ptr(), 256)
+          .iter()
+          .all(|&b| b == wave as u8)
+      );
+      arena.deallocate(anchor.cast(), l256);
+    }
+  }
+  let st = arena.stats();
+  assert_eq!(st.region_live_allocs(), 0);
+  assert_eq!(st.slab().unwrap().live_slots(), 0);
+  assert_eq!(st.slab().unwrap().live_slot_bytes(), 0);
+  assert_eq!(st.metrics().unwrap().live_returned_bytes(), 0);
+  let _ = arena.purge(PurgeMode::ToPool);
+
+  // Cycle 32 B, 4 KiB, and 8 KiB waves with purge(ToPool) to ensure prior classes do not hoard granules.
+  let l32 = Layout::from_size_align(32, 8).unwrap();
+  let l4k = Layout::from_size_align(4096, 8).unwrap();
+  let l8k = Layout::from_size_align(8192, 8).unwrap();
+  let phase_cycles = if cfg!(miri) { 2 } else { 4 };
+  let target_pages = granules - 1;
+  assert!(target_pages >= 10);
+
+  for _ in 0..phase_cycles {
+    for (layout, slots_per_page_est) in [
+      (l32, if cfg!(miri) { 64 } else { 1900 }),
+      (l4k, 16),
+      (l8k, 8),
+    ] {
+      let mut live = Vec::new();
+      let target_count = target_pages * slots_per_page_est;
+      for _ in 0..target_count {
+        match arena.allocate(layout) {
+          Ok(p) => live.push(p),
+          Err(_) => break,
+        }
+      }
+      let st_peak = arena.stats();
+      let slab_peak = st_peak.slab().unwrap();
+      if !cfg!(miri) {
+        assert!(
+          slab_peak.partial_pages() + slab_peak.full_pages() >= target_pages - 1,
+          "phase shift hoarded pages: active={} target={}",
+          slab_peak.partial_pages() + slab_peak.full_pages(),
+          target_pages
+        );
+      }
+      assert!(!live.is_empty());
+
+      for p in live.drain(..) {
+        // SAFETY: p is live with layout.
+        unsafe { arena.deallocate(p.cast(), layout) };
+      }
+      let rep1 = arena.purge(PurgeMode::ToPool);
+      let rep2 = arena.purge(PurgeMode::ToPool);
+      assert_eq!(rep2.returned_to_pool_bytes(), 0);
+      assert!(rep1.returned_to_pool_bytes() <= target_pages * 65_536);
+
+      let st_post = arena.stats();
+      assert_eq!(st_post.region_live_allocs(), 0);
+      assert_eq!(st_post.slab().unwrap().empty_cached_pages(), 0);
+      assert_eq!(st_post.slab().unwrap().partial_pages(), 0);
+      assert_eq!(st_post.slab().unwrap().full_pages(), 0);
+      assert_eq!(st_post.pool().free_granules(), st_post.pool().granules());
+    }
+  }
 
   #[cfg(all(feature = "std", not(miri)))]
   {
@@ -876,7 +854,7 @@ fn asan_slab_uaf_and_redzone_overrun_negative_controls() {
     );
     let l32 = Layout::from_size_align(32, 8).unwrap();
     match mode.as_str() {
-      "freelist_uaf" => {
+      "uaf" => {
         let arena =
           LocalArena::<Classes<Pages4K<Slab>, Small4KClasses>>::try_new(opts).expect("asan slab");
         let blk = arena.allocate(l32).expect("alloc");
@@ -887,7 +865,7 @@ fn asan_slab_uaf_and_redzone_overrun_negative_controls() {
           let _ = core::hint::black_box(blk.cast::<u8>().as_ptr().read_volatile());
         }
       }
-      "freelist_overrun" => {
+      "overrun" => {
         let arena =
           LocalArena::<Classes<Pages4K<Slab>, Small4KClasses>>::try_new(opts).expect("asan slab");
         let first = arena.allocate(l32).expect("alloc first");
@@ -900,38 +878,13 @@ fn asan_slab_uaf_and_redzone_overrun_negative_controls() {
             .write_volatile(0xFF);
         }
       }
-      "bitmap_uaf" => {
-        let arena = LocalArena::<Bits<Classes<Pages4K<Slab>, Small4KClasses>>>::try_new(opts)
-          .expect("asan slab");
-        let blk = arena.allocate(l32).expect("alloc");
-        // SAFETY: Intentional negative control: read freed bitmap slot after poison.
-        unsafe {
-          blk.cast::<u8>().as_ptr().write_bytes(0x22, 32);
-          arena.deallocate(blk.cast(), l32);
-          let _ = core::hint::black_box(blk.cast::<u8>().as_ptr().read_volatile());
-        }
-      }
-      "bitmap_overrun" => {
-        let arena = LocalArena::<Bits<Classes<Pages4K<Slab>, Small4KClasses>>>::try_new(opts)
-          .expect("asan slab");
-        let first = arena.allocate(l32).expect("alloc first");
-        // SAFETY: Intentional negative control: write 1 byte before slot 0 into poisoned bitmap header.
-        unsafe {
-          first.cast::<u8>().byte_sub(1).as_ptr().write_volatile(0xEE);
-        }
-      }
       other => panic!("unknown slab ASan negative control mode: {other}"),
     }
     panic!("ASan slab negative control ({mode}) unexpectedly survived without ASan abort!");
   }
 
   let exe = std::env::current_exe().expect("current_exe");
-  for mode in [
-    "freelist_uaf",
-    "freelist_overrun",
-    "bitmap_uaf",
-    "bitmap_overrun",
-  ] {
+  for mode in ["uaf", "overrun"] {
     let out = std::process::Command::new(&exe)
       .args([
         "--exact",

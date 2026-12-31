@@ -23,7 +23,7 @@ use rarena_allocator::mem::{
 
 mod support;
 
-use support::config::{Bits, Detailed, Fallback, Pages4K, Reuse};
+use support::config::{Detailed, Fallback, Pages4K, Reuse};
 
 use tracing::{Event, Id, Metadata, Subscriber, span};
 
@@ -164,12 +164,12 @@ fn c9_zero_subscriber_calls_inside_mem_and_explicit_caller_export() {
     let _ = slab_fl.take_diagnostics();
     drop(slab_fl);
 
-    let slab_bm = LocalArena::<Bits<Slab>>::try_new(opts1).unwrap();
-    let pb = slab_bm.allocate_zeroed(l64).unwrap();
+    let slab_plain = LocalArena::<Slab>::try_new(opts1).unwrap();
+    let pb = slab_plain.allocate_zeroed(l64).unwrap();
     // SAFETY: pb is live with l64.
-    unsafe { slab_bm.deallocate(pb.cast(), l64) };
-    let _ = slab_bm.purge(PurgeMode::ToPool);
-    drop(slab_bm);
+    unsafe { slab_plain.deallocate(pb.cast(), l64) };
+    let _ = slab_plain.purge(PurgeMode::ToPool);
+    drop(slab_plain);
 
     let hyb_opts = Options::new()
       .with_memory(

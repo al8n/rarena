@@ -24,7 +24,7 @@ use rarena_allocator::mem::{
 
 mod support;
 
-use support::config::{Bits, Detailed, Pages4K};
+use support::config::{Detailed, Pages4K};
 
 /// The size of the arenas whose backing the thread-exit tests count. No other test uses it.
 const COUNTED_BACKING_BYTES: usize = 512 * 1024;
@@ -113,31 +113,17 @@ fn slab_forgotten_owned_heap_allocation_leaks_backing_safely() {
   );
   let l64 = Layout::from_size_align(64, 8).unwrap();
 
-  let fl = LocalArena::<Detailed<Slab>>::try_new(opts).expect("freelist try_new");
-  let pf = fl.allocate(l64).expect("alloc");
-  // SAFETY: pf is live over 0..64.
-  unsafe { pf.cast::<u8>().as_ptr().write_bytes(0xE9, 64) };
-  drop(fl);
+  let arena = LocalArena::<Detailed<Slab>>::try_new(opts).expect("try_new");
+  let block = arena.allocate(l64).expect("alloc");
+  // SAFETY: The block is live over 0..64.
+  unsafe { block.cast::<u8>().as_ptr().write_bytes(0xE9, 64) };
+  drop(arena);
   // SAFETY: LocalCell::drop leaked owned heap backing when !can_destroy().
   unsafe {
     assert!(
-      core::slice::from_raw_parts(pf.cast::<u8>().as_ptr(), 64)
+      core::slice::from_raw_parts(block.cast::<u8>().as_ptr(), 64)
         .iter()
         .all(|&b| b == 0xE9)
-    );
-  }
-
-  let bm = LocalArena::<Detailed<Bits<Slab>>>::try_new(opts).expect("bitmap try_new");
-  let pb = bm.allocate(l64).expect("alloc");
-  // SAFETY: pb is live over 0..64.
-  unsafe { pb.cast::<u8>().as_ptr().write_bytes(0xEA, 64) };
-  drop(bm);
-  // SAFETY: LocalCell::drop leaked owned heap backing when !can_destroy().
-  unsafe {
-    assert!(
-      core::slice::from_raw_parts(pb.cast::<u8>().as_ptr(), 64)
-        .iter()
-        .all(|&b| b == 0xEA)
     );
   }
 }
