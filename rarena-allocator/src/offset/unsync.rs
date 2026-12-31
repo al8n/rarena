@@ -1067,12 +1067,17 @@ impl Allocator for Arena<'_> {
   }
 }
 
+impl<'a> Borrows<'a> for Arena<'a> {}
+
 impl Arena<'_> {
   /// Truncates or grows the arena to `size` bytes, returning an error if read-only,
   /// if sibling clones or owned sub-bumps exist, or if the new capacity is invalid.
   ///
   /// If `size` is smaller than [`allocated`](Allocator::allocated), the arena is clamped to
   /// `allocated`. After an error the arena is what it was before, but its file can be longer.
+  ///
+  /// An arena [in a slice](Options::in_slice) does not move. It can have as much as there is in the
+  /// slice from its start on.
   ///
   /// `Error::Io` has the kind of an error of the system, and not its text. With the feature `memmap`,
   /// [`truncate`](Self::truncate) returns the text too. It names the limit if a lock was refused.
@@ -1100,7 +1105,7 @@ impl Arena<'_> {
           std::io::ErrorKind::OutOfMemory => Error::OutOfMemory { requested },
           std::io::ErrorKind::InvalidInput => Error::InsufficientSpace {
             requested,
-            available: memory.cap(),
+            available: memory.room(),
           },
           kind => Error::Io(kind),
         }

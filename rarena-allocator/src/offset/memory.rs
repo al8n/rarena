@@ -1,4 +1,9 @@
-use core::{marker::PhantomData, mem, ptr, slice};
+use core::{
+  marker::PhantomData,
+  mem::{self, MaybeUninit},
+  ptr::{self, NonNull},
+  slice,
+};
 
 #[cfg(all(not(feature = "std"), not(test)))]
 use std::boxed::Box;
@@ -11,6 +16,7 @@ use super::pages::{AnonMap, LOCK_ON_WINDOWS, lock, settle_file, unlock, unsuppor
 use super::{
   common::*,
   freelist::SegregatedIndex,
+  pages::touch_and_keep,
   sealed::{GenerationCounter, HeaderV0Ops, HeaderV1Ops, PathRefCounter, RefCounter},
   *,
 };
@@ -26,6 +32,11 @@ pub(crate) enum HeaderStorage<H0, H1> {
 enum MemoryBackend<P: PathRefCounter> {
   #[allow(dead_code)]
   Vec(AlignedVec, PhantomData<P>),
+  /// A slice that somebody has lent. The arena does not move in it, and nobody frees it here.
+  Borrowed {
+    /// How many bytes there are from the start of the arena on. Its capacity can be less.
+    whole: u32,
+  },
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   MmapMut {
     path: P,
@@ -73,6 +84,36 @@ pub(crate) struct Memory<R, P: PathRefCounter, H0, H1, G> {
   max_retries: u8,
   zeroed: bool,
   prefault: PreFault,
+}
+
+/// Readies more of a lent slice for the arena at `start`, which has `held` bytes of it and gets
+/// `size`: full of zeros if it wants that. Otherwise no byte changes, and the pages of the first
+/// `resident` bytes of the arena are brought into RAM.
+///
+/// Returns `None` if there is no memory for these pages.
+///
+/// # Safety
+/// `[start + held..start + size)` is valid for reads and writes, and nobody uses it.
+unsafe fn take_lent(
+  start: *mut u8,
+  held: usize,
+  size: usize,
+  zeroed: bool,
+  resident: usize,
+) -> Option<()> {
+  if size <= held {
+    return Some(());
+  }
+  // SAFETY: Both stay in the range of the caller.
+  unsafe {
+    let new = start.add(held);
+    if zeroed {
+      // This brings the pages in, too.
+      new.write_bytes(0, size - held);
+      return Some(());
+    }
+    touch_and_keep(new, resident.min(size).saturating_sub(held)).ok()
+  }
 }
 
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -906,7 +947,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     let Ok(size_u32) = u32::try_from(size) else {
       return Err(Error::InsufficientSpace {
         requested: u32::MAX,
-        available: self.cap,
+        available: self.room(),
       });
     };
     if size < self.data_offset {
@@ -930,10 +971,26 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
           self.ptr = ptr;
         }
         *aligned_vec = new;
-        self.cap = size_u32;
-        self.generation.bump();
+      }
+      MemoryBackend::Borrowed { whole } => {
+        if size_u32 > *whole {
+          return Err(Error::InsufficientSpace {
+            requested: size_u32,
+            available: *whole,
+          });
+        }
+        let resident = bounded_prefault_end(self.data_offset, self.prefault, size);
+        // SAFETY: `size <= whole`, and the slice is there for this arena alone. Nothing in use lies
+        // behind its capacity.
+        unsafe { take_lent(self.ptr, self.cap as usize, size, self.zeroed, resident) }.ok_or(
+          Error::OutOfMemory {
+            requested: size_u32,
+          },
+        )?;
       }
     }
+    self.cap = size_u32;
+    self.generation.bump();
     Ok(())
   }
 
@@ -957,6 +1014,18 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
           self.ptr = ptr;
         }
         *aligned_vec = new;
+      }
+      MemoryBackend::Borrowed { whole } => {
+        if size_u32 > *whole {
+          return Err(invalid_input(format!(
+            "the slice has room for an arena of {whole} bytes"
+          )));
+        }
+        let resident = bounded_prefault_end(data_offset, self.prefault, size);
+        // SAFETY: `size <= whole`, and the slice is there for this arena alone. Nothing in use lies
+        // behind its capacity.
+        unsafe { take_lent(self.ptr, self.cap as usize, size, zeroed, resident) }
+          .ok_or(std::io::ErrorKind::OutOfMemory)?;
       }
       MemoryBackend::MmapMut {
         buf,
@@ -1090,31 +1159,111 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     }
   }
 
+  /// The greatest capacity that the memory of the arena has room for.
+  #[inline]
+  pub(crate) const fn room(&self) -> u32 {
+    match self.backend {
+      MemoryBackend::Borrowed { whole } => whole,
+      _ => self.cap,
+    }
+  }
+
   pub(crate) fn alloc(opts: Options) -> Result<Self, Error> {
+    let alignment = Self::alignment(&opts)?;
+    let cap = opts.capacity();
+    let offsets = Self::offsets(&opts, cap)?;
+    let resident = bounded_prefault_end(offsets.1, opts.prefault(), cap as usize);
+    let mut vec = AlignedVec::try_new(cap as usize, alignment, opts.zeroed(), resident)
+      .ok_or(Error::OutOfMemory { requested: cap })?;
+    let ptr = vec.as_mut_ptr();
+    let backend = MemoryBackend::Vec(vec, PhantomData);
+    // SAFETY: The block begins at a multiple of `alignment` and has `cap` bytes, which are zeros if
+    // the options say so. It goes with the arena, and nobody else knows it.
+    Ok(unsafe { Self::new_at(ptr, cap, offsets, &opts, backend) })
+  }
+
+  /// Makes an arena in a slice that somebody has lent.
+  ///
+  /// # Safety
+  /// `memory` comes from a `&mut` to the slice, and nobody uses the slice in another way for as long
+  /// as the arena lives.
+  pub(crate) unsafe fn in_slice(
+    memory: NonNull<[MaybeUninit<u8>]>,
+    opts: Options,
+  ) -> Result<Self, Error> {
+    let alignment = Self::alignment(&opts)?;
+    let start = memory.cast::<u8>();
+    let lead = start.addr().get().wrapping_neg() & (alignment - 1);
+    let whole = memory.len().saturating_sub(lead);
+    // An offset has 32 bits.
+    let whole = u32::try_from(whole).unwrap_or(u32::MAX);
+    let cap = opts.capacity.unwrap_or(whole);
+    if cap > whole {
+      return Err(Error::InsufficientSpace {
+        requested: cap,
+        available: whole,
+      });
+    }
+    let offsets = Self::offsets(&opts, cap)?;
+    let resident = bounded_prefault_end(offsets.1, opts.prefault(), cap as usize);
+
+    // SAFETY: `whole` is not 0, because the arena has a byte of its own at least. So it is what the
+    // slice has behind `lead`, or less, and the caller has the slice for this arena alone.
+    unsafe {
+      let ptr = start.as_ptr().add(lead);
+      take_lent(ptr, 0, cap as usize, opts.zeroed(), resident)
+        .ok_or(Error::OutOfMemory { requested: cap })?;
+      let backend = MemoryBackend::Borrowed { whole };
+      Ok(Self::new_at(ptr, cap, offsets, &opts, backend))
+    }
+  }
+
+  /// How an arena on the heap or in a slice is aligned: a power of two, and 8 at least. These have
+  /// neither locks nor huge pages.
+  fn alignment(opts: &Options) -> Result<usize, Error> {
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     if opts.mlock() || opts.insists_on_huge_pages() {
       return Err(Error::Io(std::io::ErrorKind::Unsupported));
     }
-
-    let vec_cap = opts.capacity();
-    let version = opts.format_version();
-    let hdr_align = match version {
+    let header = match opts.format_version() {
       FormatVersion::V0 => mem::align_of::<H0>(),
       FormatVersion::V1 => mem::align_of::<H1>(),
     };
-    let alignment = opts.maximum_alignment().max(hdr_align).max(8);
+    Ok(opts.maximum_alignment().max(header).max(8))
+  }
+
+  /// Where the header and the blocks of such an arena begin, if `cap` bytes hold its own data.
+  fn offsets(opts: &Options, cap: u32) -> Result<(usize, usize), Error> {
+    let reserved = opts.reserved() as usize;
+    check_capacity_for_version::<H0, H1>(
+      reserved,
+      opts.unify(),
+      opts.format_version(),
+      cap as usize,
+    )
+  }
+
+  /// Makes such an arena in the `cap` bytes from `ptr` on, and writes its own data to the first of
+  /// them.
+  ///
+  /// # Safety
+  /// - `ptr` is a multiple of [`alignment`](Self::alignment). The bytes are valid for reads and
+  ///   writes for as long as `backend` lives, and nobody else uses them.
+  /// - They are zeros if `opts` say so.
+  /// - The offsets are those that [`offsets`](Self::offsets) returns for `cap`.
+  unsafe fn new_at(
+    ptr: *mut u8,
+    cap: u32,
+    (header_offset, data_offset): (usize, usize),
+    opts: &Options,
+    backend: MemoryBackend<PR>,
+  ) -> Self {
+    let version = opts.format_version();
     let min_segment_size = opts.minimum_segment_size();
     let unify = opts.unify();
     let reserved = opts.reserved() as usize;
-    let (header_offset, data_offset) =
-      check_capacity_for_version::<H0, H1>(reserved, unify, version, vec_cap as usize)?;
 
-    let resident = bounded_prefault_end(data_offset, opts.prefault(), vec_cap as usize);
-    let mut vec = AlignedVec::try_new(vec_cap as usize, alignment, opts.zeroed(), resident)
-      .ok_or(Error::OutOfMemory { requested: vec_cap })?;
-    let ptr = vec.as_mut_ptr();
-
-    // SAFETY: `data_offset <= vec.cap` and `header_offset` is aligned for the chosen header type.
+    // SAFETY: `data_offset <= cap` and `header_offset` is aligned for the chosen header type.
     let header_storage = unsafe {
       if !opts.zeroed() {
         // Zero the full `[0..data_offset)` prefix so reserved bytes, padding, and non-unified
@@ -1158,19 +1307,19 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
 
     let segregated_index = Self::init_segregated_index(version, opts.freelist(), false);
 
-    Ok(Self {
+    Self {
       refs: R::new(1),
       generation: G::new(1),
       #[cfg(target_has_atomic = "64")]
       freelist_locked: crossbeam_utils::CachePadded::new(AtomicBool::new(false)),
       reserved,
-      cap: vec_cap,
+      cap,
       data_offset,
       header_offset,
       flag: MemoryFlags::empty(),
       header_storage,
       ptr,
-      backend: MemoryBackend::Vec(vec, PhantomData),
+      backend,
       segregated_index,
       format_version: version,
       effective_page_align_cap: u32::MAX,
@@ -1182,7 +1331,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
       max_retries: opts.maximum_retries(),
       zeroed: opts.zeroed(),
       prefault: opts.prefault(),
-    })
+    }
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -1805,8 +1954,15 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     if cfg!(windows) {
       return Err(unsupported(LOCK_ON_WINDOWS));
     }
-    if matches!(self.backend, MemoryBackend::Vec(..)) {
-      return Err(unsupported("an arena on the heap cannot be locked in RAM"));
+    // These two share their first and their last page with others.
+    match self.backend {
+      MemoryBackend::Vec(..) => {
+        return Err(unsupported("an arena on the heap cannot be locked in RAM"));
+      }
+      MemoryBackend::Borrowed { .. } => {
+        return Err(unsupported("an arena in a slice cannot be locked in RAM"));
+      }
+      _ => {}
     }
     let cap = self.cap as usize;
     if offset.checked_add(len).is_none_or(|end| end > cap) {
