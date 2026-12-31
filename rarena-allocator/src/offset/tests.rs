@@ -2,6 +2,11 @@ use core::fmt::Debug;
 
 use super::*;
 
+#[path = "../../tests/support/place.rs"]
+pub(crate) mod place;
+
+use place::{AllocIn, Place, every_kind, in_slices};
+
 pub(crate) const RESERVED: u32 = 5;
 pub(crate) const DEFAULT_ARENA_OPTIONS: Options = Options::new().with_capacity(1024);
 
@@ -11,6 +16,26 @@ pub(crate) fn run(f: impl Fn() + Send + Sync + 'static) {
 
   #[cfg(all(loom, test))]
   loom::model(f);
+}
+
+/// Runs `suite` with arenas on the heap, and in slices with each format and each layout.
+pub(crate) fn everywhere(suite: impl Fn(Place<'_>) + Send + Sync + 'static) {
+  run_in(every_kind(DEFAULT_ARENA_OPTIONS), suite);
+}
+
+/// Runs `suite`, which chooses the format and the layout, with arenas on the heap and in slices.
+pub(crate) fn in_both_places(suite: impl Fn(Place<'_>) + Send + Sync + 'static) {
+  run_in([DEFAULT_ARENA_OPTIONS], suite);
+}
+
+fn run_in<const N: usize>(slices: [Options; N], suite: impl Fn(Place<'_>) + Send + Sync + 'static) {
+  let suite = std::sync::Arc::new(suite);
+  let on_the_heap = suite.clone();
+  run(move || on_the_heap(Place::heap(DEFAULT_ARENA_OPTIONS)));
+  for options in slices {
+    let suite = suite.clone();
+    run(move || in_slices(options, &*suite));
+  }
 }
 
 #[cfg(all(loom, test))]
@@ -32,12 +57,16 @@ macro_rules! common_unit_tests {
 
     #[test]
     fn test_construct_with_small_capacity_vec() {
-      $crate::offset::tests::run(|| $crate::offset::tests::small_capacity_vec::<$ty>(false));
+      $crate::offset::tests::in_both_places(|place| {
+        $crate::offset::tests::small_capacity_vec::<$ty>(place, false)
+      });
     }
 
     #[test]
     fn test_construct_with_small_capacity_vec_unify() {
-      $crate::offset::tests::run(|| $crate::offset::tests::small_capacity_vec::<$ty>(true));
+      $crate::offset::tests::in_both_places(|place| {
+        $crate::offset::tests::small_capacity_vec::<$ty>(place, true)
+      });
     }
 
     #[test]
@@ -68,12 +97,8 @@ macro_rules! common_unit_tests {
 
     #[test]
     fn alloc_bytes_vec() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::alloc_bytes(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
-            .alloc::<$ty>()
-            .unwrap(),
-        )
+      $crate::offset::tests::everywhere(|place| {
+        $crate::offset::tests::alloc_bytes(place.options().alloc_in::<$ty>(place).unwrap())
       });
     }
 
@@ -136,11 +161,9 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn alloc_offset_and_size_vec() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::alloc_offset_and_size(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
-            .alloc::<$ty>()
-            .unwrap(),
+          place.options().alloc_in::<$ty>(place).unwrap(),
         );
       });
     }
@@ -218,12 +241,8 @@ macro_rules! common_unit_tests {
 
     #[test]
     fn alloc_heap_vec() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::alloc_heap(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
-            .alloc::<$ty>()
-            .unwrap(),
-        );
+      $crate::offset::tests::everywhere(|place| {
+        $crate::offset::tests::alloc_heap(place.options().alloc_in::<$ty>(place).unwrap());
       });
     }
 
@@ -285,12 +304,8 @@ macro_rules! common_unit_tests {
 
     #[test]
     fn alloc_inlined_vec() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::alloc_inlined(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
-            .alloc::<$ty>()
-            .unwrap(),
-        );
+      $crate::offset::tests::everywhere(|place| {
+        $crate::offset::tests::alloc_inlined(place.options().alloc_in::<$ty>(place).unwrap());
       });
     }
 
@@ -352,12 +367,8 @@ macro_rules! common_unit_tests {
 
     #[test]
     fn alloc_zst_vec() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::alloc_zst(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
-            .alloc::<$ty>()
-            .unwrap(),
-        );
+      $crate::offset::tests::everywhere(|place| {
+        $crate::offset::tests::alloc_zst(place.options().alloc_in::<$ty>(place).unwrap());
       });
     }
 
@@ -419,12 +430,8 @@ macro_rules! common_unit_tests {
 
     #[test]
     fn carefully_alloc() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::carefully_alloc(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
-            .alloc::<$ty>()
-            .unwrap(),
-        );
+      $crate::offset::tests::everywhere(|place| {
+        $crate::offset::tests::carefully_alloc(place.options().alloc_in::<$ty>(place).unwrap());
       });
     }
 
@@ -488,14 +495,15 @@ macro_rules! common_unit_tests {
     #[cfg(not(all(loom, test)))]
     #[cfg_attr(miri, ignore)]
     fn checksum() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         use core::hash::{BuildHasher, BuildHasherDefault, Hasher};
         use rand::RngExt;
 
-        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+        let arena = place
+          .options()
           .with_reserved(0)
           .with_capacity(1024 * 1024 * 10)
-          .alloc::<$ty>()
+          .alloc_in::<$ty>(place)
           .unwrap();
         let mut buf = arena.alloc_bytes((arena.page_size() * 2) as u32).unwrap();
         buf.set_len(arena.page_size() * 2);
@@ -518,14 +526,15 @@ macro_rules! common_unit_tests {
     #[cfg(not(all(loom, test)))]
     #[cfg_attr(miri, ignore)]
     fn checksum_with_reserved() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         use core::hash::{BuildHasher, BuildHasherDefault, Hasher};
         use rand::RngExt;
 
-        let arena = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+        let arena = place
+          .options()
           .with_reserved(5)
           .with_capacity(1024 * 1024 * 10)
-          .alloc::<$ty>()
+          .alloc_in::<$ty>(place)
           .unwrap();
         let mut buf = arena.alloc_bytes((arena.page_size() * 2) as u32).unwrap();
 
@@ -548,7 +557,7 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn checksum_fresh_unified_arena() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::in_both_places(|place| {
         use core::hash::{BuildHasher, BuildHasherDefault, Hasher};
 
         struct Fnv1a(u64);
@@ -585,7 +594,7 @@ macro_rules! common_unit_tests {
               .with_unify(true)
               .with_format_version(version)
               .with_capacity(1024)
-              .alloc::<$ty>()
+              .alloc_in::<$ty>(place)
               .unwrap();
             let cks = BuildHasherDefault::<Fnv1a>::default();
             // SAFETY: `arena` is uniquely held on this thread, unified header bytes are fully
@@ -674,73 +683,95 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn freelist_byte_extents() {
-      $crate::offset::tests::reuse::bytes::<$ty>();
+      $crate::offset::tests::in_both_places(|place| {
+        $crate::offset::tests::reuse::bytes::<$ty>(place)
+      });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn aligned_writes_use_visible_range() {
-      $crate::offset::tests::reuse::aligned_writes::<$ty>();
+      $crate::offset::tests::in_both_places(|place| {
+        $crate::offset::tests::reuse::aligned_writes::<$ty>(place)
+      });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn over_aligned_zst_bytes_and_writes() {
-      $crate::offset::tests::reuse::aligned_zst::<$ty>();
+      $crate::offset::tests::in_both_places(|place| {
+        $crate::offset::tests::reuse::aligned_zst::<$ty>(place)
+      });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn exact_fit_aligned_freelist_allocation() {
-      $crate::offset::tests::reuse::exact_fit_aligned::<$ty>();
+      $crate::offset::tests::in_both_places(|place| {
+        $crate::offset::tests::reuse::exact_fit_aligned::<$ty>(place)
+      });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn rewind_prunes_reclaimed_freelist_nodes() {
-      $crate::offset::tests::reuse::rewind_prunes_freelist::<$ty>();
+      $crate::offset::tests::in_both_places(|place| {
+        $crate::offset::tests::reuse::rewind_prunes_freelist::<$ty>(place)
+      });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn discarded_counter_saturates_at_u32_max() {
-      $crate::offset::tests::reuse::discarded_saturates_at_u32_max::<$ty>();
+      $crate::offset::tests::in_both_places(|place| {
+        $crate::offset::tests::reuse::discarded_saturates_at_u32_max::<$ty>(place)
+      });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn overflowing_reserved_prefix_is_rejected() {
-      $crate::offset::tests::reuse::rejects_overflowing_reserved_prefix::<$ty>();
+      $crate::offset::tests::in_both_places(|place| {
+        $crate::offset::tests::reuse::rejects_overflowing_reserved_prefix::<$ty>(place)
+      });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn uninitialized_freelist_reuse_is_valid() {
-      $crate::offset::tests::reuse::uninitialized_freelist_reuse::<$ty>();
+      $crate::offset::tests::in_both_places(|place| {
+        $crate::offset::tests::reuse::uninitialized_freelist_reuse::<$ty>(place)
+      });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn zeroed_after_bump_rollback() {
-      $crate::offset::tests::reuse::bump::<$ty>();
+      $crate::offset::tests::in_both_places(|place| {
+        $crate::offset::tests::reuse::bump::<$ty>(place)
+      });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn aligned_bytes_overflow_preserves_arena() {
-      $crate::offset::tests::reuse::overflow::<$ty>();
+      $crate::offset::tests::in_both_places(|place| {
+        $crate::offset::tests::reuse::overflow::<$ty>(place)
+      });
     }
 
     #[test]
     #[cfg(all(feature = "allocator_api2", not(all(loom, test))))]
     fn allocator_api2_skips_freelist_node() {
-      $crate::offset::tests::reuse::api2::<$ty>();
+      $crate::offset::tests::in_both_places(|place| {
+        $crate::offset::tests::reuse::api2::<$ty>(place)
+      });
     }
 
     #[test]
     #[cfg(not(all(loom, test)))]
     fn freelist_discarded_accounts_for_alignment_padding_and_split() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::in_both_places(|place| {
         for (unify, freelist) in [
           (false, $crate::offset::Freelist::Optimistic),
           (false, $crate::offset::Freelist::Pessimistic),
@@ -752,7 +783,7 @@ macro_rules! common_unit_tests {
             .with_unify(unify)
             .with_format_version($crate::offset::FormatVersion::V0)
             .with_freelist(freelist)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap();
           assert_eq!(arena.data_offset(), if unify { 32 } else { 1 });
 
@@ -813,11 +844,16 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn check_data_offset_vec() {
-      $crate::offset::tests::run(|| {
-        let opts = $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+      $crate::offset::tests::everywhere(|place| {
+        let opts = place
+          .options()
           .with_reserved($crate::offset::tests::RESERVED);
-        let data_offset = opts.data_offset::<$ty>();
-        $crate::offset::tests::check_data_offset(opts.alloc::<$ty>().unwrap(), data_offset);
+        let data_offset = if opts.unify() {
+          opts.data_offset_unify::<$ty>()
+        } else {
+          opts.data_offset::<$ty>()
+        };
+        $crate::offset::tests::check_data_offset(opts.alloc_in::<$ty>(place).unwrap(), data_offset);
       });
     }
 
@@ -895,12 +931,8 @@ macro_rules! common_unit_tests {
     #[cfg(all(not(all(loom, test)), feature = "std"))]
     #[test]
     fn discard_freelist_vec() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::discard_freelist(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
-            .alloc::<$ty>()
-            .unwrap(),
-        );
+      $crate::offset::tests::everywhere(|place| {
+        $crate::offset::tests::discard_freelist(place.options().alloc_in::<$ty>(place).unwrap());
       });
     }
 
@@ -1006,11 +1038,12 @@ macro_rules! common_unit_tests {
 
     #[test]
     fn with_reserved_vec() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::with_reserved(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_reserved($crate::offset::tests::RESERVED)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1084,11 +1117,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn allocate_slow_path_optimistic_vec() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::allocate_slow_path(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_freelist($crate::offset::Freelist::Optimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
         );
@@ -1186,11 +1220,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_read_write() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::bytes_read_write(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1199,11 +1234,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_owned() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::bytes_owned(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1212,11 +1248,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_allocator_getters() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::allocator_getters(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1225,12 +1262,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_allocator_properties() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::allocator_properties(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
             .with_zeroed(true)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1239,11 +1277,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_owned_bytes() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::alloc_owned_bytes(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1252,11 +1291,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_object_owned() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::object_owned(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1265,11 +1305,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_arena_clear() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::arena_clear(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1278,11 +1319,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_arena_rewind() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::arena_rewind(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1291,11 +1333,9 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_insufficient_space() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::alloc_insufficient_space(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
-            .alloc::<$ty>()
-            .unwrap(),
+          place.options().alloc_in::<$ty>(place).unwrap(),
         );
       });
     }
@@ -1303,11 +1343,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_set_len() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::bytes_set_len(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1372,11 +1413,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_dealloc_paths() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::dealloc_paths(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1385,12 +1427,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_dealloc_with_freelist_optimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::dealloc_with_freelist(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
             .with_freelist($crate::offset::Freelist::Optimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1399,12 +1442,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_dealloc_with_freelist_pessimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::dealloc_with_freelist(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
             .with_freelist($crate::offset::Freelist::Pessimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1413,11 +1457,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_rewind_all_positions() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::rewind_all_positions(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1426,11 +1471,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::alloc_aligned(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1439,11 +1485,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(all(not(all(loom, test)), feature = "std"))]
     fn test_bytes_write_io() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::bytes_write_io(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1452,12 +1499,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_dealloc_freelist_none() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::dealloc_freelist_none(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
             .with_freelist($crate::offset::Freelist::None)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1494,11 +1542,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_write_methods() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::bytes_write_methods(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1507,11 +1556,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_allocator_leb128() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::allocator_leb128(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1534,12 +1584,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_dealloc_interleaved_optimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::dealloc_interleaved(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(8192)
             .with_freelist($crate::offset::Freelist::Optimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1548,12 +1599,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_dealloc_interleaved_pessimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::dealloc_interleaved(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(8192)
             .with_freelist($crate::offset::Freelist::Pessimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1562,12 +1614,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned_slow_path_optimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::alloc_aligned_slow_path(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(1024)
             .with_freelist($crate::offset::Freelist::Optimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
         );
@@ -1577,12 +1630,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned_slow_path_pessimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::alloc_aligned_slow_path(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(1024)
             .with_freelist($crate::offset::Freelist::Pessimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
         );
@@ -1606,11 +1660,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_debug_and_clone() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::debug_and_clone(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1627,11 +1682,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_owned_detach_and_drop() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::bytes_owned_detach_and_drop(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1640,12 +1696,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_reserved_bytes_zero() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::reserved_bytes_zero(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
             .with_reserved(0)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1654,11 +1711,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_get_bytes_and_pointers() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::get_bytes_and_pointers(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1667,11 +1725,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_set_minimum_segment_size() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::set_minimum_segment_size(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1680,12 +1739,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_in_slow_path_optimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::alloc_in_slow_path(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(1024)
             .with_freelist($crate::offset::Freelist::Optimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
         );
@@ -1695,12 +1755,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_in_slow_path_pessimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::alloc_in_slow_path(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(1024)
             .with_freelist($crate::offset::Freelist::Pessimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
         );
@@ -1724,11 +1785,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_slice_operations() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::bytes_slice_operations(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1737,11 +1799,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_align_and_put() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::bytes_align_and_put(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1750,11 +1813,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_refmut_write_read() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::refmut_write_read(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1763,11 +1827,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_leb128() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::bytes_leb128(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1792,12 +1857,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_reserved_slice_operations() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::reserved_slice_operations(
-          Options::new()
+          place
+            .options()
             .with_capacity(4096)
             .with_reserved(16)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1806,11 +1872,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_owned_write_io() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::bytes_owned_write_io(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1832,11 +1899,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_read_write_more() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::bytes_read_write_more(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1858,12 +1926,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_arena_remaining_and_data() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::arena_remaining_and_data(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
             .with_zeroed(true)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1872,11 +1941,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_object_ref_mut() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::object_ref_mut(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1885,12 +1955,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_allocate_slow_path_multiple_rounds() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::allocate_slow_path_multiple_rounds(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(2048)
             .with_freelist($crate::offset::Freelist::Optimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
         );
@@ -1900,12 +1971,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_allocate_slow_path_multiple_rounds_pessimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::allocate_slow_path_multiple_rounds(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(2048)
             .with_freelist($crate::offset::Freelist::Pessimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
         );
@@ -1928,12 +2000,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_dealloc_many_segments() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::dealloc_many_segments(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(8192)
             .with_freelist($crate::offset::Freelist::Optimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1942,12 +2015,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_dealloc_many_segments_pessimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::dealloc_many_segments(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(8192)
             .with_freelist($crate::offset::Freelist::Pessimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1956,11 +2030,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_i8_operations() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::bytes_i8_operations(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -1969,11 +2044,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_set_len_edge_cases() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::bytes_set_len_edge_cases(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2010,12 +2086,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned_in_slow_path_opt() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::alloc_aligned_in_slow_path(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(2048)
             .with_freelist($crate::offset::Freelist::Optimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
         );
@@ -2025,12 +2102,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned_in_slow_path_pes() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::alloc_aligned_in_slow_path(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(2048)
             .with_freelist($crate::offset::Freelist::Pessimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
         );
@@ -2040,12 +2118,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_type_in_slow_path_opt() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::alloc_type_in_slow_path(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(2048)
             .with_freelist($crate::offset::Freelist::Optimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
         );
@@ -2055,12 +2134,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_type_in_slow_path_pes() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::alloc_type_in_slow_path(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(2048)
             .with_freelist($crate::offset::Freelist::Pessimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
         );
@@ -2070,12 +2150,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_discard_freelist_operations_optimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::discard_freelist_operations(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(8192)
             .with_freelist($crate::offset::Freelist::Optimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2084,12 +2165,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_discard_freelist_operations_pessimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::discard_freelist_operations(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(8192)
             .with_freelist($crate::offset::Freelist::Pessimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2098,12 +2180,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned_bytes_error_path() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::alloc_aligned_bytes_error_path(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
             .with_freelist($crate::offset::Freelist::None)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2112,11 +2195,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn allocate_slow_path_pessimistic_vec() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::allocate_slow_path(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_freelist($crate::offset::Freelist::Pessimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
           MAX_SEGMENT_NODE_SIZE,
         );
@@ -2206,12 +2290,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_slow_path_with_remainder_optimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::slow_path_with_remainder(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(8192)
             .with_freelist($crate::offset::Freelist::Optimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2220,12 +2305,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_slow_path_with_remainder_pessimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::slow_path_with_remainder(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(8192)
             .with_freelist($crate::offset::Freelist::Pessimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2234,12 +2320,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_dealloc_tiny_segments_optimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::dealloc_tiny_segments(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
             .with_freelist($crate::offset::Freelist::Optimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2248,12 +2335,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_dealloc_tiny_segments_pessimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::dealloc_tiny_segments(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
             .with_freelist($crate::offset::Freelist::Pessimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2262,12 +2350,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_type_slow_path_with_freelist_optimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::alloc_type_slow_path_with_freelist(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(8192)
             .with_freelist($crate::offset::Freelist::Optimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2276,12 +2365,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_type_slow_path_with_freelist_pessimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::alloc_type_slow_path_with_freelist(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(8192)
             .with_freelist($crate::offset::Freelist::Pessimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2290,11 +2380,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(all(not(all(loom, test)), feature = "std"))]
     fn test_error_display_formats() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::error_display_formats::<$ty>(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2303,11 +2394,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_zst_operations() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::alloc_zst_operations(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2316,12 +2408,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_segment_debug_and_list_ops_optimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::segment_debug_and_list_ops(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(8192)
             .with_freelist($crate::offset::Freelist::Optimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2330,12 +2423,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_segment_debug_and_list_ops_pessimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::segment_debug_and_list_ops(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(8192)
             .with_freelist($crate::offset::Freelist::Pessimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2344,11 +2438,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_leb128_unchecked() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::bytes_leb128_unchecked(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2357,11 +2452,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_align_to_error() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::bytes_align_to_error(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2370,11 +2466,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_owned_operations() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::bytes_owned_operations(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2397,11 +2494,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_object_zst_alloc() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::object_zst_alloc(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2410,11 +2508,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_object_owned_detach() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::object_owned_detach(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2423,11 +2522,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_allocator_is_methods() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::allocator_is_methods(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2502,12 +2602,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned_freelist_slow_path_optimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::alloc_aligned_freelist_slow_path(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(8192)
             .with_freelist($crate::offset::Freelist::Optimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2516,12 +2617,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_aligned_freelist_slow_path_pessimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::alloc_aligned_freelist_slow_path(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(8192)
             .with_freelist($crate::offset::Freelist::Pessimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2530,12 +2632,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_typed_slow_path_optimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::alloc_typed_slow_path(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(8192)
             .with_freelist($crate::offset::Freelist::Optimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2544,12 +2647,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_alloc_typed_slow_path_pessimistic() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::alloc_typed_slow_path(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(8192)
             .with_freelist($crate::offset::Freelist::Pessimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2558,12 +2662,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_segment_node_debug() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::segment_node_debug(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
             .with_freelist($crate::offset::Freelist::Optimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2586,11 +2691,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_rewind_operations() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::rewind_operations(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2599,11 +2705,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_allocator_offset_method() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::allocator_offset_method(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2612,12 +2719,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_reserved_and_clear_ops() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::reserved_and_clear_ops(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
             .with_reserved(16)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2626,12 +2734,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_dealloc_no_freelist() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::dealloc_no_freelist(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
             .with_freelist($crate::offset::Freelist::None)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2668,11 +2777,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(all(feature = "std", not(all(loom, test))))]
     fn test_bytes_write_trait_flush() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::bytes_write_trait_flush(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2681,12 +2791,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_allocator_unify_check() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::in_both_places(|place| {
         $crate::offset::tests::allocator_unify_check(
           $crate::offset::tests::DEFAULT_ARENA_OPTIONS
             .with_capacity(4096)
             .with_unify(true)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2695,12 +2805,8 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_bytes_owned_zst_vec() {
-      $crate::offset::tests::run(|| {
-        $crate::offset::tests::bytes_owned_zst(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
-            .alloc::<$ty>()
-            .unwrap(),
-        );
+      $crate::offset::tests::everywhere(|place| {
+        $crate::offset::tests::bytes_owned_zst(place.options().alloc_in::<$ty>(place).unwrap());
       });
     }
 
@@ -2777,12 +2883,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_slow_path_pessimistic_multi_segment() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::slow_path_pessimistic_multi_segment(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(8192)
             .with_freelist(crate::offset::Freelist::Pessimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2791,12 +2898,13 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(not(all(loom, test)))]
     fn test_slow_path_optimistic_split_segment() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::slow_path_optimistic_split_segment(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(8192)
             .with_freelist(crate::offset::Freelist::Optimistic)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2833,11 +2941,12 @@ macro_rules! common_unit_tests {
     #[test]
     #[cfg(all(feature = "std", not(all(loom, test))))]
     fn test_bytes_owned_write_flush() {
-      $crate::offset::tests::run(|| {
+      $crate::offset::tests::everywhere(|place| {
         $crate::offset::tests::bytes_owned_write_flush(
-          $crate::offset::tests::DEFAULT_ARENA_OPTIONS
+          place
+            .options()
             .with_capacity(4096)
-            .alloc::<$ty>()
+            .alloc_in::<$ty>(place)
             .unwrap(),
         );
       });
@@ -2901,12 +3010,12 @@ macro_rules! common_unit_tests {
   };
 }
 
-pub(crate) fn small_capacity_vec<A: Allocator + Debug>(unify: bool) {
+pub(crate) fn small_capacity_vec<'m, A: Borrows<'m> + Debug>(place: Place<'m>, unify: bool) {
   if !unify {
     let e = Options::new()
       .with_capacity(0)
       .with_unify(unify)
-      .alloc::<A>()
+      .alloc_in::<A>(place)
       .unwrap_err();
     assert!(matches!(e, Error::InsufficientSpace { available: 0, .. }));
 
@@ -2914,7 +3023,7 @@ pub(crate) fn small_capacity_vec<A: Allocator + Debug>(unify: bool) {
       Options::new()
         .with_capacity(1)
         .with_unify(unify)
-        .alloc::<A>()
+        .alloc_in::<A>(place)
         .is_ok()
     );
 
@@ -2922,14 +3031,14 @@ pub(crate) fn small_capacity_vec<A: Allocator + Debug>(unify: bool) {
       .with_capacity(40)
       .with_unify(unify)
       .with_reserved(40)
-      .alloc::<A>()
+      .alloc_in::<A>(place)
       .unwrap_err();
     assert!(matches!(e, Error::InsufficientSpace { available: 40, .. }));
   } else {
     let e = Options::new()
       .with_capacity(1)
       .with_unify(true)
-      .alloc::<A>()
+      .alloc_in::<A>(place)
       .unwrap_err();
     assert!(matches!(e, Error::InsufficientSpace { available: 1, .. }));
 
@@ -2937,7 +3046,7 @@ pub(crate) fn small_capacity_vec<A: Allocator + Debug>(unify: bool) {
       .with_capacity(40)
       .with_reserved(40)
       .with_unify(true)
-      .alloc::<A>()
+      .alloc_in::<A>(place)
       .unwrap_err();
     assert!(matches!(e, Error::InsufficientSpace { available: 40, .. }));
   }
@@ -3143,11 +3252,18 @@ pub(crate) mod reuse {
     }
   }
 
-  fn check_segment<A: Allocator, T: Copy + Default>(freelist: Freelist, request: Request) {
+  fn check_segment<'m, A: Borrows<'m>, T: Copy + Default>(
+    place: Place<'m>,
+    freelist: Freelist,
+    request: Request,
+  ) {
     let padding = DATA.next_multiple_of(mem::align_of::<T>()) - DATA;
     let reservation = padding + mem::size_of::<T>() + request.extra();
     for split in [false, true] {
-      let arena = OPTIONS.with_freelist(freelist).alloc::<A>().unwrap();
+      let arena = OPTIONS
+        .with_freelist(freelist)
+        .alloc_in::<A>(place)
+        .unwrap();
       // Five dirty bytes cannot hold a node. A larger suffix must be split.
       let available = reservation + if split { 64 } else { 5 };
       let _fill = dirty_segment(&arena, available);
@@ -3172,27 +3288,30 @@ pub(crate) mod reuse {
     }
   }
 
-  pub(crate) fn bytes<A: Allocator>() {
+  pub(crate) fn bytes<'m, A: Borrows<'m>>(place: Place<'m>) {
     for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
-      check_segment::<A, [u8; 13]>(freelist, Request::Bytes);
+      check_segment::<A, [u8; 13]>(place, freelist, Request::Bytes);
     }
   }
 
-  pub(crate) fn typed<A: Allocator>(freelist: Freelist) {
-    check_segment::<A, u32>(freelist, Request::Typed);
-    check_segment::<A, u64>(freelist, Request::Typed);
-    check_segment::<A, Align16>(freelist, Request::Typed);
+  pub(crate) fn typed<'m, A: Borrows<'m>>(place: Place<'m>, freelist: Freelist) {
+    check_segment::<A, u32>(place, freelist, Request::Typed);
+    check_segment::<A, u64>(place, freelist, Request::Typed);
+    check_segment::<A, Align16>(place, freelist, Request::Typed);
   }
 
-  pub(crate) fn aligned<A: Allocator>(freelist: Freelist) {
-    check_segment::<A, u64>(freelist, Request::Aligned);
-    check_segment::<A, Align16>(freelist, Request::Aligned);
+  pub(crate) fn aligned<'m, A: Borrows<'m>>(place: Place<'m>, freelist: Freelist) {
+    check_segment::<A, u64>(place, freelist, Request::Aligned);
+    check_segment::<A, Align16>(place, freelist, Request::Aligned);
   }
 
-  pub(crate) fn aligned_writes<A: Allocator>() {
+  pub(crate) fn aligned_writes<'m, A: Borrows<'m>>(place: Place<'m>) {
     macro_rules! check {
       ($freelist:expr, $allocate:ident) => {{
-        let arena = OPTIONS.with_freelist($freelist).alloc::<A>().unwrap();
+        let arena = OPTIONS
+          .with_freelist($freelist)
+          .alloc_in::<A>(place)
+          .unwrap();
         let _fill = dirty_segment(&arena, 55);
         let mut buf = arena.$allocate::<Align16>(24).unwrap();
         assert_eq!(buf.buffer_offset(), DATA);
@@ -3226,12 +3345,12 @@ pub(crate) mod reuse {
     }
   }
 
-  pub(crate) fn aligned_zst<A: Allocator>() {
-    fn check<A: Allocator, Z: Copy + Default>(freelist: Freelist) {
+  pub(crate) fn aligned_zst<'m, A: Borrows<'m>>(place: Place<'m>) {
+    fn check<'m, A: Borrows<'m>, Z: Copy + Default>(place: Place<'m>, freelist: Freelist) {
       let arena = OPTIONS
         .with_reserved(0)
         .with_freelist(freelist)
-        .alloc::<A>()
+        .alloc_in::<A>(place)
         .unwrap();
       assert_eq!(arena.data_offset(), 1);
 
@@ -3296,12 +3415,12 @@ pub(crate) mod reuse {
     }
 
     for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
-      check::<A, Align8Zst>(freelist);
-      check::<A, Align16Zst>(freelist);
+      check::<A, Align8Zst>(place, freelist);
+      check::<A, Align16Zst>(place, freelist);
     }
   }
 
-  pub(crate) fn exact_fit_aligned<A: Allocator>() {
+  pub(crate) fn exact_fit_aligned<'m, A: Borrows<'m>>(place: Place<'m>) {
     // Exact-fit 128-byte aligned ZST request into a 128-byte freed payload at offset 40.
     for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
       let arena = Options::new()
@@ -3310,7 +3429,7 @@ pub(crate) mod reuse {
         .with_format_version(FormatVersion::V0)
         .with_minimum_segment_size(20)
         .with_freelist(freelist)
-        .alloc::<A>()
+        .alloc_in::<A>(place)
         .unwrap();
       let first = arena.alloc_bytes(136).unwrap();
       let _tail = arena.alloc_bytes(8).unwrap();
@@ -3333,7 +3452,7 @@ pub(crate) mod reuse {
         .with_maximum_alignment(16)
         .with_minimum_segment_size(1)
         .with_freelist(freelist)
-        .alloc::<A>()
+        .alloc_in::<A>(place)
         .unwrap();
       let _pad = arena.alloc_bytes(8).unwrap();
       let block = arena.alloc_bytes(40).unwrap();
@@ -3356,7 +3475,7 @@ pub(crate) mod reuse {
       .with_maximum_alignment(16)
       .with_minimum_segment_size(1)
       .with_freelist(Freelist::Pessimistic)
-      .alloc::<A>()
+      .alloc_in::<A>(place)
       .unwrap();
     let small_unaligned = arena.alloc_bytes(40).unwrap();
     let aligned = arena.alloc_bytes(44).unwrap();
@@ -3378,7 +3497,7 @@ pub(crate) mod reuse {
       .with_maximum_alignment(16)
       .with_minimum_segment_size(1)
       .with_freelist(Freelist::Optimistic)
-      .alloc::<A>()
+      .alloc_in::<A>(place)
       .unwrap();
     let first_unaligned = arena.alloc_bytes(40).unwrap();
     let second_aligned = arena.alloc_bytes(40).unwrap();
@@ -3401,7 +3520,7 @@ pub(crate) mod reuse {
       .with_maximum_alignment(16)
       .with_minimum_segment_size(1)
       .with_freelist(Freelist::Optimistic)
-      .alloc::<A>()
+      .alloc_in::<A>(place)
       .unwrap();
     let larger_unaligned = arena.alloc_bytes(44).unwrap();
     let _pad = arena.alloc_bytes(12).unwrap();
@@ -3424,7 +3543,7 @@ pub(crate) mod reuse {
     assert_eq!(arena.discard_freelist().unwrap(), 36);
   }
 
-  pub(crate) fn rewind_prunes_freelist<A: Allocator>() {
+  pub(crate) fn rewind_prunes_freelist<'m, A: Borrows<'m>>(place: Place<'m>) {
     for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
       let arena = Options::new()
         .with_capacity(256)
@@ -3433,7 +3552,7 @@ pub(crate) mod reuse {
         .with_maximum_alignment(16)
         .with_minimum_segment_size(1)
         .with_freelist(policy)
-        .alloc::<A>()
+        .alloc_in::<A>(place)
         .unwrap();
 
       let keep_unaligned = arena.alloc_bytes(40).unwrap();
@@ -3493,7 +3612,7 @@ pub(crate) mod reuse {
     }
   }
 
-  pub(crate) fn discarded_saturates_at_u32_max<A: Allocator>() {
+  pub(crate) fn discarded_saturates_at_u32_max<'m, A: Borrows<'m>>(place: Place<'m>) {
     for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
       let arena = Options::new()
         .with_capacity(256)
@@ -3501,7 +3620,7 @@ pub(crate) mod reuse {
         .with_format_version(FormatVersion::V0)
         .with_minimum_segment_size(1)
         .with_freelist(policy)
-        .alloc::<A>()
+        .alloc_in::<A>(place)
         .unwrap();
 
       arena.increase_discarded(u32::MAX - 24);
@@ -3542,7 +3661,7 @@ pub(crate) mod reuse {
         .with_format_version(FormatVersion::V0)
         .with_minimum_segment_size(1)
         .with_freelist(policy)
-        .alloc::<A>()
+        .alloc_in::<A>(place)
         .unwrap();
       arena2.increase_discarded(u32::MAX - 16);
       let block = arena2.alloc_bytes(40).unwrap();
@@ -3554,14 +3673,16 @@ pub(crate) mod reuse {
     }
   }
 
-  pub(crate) fn rejects_overflowing_reserved_prefix<A: Allocator + core::fmt::Debug>() {
+  pub(crate) fn rejects_overflowing_reserved_prefix<'m, A: Borrows<'m> + core::fmt::Debug>(
+    place: Place<'m>,
+  ) {
     for unify in [false, true] {
       for reserved in [u32::MAX, u32::MAX - 8, u32::MAX - 24] {
         let err = Options::new()
           .with_reserved(reserved)
           .with_unify(unify)
           .with_capacity(64)
-          .alloc::<A>()
+          .alloc_in::<A>(place)
           .unwrap_err();
         assert!(matches!(err, Error::InsufficientSpace { .. }));
 
@@ -3584,7 +3705,7 @@ pub(crate) mod reuse {
     }
   }
 
-  pub(crate) fn uninitialized_freelist_reuse<A: Allocator>() {
+  pub(crate) fn uninitialized_freelist_reuse<'m, A: Borrows<'m>>(place: Place<'m>) {
     for policy in [Freelist::Optimistic, Freelist::Pessimistic] {
       let arena = Options::new()
         .with_capacity(256)
@@ -3593,7 +3714,7 @@ pub(crate) mod reuse {
         .with_zeroed(false)
         .with_minimum_segment_size(1)
         .with_freelist(policy)
-        .alloc::<A>()
+        .alloc_in::<A>(place)
         .unwrap();
 
       // Misalign the returned range by 1 byte so the freelist node header lands
@@ -3630,9 +3751,12 @@ pub(crate) mod reuse {
     assert_eq!(arena.discarded(), 0);
   }
 
-  pub(crate) fn bump<A: Allocator>() {
+  pub(crate) fn bump<'m, A: Borrows<'m>>(place: Place<'m>) {
     for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
-      let arena = OPTIONS.with_freelist(freelist).alloc::<A>().unwrap();
+      let arena = OPTIONS
+        .with_freelist(freelist)
+        .alloc_in::<A>(place)
+        .unwrap();
       check_bump::<A, [u8; 13]>(&arena, Request::Bytes);
       check_bump::<A, u64>(&arena, Request::Aligned);
       check_bump::<A, Align16>(&arena, Request::Aligned);
@@ -3706,9 +3830,12 @@ pub(crate) mod reuse {
     assert_eq!(arena.discarded(), discarded);
   }
 
-  pub(crate) fn overflow<A: Allocator>() {
+  pub(crate) fn overflow<'m, A: Borrows<'m>>(place: Place<'m>) {
     for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
-      let arena = OPTIONS.with_freelist(freelist).alloc::<A>().unwrap();
+      let arena = OPTIONS
+        .with_freelist(freelist)
+        .alloc_in::<A>(place)
+        .unwrap();
       oversized_bytes(&arena);
       let _fill = dirty_segment(&arena, 64);
       oversized_bytes(&arena);
@@ -3815,7 +3942,7 @@ pub(crate) mod reuse {
   }
 
   #[cfg(feature = "allocator_api2")]
-  pub(crate) fn api2<A: Allocator + allocator_api2::alloc::Allocator>() {
+  pub(crate) fn api2<'m, A: Borrows<'m> + allocator_api2::alloc::Allocator>(place: Place<'m>) {
     use allocator_api2::alloc::Allocator as Api2Allocator;
     use core::alloc::Layout;
 
@@ -3823,7 +3950,10 @@ pub(crate) mod reuse {
     let header = mem::size_of::<[u32; 2]>();
     let available = header + layout.size() + layout.align() - 1 + 5;
     for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
-      let arena = OPTIONS.with_freelist(freelist).alloc::<A>().unwrap();
+      let arena = OPTIONS
+        .with_freelist(freelist)
+        .alloc_in::<A>(place)
+        .unwrap();
       let _fill = dirty_segment(&arena, available);
       // SAFETY: `NODE` and `DATA` lie inside the initialized zeroed test arena with no concurrent writers.
       let node = unsafe { arena.get_u64_le(NODE) }.unwrap();
@@ -7573,7 +7703,8 @@ pub(crate) fn bytes_leb128_unchecked<A: Allocator>(a: A) {
 /// Exercises set_len edge cases and align_to error path on BytesRefMut.
 #[cfg(not(all(loom, test)))]
 pub(crate) fn bytes_align_to_error<A: Allocator>(a: A) {
-  let mut buf = a.alloc_bytes(128).unwrap();
+  // It ends at an odd offset, so a `u64` behind it needs padding.
+  let mut buf = a.alloc_bytes(129 - a.allocated() as u32 % 2).unwrap();
 
   // Set len to capacity to make buffer full
   let cap = buf.capacity();

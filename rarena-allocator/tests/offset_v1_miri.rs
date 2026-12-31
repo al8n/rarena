@@ -5,11 +5,43 @@ use std::num::NonZeroU32;
 #[cfg(any(target_has_atomic = "64", feature = "serde"))]
 use rarena_allocator::offset::FormatVersion;
 use rarena_allocator::offset::{
-  Allocator, ArenaPosition, ContiguousLayout, Error, Freelist, LayoutError, Options, PreFault,
-  unsync,
+  Allocator, ArenaPosition, Borrows, ContiguousLayout, Error, Freelist, LayoutError, Options,
+  PreFault, unsync,
 };
 #[cfg(target_has_atomic = "64")]
 use rarena_allocator::offset::{SubBump, SubBumpOwned, sync};
+
+#[path = "support/place.rs"]
+mod place;
+
+use place::{AllocIn, Place, everywhere};
+
+/// Runs each function as a test. It chooses the format and the layout itself.
+macro_rules! test_everywhere {
+  ($($(#[$attr:meta])* $name:ident),+ $(,)?) => {
+    mod in_both_places {
+      $(
+        #[test]
+        $(#[$attr])*
+        fn $name() {
+          super::everywhere(&[super::Options::new()], super::$name);
+        }
+      )+
+    }
+  };
+}
+
+test_everywhere!(
+  pre_zero_size_validation_and_dealloc_zero_contract,
+  non_shrinking_try_reclaim_tail_preserves_small_absorbed_slack,
+  allocated_ptr_survives_clear_across_self_and_clones,
+  segregated_freelist_overaligned_multi_bin_walk_and_conservation,
+  v1_rewind_pruning_and_discard_freelist_conservation,
+  #[cfg(feature = "allocator_api2")]
+  v1_allocator_api2_strict_provenance_roundtrip,
+  #[cfg(target_has_atomic = "64")]
+  sync_miri_sub_bump_two_threads_disjoint_and_conserved,
+);
 
 const fn assert_send<T: Send>() {}
 
@@ -74,8 +106,7 @@ fn contiguous_layout_and_strict_usize_bounds() {
   }
 }
 
-#[test]
-fn pre_zero_size_validation_and_dealloc_zero_contract() {
+fn pre_zero_size_validation_and_dealloc_zero_contract(place: Place<'_>) {
   for fl in [
     Freelist::None,
     Freelist::Discard,
@@ -85,7 +116,7 @@ fn pre_zero_size_validation_and_dealloc_zero_contract() {
     let arena = Options::new()
       .with_capacity(256)
       .with_freelist(fl)
-      .alloc::<unsync::Arena<'static>>()
+      .alloc_in::<unsync::Arena<'_>>(place)
       .unwrap();
     assert_eq!(
       arena.alloc_uninit_aligned(0, 3).unwrap_err(),
@@ -98,14 +129,13 @@ fn pre_zero_size_validation_and_dealloc_zero_contract() {
   }
 }
 
-#[test]
-fn non_shrinking_try_reclaim_tail_preserves_small_absorbed_slack() {
+fn non_shrinking_try_reclaim_tail_preserves_small_absorbed_slack(place: Place<'_>) {
   for fl in [Freelist::Optimistic, Freelist::Pessimistic] {
     let arena = Options::new()
       .with_capacity(512)
       .with_freelist(fl)
       .with_minimum_segment_size(16)
-      .alloc::<unsync::Arena<'static>>()
+      .alloc_in::<unsync::Arena<'_>>(place)
       .unwrap();
 
     // Align bump cursor to 8 bytes.
@@ -133,15 +163,14 @@ fn non_shrinking_try_reclaim_tail_preserves_small_absorbed_slack() {
   }
 }
 
-#[test]
-fn allocated_ptr_survives_clear_across_self_and_clones() {
-  fn check<A: Allocator + Clone>() {
+fn allocated_ptr_survives_clear_across_self_and_clones(place: Place<'_>) {
+  fn check<'m, A: Borrows<'m> + Clone>(place: Place<'m>) {
     for unify in [false, true] {
       let a = Options::new()
         .with_capacity(512)
         .with_unify(unify)
         .with_freelist(Freelist::Optimistic)
-        .alloc::<A>()
+        .alloc_in::<A>(place)
         .unwrap();
       let b = a.clone();
 
@@ -162,9 +191,9 @@ fn allocated_ptr_survives_clear_across_self_and_clones() {
     }
   }
 
-  check::<unsync::Arena<'static>>();
+  check::<unsync::Arena<'_>>(place);
   #[cfg(target_has_atomic = "64")]
-  check::<sync::Arena<'static>>();
+  check::<sync::Arena<'_>>(place);
 }
 
 #[test]
@@ -253,8 +282,7 @@ fn a_sub_bump_names_its_arena() {
   assert_eq!(owned.arena().raw_ptr(), arena.raw_ptr());
 }
 
-#[test]
-fn segregated_freelist_overaligned_multi_bin_walk_and_conservation() {
+fn segregated_freelist_overaligned_multi_bin_walk_and_conservation(place: Place<'_>) {
   // Multi-bin align > 8 test: req = 32, align = 64 with free nodes at (off=72, sz=36) and (off=128, sz=72).
   for fl in [Freelist::Optimistic, Freelist::Pessimistic] {
     let arena = Options::new()
@@ -263,7 +291,7 @@ fn segregated_freelist_overaligned_multi_bin_walk_and_conservation() {
       .with_unify(false)
       .with_minimum_segment_size(16)
       .with_freelist(fl)
-      .alloc::<unsync::Arena<'static>>()
+      .alloc_in::<unsync::Arena<'_>>(place)
       .unwrap();
     // Bump cursor starts at 1; allocate 71 bytes to reach offset 72.
     let _p0 = arena.alloc_uninit(71).unwrap().commit();
@@ -303,7 +331,7 @@ fn segregated_freelist_overaligned_multi_bin_walk_and_conservation() {
       .with_unify(true)
       .with_minimum_segment_size(16)
       .with_freelist(fl)
-      .alloc::<unsync::Arena<'static>>()
+      .alloc_in::<unsync::Arena<'_>>(place)
       .unwrap();
     let initial = arena.alloc_uninit(64).unwrap().commit();
     let pin = arena
@@ -332,15 +360,14 @@ fn segregated_freelist_overaligned_multi_bin_walk_and_conservation() {
   }
 }
 
-#[test]
-fn v1_rewind_pruning_and_discard_freelist_conservation() {
+fn v1_rewind_pruning_and_discard_freelist_conservation(place: Place<'_>) {
   for fl in [Freelist::Optimistic, Freelist::Pessimistic] {
     let arena = Options::new()
       .with_capacity(512)
       .with_unify(true)
       .with_minimum_segment_size(16)
       .with_freelist(fl)
-      .alloc::<unsync::Arena<'static>>()
+      .alloc_in::<unsync::Arena<'_>>(place)
       .unwrap();
     let d0 = arena.data_offset() as u32; // 56 (8-byte aligned)
     let a = arena.alloc_uninit(32).unwrap().commit(); // [56..88)
@@ -381,15 +408,14 @@ fn v1_rewind_pruning_and_discard_freelist_conservation() {
 }
 
 #[cfg(feature = "allocator_api2")]
-#[test]
-fn v1_allocator_api2_strict_provenance_roundtrip() {
+fn v1_allocator_api2_strict_provenance_roundtrip(place: Place<'_>) {
   use allocator_api2::alloc::Allocator as Api2Alloc;
   use core::alloc::Layout;
 
   let arena = Options::new()
     .with_capacity(4096)
     .with_freelist(Freelist::Pessimistic)
-    .alloc::<unsync::Arena<'static>>()
+    .alloc_in::<unsync::Arena<'_>>(place)
     .unwrap();
   for align in [1, 8, 16, 64] {
     let layout = Layout::from_size_align(48, align).unwrap();
@@ -402,43 +428,34 @@ fn v1_allocator_api2_strict_provenance_roundtrip() {
 }
 
 #[cfg(target_has_atomic = "64")]
-#[test]
-fn sync_miri_sub_bump_two_threads_disjoint_and_conserved() {
-  use std::sync::{Arc, Barrier};
+fn sync_miri_sub_bump_two_threads_disjoint_and_conserved(place: Place<'_>) {
+  use std::sync::Barrier;
 
   let arena = Options::new()
     .with_capacity(4096)
     .with_freelist(Freelist::Optimistic)
     .with_minimum_segment_size(16)
-    .alloc::<sync::Arena<'static>>()
+    .alloc_in::<sync::Arena<'_>>(place)
     .unwrap();
-  let barrier = Arc::new(Barrier::new(2));
+  let barrier = Barrier::new(2);
 
-  let a1 = arena.clone();
-  let b1 = barrier.clone();
-  let t1 = std::thread::spawn(move || {
-    let mut sb = a1.sub_bump(NonZeroU32::new(128).unwrap()).unwrap();
-    b1.wait();
+  let work = |arena: sync::Arena<'_>, tag: u64| {
+    let mut sb = arena.sub_bump(NonZeroU32::new(128).unwrap()).unwrap();
+    barrier.wait();
     let mut owned = Vec::new();
     for i in 0..8u64 {
       let mut vb = sb.alloc_uninit(24).unwrap();
-      vb.put_u64_le(100 + i).unwrap();
+      vb.put_u64_le(tag + i).unwrap();
       owned.push(vb.commit_and_trim());
     }
     let _ = sb.flush();
     owned
+  };
+  let (mine, theirs) = std::thread::scope(|scope| {
+    let other = arena.clone();
+    let other = scope.spawn(|| work(other, 100));
+    (work(arena.clone(), 200), other.join().unwrap())
   });
-
-  let mut sb = arena.sub_bump(NonZeroU32::new(128).unwrap()).unwrap();
-  barrier.wait();
-  let mut mine = Vec::new();
-  for i in 0..8u64 {
-    let mut vb = sb.alloc_uninit(24).unwrap();
-    vb.put_u64_le(200 + i).unwrap();
-    mine.push(vb.commit_and_trim());
-  }
-  let _ = sb.flush();
-  let theirs = t1.join().unwrap();
 
   let mut all: Vec<(u32, u32)> = mine
     .iter()

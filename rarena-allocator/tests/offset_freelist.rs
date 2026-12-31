@@ -4,7 +4,15 @@
 
 #[cfg(target_has_atomic = "64")]
 use rarena_allocator::offset::sync;
-use rarena_allocator::offset::{Allocator, Freelist, Options, unsync};
+use rarena_allocator::offset::{Allocator, Borrows, Freelist, Options, unsync};
+
+#[path = "support/place.rs"]
+mod place;
+
+use place::{AllocIn, Place, everywhere};
+
+/// The kinds of slices: both layouts.
+const SLICES: [Options; 2] = [Options::new(), Options::new().with_unify(true)];
 
 const LISTS: [Freelist; 2] = [Freelist::Optimistic, Freelist::Pessimistic];
 
@@ -39,7 +47,7 @@ fn assert_conserved<A: Allocator>(arena: &A, live: u32) {
   );
 }
 
-fn neighbours_are_joined<A: Allocator>() {
+fn neighbours_are_joined<'m, A: Borrows<'m>>(place: Place<'m>) {
   let orders = [
     [0, 1, 2],
     [0, 2, 1],
@@ -52,10 +60,11 @@ fn neighbours_are_joined<A: Allocator>() {
     // The blocks begin at every distance from a multiple of 8.
     for prefix in 1..=8 {
       for order in orders {
-        let arena = Options::new()
+        let arena = place
+          .options()
           .with_capacity(512)
           .with_freelist(freelist)
-          .alloc::<A>()
+          .alloc_in::<A>(place)
           .unwrap();
         let prefix = alloc(&arena, prefix, 1).unwrap();
         let blocks = [51, 40, 77].map(|size| alloc(&arena, size, 1).unwrap());
@@ -86,17 +95,20 @@ fn neighbours_are_joined<A: Allocator>() {
 
 #[test]
 fn neighbours_are_joined_before_an_allocation_fails() {
-  neighbours_are_joined::<unsync::Arena<'static>>();
-  #[cfg(target_has_atomic = "64")]
-  neighbours_are_joined::<sync::Arena<'static>>();
+  everywhere(&SLICES, |place| {
+    neighbours_are_joined::<unsync::Arena<'_>>(place);
+    #[cfg(target_has_atomic = "64")]
+    neighbours_are_joined::<sync::Arena<'_>>(place);
+  });
 }
 
-fn spans_apart_stay_apart<A: Allocator>() {
+fn spans_apart_stay_apart<'m, A: Borrows<'m>>(place: Place<'m>) {
   for freelist in LISTS {
-    let arena = Options::new()
+    let arena = place
+      .options()
       .with_capacity(512)
       .with_freelist(freelist)
-      .alloc::<A>()
+      .alloc_in::<A>(place)
       .unwrap();
     let below = alloc(&arena, 40, 1).unwrap();
     let live = alloc(&arena, 3, 1).unwrap();
@@ -126,17 +138,20 @@ fn spans_apart_stay_apart<A: Allocator>() {
 
 #[test]
 fn a_live_block_of_a_few_bytes_keeps_its_neighbours_apart() {
-  spans_apart_stay_apart::<unsync::Arena<'static>>();
-  #[cfg(target_has_atomic = "64")]
-  spans_apart_stay_apart::<sync::Arena<'static>>();
+  everywhere(&SLICES, |place| {
+    spans_apart_stay_apart::<unsync::Arena<'_>>(place);
+    #[cfg(target_has_atomic = "64")]
+    spans_apart_stay_apart::<sync::Arena<'_>>(place);
+  });
 }
 
-fn last_span_returns<A: Allocator>() {
+fn last_span_returns<'m, A: Borrows<'m>>(place: Place<'m>) {
   for freelist in LISTS {
-    let arena = Options::new()
+    let arena = place
+      .options()
       .with_capacity(512)
       .with_freelist(freelist)
-      .alloc::<A>()
+      .alloc_in::<A>(place)
       .unwrap();
     let first = alloc(&arena, 100, 1).unwrap();
     let middle = alloc(&arena, 101, 1).unwrap();
@@ -160,9 +175,11 @@ fn last_span_returns<A: Allocator>() {
 
 #[test]
 fn a_free_span_at_the_end_goes_back_to_the_bump_region() {
-  last_span_returns::<unsync::Arena<'static>>();
-  #[cfg(target_has_atomic = "64")]
-  last_span_returns::<sync::Arena<'static>>();
+  everywhere(&SLICES, |place| {
+    last_span_returns::<unsync::Arena<'_>>(place);
+    #[cfg(target_has_atomic = "64")]
+    last_span_returns::<sync::Arena<'_>>(place);
+  });
 }
 
 fn next(state: &mut u64) -> u64 {
@@ -174,14 +191,20 @@ fn next(state: &mut u64) -> u64 {
 }
 
 /// Fills the arena to 70% with blocks of 40 to 600 bytes and replaces them at random.
-fn ages<A: Allocator>(freelist: Freelist, capacity: u32, rounds: usize) -> (usize, usize) {
+fn ages<'m, A: Borrows<'m>>(
+  place: Place<'m>,
+  freelist: Freelist,
+  capacity: u32,
+  rounds: usize,
+) -> (usize, usize) {
   let mut rng = 0x5241_5245_4E41_0107;
   let mut size = move || 40 + (next(&mut rng) % 561) as u32;
   let mut pick = 7u64;
-  let arena = Options::new()
+  let arena = place
+    .options()
     .with_capacity(capacity)
     .with_freelist(freelist)
-    .alloc::<A>()
+    .alloc_in::<A>(place)
     .unwrap();
 
   let mut blocks = Vec::new();
@@ -226,14 +249,18 @@ fn an_arena_does_not_decay_under_steady_replacement() {
   } else {
     (512 << 10, 10)
   };
-  for freelist in LISTS {
-    ages::<unsync::Arena<'static>>(freelist, capacity, rounds);
-    #[cfg(target_has_atomic = "64")]
-    ages::<sync::Arena<'static>>(freelist, capacity, rounds);
-  }
+  everywhere(&SLICES, |place| {
+    for freelist in LISTS {
+      ages::<unsync::Arena<'_>>(place, freelist, capacity, rounds);
+      #[cfg(target_has_atomic = "64")]
+      ages::<sync::Arena<'_>>(place, freelist, capacity, rounds);
+    }
+  });
 
   if !cfg!(miri) {
-    let (requests, refused) = ages::<unsync::Arena<'static>>(Freelist::default(), capacity, rounds);
+    let heap = Place::heap(Options::new());
+    let (requests, refused) =
+      ages::<unsync::Arena<'_>>(heap, Freelist::default(), capacity, rounds);
     assert!(
       refused * 1000 <= requests,
       "{refused} of {requests} requests were refused with 30% of the arena free"
