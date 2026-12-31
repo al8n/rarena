@@ -90,6 +90,25 @@ rarena = "0.7"
 
 `mem` 的各个引擎，以及 `offset` 的文件格式和空闲链表，见 [`rarena-allocator` 的 README](rarena-allocator/README.md)。
 
+## 示例
+
+可运行的示例位于 [`rarena/examples/`](rarena/examples/)：
+
+```sh
+# 在单线程和共享 arena 中使用 Vec 与 Box
+cargo run -p rarena --example vec_and_box
+
+# 基于普通栈数组的 arena，无需堆分配
+cargo run -p rarena --no-default-features --features mem --example plain_array
+
+# 写入、关闭并重新打开文件映射的 offset arena
+cargo run -p rarena --features offset,memmap --example file_reopen
+```
+
+## 从 0.6 迁移到 0.7
+
+完整的升级指南见 [`MIGRATING.md`](MIGRATING.md)。
+
 #### License
 
 `rarena` is under the terms of both the MIT license and the

@@ -81,6 +81,25 @@ rarena = "0.7"
 
 The [README of `rarena-allocator`](https://github.com/al8n/rarena/blob/main/rarena-allocator/README.md) has the engines of the `mem` arenas, and the file format and the free lists of the `offset` arenas.
 
+## Examples
+
+Runnable examples live in [`rarena/examples/`](https://github.com/al8n/rarena/tree/main/rarena/examples):
+
+```sh
+# Vec and Box in a single-threaded and a shared arena
+cargo run -p rarena --example vec_and_box
+
+# An arena backed by a plain stack array, with no heap allocation
+cargo run -p rarena --no-default-features --features mem --example plain_array
+
+# A file-backed offset arena written, closed cleanly, and reopened read-only
+cargo run -p rarena --features offset,memmap --example file_reopen
+```
+
+## Migrating from 0.6 to 0.7
+
+See [`MIGRATING.md`](https://github.com/al8n/rarena/blob/main/MIGRATING.md) for upgrading from `rarena-allocator 0.6` / `rarena 0.4` to `0.7.0`.
+
 #### License
 
 `rarena` is under the terms of both the MIT license and the

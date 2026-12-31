@@ -1,7 +1,9 @@
 # 0.7.0 (UNRELEASED)
 
 The last releases are 0.6.0 of `rarena-allocator` and 0.4.0 of `rarena`. All that they had is in the module
-`offset` now.
+`offset` now. For step-by-step upgrade instructions see [`MIGRATING.md`](MIGRATING.md). Runnable examples for
+`Vec`/`Box` in an arena, a stack-array arena without a heap, and file persistence across close/reopen live in
+`rarena/examples/`.
 
 `offset`, BREAKING CHANGES
 

@@ -254,6 +254,12 @@ rarena-allocator = "0.7"
   rarena-allocator = { version = "0.7", features = ["offset", "memmap"] }
   ```
 
+## Examples and Migration
+
+Runnable examples (`vec_and_box`, `plain_array`, `file_reopen`) live in [`rarena/examples/`](https://github.com/al8n/rarena/tree/main/rarena/examples).
+
+Upgrading from `0.6.0`? See [`MIGRATING.md`](https://github.com/al8n/rarena/blob/main/MIGRATING.md).
+
 ## Benchmarks
 
 ### `mem`: Blocks That Are Used Again
