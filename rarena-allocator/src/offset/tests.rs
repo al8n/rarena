@@ -6706,6 +6706,11 @@ pub(crate) fn options_getters() {
     assert_eq!(default_opts.huge_pages(), HugePagePolicy::None);
     assert_eq!(default_opts.huge_page_fallback(), HugePageFallback::Regular);
     assert!(!default_opts.mlock());
+
+    // Only what is switched on has to write.
+    let off = Options::new().with_append(false).with_truncate(false);
+    assert!(!off.write());
+    assert!(off.with_append(true).write() && off.with_truncate(true).write());
   }
 
   // Test Debug impl on Options

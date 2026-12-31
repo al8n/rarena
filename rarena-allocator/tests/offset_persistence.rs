@@ -742,6 +742,11 @@ fn map_copy_rejects_truncate_without_unmapping_or_mutating_file() {
     let priv_span = vb.commit();
     let alloc_before = cow.allocated();
 
+    // There is nothing to write, and no system refuses that.
+    cow.flush().unwrap();
+    cow.flush_header_and_range(0, 64).unwrap();
+    cow.flush_range(0, 64).unwrap();
+
     assert_eq!(
       cow.try_truncate(8192),
       Err(Error::Io(ErrorKind::Unsupported))
@@ -792,6 +797,59 @@ fn map_copy_rejects_truncate_without_unmapping_or_mutating_file() {
     assert_eq!(cow.allocated(), alloc_before);
   }
   assert_eq!(fs::read(&path).unwrap(), original_bytes);
+}
+
+/// Whoever may only read a file can map it, also as a copy that keeps its writes to itself. The
+/// file stays as it is, even if the capacity goes beyond the end of it.
+#[cfg(unix)]
+#[test]
+fn a_file_that_nobody_may_write_to_is_mapped() {
+  use std::os::unix::fs::PermissionsExt;
+
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join("sealed.bin");
+  let opts = Options::new().with_read(true);
+  let offset = {
+    let new = opts
+      .with_capacity(4096)
+      .with_write(true)
+      .with_create_new(true);
+    // SAFETY: Nobody else knows the file.
+    let arena = unsafe { new.map_mut::<unsync::Arena, _>(&path) }.unwrap();
+    let mut record = arena.alloc_uninit(6).unwrap();
+    record.put_slice(b"SEALED").unwrap();
+    record.commit().offset() as usize
+  };
+  fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+  let sealed = fs::read(&path).unwrap();
+
+  let opts = opts.with_capacity(8192);
+  // SAFETY: Nobody writes to the file.
+  let arenas = unsafe {
+    [
+      opts.map::<unsync::Arena, _>(&path).unwrap(),
+      opts.map_copy_read_only(&path).unwrap(),
+      opts.map_copy(&path).unwrap(),
+    ]
+  };
+  let [.., copy] = &arenas;
+  let mut private = copy.alloc_uninit(4).unwrap();
+  private.put_slice(b"MINE").unwrap();
+  let _ = private.commit();
+  for arena in &arenas {
+    assert_eq!(arena.capacity(), 4096);
+    // SAFETY: The bytes were written before, and nobody changes them.
+    assert_eq!(unsafe { arena.get_bytes(offset, 6) }, b"SEALED");
+  }
+  drop(arenas);
+  assert_eq!(fs::read(&path).unwrap(), sealed);
+
+  // Whoever is `root` may write to it all the same.
+  if fs::OpenOptions::new().write(true).open(&path).is_err() {
+    // SAFETY: As above.
+    let refused = unsafe { opts.with_write(true).map_mut::<unsync::Arena, _>(&path) };
+    assert_eq!(refused.unwrap_err().kind(), ErrorKind::PermissionDenied);
+  }
 }
 
 #[test]
