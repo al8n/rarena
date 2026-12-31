@@ -1,0 +1,36 @@
+[package]
+name = "rarena-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rarena-allocator = { path = "../rarena-allocator", default-features = false, features = ["std", "mem", "offset"] }
+
+[[bin]]
+name = "mem_local_model"
+path = "fuzz_targets/mem_local_model.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mem_sync_model"
+path = "fuzz_targets/mem_sync_model.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "offset_model"
+path = "fuzz_targets/offset_model.rs"
+test = false
+doc = false
+bench = false
+
+# Standalone workspace so workspace builds of `rarena` do not compile libfuzzer-sys.
+[workspace]
