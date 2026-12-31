@@ -610,7 +610,9 @@ mod truncate {
   }
 
   #[test]
-  fn what_comes_in_is_zeroed_if_the_arena_wants_zeros() {
+  fn what_comes_in_is_zeroed_if_the_arena_wants_zeros_and_blocks_stay() {
+    // The slice ends with a page, so Miri would see an access to the next one.
+    const WHOLE: usize = 5 * 4096;
     for prefault in [
       PreFault::None,
       PreFault::Bytes(1),
@@ -621,17 +623,19 @@ mod truncate {
       for options in every_kind(options) {
         for zeroed in [false, true] {
           let lender = Lender::default();
-          let block = lender.lend(20_000);
+          let block = lender.lend(WHOLE);
           fill(block);
           let mut arena = options
             .with_zeroed(zeroed)
             .in_slice::<unsync::Arena<'_>>(block)
             .unwrap();
+          let at = write(&arena, b"in use");
           let byte = if zeroed { 0 } else { PATTERN };
-          for size in [5000, 10_000, 300, 20_000] {
+          for size in [5000, 10_000, 300, WHOLE] {
             let held = arena.capacity();
             arena.try_truncate(size).unwrap();
-            let data = read(&arena, arena.data_offset()..size);
+            assert_eq!(read(&arena, at.clone()), b"in use", "{held} to {size}");
+            let data = read(&arena, at.end..size);
             assert!(data == vec![byte; data.len()], "{held} to {size}");
           }
         }
