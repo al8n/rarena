@@ -1638,6 +1638,8 @@ fn run_w6b_churn() {
           tag: 0,
         });
       }
+      // What a sleeping thread has at hand holds its pages, so it gives that back before it parks.
+      let _ = a.purge(PurgeMode::ToPool);
       *ho.lock().unwrap() = items;
       bar.wait();
       while !rel.load(Ordering::Acquire) {
