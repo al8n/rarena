@@ -15,7 +15,7 @@ use super::{
     math::granule_size,
     options::SlabOptions,
     region::Region,
-    test_config::{Bits, ClassList, Classes, Granules, Pages4K, Tracked},
+    test_config::{ClassList, Classes, Granules, Pages4K},
   },
   PageListState, SlabEngine, SlabMeta,
 };
@@ -226,23 +226,23 @@ fn custom_sparse_lut_and_validator_rejections() {
   }
 
   assert_eq!(
-    ClassTable::<Bits<Classes<Pages4K<Slab>, SparseCustom4K>>>::class_for(1, 1),
+    ClassTable::<Classes<Pages4K<Slab>, SparseCustom4K>>::class_for(1, 1),
     Some(0)
   );
   assert_eq!(
-    ClassTable::<Bits<Classes<Pages4K<Slab>, SparseCustom4K>>>::class_for(65, 8),
+    ClassTable::<Classes<Pages4K<Slab>, SparseCustom4K>>::class_for(65, 8),
     Some(1)
   );
   assert_eq!(
-    ClassTable::<Bits<Classes<Pages4K<Slab>, SparseCustom4K>>>::class_for(64, 256),
+    ClassTable::<Classes<Pages4K<Slab>, SparseCustom4K>>::class_for(64, 256),
     Some(1)
   );
   assert_eq!(
-    ClassTable::<Bits<Classes<Pages4K<Slab>, SparseCustom4K>>>::class_for(64, 1024),
+    ClassTable::<Classes<Pages4K<Slab>, SparseCustom4K>>::class_for(64, 1024),
     Some(2)
   );
   assert_eq!(
-    ClassTable::<Bits<Classes<Pages4K<Slab>, SparseCustom4K>>>::class_for(2049, 8),
+    ClassTable::<Classes<Pages4K<Slab>, SparseCustom4K>>::class_for(2049, 8),
     None
   );
 
@@ -318,10 +318,6 @@ fn custom_sparse_lut_and_validator_rejections() {
       check_config::<Listed<OneSlotPerPage>>(),
       ConfigError::ClassAboveHalfGranule,
     ),
-    (
-      check_config::<Bits<Listed<OneSlotPerPage>>>(),
-      ConfigError::ClassAboveHalfGranule,
-    ),
     // The default classes go up to 8 KiB.
     (
       check_config::<Granules<Slab, 13>>(),
@@ -332,7 +328,6 @@ fn custom_sparse_lut_and_validator_rejections() {
     assert_eq!(found, Err(expected));
   }
   assert_eq!(check_config::<Listed<SparseCustom4K>>(), Ok(()));
-  assert_eq!(check_config::<Bits<Listed<SparseCustom4K>>>(), Ok(()));
   // Without a slab engine, nobody asks for the classes.
   assert_eq!(
     check_config::<Classes<Pages4K<super::super::Epoch>, EmptyTable>>(),
@@ -340,14 +335,14 @@ fn custom_sparse_lut_and_validator_rejections() {
   );
 }
 
-fn run_4_slot_and_2_slot_bijection<const BITMAP: bool>() {
+#[test]
+fn four_slot_and_two_slot_bijection() {
   let mut backing = AlignedBacking::new(64 * 1024, 0xCC);
-  let (_region, mut pool, mut slab) =
-    make_slab::<Tracked<Classes<Pages4K<Slab>, FourAndTwoSlots4K>, BITMAP>>(
-      backing.as_mut_slice(),
-      SlabOptions::new().with_empty_page_cache_limit(2),
-      false,
-    );
+  let (_region, mut pool, mut slab) = make_slab::<Classes<Pages4K<Slab>, FourAndTwoSlots4K>>(
+    backing.as_mut_slice(),
+    SlabOptions::new().with_empty_page_cache_limit(2),
+    false,
+  );
   slab.verify_invariants(&pool);
 
   let l1024 = Layout::from_size_align(1024, 8).unwrap();
@@ -481,102 +476,6 @@ fn run_4_slot_and_2_slot_bijection<const BITMAP: bool>() {
 }
 
 #[test]
-fn four_slot_and_two_slot_bijection_freelist_and_bitmap() {
-  run_4_slot_and_2_slot_bijection::<false>();
-  run_4_slot_and_2_slot_bijection::<true>();
-}
-
-#[test]
-fn bitmap_tier_b_and_tier_c_full_lifecycle() {
-  let mut backing = AlignedBacking::new(64 * 1024, 0x5A);
-  let (_region, mut pool, mut slab) = make_slab::<Bits<Classes<Pages4K<Slab>, TierB4K>>>(
-    backing.as_mut_slice(),
-    SlabOptions::new().with_empty_page_cache_limit(1),
-    true,
-  );
-  let l32 = Layout::from_size_align(32, 8).unwrap();
-  let cap = max_bitmap_slots(4096, 32, 32);
-  assert_eq!(cap, 127);
-  let mut ptrs = Vec::with_capacity(cap);
-  for i in 0..cap {
-    let p = slab.allocate(&mut pool, l32, true).unwrap();
-    assert_eq!(p.len(), 32);
-    // SAFETY: p is exclusively owned over 0..32 and zeroed.
-    unsafe {
-      assert_eq!(p.cast::<u64>().as_ptr().read(), 0);
-      p.cast::<u64>().as_ptr().write(i as u64 ^ 0xDEAD_BEEF);
-    }
-    ptrs.push(p);
-  }
-  slab.verify_invariants(&pool);
-  assert_eq!(slab.stats().full_pages(), 1);
-  assert_eq!(slab.stats().partial_pages(), 0);
-
-  for i in (1..cap).step_by(2) {
-    // SAFETY: ptrs[i] is live.
-    unsafe { slab.deallocate_addr(&mut pool, ptrs[i].cast::<u8>().addr().get()) };
-  }
-  slab.verify_invariants(&pool);
-  assert_eq!(slab.stats().partial_pages(), 1);
-  for i in (1..cap).step_by(2) {
-    let p = slab.allocate(&mut pool, l32, false).unwrap();
-    // SAFETY: p was scrubbed when it was freed, and a bitmap leaves the payload alone.
-    unsafe {
-      assert_eq!(p.cast::<u64>().as_ptr().read(), 0);
-      p.cast::<u64>().as_ptr().write(i as u64 ^ 0x1234_5678);
-    }
-    ptrs[i] = p;
-  }
-  slab.verify_invariants(&pool);
-  assert_eq!(slab.stats().full_pages(), 1);
-  for p in ptrs.drain(..) {
-    // SAFETY: p is live.
-    unsafe { slab.deallocate_addr(&mut pool, p.cast::<u8>().addr().get()) };
-  }
-  slab.verify_invariants(&pool);
-  assert_eq!(slab.stats().empty_cached_pages(), 1);
-
-  let mut backing64 = AlignedBacking::new(512 * 1024, 0xA5);
-  let (_region64, mut pool64, mut slab64) = make_slab::<Bits<Slab>>(
-    backing64.as_mut_slice(),
-    SlabOptions::new().with_empty_page_cache_limit(1),
-    false,
-  );
-  let cap_c = max_bitmap_slots(65_536, 8, 8);
-  assert_eq!(bitmap_tier(cap_c), BitmapTier::TierC);
-  let l8 = Layout::from_size_align(8, 8).unwrap();
-  // Bound Tier C slot count under Miri to three leaf words while filling the full page natively.
-  let target_slots = if cfg!(miri) { 140 } else { cap_c };
-  let mut c_ptrs = Vec::with_capacity(target_slots);
-  for i in 0..target_slots {
-    let p = slab64.allocate(&mut pool64, l8, false).unwrap();
-    assert_eq!(p.len(), 8);
-    // SAFETY: p is live over 0..8 aligned to 8.
-    unsafe { p.cast::<u64>().as_ptr().write((i as u64).wrapping_mul(17)) };
-    c_ptrs.push(p);
-  }
-  slab64.verify_invariants(&pool64);
-  if !cfg!(miri) {
-    assert_eq!(slab64.stats().full_pages(), 1);
-  }
-  for (i, p) in c_ptrs.iter().enumerate() {
-    // SAFETY: p is still live with its written u64.
-    assert_eq!(
-      unsafe { p.cast::<u64>().as_ptr().read() },
-      (i as u64).wrapping_mul(17)
-    );
-  }
-  for p in c_ptrs.drain(..) {
-    // SAFETY: p is live.
-    unsafe { slab64.deallocate_addr(&mut pool64, p.cast::<u8>().addr().get()) };
-  }
-  slab64.verify_invariants(&pool64);
-  assert_eq!(slab64.stats().empty_cached_pages(), 1);
-  assert_eq!(slab64.purge_to_pool(&mut pool64), 65_536);
-  slab64.verify_invariants(&pool64);
-}
-
-#[test]
 fn slab_descriptor_rollback_zero_live_constructions_and_lifo_reuse() {
   let mut backing = AlignedBacking::new(64 * 1024, 0xEE);
   let (_region, mut pool, mut slab) = make_slab::<Classes<Pages4K<Slab>, FourAndTwoSlots4K>>(
@@ -641,7 +540,7 @@ fn slab_descriptor_rollback_zero_live_constructions_and_lifo_reuse() {
 #[test]
 fn cache_drain_reuse_and_limit_reduction() {
   let mut backing = AlignedBacking::new(64 * 1024, 0x00);
-  let (_region, mut pool, mut slab) = make_slab::<Bits<Classes<Pages4K<Slab>, FourAndTwoSlots4K>>>(
+  let (_region, mut pool, mut slab) = make_slab::<Classes<Pages4K<Slab>, FourAndTwoSlots4K>>(
     backing.as_mut_slice(),
     SlabOptions::new().with_empty_page_cache_limit(3),
     false,
@@ -700,31 +599,26 @@ fn slab_forgotten_borrowed_arena_leaves_every_byte_accessible() {
     fn __asan_address_is_poisoned(addr: *const u8) -> core::ffi::c_int;
   }
 
-  fn check_borrowed<const BITMAP: bool>() {
-    let mut backing = AlignedBacking::new(32 * 1024, 0x11);
-    {
-      let arena = LocalArena::<Tracked<Classes<Pages4K<Slab>, TierB4K>, BITMAP>>::try_from_slice(
-        backing.as_mut_slice(),
-        Options::new(),
-      )
+  let mut backing = AlignedBacking::new(32 * 1024, 0x11);
+  {
+    let arena = LocalArena::<Classes<Pages4K<Slab>, TierB4K>>::try_from_slice(
+      backing.as_mut_slice(),
+      Options::new(),
+    )
+    .unwrap();
+    let p = arena
+      .allocate(Layout::from_size_align(32, 8).unwrap())
       .unwrap();
-      let p = arena
-        .allocate(Layout::from_size_align(32, 8).unwrap())
-        .unwrap();
-      // SAFETY: p is live with 32 bytes.
-      unsafe { p.cast::<u8>().as_ptr().write_bytes(0x77, 32) };
-      core::mem::forget(Box::new(arena));
-    }
-    for (i, byte) in backing.as_mut_slice().iter_mut().enumerate() {
-      // SAFETY: borrow has ended; shadow query does not read underlying bytes.
-      let state = unsafe { __asan_address_is_poisoned(ptr::from_ref(byte).cast()) };
-      assert_eq!(state, 0, "borrowed slab byte {i} remained poisoned");
-      byte.write((i & 0xFF) as u8);
-    }
+    // SAFETY: p is live with 32 bytes.
+    unsafe { p.cast::<u8>().as_ptr().write_bytes(0x77, 32) };
+    core::mem::forget(Box::new(arena));
   }
-
-  check_borrowed::<false>();
-  check_borrowed::<true>();
+  for (i, byte) in backing.as_mut_slice().iter_mut().enumerate() {
+    // SAFETY: borrow has ended; shadow query does not read underlying bytes.
+    let state = unsafe { __asan_address_is_poisoned(ptr::from_ref(byte).cast()) };
+    assert_eq!(state, 0, "borrowed slab byte {i} remained poisoned");
+    byte.write((i & 0xFF) as u8);
+  }
 }
 
 #[cfg(all(rarena_asan_poison, any(feature = "std", feature = "alloc")))]
@@ -737,47 +631,37 @@ fn slab_owned_storage_slot_uaf_and_redzone_poisoned_until_clean_drop() {
     fn __asan_address_is_poisoned(addr: *const u8) -> core::ffi::c_int;
   }
 
-  fn check_owned<const BITMAP: bool>(expect_header_redzone: bool) {
-    let opts = Options::new()
-      .with_memory(
-        MemoryOptions::new()
-          .with_backing(BackingKind::AlignedHeap)
-          .with_virtual_capacity(64 * 1024),
-      )
-      .with_slab(SlabOptions::new().with_empty_page_cache_limit(1));
-    let arena =
-      LocalArena::<Tracked<Classes<Pages4K<Slab>, TierB4K>, BITMAP>>::try_new(opts).unwrap();
-    let l32 = Layout::from_size_align(32, 8).unwrap();
-    let blk = arena.allocate(l32).unwrap();
-    let ptr = blk.cast::<u8>();
-    // SAFETY: shadow queries inspect shadow memory without dereferencing user memory.
-    unsafe {
-      assert_eq!(__asan_address_is_poisoned(ptr.as_ptr()), 0);
-      assert_eq!(__asan_address_is_poisoned(ptr.byte_add(31).as_ptr()), 0);
-      // Adjacent unallocated slot acts as a cross-slot overrun redzone.
-      assert_ne!(__asan_address_is_poisoned(ptr.byte_add(32).as_ptr()), 0);
-      if expect_header_redzone {
-        // Tier B bitmap header before slot 0 is poisoned.
-        assert_ne!(__asan_address_is_poisoned(ptr.byte_sub(1).as_ptr()), 0);
-      }
-      arena.deallocate(ptr, l32);
-      assert_ne!(__asan_address_is_poisoned(ptr.as_ptr()), 0);
-      assert_ne!(__asan_address_is_poisoned(ptr.byte_add(31).as_ptr()), 0);
-      let rep = arena.purge(PurgeMode::ToPool);
-      assert_eq!(rep.returned_to_pool_bytes(), 4096);
-      // Free granules stay poisoned in the pool until they are used again, or the arena is dropped.
-      assert_ne!(__asan_address_is_poisoned(ptr.as_ptr()), 0);
-      let blk2 = arena.allocate(l32).unwrap();
-      let ptr2 = blk2.cast::<u8>();
-      assert_eq!(__asan_address_is_poisoned(ptr2.as_ptr()), 0);
-      arena.deallocate(ptr2, l32);
-      assert_ne!(__asan_address_is_poisoned(ptr2.as_ptr()), 0);
-    }
-    drop(arena);
+  let opts = Options::new()
+    .with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AlignedHeap)
+        .with_virtual_capacity(64 * 1024),
+    )
+    .with_slab(SlabOptions::new().with_empty_page_cache_limit(1));
+  let arena = LocalArena::<Classes<Pages4K<Slab>, TierB4K>>::try_new(opts).unwrap();
+  let l32 = Layout::from_size_align(32, 8).unwrap();
+  let blk = arena.allocate(l32).unwrap();
+  let ptr = blk.cast::<u8>();
+  // SAFETY: shadow queries inspect shadow memory without dereferencing user memory.
+  unsafe {
+    assert_eq!(__asan_address_is_poisoned(ptr.as_ptr()), 0);
+    assert_eq!(__asan_address_is_poisoned(ptr.byte_add(31).as_ptr()), 0);
+    // Adjacent unallocated slot acts as a cross-slot overrun redzone.
+    assert_ne!(__asan_address_is_poisoned(ptr.byte_add(32).as_ptr()), 0);
+    arena.deallocate(ptr, l32);
+    assert_ne!(__asan_address_is_poisoned(ptr.as_ptr()), 0);
+    assert_ne!(__asan_address_is_poisoned(ptr.byte_add(31).as_ptr()), 0);
+    let rep = arena.purge(PurgeMode::ToPool);
+    assert_eq!(rep.returned_to_pool_bytes(), 4096);
+    // Free granules stay poisoned in the pool until they are used again, or the arena is dropped.
+    assert_ne!(__asan_address_is_poisoned(ptr.as_ptr()), 0);
+    let blk2 = arena.allocate(l32).unwrap();
+    let ptr2 = blk2.cast::<u8>();
+    assert_eq!(__asan_address_is_poisoned(ptr2.as_ptr()), 0);
+    arena.deallocate(ptr2, l32);
+    assert_ne!(__asan_address_is_poisoned(ptr2.as_ptr()), 0);
   }
-
-  check_owned::<false>(false);
-  check_owned::<true>(true);
+  drop(arena);
 }
 
 #[cfg(all(rarena_asan_poison, any(feature = "std", feature = "alloc")))]
@@ -853,8 +737,6 @@ fn slab_poison_fresh_page_respects_sub_8_byte_slot_granules() {
       slot_cap: case.slot_cap,
       data_origin: case.data_origin,
       magic_mul: 0,
-      lut_start: 0,
-      lut_end: 0,
       l1_words: 0,
       tier: case.tier,
     };
@@ -885,37 +767,32 @@ fn slab_owned_32bit_odd_4b_classes_remain_accessible_under_asan() {
   use super::super::{BackingKind, LocalArena, MemoryOptions, Options, PurgeMode};
   use core::alloc::Allocator;
 
-  fn check<const BITMAP: bool>() {
-    let opts = Options::new()
-      .with_memory(
-        MemoryOptions::new()
-          .with_backing(BackingKind::AlignedHeap)
-          .with_virtual_capacity(512 * 1024)
-          .with_zero_on_free(true),
-      )
-      .with_slab(SlabOptions::new().with_empty_page_cache_limit(1));
-    let arena = LocalArena::<Tracked<Granules<Slab, 15>, BITMAP>>::try_new(opts).unwrap();
-    for size in [4usize, 12, 20, 28] {
-      let layout = Layout::from_size_align(size, 4).unwrap();
-      let blk = arena.allocate_zeroed(layout).unwrap();
-      // SAFETY: `blk` is exclusively owned and accessible for `size` bytes.
-      unsafe {
-        let slice = core::slice::from_raw_parts_mut(blk.cast::<u8>().as_ptr(), size);
-        assert!(slice.iter().all(|&b| b == 0));
-        slice.fill(0xA5);
-        arena.deallocate(blk.cast(), layout);
-      }
-      let blk2 = arena.allocate_zeroed(layout).unwrap();
-      // SAFETY: `blk2` is exclusively owned and accessible for `size` bytes.
-      unsafe {
-        arena.deallocate(blk2.cast(), layout);
-      }
+  let opts = Options::new()
+    .with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AlignedHeap)
+        .with_virtual_capacity(512 * 1024)
+        .with_zero_on_free(true),
+    )
+    .with_slab(SlabOptions::new().with_empty_page_cache_limit(1));
+  let arena = LocalArena::<Granules<Slab, 15>>::try_new(opts).unwrap();
+  for size in [4usize, 12, 20, 28] {
+    let layout = Layout::from_size_align(size, 4).unwrap();
+    let blk = arena.allocate_zeroed(layout).unwrap();
+    // SAFETY: `blk` is exclusively owned and accessible for `size` bytes.
+    unsafe {
+      let slice = core::slice::from_raw_parts_mut(blk.cast::<u8>().as_ptr(), size);
+      assert!(slice.iter().all(|&b| b == 0));
+      slice.fill(0xA5);
+      arena.deallocate(blk.cast(), layout);
     }
-    arena.purge(PurgeMode::ToPool);
+    let blk2 = arena.allocate_zeroed(layout).unwrap();
+    // SAFETY: `blk2` is exclusively owned and accessible for `size` bytes.
+    unsafe {
+      arena.deallocate(blk2.cast(), layout);
+    }
   }
-
-  check::<false>();
-  check::<true>();
+  arena.purge(PurgeMode::ToPool);
 }
 
 #[test]
@@ -923,27 +800,22 @@ fn local_slab_arena_verify_invariants() {
   use super::super::{LocalArena, Options, PurgeMode};
   use core::alloc::Allocator;
 
-  fn check<const BITMAP: bool>() {
-    let mut backing = AlignedBacking::new(32 * 1024, 0x22);
-    let mut arena = LocalArena::<Tracked<Classes<Pages4K<Slab>, TierB4K>, BITMAP>>::try_from_slice(
-      backing.as_mut_slice(),
-      Options::new(),
-    )
-    .unwrap();
-    let l32 = Layout::from_size_align(32, 8).unwrap();
-    let p1 = arena.allocate(l32).unwrap();
-    let p2 = arena.allocate(l32).unwrap();
-    arena.verify_invariants();
-    // SAFETY: p1 and p2 are live slots in arena.
-    unsafe {
-      arena.deallocate(p1.cast(), l32);
-      arena.deallocate(p2.cast(), l32);
-    }
-    arena.verify_invariants();
-    arena.purge(PurgeMode::ToPool);
-    arena.verify_invariants();
+  let mut backing = AlignedBacking::new(32 * 1024, 0x22);
+  let mut arena = LocalArena::<Classes<Pages4K<Slab>, TierB4K>>::try_from_slice(
+    backing.as_mut_slice(),
+    Options::new(),
+  )
+  .unwrap();
+  let l32 = Layout::from_size_align(32, 8).unwrap();
+  let p1 = arena.allocate(l32).unwrap();
+  let p2 = arena.allocate(l32).unwrap();
+  arena.verify_invariants();
+  // SAFETY: p1 and p2 are live slots in arena.
+  unsafe {
+    arena.deallocate(p1.cast(), l32);
+    arena.deallocate(p2.cast(), l32);
   }
-
-  check::<false>();
-  check::<true>();
+  arena.verify_invariants();
+  arena.purge(PurgeMode::ToPool);
+  arena.verify_invariants();
 }

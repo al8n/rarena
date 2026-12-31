@@ -52,7 +52,7 @@ use rarena_allocator::{
 
 mod support;
 
-use support::config::{Bits, Detailed};
+use support::config::Detailed;
 
 /// How many live blocks have kept an arena from being destroyed.
 #[track_caller]
@@ -363,10 +363,10 @@ fn c8_c9_tls_tlsf_lifecycle_reinit_and_detailed_metrics() {
 #[test]
 fn tls_slab_lifecycle_reinit_cache_limit_and_detailed_metrics() {
   thread_local_arena! { struct TlsSlabFl: Detailed<Slab>; }
-  thread_local_arena! { struct TlsSlabBm: Bits<Slab>; }
+  thread_local_arena! { struct TlsSlabPlain: Slab; }
 
   assert_eq!(core::mem::size_of::<TlsSlabFl>(), 0);
-  assert_eq!(core::mem::size_of::<TlsSlabBm>(), 0);
+  assert_eq!(core::mem::size_of::<TlsSlabPlain>(), 0);
 
   std::thread::spawn(|| {
     let h = TlsSlabFl;
@@ -453,19 +453,19 @@ fn tls_slab_lifecycle_reinit_cache_limit_and_detailed_metrics() {
     unsafe { h.deallocate(q.cast(), l64) };
     TlsSlabFl.try_destroy().expect("destroy final");
 
-    TlsSlabBm.init(opts).expect("init bitmap slab");
-    let bh = TlsSlabBm;
-    let b = bh.allocate_zeroed(l64).expect("bitmap alloc");
+    TlsSlabPlain.init(opts).expect("init plain slab");
+    let plain = TlsSlabPlain;
+    let b = plain.allocate_zeroed(l64).expect("plain alloc");
     assert!(
-      TlsSlabBm
+      TlsSlabPlain
         .with(|arena| arena.stats())
         .unwrap()
         .metrics()
         .is_none()
     );
     // SAFETY: b is live with l64.
-    unsafe { bh.deallocate(b.cast(), l64) };
-    TlsSlabBm.try_destroy().expect("destroy bitmap");
+    unsafe { plain.deallocate(b.cast(), l64) };
+    TlsSlabPlain.try_destroy().expect("destroy plain");
   })
   .join()
   .expect("TLS slab lifecycle thread panicked");

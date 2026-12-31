@@ -1225,7 +1225,6 @@ fn an_arena_follows_its_configuration() {
     type Metrics = DetailedMetrics;
     const GRANULE_SHIFT: u32 = 12;
     const SIZE_CLASSES: &'static [usize] = &[48, 112, 256, 1024];
-    const SLOT_TRACKER: SlotTracker = SlotTracker::Bitmap;
   }
 
   assert_eq!(Plain::GRANULE_SHIFT, 16);
@@ -1378,7 +1377,7 @@ fn hybrid_cross_engine_shadow_fuzzer() {
     Layout::from_size_align(size, align).unwrap()
   }
 
-  fn run_fuzz<const BITMAP: bool, M: Metrics>(seed: u64) {
+  fn run_fuzz<M: Metrics>(seed: u64) {
     let mut backing = AlignedBacking::new(if cfg!(miri) { 32 } else { 64 }, 0xCC);
     let opts = Options::new()
       .with_memory(MemoryOptions::new().with_zero_on_free(true))
@@ -1393,7 +1392,10 @@ fn hybrid_cross_engine_shadow_fuzzer() {
           .with_huge_direct_threshold(8192)
           .with_empty_span_cache_limit(1),
       );
-    let mut arena = LocalArena::<Counting<Tracked<Classes<Pages4K<Hybrid>, Small4K>, BITMAP>, M>>::try_from_slice(backing.as_mut_slice(), opts)
+    let mut arena = LocalArena::<Counting<Classes<Pages4K<Hybrid>, Small4K>, M>>::try_from_slice(
+      backing.as_mut_slice(),
+      opts,
+    )
     .expect("hybrid fuzz init");
 
     let mut rng = Rng(seed);
@@ -1614,8 +1616,8 @@ fn hybrid_cross_engine_shadow_fuzzer() {
     }
   }
 
-  run_fuzz::<false, DetailedMetrics>(0x5241_5245_4E41_0401);
-  run_fuzz::<true, NoMetrics>(0x5241_5245_4E41_0402);
+  run_fuzz::<DetailedMetrics>(0x5241_5245_4E41_0401);
+  run_fuzz::<NoMetrics>(0x5241_5245_4E41_0402);
 }
 
 #[cfg(rarena_asan_poison)]

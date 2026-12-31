@@ -16,7 +16,7 @@ use rarena_allocator::mem::{
 #[path = "../../../rarena-allocator/tests/support/mod.rs"]
 mod support;
 
-use support::config::{Bits, Detailed, Fallback, Pages4K, Reuse};
+use support::config::{Detailed, Fallback, Pages4K, Reuse};
 
 #[cfg_attr(not(debug_assertions), no_panic)]
 #[inline(never)]
@@ -362,7 +362,7 @@ fn exercise_tlsf_mmap(sz1: usize, align: usize) -> usize {
 
 #[cfg_attr(not(debug_assertions), no_panic)]
 #[inline(never)]
-fn exercise_slab_external_freelist_no_metrics(
+fn exercise_slab_external_no_metrics(
   buf: &mut [MaybeUninit<u8>],
   sz1: usize,
   sz2: usize,
@@ -417,7 +417,7 @@ fn exercise_slab_external_freelist_no_metrics(
 
 #[cfg_attr(not(debug_assertions), no_panic)]
 #[inline(never)]
-fn exercise_slab_external_bitmap_detailed(
+fn exercise_slab_external_detailed(
   buf: &mut [MaybeUninit<u8>],
   sz1: usize,
   sz2: usize,
@@ -432,7 +432,7 @@ fn exercise_slab_external_bitmap_detailed(
   let opts = Options::new()
     .with_memory(MemoryOptions::new().with_zero_on_free(true))
     .with_slab(SlabOptions::new().with_empty_page_cache_limit(2));
-  let Ok(arena) = LocalArena::<Detailed<Bits<Pages4K<Slab>>>>::try_from_slice(buf, opts) else {
+  let Ok(arena) = LocalArena::<Detailed<Pages4K<Slab>>>::try_from_slice(buf, opts) else {
     return 0;
   };
 
@@ -479,7 +479,7 @@ fn exercise_slab_owned_fallback(sz1: usize, sz2: usize, align: usize) -> usize {
       .with_backing(BackingKind::AlignedHeap)
       .with_virtual_capacity(256 * 1024),
   );
-  let Ok(arena) = LocalArena::<Detailed<Fallback<Bits<Slab>>>>::try_new(opts) else {
+  let Ok(arena) = LocalArena::<Detailed<Fallback<Slab>>>::try_new(opts) else {
     return 0;
   };
   let mut acc = 0usize;
@@ -598,7 +598,7 @@ fn exercise_composite_external(
     let _ = arena.purge(PurgeMode::ToPool);
   }
 
-  if let Ok(arena) = LocalArena::<Bits<Pages4K<SlabEpoch>>>::try_from_slice(buf, opts) {
+  if let Ok(arena) = LocalArena::<Pages4K<SlabEpoch>>::try_from_slice(buf, opts) {
     if let Ok(p) = arena.allocate(l1) {
       acc = acc.wrapping_add(p.len());
       // SAFETY: p is live with l1.
@@ -738,9 +738,9 @@ mod tls_shims {
   thread_local_arena! { struct TlsTlsfNoMetrics: Tlsf; }
   thread_local_arena! { struct TlsTlsfDetailed: Detailed<Fallback<Tlsf>>; }
   thread_local_arena! { struct TlsSlabNoMetrics: Slab; }
-  thread_local_arena! { struct TlsSlabDetailed: Detailed<Fallback<Bits<Slab>>>; }
+  thread_local_arena! { struct TlsSlabDetailed: Detailed<Fallback<Slab>>; }
   thread_local_arena! { struct TlsHybridNoMetrics: Hybrid; }
-  thread_local_arena! { struct TlsHybridDetailed: Detailed<Fallback<Bits<Hybrid>>>; }
+  thread_local_arena! { struct TlsHybridDetailed: Detailed<Fallback<Hybrid>>; }
 
   #[cfg_attr(not(debug_assertions), no_panic)]
   #[inline(never)]
@@ -1112,13 +1112,13 @@ fn main() {
     black_box(64),
   ));
   let _ = black_box(exercise_tlsf_mmap(black_box(128), black_box(64)));
-  let _ = black_box(exercise_slab_external_freelist_no_metrics(
+  let _ = black_box(exercise_slab_external_no_metrics(
     black_box(&mut storage),
     black_box(64),
     black_box(256),
     black_box(16),
   ));
-  let _ = black_box(exercise_slab_external_bitmap_detailed(
+  let _ = black_box(exercise_slab_external_detailed(
     black_box(&mut storage),
     black_box(128),
     black_box(64),
@@ -1401,7 +1401,7 @@ fn exercise_sync_hybrid_owned_fallback_detailed(sz1: usize, sz2: usize, align: u
     .with_sync(SyncOptions::new().with_max_shards(4));
 
   let mut acc = 0usize;
-  if let Ok(arena) = SyncArena::<Detailed<Fallback<Bits<Pages4K<Slab>>>>>::try_new(opts) {
+  if let Ok(arena) = SyncArena::<Detailed<Fallback<Pages4K<Slab>>>>::try_new(opts) {
     if let Ok(p) = arena.allocate(l1) {
       acc = acc.wrapping_add(p.len());
       // SAFETY: `p` is live with `l1`.

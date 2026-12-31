@@ -12,7 +12,11 @@ use core::{
   ops::Range,
   ptr::NonNull,
 };
-use std::{collections::BTreeMap, sync::Barrier, thread};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  sync::{Barrier, mpsc},
+  thread::{self, Scope},
+};
 
 use rarena_allocator::mem::{
   ArenaStats, BackingKind, DiagnosticsSnapshot, EpochOptions, Hybrid, InitError, LocalArena,
@@ -483,9 +487,13 @@ test_for!(
     shared_slab_tlsf SyncSlabTlsfArena,
     shared_tlsf_epoch SyncTlsfEpochArena,
     shared_hybrid SyncHybridArena;
+  a_model_agrees_beside_a_thread_that_sleeps:
+    shared_slab_tlsf SyncSlabTlsfArena,
+    shared_hybrid SyncHybridArena;
 );
 
 fn options(capacity: usize) -> Options {
+  support::leave_low_addresses();
   Options::new().with_memory(
     MemoryOptions::new()
       .with_backing(BackingKind::AlignedHeap)
@@ -1419,6 +1427,8 @@ struct Model {
   span: Option<Range<usize>>,
   /// The granules of the active chunk, and where its last block ends. An engine can give up a chunk without a block.
   chunk: Option<(Range<usize>, usize)>,
+  /// The granules in which another thread has blocks at hand.
+  held: BTreeSet<usize>,
 }
 
 impl Model {
@@ -1443,12 +1453,14 @@ impl Model {
       entries: BTreeMap::new(),
       span: (!has_granules).then(|| arena.region()),
       chunk: None,
+      held: BTreeSet::new(),
     }
   }
 
   fn is_free(&self, start: usize, count: usize) -> bool {
     let granules = self.users.get(start..start + count);
     granules.is_some_and(|granules| granules.iter().all(|&users| users == 0))
+      && self.held.range(start..start + count).next().is_none()
   }
 
   /// Whether there are granules for a block alone. Tries every one of them by hand.
@@ -1623,12 +1635,134 @@ impl Model {
 type Allocate<A> = fn(&A, Layout) -> Option<Block>;
 type Resize<A> = fn(&A, Block, Layout) -> Result<Block, Block>;
 
+/// What the thread of a [`Sleeper`] is asked for.
+enum Ask {
+  /// To allocate and free blocks of all small sizes, and to return those that stay live.
+  Burst(u64),
+  /// For the addresses of the blocks that it has at hand.
+  AtHand,
+}
+
+/// A second thread, which sleeps until it is asked for something. The blocks that it has at hand then hold their pages.
+struct Sleeper {
+  asks: mpsc::Sender<Ask>,
+  live: mpsc::Receiver<Vec<Block>>,
+  at_hand: mpsc::Receiver<Vec<usize>>,
+}
+
+impl Sleeper {
+  fn new<'scope, A: Arena + Sync>(scope: &'scope Scope<'scope, '_>, arena: &'scope A) -> Self {
+    let (asks, asked) = mpsc::channel();
+    let (send_live, live) = mpsc::channel();
+    let (send_at_hand, at_hand) = mpsc::channel();
+    scope.spawn(move || {
+      let mut hand = Hand(BTreeMap::new());
+      for ask in asked {
+        match ask {
+          Ask::Burst(seed) => send_live.send(hand.burst(arena, seed)).unwrap(),
+          Ask::AtHand => send_at_hand.send(hand.look(arena)).unwrap(),
+        }
+      }
+    });
+    Self {
+      asks,
+      live,
+      at_hand,
+    }
+  }
+
+  fn burst(&self, seed: u64) -> Vec<Block> {
+    self.asks.send(Ask::Burst(seed)).unwrap();
+    self.live.recv().unwrap()
+  }
+
+  fn at_hand(&self) -> Vec<usize> {
+    self.asks.send(Ask::AtHand).unwrap();
+    self.at_hand.recv().unwrap()
+  }
+}
+
+/// How many blocks of each size a thread has at hand. The arena tells only how many all threads have together, but
+/// between two bursts nobody else changes that.
+struct Hand(BTreeMap<usize, usize>);
+
+/// How many blocks of a size the other thread allocates at once at most.
+const BURST: usize = if cfg!(miri) { 20 } else { 80 };
+
+impl Hand {
+  fn of_all<A: Arena>(arena: &A) -> usize {
+    arena.stats().slab().unwrap().cached_slots()
+  }
+
+  fn bytes_of_all<A: Arena>(arena: &A) -> usize {
+    arena.stats().slab().unwrap().cached_slot_bytes()
+  }
+
+  fn burst<A: Arena>(&mut self, arena: &A, seed: u64) -> Vec<Block> {
+    // Somebody can have asked for the blocks meanwhile. Then the first empty drawer would give all of them back.
+    arena.purge();
+    self.0.clear();
+    let (slots, bytes) = (Self::of_all(arena), Self::bytes_of_all(arena));
+    let mut rng = Rng(seed);
+    let mut live = Vec::new();
+    for size in [64, 256, 1024, 4096] {
+      let mut taken: Vec<Block> = (0..rng.next() % BURST)
+        .map_while(|_| arena.alloc(size))
+        .collect();
+      if rng.next().is_multiple_of(2) {
+        taken.reverse();
+      }
+      for block in taken {
+        if rng.next().is_multiple_of(60) {
+          live.push(block);
+        } else {
+          arena.free(block);
+        }
+      }
+      let count = Self::of_all(arena) - slots;
+      // The other sizes are shorter. If there is nothing of them, a refused block has emptied their drawers.
+      if Self::bytes_of_all(arena) - bytes == count * size {
+        self.0.clear();
+      }
+      let of_others: usize = self.0.values().sum();
+      self.0.insert(size, count - of_others);
+    }
+    live
+  }
+
+  /// Takes all blocks out, and puts them back in the same order. No drawer is found empty or full for that.
+  fn look<A: Arena>(&self, arena: &A) -> Vec<usize> {
+    let before = Self::of_all(arena);
+    let sizes = self.0.iter();
+    let taken: Vec<Block> = sizes
+      .flat_map(|(&size, &count)| (0..count).map(move |_| arena.alloc(size).unwrap()))
+      .collect();
+    assert_eq!(Self::of_all(arena), before - taken.len());
+    let at_hand = taken.iter().map(Block::addr).collect();
+    taken.into_iter().rev().for_each(|block| arena.free(block));
+    assert_eq!(Self::of_all(arena), before);
+    at_hand
+  }
+}
+
 /// Blocks of all kinds come, grow, become shorter and go at random. A model of the arena knows for each request whether
 /// the pool or an engine of the caller has a place, at any alignment and with every cache empty.
 ///
 /// `in_epoch` allocates through the epoch view, and makes blocks of all engines shorter there. `elsewhere` resizes a
 /// block in another thread.
 fn check_model<A: Arena>(in_epoch: Option<(Allocate<A>, Resize<A>)>, elsewhere: Option<Resize<A>>) {
+  check_model_beside(in_epoch, elsewhere, |arena, check| check(arena, None));
+}
+
+/// Checks an arena, alone or beside another thread that has blocks at hand.
+type Check<'a, A> = dyn FnMut(&A, Option<&Sleeper>) + 'a;
+
+/// `beside` makes the check.
+fn check_model_beside<A: Arena>(
+  in_epoch: Option<(Allocate<A>, Resize<A>)>,
+  elsewhere: Option<Resize<A>>,
+  beside: fn(&A, &mut Check<'_, A>),
+) {
   // In the smaller arena, most alignments ask for more granules than there are if a block may begin anywhere.
   let (lengths, states): (&[usize], usize) = if cfg!(miri) {
     (&[12], 40)
@@ -1640,130 +1774,190 @@ fn check_model<A: Arena>(in_epoch: Option<(Allocate<A>, Resize<A>)>, elsewhere: 
     .with_initial_chunks(0);
   for (seed, &length) in lengths.iter().enumerate() {
     let arena = A::try_new(single_granules(length * GRANULE).with_epoch(epoch)).unwrap();
-    let only_epoch = arena.stats().tlsf().is_none();
-    let has_slab = arena.stats().slab().is_some();
-    let mut model = Model::new(&arena);
-    // Without thread-locals, all threads share one shard.
-    let sync = arena.stats().sync();
-    let has_shards = sync.is_some_and(|sync| sync.active_shards() != 0);
-    let mut rng = Rng(seed as u64);
-    let (mut refused, mut stayed, mut from_gaps) = (0, 0, 0);
-    let (mut left, mut kept) = (0, 0);
-    for state in 0..states {
-      let what = rng.next() % 16;
-      if what < 10 {
-        let (size, align) = match what {
-          0..=4 => (
-            (1 + rng.next() % (length / 3)) * GRANULE,
-            GRANULE << (rng.next() % 6),
-          ),
-          5..=6 => (
-            8 * KIB + 1 + rng.next() % (40 * KIB),
-            8 << (rng.next() % 14),
-          ),
-          7 => (8 << (rng.next() % 10), 8),
-          _ => (64 + rng.next() % (5 * GRANULE), 8 << (rng.next() % 17)),
-        };
-        let layout = Layout::from_size_align(size, align).unwrap();
-        let view = in_epoch.filter(|_| what >= 8);
-        let block = match view {
-          Some((allocate, _)) => allocate(&arena, layout),
-          None => allocate_layout(&arena, layout),
-        };
-        let through_epoch = view.is_some() || only_epoch;
-        let has_place = if through_epoch {
-          model.has_place_in_epoch(layout)
-        } else {
-          model.has_place(layout, false)
-        };
-        assert!(block.is_some() || !has_place, "{state}: {layout:?}");
-        // A slab page can have a slot, and a chunk can have got room at its end. The model does not say.
-        if !through_epoch && !(has_slab && size.max(align) <= 8 * KIB) {
-          assert_eq!(block.is_some(), has_place, "{state}: {layout:?}");
-          from_gaps += usize::from(has_place && !model.has_run(layout));
-        }
-        match block {
-          Some(block) => model.add(&arena, block, through_epoch, false),
-          None => refused += 1,
-        }
-      } else if !model.entries.is_empty() {
-        let addr = model.pick(rng.next());
-        if what >= 13 {
-          let entry = model.take(addr);
+    beside(&arena, &mut |arena, sleeper| {
+      // The other thread shows what it has before each step, and that takes long.
+      let states = if sleeper.is_some() {
+        states / 5
+      } else {
+        states
+      };
+      run_model(
+        arena,
+        sleeper,
+        in_epoch,
+        elsewhere,
+        length,
+        states,
+        seed as u64,
+      );
+    });
+    assert_eq!(arena.stats().total_live_allocs(), 0);
+  }
+}
+
+/// `check_model` for one arena.
+fn run_model<A: Arena>(
+  arena: &A,
+  sleeper: Option<&Sleeper>,
+  in_epoch: Option<(Allocate<A>, Resize<A>)>,
+  elsewhere: Option<Resize<A>>,
+  length: usize,
+  states: usize,
+  seed: u64,
+) {
+  let only_epoch = arena.stats().tlsf().is_none();
+  let has_slab = arena.stats().slab().is_some();
+  let mut model = Model::new(arena);
+  // Without thread-locals, all threads share one shard.
+  let sync = arena.stats().sync();
+  let has_shards = sync.is_some_and(|sync| sync.active_shards() != 0);
+  let mut rng = Rng(seed);
+  let (mut refused, mut stayed, mut from_gaps) = (0, 0, 0);
+  let (mut left, mut kept) = (0, 0);
+  let (mut at_hand, mut held) = (0, 0);
+  for state in 0..states {
+    // The other thread sleeps from here on, and its pages are used. What it has at hand, it keeps for some requests.
+    model.held.clear();
+    if let Some(sleeper) = sleeper {
+      if rng.next().is_multiple_of(4) {
+        // Otherwise the arena is almost always full, and the other thread gets nothing.
+        for _ in 0..model.entries.len().min(3) {
+          let entry = model.take(model.pick(rng.next()));
           model.forget_chunk();
           arena.free(entry.block);
-          continue;
         }
-        let shorter = rng.next().is_multiple_of(4);
-        // Blocks that are longer than a chunk are rare in a full arena, and chance alone hardly ever finds one.
-        let longest = model.longest_in_chunk();
-        let longest = longest.filter(|_| shorter && rng.next().is_multiple_of(2));
-        let addr = longest.unwrap_or(addr);
-        let entry = &model.entries[&addr];
-        let old = entry.block.layout;
-        let size = match old.size() {
-          size if shorter => match 1 + rng.next() % size {
-            // Slots for other sizes can be as long as a TLSF block, and `add` could not tell them apart.
-            size @ ..64 => 1_usize << size.ilog2(),
-            size => size,
-          },
-          size if entry.home == Home::Granules => size + (1 + rng.next() % 3) * GRANULE,
-          size @ ..=8192 => 2 * size,
-          size => size + 1 + rng.next() % (16 * KIB),
-        };
-        let layout = Layout::from_size_align(size, old.align()).unwrap();
-        let other = elsewhere.filter(|_| rng.next().is_multiple_of(2));
-        let view = in_epoch.filter(|_| shorter && rng.next().is_multiple_of(2));
-        let is_elsewhere = other.is_some() && has_shards;
-        let can_stay = shorter || model.can_stay(entry, size);
-        let through_epoch = view.is_some() || only_epoch;
-        let has_place = if through_epoch {
-          model.has_place_in_epoch(layout)
-        } else {
-          model.has_place(layout, is_elsewhere)
-        };
-        let mut entry = model.take(addr);
-        let common = size.min(old.size());
-        entry.block.mark_first(common);
-        let resize = other.or(view.map(|(_, resize)| resize));
-        let resized = resize.unwrap_or(A::resize)(&arena, entry.block, layout);
-        assert!(
-          resized.is_ok() || !(can_stay || has_place),
-          "{state}: {old:?} to {size}, {can_stay}, {has_place}"
-        );
-        refused += usize::from(resized.is_err());
-        let (Ok(block) | Err(block)) = resized;
-        assert!(block.is_marked(common));
-        if shorter && entry.home == Home::Chunk {
-          let moved = block.addr() != addr;
-          let should_move = should_leave_chunk(old, size);
-          assert!(!moved || should_move, "{state}: {old:?} to {size}");
-          // The model does not know of every slot of a slab page, so it can have moved without a place as well.
-          assert!(
-            moved || !should_move || !has_place,
-            "{state}: {old:?} to {size}"
-          );
-          left += usize::from(moved);
-          kept += usize::from(should_move && !moved);
-        }
-        if block.addr() == addr {
-          stayed += usize::from(!shorter && block.layout.size() == size);
-          entry.block = block;
-          model.put_back(entry);
-        } else {
-          model.add(&arena, block, through_epoch, is_elsewhere);
-          model.forget_chunk();
+        for block in sleeper.burst(rng.next() as u64) {
+          model.add(arena, block, false, has_shards);
         }
       }
+      for addr in sleeper.at_hand() {
+        at_hand += 1;
+        model.held.insert((addr - model.base) / GRANULE);
+      }
+      held += model.held.len();
     }
-    // Each of these has to happen now and then.
-    assert!(cfg!(miri) || refused > states / 4);
-    assert!(cfg!(miri) || only_epoch || stayed.min(from_gaps) > states / 100);
-    assert!(cfg!(miri) || !only_epoch || left.min(kept) > 0);
-    for (_, entry) in model.entries {
-      arena.free(entry.block);
+    let what = rng.next() % 16;
+    if what < 10 {
+      let (size, align) = match what {
+        0..=4 => (
+          (1 + rng.next() % (length / 3)) * GRANULE,
+          GRANULE << (rng.next() % 6),
+        ),
+        5..=6 => (
+          8 * KIB + 1 + rng.next() % (40 * KIB),
+          8 << (rng.next() % 14),
+        ),
+        7 => (8 << (rng.next() % 10), 8),
+        _ => (64 + rng.next() % (5 * GRANULE), 8 << (rng.next() % 17)),
+      };
+      let layout = Layout::from_size_align(size, align).unwrap();
+      let view = in_epoch.filter(|_| what >= 8);
+      let block = match view {
+        Some((allocate, _)) => allocate(arena, layout),
+        None => allocate_layout(arena, layout),
+      };
+      let through_epoch = view.is_some() || only_epoch;
+      let has_place = if through_epoch {
+        model.has_place_in_epoch(layout)
+      } else {
+        model.has_place(layout, false)
+      };
+      assert!(block.is_some() || !has_place, "{state}: {layout:?}");
+      // A slab page can have a slot, and a chunk can have got room at its end. The model does not say.
+      if !through_epoch && !(has_slab && size.max(align) <= 8 * KIB) {
+        assert_eq!(block.is_some(), has_place, "{state}: {layout:?}");
+        from_gaps += usize::from(has_place && !model.has_run(layout));
+      }
+      match block {
+        Some(block) => model.add(arena, block, through_epoch, false),
+        None => refused += 1,
+      }
+    } else if !model.entries.is_empty() {
+      let addr = model.pick(rng.next());
+      if what >= 13 {
+        let entry = model.take(addr);
+        model.forget_chunk();
+        arena.free(entry.block);
+        continue;
+      }
+      let shorter = rng.next().is_multiple_of(4);
+      // Blocks that are longer than a chunk are rare in a full arena, and chance alone hardly ever finds one.
+      let longest = model.longest_in_chunk();
+      let longest = longest.filter(|_| shorter && rng.next().is_multiple_of(2));
+      let addr = longest.unwrap_or(addr);
+      let entry = &model.entries[&addr];
+      let old = entry.block.layout;
+      let size = match old.size() {
+        size if shorter => match 1 + rng.next() % size {
+          // Slots for other sizes can be as long as a TLSF block, and `add` could not tell them apart.
+          size @ ..64 => 1_usize << size.ilog2(),
+          size => size,
+        },
+        size if entry.home == Home::Granules => size + (1 + rng.next() % 3) * GRANULE,
+        size @ ..=8192 => 2 * size,
+        size => size + 1 + rng.next() % (16 * KIB),
+      };
+      let layout = Layout::from_size_align(size, old.align()).unwrap();
+      let other = elsewhere.filter(|_| rng.next().is_multiple_of(2));
+      let view = in_epoch.filter(|_| shorter && rng.next().is_multiple_of(2));
+      let is_elsewhere = other.is_some() && has_shards;
+      let can_stay = shorter || model.can_stay(entry, size);
+      let through_epoch = view.is_some() || only_epoch;
+      let has_place = if through_epoch {
+        model.has_place_in_epoch(layout)
+      } else {
+        model.has_place(layout, is_elsewhere)
+      };
+      let mut entry = model.take(addr);
+      let common = size.min(old.size());
+      entry.block.mark_first(common);
+      let resize = other.or(view.map(|(_, resize)| resize));
+      let resized = resize.unwrap_or(A::resize)(arena, entry.block, layout);
+      assert!(
+        resized.is_ok() || !(can_stay || has_place),
+        "{state}: {old:?} to {size}, {can_stay}, {has_place}"
+      );
+      refused += usize::from(resized.is_err());
+      let (Ok(block) | Err(block)) = resized;
+      assert!(block.is_marked(common));
+      if shorter && entry.home == Home::Chunk {
+        let moved = block.addr() != addr;
+        let should_move = should_leave_chunk(old, size);
+        assert!(!moved || should_move, "{state}: {old:?} to {size}");
+        // The model does not know of every slot of a slab page, so it can have moved without a place as well.
+        assert!(
+          moved || !should_move || !has_place,
+          "{state}: {old:?} to {size}"
+        );
+        left += usize::from(moved);
+        kept += usize::from(should_move && !moved);
+      }
+      if block.addr() == addr {
+        stayed += usize::from(!shorter && block.layout.size() == size);
+        entry.block = block;
+        model.put_back(entry);
+      } else {
+        model.add(arena, block, through_epoch, is_elsewhere);
+        model.forget_chunk();
+      }
     }
-    assert_eq!(arena.stats().total_live_allocs(), 0);
+  }
+  // Each of these has to happen now and then.
+  assert!(cfg!(miri) || refused > states / 4);
+  // Beside another thread, there is hardly ever room between two blocks when no granule is free.
+  let (stayed, from_gaps) = match sleeper {
+    Some(_) => (10 * stayed, usize::MAX),
+    None => (stayed, from_gaps),
+  };
+  assert!(cfg!(miri) || only_epoch || stayed.min(from_gaps) > states / 100);
+  assert!(cfg!(miri) || !only_epoch || left.min(kept) > 0);
+  let sleeps = sleeper.is_some() && has_shards;
+  assert!(
+    !sleeps || at_hand.min(held) > states / 10,
+    "{at_hand}, {held}"
+  );
+  for (_, entry) in model.entries {
+    arena.free(entry.block);
   }
 }
 
@@ -1777,4 +1971,15 @@ fn a_model_agrees_through_the_epoch_view<A: EpochArena>() {
 
 fn a_model_agrees_with_two_threads<A: Arena + Sync>() {
   check_model::<A>(None, Some(resize_elsewhere::<A>));
+}
+
+/// A shared arena refuses only what it cannot hold beside the blocks that other threads keep at hand, and the pages
+/// that these blocks lie in.
+fn a_model_agrees_beside_a_thread_that_sleeps<A: Arena + Sync>() {
+  check_model_beside::<A>(None, None, |arena, check| {
+    thread::scope(|scope| {
+      let sleeper = Sleeper::new(scope, arena);
+      check(arena, Some(&sleeper));
+    });
+  });
 }

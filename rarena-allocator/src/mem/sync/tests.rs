@@ -2,6 +2,8 @@
 
 #[cfg(not(all(loom, test)))]
 mod unit {
+  #[cfg(feature = "std")]
+  use super::super::ShardEngine;
   use super::super::{
     AtomicU64, InitError, Ordering, PresenceRef, SHARD_STATE_ACTIVE, SHARD_STATE_EXHAUSTED,
     SHARD_STATE_FREE, SyncMetadataLayout, alloc_arena_id_from, pack_presence_word,
@@ -9,7 +11,7 @@ mod unit {
   };
   #[cfg(feature = "std")]
   use crate::mem::{
-    BackingKind, MemoryOptions, PurgeMode, SyncArena, Tlsf, TlsfOptions, test_config::Pages4K,
+    BackingKind, MemoryOptions, PurgeMode, Slab, SyncArena, Tlsf, TlsfOptions, test_config::Pages4K,
   };
   use crate::mem::{
     error::{BadOption, OsError},
@@ -19,6 +21,8 @@ mod unit {
   };
   #[cfg(feature = "std")]
   use core::alloc::{Allocator, Layout};
+  #[cfg(feature = "std")]
+  use std::{collections::BTreeSet, vec::Vec};
 
   #[test]
   fn sync_metadata_layout_width_boundaries_and_padding() {
@@ -277,6 +281,79 @@ mod unit {
     }
     assert!(arena.try_destroy().is_ok());
   }
+
+  /// When a thread has given its shard up, one thread that needs something looks at it, and nobody after that.
+  #[cfg(feature = "std")]
+  #[test]
+  fn a_shard_that_was_given_up_is_looked_at_once() {
+    let opts = Options::new().with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::AlignedHeap)
+        .with_virtual_capacity(16 << 12),
+    );
+    let arena = SyncArena::<Pages4K<Slab>>::try_new(opts).unwrap();
+    let layout = Layout::from_size_align(64, 8).unwrap();
+    assert!(!arena.cell.flush_abandoned_drawers_once());
+    for _ in 0..2 {
+      std::thread::scope(|scope| {
+        let owner = scope.spawn(|| {
+          let block = arena.allocate(layout).unwrap();
+          // SAFETY: The block is new.
+          unsafe { arena.deallocate(block.cast(), layout) };
+        });
+        // Then its thread-local storage is gone.
+        owner.join().unwrap();
+      });
+      assert_eq!(
+        arena.cell.flush_abandoned_drawers_once(),
+        super::super::tls_binding::ENABLED
+      );
+      assert!(!arena.cell.flush_abandoned_drawers_once());
+      assert_eq!(arena.stats().slab().unwrap().cached_slots(), 0);
+    }
+  }
+
+  /// Until half of the pages are in use, no two have their descriptors in one pair of cache lines. The other half
+  /// finds a descriptor as well.
+  #[cfg(feature = "std")]
+  #[test]
+  fn pages_share_no_pair_of_cache_lines_before_they_have_to() {
+    let opts = Options::new()
+      .with_memory(
+        MemoryOptions::new()
+          .with_backing(BackingKind::AlignedHeap)
+          .with_virtual_capacity(if cfg!(miri) { 24 << 12 } else { 256 << 12 }),
+      )
+      .with_sync(SyncOptions::new().with_thread_cache(false));
+    let arena = SyncArena::<Pages4K<Slab>>::try_new(opts).unwrap();
+    let free = || arena.stats().pool().free_granules() as usize;
+    let descriptors = || -> BTreeSet<usize> {
+      let shards = arena.cell.shards.as_slice().iter();
+      let pages = shards.flat_map(|slot| {
+        slot
+          .lock
+          .with(|inner| inner.engine.slab.verify_slab_pages(&BTreeSet::new()))
+      });
+      pages.map(|page| page.descriptor.addr().get()).collect()
+    };
+
+    let all = free();
+    // Two of these fill a page.
+    let layout = Layout::from_size_align(2048, 8).unwrap();
+    let mut blocks = Vec::new();
+    while 2 * (all - free()) < all - 1 {
+      blocks.push(arena.allocate(layout).unwrap());
+    }
+    let pairs: BTreeSet<usize> = descriptors().iter().map(|addr| addr / 128).collect();
+    assert_eq!(pairs.len(), all - free());
+    blocks.extend(core::iter::from_fn(|| arena.allocate(layout).ok()));
+    assert_eq!((free(), descriptors().len()), (0, all));
+    for block in blocks {
+      // SAFETY: Each block is live once.
+      unsafe { arena.deallocate(block.cast(), layout) };
+    }
+    assert!(arena.try_destroy().is_ok());
+  }
 }
 
 #[cfg(all(loom, test, feature = "std"))]
@@ -299,14 +376,17 @@ mod loom_models {
   };
 
   use super::super::{
-    Ordering, REMOTE_NONE, SHARD_STATE_ABANDONED, SHARD_STATE_ACTIVE, ShardSlot,
+    Ordering, REMOTE_BUNDLE_FLAG, REMOTE_FLAGS, REMOTE_NONE, RemoteLink, SHARD_STATE_ABANDONED,
+    SHARD_STATE_ACTIVE, ShardSlot, bundle,
+    drawers::Budget,
     pack_presence_word,
     pool::{AtomicBool, AtomicPtr, AtomicUsize},
-    pop_remote, push_remote, tls_binding,
+    pop_remote, push_remote, push_remote_chain, tls_binding,
   };
   use crate::mem::{
     BackingKind, Config, Epoch, EpochOptions, MemoryOptions, Options, PurgeMode, Slab, SlabOptions,
     SyncArena, SyncOptions, Tlsf, TlsfOptions,
+    stats::NoMetricsStorage,
     test_config::{Detailed, Pages4K, Reuse},
   };
   use loom::sync::Arc;
@@ -344,6 +424,8 @@ mod loom_models {
 
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound = Some(2);
+    // An arena has many atomics, and some models have three arenas.
+    builder.max_branches = 10_000;
     let model = std::sync::Arc::new(model);
     builder.check(move || {
       let model = std::sync::Arc::clone(&model);
@@ -360,7 +442,10 @@ mod loom_models {
   ///
   /// `f` gets the slot, the memory and the two threads.
   fn with_two_pushes(
-    f: impl Fn(&ShardSlot<(), ()>, NonNull<u8>, [thread::JoinHandle<()>; 2]) + Sync + Send + 'static,
+    f: impl Fn(&ShardSlot<(), NoMetricsStorage>, NonNull<u8>, [thread::JoinHandle<()>; 2])
+    + Sync
+    + Send
+    + 'static,
   ) {
     #[repr(C, align(64))]
     struct Buf([u8; 256]);
@@ -369,7 +454,7 @@ mod loom_models {
       let mut buf = Box::new(Buf([0u8; 256]));
       let root = NonNull::new(buf.0.as_mut_ptr()).unwrap();
       let send_root = SendPtr(root);
-      let slot: Arc<ShardSlot<(), ()>> = Arc::new(ShardSlot::new(()));
+      let slot: Arc<ShardSlot<(), NoMetricsStorage>> = Arc::new(ShardSlot::new(()));
       let pushes = [64, 128].map(|off| {
         let slot = Arc::clone(&slot);
         // SAFETY: Only this thread knows the 64 bytes at `off`, and it gives them up.
@@ -381,7 +466,7 @@ mod loom_models {
     });
   }
 
-  fn pop_all(slot: &ShardSlot<(), ()>, root: NonNull<u8>) -> Vec<usize> {
+  fn pop_all(slot: &ShardSlot<(), NoMetricsStorage>, root: NonNull<u8>) -> Vec<usize> {
     let mut inner = slot.lock.lock();
     let popped = core::iter::from_fn(|| pop_remote(slot, &mut inner, root)).collect();
     assert_eq!(inner.taken, REMOTE_NONE);
@@ -414,6 +499,105 @@ mod loom_models {
       finished.join().unwrap();
       assert!(pop_all(slot, root).contains(&64));
       other.join().unwrap();
+    });
+  }
+
+  /// A thread gives three blocks back at once, and another one gives back a fourth, while the owner takes what is
+  /// there. A link that is read before it was written ends the model.
+  #[test]
+  fn loom_l1c_a_chain_is_pushed_while_the_owner_pops() {
+    #[repr(C, align(64))]
+    struct Buf([u8; 320]);
+
+    check(|| {
+      let mut buf = Box::new(Buf([0u8; 320]));
+      let root = NonNull::new(buf.0.as_mut_ptr()).unwrap();
+      let send_root = SendPtr(root);
+      let slot: Arc<ShardSlot<(), NoMetricsStorage>> = Arc::new(ShardSlot::new(()));
+      let chain = {
+        let slot = Arc::clone(&slot);
+        // SAFETY: Only this thread knows these blocks, and it gives them up. 192 leads to 128, and that to 64.
+        thread::spawn(move || unsafe {
+          let root = send_root.ptr();
+          RemoteLink::of(root, 128).write(RemoteLink::new(64));
+          RemoteLink::of(root, 192).write(RemoteLink::new(128));
+          push_remote_chain(&slot, root, 192, 64);
+        })
+      };
+      let single = {
+        let slot = Arc::clone(&slot);
+        // SAFETY: Only this thread knows the block, and it gives it up.
+        thread::spawn(move || unsafe { push_remote(&slot, send_root.ptr(), 256) })
+      };
+      let mut popped = Vec::new();
+      while popped.len() < 4 {
+        popped.extend(pop_all(&slot, root));
+        thread::yield_now();
+      }
+      chain.join().unwrap();
+      single.join().unwrap();
+      popped.sort_unstable();
+      assert_eq!(popped, [64, 128, 192, 256]);
+      drop(slot);
+      drop(buf);
+    });
+  }
+
+  /// A thread gives seven blocks back at once, and another one gives back an eighth. The seven are two bundles: one
+  /// names four others, and the next one the last. The owner reads the two alone, and finds each block once.
+  #[test]
+  fn loom_l1d_bundles_are_pushed_while_the_owner_pops() {
+    const NAMED: [usize; 5] = [1, 2, 3, 5, 6];
+
+    #[repr(C, align(64))]
+    struct Buf([u8; 64 * 9]);
+
+    check(|| {
+      let mut buf = Box::new(Buf([0u8; 64 * 9]));
+      let root = NonNull::new(buf.0.as_mut_ptr()).unwrap();
+      let send_root = SendPtr(root);
+      let slot: Arc<ShardSlot<(), NoMetricsStorage>> = Arc::new(ShardSlot::new(()));
+      let bundles = {
+        let slot = Arc::clone(&slot);
+        thread::spawn(move || {
+          let root = send_root.ptr();
+          // The names are the places of the blocks, and here each one has 64 bytes.
+          let names = |of: core::ops::Range<usize>| NAMED[of].iter().map(|&place| place as u32);
+          // SAFETY: Only this thread knows these blocks, and it gives them up. That at 4 leads to that at 7.
+          unsafe {
+            bundle::write(root.byte_add(7 * 64), names(3..5));
+            bundle::write(root.byte_add(4 * 64), names(0..3));
+            let below = 7 * 64 | REMOTE_BUNDLE_FLAG;
+            RemoteLink::of(root, 4 * 64).write(RemoteLink::new(below));
+            push_remote_chain(&slot, root, 4 * 64 | REMOTE_BUNDLE_FLAG, 7 * 64);
+          }
+        })
+      };
+      let single = {
+        let slot = Arc::clone(&slot);
+        // SAFETY: Only this thread knows the block, and it gives it up.
+        thread::spawn(move || unsafe { push_remote(&slot, send_root.ptr(), 8 * 64) })
+      };
+      let mut popped = Vec::new();
+      while popped.len() < 8 {
+        for raw_off in pop_all(&slot, root) {
+          let off = raw_off & !REMOTE_FLAGS;
+          popped.push(off / 64);
+          if raw_off & REMOTE_BUNDLE_FLAG != 0 {
+            // SAFETY: The bundle came out of the stack, and nobody gets it before the end.
+            let names = unsafe { bundle::Names::of(root.byte_add(off)) };
+            // SAFETY: Each of these is below the count.
+            popped.extend((0..names.count()).map(|at| unsafe { names.get(at) } as usize));
+          }
+        }
+        thread::yield_now();
+      }
+      bundles.join().unwrap();
+      single.join().unwrap();
+      popped.sort_unstable();
+      assert_eq!(popped, [1, 2, 3, 4, 5, 6, 7, 8]);
+      drop(slot);
+      drop(buf);
     });
   }
 
@@ -493,7 +677,11 @@ mod loom_models {
             .with_virtual_capacity(4 * 4096),
         )
         .with_slab(SlabOptions::new().with_empty_page_cache_limit(1))
-        .with_sync(SyncOptions::new().with_max_shards(1));
+        .with_sync(
+          SyncOptions::new()
+            .with_max_shards(1)
+            .with_thread_cache(false),
+        );
 
       let handle = Arc::new(SyncArena::<Pages4K<Slab>>::try_new(opts).unwrap());
       let handoff = Arc::new(AtomicPtr::new(ptr::null_mut()));
@@ -795,6 +983,7 @@ mod loom_models {
         .with_sync(
           SyncOptions::new()
             .with_max_shards(2)
+            .with_thread_cache(false)
             .with_scavenge_on_oom(true),
         );
 
@@ -863,7 +1052,11 @@ mod loom_models {
             .with_virtual_capacity(3 * 4096),
         )
         .with_epoch(EpochOptions::new().with_chunk_size(4096))
-        .with_sync(SyncOptions::new().with_max_shards(1));
+        .with_sync(
+          SyncOptions::new()
+            .with_max_shards(1)
+            .with_thread_cache(false),
+        );
       let handle = make(opts);
       let block = SendPtr(handle.allocate(L256).unwrap().cast());
 
@@ -1006,6 +1199,103 @@ mod loom_models {
     model(false);
   }
 
+  /// The only page of the arena has nothing but blocks that a thread keeps at hand. That thread ends while another
+  /// one makes a pass, and a third one, which learns of it, needs the page.
+  #[test]
+  fn loom_l5g_a_shard_is_given_up_with_its_drawers_during_a_pass() {
+    check(|| {
+      let handle = with_drawers(1, 1);
+      free_block(&handle, taken(&handle, 1));
+      assert_eq!(handle.stats().slab().unwrap().cached_slots(), 2);
+      assert_eq!(handle.stats().pool().free_granules(), 0);
+
+      let other = handle.clone();
+      let pass = thread::spawn(move || other.cell.pass_after_miss());
+      tls_binding::flush_current_thread_for_loom();
+      let other = handle.clone();
+      let needs = thread::spawn(move || {
+        let block = other
+          .allocate(L256)
+          .expect("a pass has missed the drawers of a thread that has ended");
+        // SAFETY: The block is new.
+        unsafe { other.deallocate(block.cast(), L256) };
+      });
+      needs.join().unwrap();
+      pass.join().unwrap();
+      destroy(handle);
+    });
+  }
+
+  /// A thread has one block at hand, and that belongs to another shard. Its own shard has no used page, so a pass can
+  /// give the shard to the next thread. If the block stayed in the drawers then, nobody would look for it there.
+  #[test]
+  fn loom_l5h_a_shard_without_pages_is_given_up_with_the_block_of_another() {
+    /// An eighth of the arena is too little for four of them, so none stays at hand.
+    const L512: Layout = Layout::new::<[u64; 64]>();
+
+    check(|| {
+      let handle = with_drawers(2, 2);
+      let block = taken(&handle, 1);
+      let (addr, number) = (SendPtr(block.0.cast()), block.1);
+      handle.purge(PurgeMode::ToPool);
+
+      let first = handle.clone();
+      let first = thread::spawn(move || {
+        let own = first.allocate(L512).unwrap();
+        // SAFETY: The block is new.
+        unsafe { first.deallocate(own.cast(), L512) };
+        free_block(&first, (addr.ptr().cast(), number));
+        tls_binding::flush_current_thread_for_loom();
+      });
+      let other = handle.clone();
+      let pass = thread::spawn(move || other.cell.pass_after_miss());
+      first.join().unwrap();
+      pass.join().unwrap();
+      tls_binding::flush_current_thread_for_loom();
+      check_and_destroy(handle, 2);
+    });
+  }
+
+  /// A thread gives three blocks back at once, so one of them names the other two. The thread that they come from has
+  /// given its shard up, and another one takes from the stack what is there.
+  #[test]
+  fn loom_l5i_a_bundle_comes_to_a_shard_that_is_given_up() {
+    check(|| {
+      let handle = with_drawers(3, 2);
+      // With a shard, this thread has drawers.
+      free_block(&handle, taken(&handle, 4));
+      let owner = handle.clone();
+      let owner = thread::spawn(move || {
+        let blocks = [1, 2, 3].map(|number| {
+          let (block, number) = taken(&owner, number);
+          (SendPtr(block.cast()), number)
+        });
+        tls_binding::flush_current_thread_for_loom();
+        blocks
+      });
+      let blocks = owner.join().unwrap();
+      let takes = handle.clone();
+      // Not a whole pass: the lock of this thread's shard would tell it all that this thread has written. Here, only
+      // the stack does.
+      let takes = thread::spawn(move || {
+        let slot = &takes.cell.shards.as_slice()[1];
+        slot
+          .lock
+          .with(|inner| takes.cell.scavenge_shard(1, slot, inner));
+      });
+      // No yields: after each one, the other thread would run to its end.
+      for (block, number) in blocks {
+        free_at_once(&handle, (block.ptr().cast(), number));
+      }
+      handle.cell.empty_own(false);
+      tls_binding::flush_current_thread_for_loom();
+      takes.join().unwrap();
+      check_and_destroy(handle, 3);
+    });
+    let longest = bundle::LONGEST.load(core::sync::atomic::Ordering::Relaxed);
+    assert!(longest >= 2, "the blocks came back one by one");
+  }
+
   #[test]
   fn loom_l6a_try_reset_epochs_ascending_barrier() {
     check(|| {
@@ -1060,5 +1350,372 @@ mod loom_models {
       handle.try_reset_epochs().unwrap();
       destroy(handle);
     });
+  }
+  /// An arena with so many granules for its pages. An eighth of one granule pays for four blocks of 64 bytes in a
+  /// drawer.
+  fn with_drawers(granules: usize, max_shards: u16) -> Handle<Pages4K<Slab>> {
+    let opts = Options::new()
+      .with_memory(
+        MemoryOptions::new()
+          .with_backing(BackingKind::AlignedHeap)
+          // One more for the tables, and one for the descriptors.
+          .with_virtual_capacity((granules + 2) * 4096),
+      )
+      .with_sync(SyncOptions::new().with_max_shards(max_shards));
+    slab_handle(opts)
+  }
+
+  /// A new block with a number in it.
+  fn taken(handle: &Handle<Pages4K<Slab>>, number: u64) -> (NonNull<u64>, u64) {
+    let block = handle.allocate(L64).unwrap().cast();
+    // SAFETY: The block is new.
+    unsafe { block.write(number) };
+    (block, number)
+  }
+
+  /// Lets others have their turn, and frees a block that nobody else has written to.
+  fn free_block(handle: &Handle<Pages4K<Slab>>, block: (NonNull<u64>, u64)) {
+    thread::yield_now();
+    free_at_once(handle, block);
+  }
+
+  fn free_at_once(handle: &Handle<Pages4K<Slab>>, (block, number): (NonNull<u64>, u64)) {
+    // SAFETY: The block is live, and it goes with the call.
+    unsafe {
+      assert_eq!(block.read(), number, "two threads have the same block");
+      handle.deallocate(block.cast(), L64);
+    }
+  }
+
+  /// Checks an arena whose threads have ended, and that all of it is free.
+  fn check_and_destroy(handle: Handle<Pages4K<Slab>>, granules: u32) {
+    let Ok(mut arena) = Arc::try_unwrap(handle) else {
+      panic!("somebody else has the arena");
+    };
+    arena.cell.verify_invariants();
+    assert_eq!(arena.stats().region_live_allocs(), 0);
+    arena.purge(PurgeMode::ToPool);
+    assert_eq!(arena.cell.verify_invariants(), 0);
+    assert_eq!(arena.stats().pool().free_granules(), granules);
+    assert!(arena.try_destroy().is_ok());
+  }
+
+  /// A thread ends with two blocks at hand. Another one takes its shard, or the one that all share, and a third one
+  /// makes a pass.
+  #[test]
+  fn loom_l7a_a_thread_ends_with_blocks_at_hand() {
+    check(|| {
+      let handle = with_drawers(2, 1);
+      let first = handle.clone();
+      let first = thread::spawn(move || {
+        let blocks = [1, 2].map(|number| taken(&first, number));
+        blocks.map(|block| free_block(&first, block));
+        tls_binding::flush_current_thread_for_loom();
+      });
+      let second = handle.clone();
+      let second = thread::spawn(move || {
+        free_block(&second, taken(&second, 3));
+        tls_binding::flush_current_thread_for_loom();
+      });
+      let pass = handle.clone();
+      let pass = thread::spawn(move || pass.cell.pass_after_miss());
+      for thread in [first, second, pass] {
+        thread.join().unwrap();
+      }
+      check_and_destroy(handle, 2);
+    });
+  }
+
+  /// A thread uses so many arenas that it loses its shard in the first one, with two blocks at hand. Then it comes
+  /// back, and another thread can have taken the shard.
+  #[test]
+  fn loom_l7b_a_thread_loses_its_shard_to_another_arena() {
+    check(|| {
+      let handle = with_drawers(2, 1);
+      let first = handle.clone();
+      let first = thread::spawn(move || {
+        let blocks = [1, 2].map(|number| taken(&first, number));
+        blocks.map(|block| free_block(&first, block));
+        for _ in 0..2 {
+          let other = with_drawers(1, 1);
+          free_block(&other, taken(&other, 3));
+          destroy(other);
+        }
+        assert!(tls_binding::peek(first.cell.arena_id, 1).is_none());
+        free_block(&first, taken(&first, 4));
+        tls_binding::flush_current_thread_for_loom();
+      });
+      let second = handle.clone();
+      let second = thread::spawn(move || {
+        free_block(&second, taken(&second, 5));
+        tls_binding::flush_current_thread_for_loom();
+      });
+      first.join().unwrap();
+      second.join().unwrap();
+      check_and_destroy(handle, 2);
+    });
+  }
+
+  /// Someone writes to the drawers of a shard and gives it up with this order. This thread takes a block meanwhile.
+  fn give_up(order: Ordering) {
+    check(move || {
+      let opts = Options::new()
+        .with_memory(
+          MemoryOptions::new()
+            .with_backing(BackingKind::AlignedHeap)
+            .with_virtual_capacity(4 * 4096),
+        )
+        .with_sync(SyncOptions::new().with_max_shards(1));
+      // A model that fails drops nothing, so nobody owns the arena until the end.
+      let ptr = Box::into_raw(Box::new(SyncArena::<Pages4K<Slab>>::try_new(opts).unwrap()));
+      // SAFETY: It lives until both threads are done with it.
+      let arena: &'static SyncArena<'static, Pages4K<Slab>> = unsafe { &*ptr };
+      let state = arena.cell.presence.state(0).unwrap();
+      let [active, abandoned] =
+        [SHARD_STATE_ACTIVE, SHARD_STATE_ABANDONED].map(|state| pack_presence_word(state, 1, 0));
+      state.store(active, Ordering::Relaxed);
+      let first = thread::spawn(move || {
+        let drawers = arena.cell.shards.as_slice()[0].drawers().unwrap();
+        // SAFETY: Nobody else has the shard as long as it is active.
+        unsafe { drawers.reset() };
+        let given_up = state.compare_exchange(active, abandoned, order, Ordering::Relaxed);
+        assert!(given_up.is_ok());
+      });
+      let block = arena.allocate(L64).unwrap();
+      // SAFETY: The block is new.
+      unsafe { arena.deallocate(block.cast(), L64) };
+      first.join().unwrap();
+      // SAFETY: The other thread has ended, and nobody uses the reference any more.
+      drop(unsafe { Box::from_raw(ptr) });
+    });
+  }
+
+  #[test]
+  #[ignore = "finds a race, as it has to"]
+  fn loom_l7c_drawers_without_a_release() {
+    give_up(Ordering::Relaxed);
+  }
+
+  /// The next owner sees all that the last one has written, because that one gives the shard up with a release.
+  /// Without it, the model finds a race. If it did not, it would prove nothing.
+  #[test]
+  fn loom_l7d_drawers_need_the_release_of_the_last_owner() {
+    give_up(Ordering::Release);
+    // A model that fails takes the process with it.
+    let (_, path) = module_path!().split_once("::").unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+      .arg(format!("{path}::loom_l7c_drawers_without_a_release"))
+      .args(["--exact", "--ignored", "--nocapture"])
+      .output()
+      .unwrap();
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(
+      !output.status.success() && message.contains("Causality violation"),
+      "{message}"
+    );
+  }
+
+  /// The statistics are read while a thread takes blocks, puts them back and empties its drawers. No number is more
+  /// than there ever were, and none goes below zero.
+  #[test]
+  fn loom_l7e_statistics_beside_a_running_owner() {
+    check(|| {
+      let handle = with_drawers(1, 1);
+      let owner = handle.clone();
+      let owner = thread::spawn(move || {
+        let blocks = [1, 2].map(|number| taken(&owner, number));
+        blocks.map(|block| free_block(&owner, block));
+        owner.purge(PurgeMode::ToPool);
+      });
+      let stats = handle.stats();
+      let slab = stats.slab().unwrap();
+      assert!(slab.live_slots() <= 2 && slab.cached_slots() <= 2);
+      assert!(slab.live_slot_bytes() <= 2 * 64 && slab.cached_slot_bytes() <= 2 * 64);
+      assert!(stats.region_live_allocs() <= 2);
+      owner.join().unwrap();
+      check_and_destroy(handle, 1);
+    });
+  }
+
+  /// There is room for one drawer more, and two threads ask for it.
+  #[test]
+  fn loom_l7f_two_threads_ask_for_the_last_room() {
+    check(|| {
+      let budget = Arc::new(Budget::new(8 * 600));
+      assert!(budget.grant(256));
+      let asked = [(); 2].map(|()| {
+        let budget = Arc::clone(&budget);
+        thread::spawn(move || budget.grant(256))
+      });
+      let granted = asked.map(|thread| usize::from(thread.join().unwrap()));
+      assert_eq!(granted.iter().sum::<usize>(), 1);
+      assert!(!budget.grant(256) && budget.grant(600 - 512));
+    });
+  }
+
+  /// A thread leaves its shard, and another one empties that. Meanwhile a third one frees a block that is not its
+  /// own, and takes a shard for it: the one that was just left, if that is free already.
+  #[test]
+  fn loom_l8a_a_free_takes_the_shard_that_another_thread_leaves() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    /// How often it was that one, and how often its last owner had not left it completely.
+    static TAKEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+    check(|| {
+      let handle = with_drawers(3, 4);
+      // This thread has shard 0, and leaves a block at hand there.
+      free_block(&handle, taken(&handle, 1));
+      let owner = handle.clone();
+      let owner = thread::spawn(move || {
+        let (block, number) = taken(&owner, 2);
+        tls_binding::flush_current_thread_for_loom();
+        (SendPtr(block.cast()), number)
+      });
+      let (block, number) = owner.join().unwrap();
+
+      // Not an atomic of the model, so it adds no order between the threads.
+      let has_left = std::sync::Arc::new(AtomicBool::new(false));
+      let frees = (handle.clone(), has_left.clone());
+      let frees = thread::spawn(move || {
+        let (handle, has_left) = frees;
+        free_block(&handle, (block.ptr().cast(), number));
+        let bound = tls_binding::peek(handle.cell.arena_id, 4).unwrap();
+        assert!(bound.drawers.is_some());
+        assert_ne!(bound.shard(), 1, "that one has a page");
+        if bound.shard() == 0 {
+          TAKEN[0].fetch_add(1, Ordering::Relaxed);
+          let has_left = has_left.load(Ordering::Relaxed);
+          TAKEN[1].fetch_add(usize::from(!has_left), Ordering::Relaxed);
+        }
+        tls_binding::flush_current_thread_for_loom();
+      });
+      let empties = handle.clone();
+      let empties = thread::spawn(move || {
+        let slot = &empties.cell.shards.as_slice()[0];
+        slot
+          .lock
+          .with(|inner| empties.cell.scavenge_shard(0, slot, inner));
+      });
+      tls_binding::flush_current_thread_for_loom();
+      has_left.store(true, Ordering::Relaxed);
+      frees.join().unwrap();
+      empties.join().unwrap();
+      check_and_destroy(handle, 3);
+    });
+    let taken = [0, 1].map(|at| TAKEN[at].load(Ordering::Relaxed));
+    assert!(!taken.contains(&0), "{taken:?}");
+  }
+
+  /// A thread frees five blocks of another one, which leaves its shard meanwhile. There is room for four of them at
+  /// hand, so the fifth sends these home, all at once, while the shard is given up and emptied.
+  #[test]
+  fn loom_l8b_a_whole_drawer_goes_home_to_a_shard_that_is_left() {
+    const L128: Layout = Layout::new::<[u64; 16]>();
+
+    check(|| {
+      // All drawers have 12 places for such blocks. This thread takes 8 of them for its allocations.
+      let handle = with_drawers(3, 4);
+      let blocks = [(); 5].map(|()| SendPtr(handle.allocate(L128).unwrap().cast()));
+      let frees = handle.clone();
+      let frees = thread::spawn(move || {
+        for block in blocks {
+          // SAFETY: The block is live, and nobody else frees it.
+          unsafe { frees.deallocate(block.ptr(), L128) };
+        }
+        tls_binding::flush_current_thread_for_loom();
+      });
+      let empties = handle.clone();
+      let empties = thread::spawn(move || {
+        let slot = &empties.cell.shards.as_slice()[0];
+        slot
+          .lock
+          .with(|inner| empties.cell.scavenge_shard(0, slot, inner));
+      });
+      tls_binding::flush_current_thread_for_loom();
+      frees.join().unwrap();
+      empties.join().unwrap();
+      check_and_destroy(handle, 3);
+    });
+    let longest = bundle::LONGEST.load(core::sync::atomic::Ordering::Relaxed);
+    assert!(longest >= 3, "half of the drawer has gone home, or less");
+  }
+
+  /// The only page has one block, and that lies in the drawers of a thread that has ended. Another thread is sending
+  /// it home when a request makes its pass. The pass waits for that. Otherwise the request would be refused although
+  /// nothing is in use.
+  #[test]
+  fn loom_l9a_a_pass_waits_for_a_shard_that_another_thread_empties() {
+    check(|| {
+      let handle = with_drawers(1, 4);
+      // This thread has a shard, and no page. It does not yield: after that, the model would show it no old value.
+      free_at_once(&handle, taken(&handle, 1));
+      handle.purge(PurgeMode::ToPool);
+      let owner = handle.clone();
+      let owner = thread::spawn(move || {
+        let (block, number) = taken(&owner, 2);
+        tls_binding::flush_current_thread_for_loom();
+        (SendPtr(block.cast()), number)
+      });
+      let (block, number) = owner.join().unwrap();
+      let frees = handle.clone();
+      let frees = thread::spawn(move || {
+        free_block(&frees, (block.ptr().cast(), number));
+        tls_binding::flush_current_thread_for_loom();
+      });
+      frees.join().unwrap();
+
+      let empties = handle.clone();
+      let empties = thread::spawn(move || empties.cell.flush_abandoned_drawers_once());
+      let block = handle
+        .allocate(L256)
+        .expect("a pass has missed a block on its way home");
+      // SAFETY: The block is new.
+      unsafe { handle.deallocate(block.cast(), L256) };
+      empties.join().unwrap();
+      tls_binding::flush_current_thread_for_loom();
+      check_and_destroy(handle, 1);
+    });
+  }
+
+  /// A thread that only frees leaves its shard. Another one empties the drawers there, and the shard is free, because
+  /// it has no page. Meanwhile a third one frees a block and takes a shard, that one if it can.
+  #[test]
+  fn loom_l9b_a_free_takes_a_shard_that_had_nothing_but_drawers() {
+    static TAKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    check(|| {
+      let handle = with_drawers(3, 4);
+      let owner = handle.clone();
+      let owner = thread::spawn(move || {
+        let blocks = [1, 2].map(|number| {
+          let (block, number) = taken(&owner, number);
+          (SendPtr(block.cast()), number)
+        });
+        tls_binding::flush_current_thread_for_loom();
+        blocks
+      });
+      let [first, second] = owner.join().unwrap();
+      free_block(&handle, (first.0.ptr().cast(), first.1));
+      let bound = tls_binding::peek(handle.cell.arena_id, 4).unwrap();
+      assert_eq!(bound.shard(), 1);
+
+      let frees = handle.clone();
+      let frees = thread::spawn(move || {
+        free_at_once(&frees, (second.0.ptr().cast(), second.1));
+        let bound = tls_binding::peek(frees.cell.arena_id, 4).unwrap();
+        TAKEN.fetch_add(usize::from(bound.shard() == 1), Ordering::Relaxed);
+        tls_binding::flush_current_thread_for_loom();
+      });
+      let empties = handle.clone();
+      let empties = thread::spawn(move || {
+        empties.cell.flush_abandoned_drawers();
+      });
+      tls_binding::flush_current_thread_for_loom();
+      frees.join().unwrap();
+      empties.join().unwrap();
+      check_and_destroy(handle, 3);
+    });
+    assert_ne!(TAKEN.load(Ordering::Relaxed), 0);
   }
 }

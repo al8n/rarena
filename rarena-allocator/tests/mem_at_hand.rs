@@ -19,7 +19,7 @@ use rarena_allocator::mem::{
 
 mod support;
 
-use support::config::{Bits, ClassList, Classes, Detailed, Pages4K};
+use support::config::{ClassList, Classes, Detailed, Pages4K};
 
 fn memory(capacity: usize) -> MemoryOptions {
   MemoryOptions::new()
@@ -113,7 +113,7 @@ fn the_last_block_comes_back_first() {
     }
   }
   check::<Classes<Slab, UpTo16K>>();
-  check::<Bits<Classes<Hybrid, UpTo16K>>>();
+  check::<Classes<Hybrid, UpTo16K>>();
 }
 
 #[test]
@@ -143,7 +143,7 @@ fn a_purge_gives_back_what_lies_at_hand() {
     assert_eq!(arena.purge(PurgeMode::ToPool).returned_to_pool_bytes(), 0);
   }
   check::<Pages4K<Slab>>();
-  check::<Bits<Pages4K<Hybrid>>>();
+  check::<Pages4K<Hybrid>>();
 }
 
 /// The blocks at hand can keep every page of a size class from getting empty. When very many are freed at
@@ -198,7 +198,7 @@ fn a_block_comes_back_whole() {
     free(&arena, block.cast(), word);
   }
   check::<Slab>();
-  check::<Bits<Slab>>();
+  check::<Pages4K<Hybrid>>();
 }
 
 #[test]
@@ -352,7 +352,7 @@ fn a_reset_forgets_what_lies_at_hand() {
     }
   }
   check::<Pages4K<Slab>>();
-  check::<Bits<Pages4K<Hybrid>>>();
+  check::<Pages4K<Hybrid>>();
 }
 
 /// To its page, a block at hand is a used slot. For the arena, it is not live.
@@ -373,5 +373,5 @@ fn an_arena_with_blocks_at_hand_can_go() {
     assert_eq!(losses(), before);
   }
   check::<Slab>();
-  check::<Detailed<Bits<Hybrid>>>();
+  check::<Detailed<Hybrid>>();
 }

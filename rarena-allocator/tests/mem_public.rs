@@ -14,8 +14,8 @@ use std::{rc::Rc, sync::Arc};
 // Configurations.
 use rarena_allocator::mem::{
   CompactTlsf, Config, DEFAULT_SIZE_CLASSES, DetailedMetrics, Engines, Epoch, FullTlsf, HasEpoch,
-  HasSlab, HasTlsf, Hybrid, Metrics, NoMetrics, OnExhausted, Slab, SlabEpoch, SlabTlsf,
-  SlotTracker, Tlsf, TlsfEpoch, TlsfProfile, assert_config,
+  HasSlab, HasTlsf, Hybrid, Metrics, NoMetrics, OnExhausted, Slab, SlabEpoch, SlabTlsf, Tlsf,
+  TlsfEpoch, TlsfProfile, assert_config,
 };
 
 // The arenas, and the ways to them.
@@ -47,7 +47,6 @@ impl Config for Everything {
   const ON_EXHAUSTED: OnExhausted = OnExhausted::FallbackGlobal;
   const GRANULE_SHIFT: u32 = 16;
   const SIZE_CLASSES: &'static [usize] = DEFAULT_SIZE_CLASSES;
-  const SLOT_TRACKER: SlotTracker = SlotTracker::Bitmap;
   const EPOCH_TAIL_REUSE: bool = true;
   const EPOCH_AUTO_RESET: bool = true;
 }

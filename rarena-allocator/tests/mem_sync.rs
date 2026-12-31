@@ -27,7 +27,7 @@ use rarena_allocator::mem::{
 
 mod support;
 
-use support::config::{Bits, Detailed, Fallback, Pages4K, Reuse};
+use support::config::{Detailed, Fallback, Pages4K, Reuse};
 
 #[derive(Clone, Copy)]
 struct SendBlock {
@@ -248,15 +248,15 @@ fn all_seven_sync_arenas_14_row_allocator_contract_local_and_foreign() {
     )
     .with_sync(SyncOptions::new().with_max_shards(4));
 
-  // 1. The slab engine, with a list and with a bitmap
-  let slab_fl = SyncArena::<Detailed<Pages4K<Slab>>>::try_new(base_opts).unwrap();
-  exercise_14_rows_local_and_foreign(&slab_fl, 24, 256, 16, 8);
-  assert_eq!(slab_fl.stats().region_live_allocs(), 0);
-  assert!(slab_fl.try_destroy().is_ok());
+  // 1. The slab engine, with metrics and without
+  let slab = SyncArena::<Detailed<Pages4K<Slab>>>::try_new(base_opts).unwrap();
+  exercise_14_rows_local_and_foreign(&slab, 24, 256, 16, 8);
+  assert_eq!(slab.stats().region_live_allocs(), 0);
+  assert!(slab.try_destroy().is_ok());
 
-  let slab_bm = SyncArena::<Bits<Pages4K<Slab>>>::try_new(base_opts).unwrap();
-  exercise_14_rows_local_and_foreign(&slab_bm, 32, 512, 16, 8);
-  assert!(slab_bm.try_destroy().is_ok());
+  let slab = SyncArena::<Pages4K<Slab>>::try_new(base_opts).unwrap();
+  exercise_14_rows_local_and_foreign(&slab, 32, 512, 16, 8);
+  assert!(slab.try_destroy().is_ok());
 
   // 2. SyncTlsfArena
   let tlsf = SyncArena::<Detailed<Pages4K<Tlsf>>>::try_new(base_opts).unwrap();
@@ -1110,7 +1110,9 @@ fn soak_idle_producer_reclamation_pool_and_max_chunks_scavenge() {
     .with_sync(
       SyncOptions::new()
         .with_max_shards(4)
-        .with_scavenge_on_oom(true),
+        .with_scavenge_on_oom(true)
+        // What an idle thread keeps at hand, nobody else can have.
+        .with_thread_cache(false),
     );
 
   let arena = SyncArena::<Pages4K<Hybrid>>::try_new(opts).unwrap();
@@ -1441,9 +1443,66 @@ fn soak_cross_size_class_phase_shift_and_span_retirement_unpoisoning() {
   assert!(arena.try_destroy().is_ok());
 }
 
+/// Without drawers, a free only looks for a shard, and never takes one. With them, it takes a free one, and never one
+/// that a thread has left with its pages.
 #[test]
-fn peek_only_deallocate_no_adopt_non_auto_reset_cursor_and_tls_lru_eviction() {
-  // 1. Peek-only deallocate: consumer thread never adopts an abandoned shard.
+fn a_free_takes_no_shard_with_pages() {
+  support::leave_low_addresses();
+  let l64 = Layout::from_size_align(64, 8).unwrap();
+  for thread_cache in [false, true] {
+    let opts = Options::new()
+      .with_memory(
+        MemoryOptions::new()
+          .with_backing(BackingKind::AlignedHeap)
+          .with_virtual_capacity(16 * 4096),
+      )
+      .with_sync(
+        SyncOptions::new()
+          .with_max_shards(4)
+          .with_thread_cache(thread_cache),
+      );
+    let slab = SyncArena::<Pages4K<Slab>>::try_new(opts).unwrap();
+    let produced = thread::scope(|s| {
+      s.spawn(|| {
+        [(); 3].map(|()| SendBlock {
+          ptr: slab.allocate(l64).unwrap().cast(),
+          layout: l64,
+        })
+      })
+      .join()
+      .unwrap()
+    });
+    // On targets with native thread-local storage, the shard is there without its thread now.
+    let has_shards = slab.stats().sync().unwrap().abandoned_shards();
+
+    let freed = Barrier::new(4);
+    let checked = Barrier::new(4);
+    thread::scope(|s| {
+      for block in produced {
+        let (slab, freed, checked) = (&slab, &freed, &checked);
+        s.spawn(move || {
+          // SAFETY: The block is live with this layout.
+          unsafe { slab.deallocate(block.ptr(), block.layout()) };
+          freed.wait();
+          checked.wait();
+        });
+      }
+      freed.wait();
+      let sync = slab.stats().sync().unwrap();
+      // Two of four are half of them.
+      let expected = if thread_cache { 2 * has_shards } else { 0 };
+      assert_eq!(sync.active_shards(), expected);
+      assert_eq!(sync.abandoned_shards(), has_shards);
+      checked.wait();
+    });
+    let _ = slab.purge(PurgeMode::ToPool);
+    assert!(slab.try_destroy().is_ok());
+  }
+}
+
+#[test]
+fn non_auto_reset_cursor_and_tls_lru_eviction() {
+  let l64 = Layout::from_size_align(64, 8).unwrap();
   let slab_opts = Options::new()
     .with_memory(
       MemoryOptions::new()
@@ -1451,47 +1510,8 @@ fn peek_only_deallocate_no_adopt_non_auto_reset_cursor_and_tls_lru_eviction() {
         .with_virtual_capacity(16 * 4096),
     )
     .with_sync(SyncOptions::new().with_max_shards(2));
-  let slab = SyncArena::<Pages4K<Slab>>::try_new(slab_opts).unwrap();
-  let l64 = Layout::from_size_align(64, 8).unwrap();
 
-  let produced = thread::scope(|s| {
-    s.spawn(|| {
-      let b = slab.allocate(l64).unwrap();
-      SendBlock {
-        ptr: b.cast(),
-        layout: l64,
-      }
-    })
-    .join()
-    .unwrap()
-  });
-
-  // Producer exited -> shard 0 is Abandoned (on native-TLS targets).
-  let consumer_done = Barrier::new(2);
-  let release_consumer = AtomicBool::new(false);
-  thread::scope(|s| {
-    let sl = &slab;
-    let bar = &consumer_done;
-    let rel = &release_consumer;
-    let h = s.spawn(move || {
-      // Consumer ONLY calls deallocate (never allocate!) and stays alive while main checks stats.
-      // SAFETY: `produced` is live with `l64`.
-      unsafe { sl.deallocate(produced.ptr(), l64) };
-      bar.wait();
-      while !rel.load(Ordering::Acquire) {
-        thread::yield_now();
-      }
-    });
-    consumer_done.wait();
-    // Consumer must NOT have adopted shard 0 (`active_shards == 0`).
-    assert_eq!(slab.stats().sync().unwrap().active_shards(), 0);
-    release_consumer.store(true, Ordering::Release);
-    h.join().unwrap();
-  });
-  let _ = slab.purge(PurgeMode::ToPool);
-  assert!(slab.try_destroy().is_ok());
-
-  // 2. `!AUTO_RESET` Epoch quiescent counter zeroing & rotating sweep cursor unlink safety
+  // 1. `!AUTO_RESET` Epoch quiescent counter zeroing & rotating sweep cursor unlink safety
   //    across > 64 sealed/oversize chunks (exceeding the 64-node per-alloc sweep budget).
   let chunk_count = if cfg!(miri) { 6 } else { 80 };
   let ep_opts = Options::new()
@@ -1538,7 +1558,7 @@ fn peek_only_deallocate_no_adopt_non_auto_reset_cursor_and_tls_lru_eviction() {
   assert_eq!(ep.stats().region_live_allocs(), 0);
   assert!(ep.try_destroy().is_ok());
 
-  // 3. > 8 simultaneous arenas on a single thread triggering TLS 8-slot LRU eviction and clean
+  // 2. > 8 simultaneous arenas on a single thread triggering TLS 8-slot LRU eviction and clean
   //    abandonment + reaping of evicted shards.
   let arena_count = if cfg!(miri) { 10 } else { 12 };
   let arenas: Vec<_> = (0..arena_count)
@@ -1720,6 +1740,36 @@ fn serde_options_defaults_missing_sync_and_sync_stats_serialize() {
 
   let parsed = Options::deserialize(Val::Map(LEGACY_OPTS)).unwrap();
   assert_eq!(parsed.sync(), SyncOptions::new());
+
+  // A strict arena is one whose memory is there and locked. A file that wants the one without the other is refused.
+  const STRICT: (&str, Val) = ("strict", Val::Bool(true));
+  const PREFAULT: (&str, Val) = ("prefault", Val::Str("All"));
+  const MLOCK: (&str, Val) = ("mlock", Val::Bool(true));
+  const HUGE: (&str, Val) = ("huge_page_fallback", Val::Str("Error"));
+  const CAPACITY: (&str, Val) = ("virtual_capacity", Val::Usize(1 << 20));
+  const WHOLE: &[(&str, Val)] = &[
+    STRICT,
+    ("memory", Val::Map(&[CAPACITY, PREFAULT, MLOCK, HUGE])),
+  ];
+  const ALONE: &[(&str, Val)] = &[STRICT];
+  const WITHOUT_LOCK: &[(&str, Val)] = &[("memory", Val::Map(&[PREFAULT, HUGE])), STRICT];
+
+  let read = |file| Options::deserialize(Val::Map(file)).map_err(|err| err.to_string());
+  assert_eq!(read(WHOLE), Ok(Options::strict(1 << 20)));
+  assert_eq!(read(&[("strict", Val::Bool(false))]), Ok(Options::new()));
+  let names = [
+    "memory.mlock",
+    "memory.prefault",
+    "memory.huge_page_fallback",
+  ];
+  for (file, missing) in [(ALONE, [true; 3]), (WITHOUT_LOCK, [true, false, false])] {
+    let message = read(file).unwrap_err();
+    assert_eq!(
+      names.map(|name| message.contains(name)),
+      missing,
+      "{message}"
+    );
+  }
 }
 
 #[cfg(all(feature = "std", rarena_asan_poison, not(miri)))]
@@ -1789,6 +1839,14 @@ fn asan_sync_uaf_remote_and_redzone_negative_controls() {
             .write_volatile(0xFF);
         }
       }
+      "slab_header_underrun" => {
+        let arena = SyncArena::<Pages4K<Slab>>::try_new(opts).unwrap();
+        let first = arena.allocate(l32).unwrap();
+        // SAFETY: Intentional negative control: write 1 byte before slot 0, into the bits of the page.
+        unsafe {
+          first.cast::<u8>().byte_sub(1).as_ptr().write_volatile(0xEE);
+        }
+      }
       "tlsf_uaf" => {
         let arena = SyncArena::<Pages4K<Tlsf>>::try_new(opts).unwrap();
         let blk = arena.allocate(l128).unwrap();
@@ -1809,6 +1867,7 @@ fn asan_sync_uaf_remote_and_redzone_negative_controls() {
     "local_slab_uaf",
     "remote_slab_uaf",
     "slab_redzone_overrun",
+    "slab_header_underrun",
     "tlsf_uaf",
   ] {
     let out = std::process::Command::new(&exe)
