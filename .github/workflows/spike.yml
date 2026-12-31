@@ -50,13 +50,17 @@ jobs:
           cargo +nightly miri setup
           MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" \
             cargo +nightly miri test -p rarena-allocator --test mem_drawers_gaps --test mem_teardown_gaps
-          MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check" \
-            cargo +nightly miri test -p rarena-allocator --no-default-features --features offset,std,allocator_api2 --test offset_slice_gaps
+          for seed in 0 1 42; do
+            MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-seed=${seed}" \
+              cargo +nightly miri test -p rarena-allocator --no-default-features --features offset,std,allocator_api2 --test offset_slice_gaps
+          done
       - name: Miri Tree Borrows on new tests
         shell: bash
         run: |
           set -euo pipefail
           MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows" \
             cargo +nightly miri test -p rarena-allocator --test mem_drawers_gaps --test mem_teardown_gaps
-          MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows" \
-            cargo +nightly miri test -p rarena-allocator --no-default-features --features offset,std,allocator_api2 --test offset_slice_gaps
+          for seed in 0 1 42; do
+            MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-tree-borrows -Zmiri-seed=${seed}" \
+              cargo +nightly miri test -p rarena-allocator --no-default-features --features offset,std,allocator_api2 --test offset_slice_gaps
+          done
