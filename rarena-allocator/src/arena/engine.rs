@@ -23,7 +23,7 @@ use super::{
   granule::GranulePool,
   local::{LocalInner, LocalTlsf, Resize, SliceBackend},
   math::{bytes_to_granules_ceil, checked_align_up, granule_size},
-  options::{NoMetrics, Options},
+  options::{ArenaOptions, NoMetrics},
   sealed,
   slab::SlabEngine,
   stats::ArenaStats,
@@ -230,7 +230,7 @@ pub trait Engine<C: Config>: Sized {
 
   /// The granules that the engine needs for its first block, without its descriptors.
   #[inline(always)]
-  fn min_granules(_opts: &Options) -> Result<usize, InitError> {
+  fn min_granules(_opts: &ArenaOptions) -> Result<usize, InitError> {
     Ok(0)
   }
 
@@ -240,7 +240,7 @@ pub trait Engine<C: Config>: Sized {
   unsafe fn new(
     pool: &mut GranulePool<C>,
     directory: usize,
-    opts: &Options,
+    opts: &ArenaOptions,
   ) -> Result<Self, InitError>;
 
   /// Allocate from what the engine is working on, without a look at anything else. This is the hot
@@ -475,7 +475,7 @@ impl<C: Config> Engine<C> for Absent {
   unsafe fn new(
     _pool: &mut GranulePool<C>,
     _directory: usize,
-    _opts: &Options,
+    _opts: &ArenaOptions,
   ) -> Result<Self, InitError> {
     Ok(Self)
   }
@@ -496,14 +496,14 @@ impl<C: Config> Engine<C> for SlabEngine<C> {
     SlabEngine::<C>::drawer_places(most)
   }
 
-  fn min_granules(_opts: &Options) -> Result<usize, InitError> {
+  fn min_granules(_opts: &ArenaOptions) -> Result<usize, InitError> {
     Ok(1)
   }
 
   unsafe fn new(
     pool: &mut GranulePool<C>,
     directory: usize,
-    opts: &Options,
+    opts: &ArenaOptions,
   ) -> Result<Self, InitError> {
     // SAFETY: The caller claims `directory` in this fresh pool for the engine.
     unsafe {
@@ -639,7 +639,7 @@ impl<P: TlsfProfile, C: Config> Engine<C> for Spans<P, C> {
 
   const PRESENT: bool = true;
 
-  fn min_granules(opts: &Options) -> Result<usize, InitError> {
+  fn min_granules(opts: &ArenaOptions) -> Result<usize, InitError> {
     let span = opts.tlsf().span_granules::<P>(C::GRANULE_SHIFT)?;
     Ok(span as usize)
   }
@@ -647,7 +647,7 @@ impl<P: TlsfProfile, C: Config> Engine<C> for Spans<P, C> {
   unsafe fn new(
     pool: &mut GranulePool<C>,
     directory: usize,
-    opts: &Options,
+    opts: &ArenaOptions,
   ) -> Result<Self, InitError> {
     let zero_on_free = opts.memory().zero_on_free();
     let granule = granule_size(C::GRANULE_SHIFT);
@@ -828,14 +828,14 @@ impl<C: Config> Engine<C> for EpochEngine<C> {
 
   const PRESENT: bool = true;
 
-  fn min_granules(opts: &Options) -> Result<usize, InitError> {
+  fn min_granules(opts: &ArenaOptions) -> Result<usize, InitError> {
     Self::min_span_granules(opts.epoch())
   }
 
   unsafe fn new(
     pool: &mut GranulePool<C>,
     directory: usize,
-    opts: &Options,
+    opts: &ArenaOptions,
   ) -> Result<Self, InitError> {
     // SAFETY: The caller claims `directory` in this fresh pool for the engine.
     unsafe { Self::new_with_directory(pool, directory, opts.epoch(), opts.memory().zero_on_free()) }

@@ -29,7 +29,7 @@ use super::{
   granule::is_found_at_once,
   local::Resize,
   math::{bytes_to_granules_ceil, checked_align_up, granule_size, granules_to_bytes},
-  options::{Metrics, Options, PurgeMode},
+  options::{ArenaOptions, Metrics, PurgeMode},
   region::Region,
   scrub::{resize_global, scrub},
   sealed,
@@ -1079,7 +1079,7 @@ impl<S, M: MetricsTracker> OwnedShards<S, M> {
   fn try_new<C: Config>(
     len: usize,
     at: Place,
-    opts: &Options,
+    opts: &ArenaOptions,
     mut make_engine: impl FnMut() -> Result<S, InitError>,
   ) -> Result<Self, InitError> {
     let places = drawers::places::<C>(opts);
@@ -1764,7 +1764,7 @@ pub struct SyncCell<'a, C: Config> {
   global_metrics: <StorageOf<C> as MetricsTracker>::GlobalSync,
   diagnostics: SyncDiagnostics,
   /// What the shards are made of. The limits of the caches stand in two fields of their own.
-  opts: Options,
+  opts: ArenaOptions,
   region: Region<'a>,
   _invariant: PhantomData<fn(&'a ()) -> &'a ()>,
 }
@@ -1826,7 +1826,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
   const EPOCH: bool = <EpochOf<C> as Engine<C>>::PRESENT;
 
   /// Checks everything that does not depend on the memory.
-  fn validate(opts: &Options, owned: bool) -> Result<(), InitError> {
+  fn validate(opts: &ArenaOptions, owned: bool) -> Result<(), InitError> {
     opts.validate_sync()?;
     opts.validate_config(C::GRANULE_SHIFT, owned, Self::EPOCH)?;
     Shard::<C>::min_granules(opts)?;
@@ -1834,7 +1834,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
   }
 
   /// How a window of this length is divided, if it is long enough.
-  fn layout(usable_len: usize, opts: &Options) -> Result<SyncMetadataLayout, InitError> {
+  fn layout(usable_len: usize, opts: &ArenaOptions) -> Result<SyncMetadataLayout, InitError> {
     let directories = Self::SLAB as usize + Self::SPANS as usize + Self::EPOCH as usize;
     let layout = SyncMetadataLayout::new(C::GRANULE_SHIFT, usable_len, directories, Self::SLAB)?;
     if (layout.num_span_granules() as usize) < Shard::<C>::min_granules(opts)? {
@@ -1843,7 +1843,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
     Ok(layout)
   }
 
-  fn footprint(opts: &Options, control: usize) -> Result<Footprint, InitError> {
+  fn footprint(opts: &ArenaOptions, control: usize) -> Result<Footprint, InitError> {
     Self::validate(opts, true)?;
     let region = Region::plan(opts.memory(), granule_size(C::GRANULE_SHIFT))?;
     let layout = Self::layout(region.usable_len, opts)?;
@@ -1927,7 +1927,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
   }
 
   /// `opts` has passed [`Self::validate`].
-  fn build(mut region: Region<'a>, opts: Options) -> Result<Self, InitError> {
+  fn build(mut region: Region<'a>, opts: ArenaOptions) -> Result<Self, InitError> {
     let layout = Self::layout(region.usable_len, &opts)?;
     region.initialize(layout.metadata_bytes, opts.memory())?;
 
@@ -3878,17 +3878,17 @@ impl<'a, C: Config> SyncCell<'a, C> {
 
 /// An arena for many threads, with the engines and the other choices of its [`Config`].
 ///
-/// `&SyncArena` is an [`Allocator`], and so is `Arc<SyncArena>`: that one can go into collections that
-/// live as long as it does. The aliases [`SyncSlabArena`], [`SyncTlsfArena`], [`SyncEpochArena`],
-/// [`SyncSlabTlsfArena`], [`SyncTlsfEpochArena`], [`SyncSlabEpochArena`] and [`SyncHybridArena`] name
+/// `&Arena` is an [`Allocator`], and so is `Arc<Arena>`: that one can go into collections that
+/// live as long as it does. The aliases [`SlabArena`], [`TlsfArena`], [`EpochArena`],
+/// [`SlabTlsfArena`], [`TlsfEpochArena`], [`SlabEpochArena`] and [`HybridArena`] name
 /// the seven combinations of engines with the default of everything else.
 ///
 /// ```
 /// use std::sync::Arc;
-/// use rarena_allocator::mem::{Options, SyncHybridArena};
-/// # use rarena_allocator::mem::InitError;
+/// use rarena_allocator::arena::{ArenaOptions, HybridArena};
+/// # use rarena_allocator::arena::InitError;
 ///
-/// let arena = Arc::new(SyncHybridArena::try_new(Options::new())?);
+/// let arena = Arc::new(HybridArena::try_new(ArenaOptions::new())?);
 /// let mut squares = Vec::new_in(arena.clone());
 /// squares.extend((0..100_u64).map(|n| n * n));
 /// // Another thread can free the block.
@@ -3906,28 +3906,28 @@ impl<'a, C: Config> SyncCell<'a, C> {
 ///
 /// Its blocks stay where they are if the arena moves. Dropping an arena with a live block keeps the
 /// memory of the arena for ever, and [`losses`](super::losses) counts it.
-pub struct SyncArena<'a, C: Config = Hybrid> {
+pub struct Arena<'a, C: Config = Hybrid> {
   cell: SyncCell<'a, C>,
 }
 
-/// A [`SyncArena`] for small objects of fixed sizes.
-pub type SyncSlabArena<'a> = SyncArena<'a, Slab>;
-/// A [`SyncArena`] for blocks of any size.
-pub type SyncTlsfArena<'a> = SyncArena<'a, Tlsf>;
-/// A [`SyncArena`] that hands out one block after the other, and reuses whole chunks.
-pub type SyncEpochArena<'a> = SyncArena<'a, Epoch>;
-/// A [`SyncArena`] for small objects and for larger ones.
-pub type SyncSlabTlsfArena<'a> = SyncArena<'a, SlabTlsf>;
-/// A [`SyncArena`] for blocks of any size, with an [epoch view](SyncArena::epoch).
-pub type SyncTlsfEpochArena<'a> = SyncArena<'a, TlsfEpoch>;
-/// A [`SyncArena`] for small objects, with an [epoch view](SyncArena::epoch).
-pub type SyncSlabEpochArena<'a> = SyncArena<'a, SlabEpoch>;
-/// A [`SyncArena`] with all three engines.
-pub type SyncHybridArena<'a> = SyncArena<'a, Hybrid>;
+/// A [`Arena`] for small objects of fixed sizes.
+pub type SlabArena<'a> = Arena<'a, Slab>;
+/// A [`Arena`] for blocks of any size.
+pub type TlsfArena<'a> = Arena<'a, Tlsf>;
+/// A [`Arena`] that hands out one block after the other, and reuses whole chunks.
+pub type EpochArena<'a> = Arena<'a, Epoch>;
+/// A [`Arena`] for small objects and for larger ones.
+pub type SlabTlsfArena<'a> = Arena<'a, SlabTlsf>;
+/// A [`Arena`] for blocks of any size, with an [epoch view](Arena::epoch).
+pub type TlsfEpochArena<'a> = Arena<'a, TlsfEpoch>;
+/// A [`Arena`] for small objects, with an [epoch view](Arena::epoch).
+pub type SlabEpochArena<'a> = Arena<'a, SlabEpoch>;
+/// A [`Arena`] with all three engines.
+pub type HybridArena<'a> = Arena<'a, Hybrid>;
 
-impl<C: Config> SyncArena<'static, C> {
+impl<C: Config> Arena<'static, C> {
   /// Makes an arena with memory of its own.
-  pub fn try_new(opts: Options) -> Result<Self, InitError> {
+  pub fn try_new(opts: ArenaOptions) -> Result<Self, InitError> {
     const { assert_config::<C>() };
     SyncCell::<C>::validate(&opts, true)?;
     let region = Region::try_new(opts.memory(), granule_size(C::GRANULE_SHIFT))?;
@@ -3940,18 +3940,21 @@ impl<C: Config> SyncArena<'static, C> {
   ///
   /// If explicit huge pages are missing then, and the options allow ordinary ones, the arena can be
   /// smaller.
-  pub fn footprint(opts: &Options) -> Result<Footprint, InitError> {
+  pub fn footprint(opts: &ArenaOptions) -> Result<Footprint, InitError> {
     const { assert_config::<C>() };
     SyncCell::<C>::footprint(opts, size_of::<Self>())
   }
 }
 
-impl<'a, C: Config> SyncArena<'a, C> {
+impl<'a, C: Config> Arena<'a, C> {
   /// Makes an arena in the memory of `buf`, which it borrows for as long as it lives.
   ///
   /// The slice decides about the capacity. The arena begins and ends at a multiple of a granule inside
   /// it. Locked memory and huge pages are for arenas with memory of their own.
-  pub fn try_from_slice(buf: &'a mut [MaybeUninit<u8>], opts: Options) -> Result<Self, InitError> {
+  pub fn try_from_slice(
+    buf: &'a mut [MaybeUninit<u8>],
+    opts: ArenaOptions,
+  ) -> Result<Self, InitError> {
     const { assert_config::<C>() };
     SyncCell::<C>::validate(&opts, false)?;
     let region = Region::try_from_slice(buf, granule_size(C::GRANULE_SHIFT))?;
@@ -4089,12 +4092,12 @@ impl<'a, C: Config> SyncArena<'a, C> {
 
 // SAFETY: `SyncCell` synchronizes every shard and pool mutation across threads. Moving the arena
 // preserves all live allocation addresses.
-unsafe impl<C: Config> Allocator for SyncArena<'_, C> {
+unsafe impl<C: Config> Allocator for Arena<'_, C> {
   allocator_methods!(.cell: allocate, deallocate, resize_impl; false);
 }
 
-impl<C: Config> sealed::Sealed for SyncArena<'_, C> {}
-impl<C: Config> EpochAccess for SyncArena<'_, C>
+impl<C: Config> sealed::Sealed for Arena<'_, C> {}
+impl<C: Config> EpochAccess for Arena<'_, C>
 where
   C::Engines: HasEpoch,
 {
@@ -4124,14 +4127,14 @@ where
 
 const _: () = {
   const fn assert_traits<T: Send + Sync + UnwindSafe + RefUnwindSafe>() {}
-  assert_traits::<SyncSlabArena<'static>>();
-  assert_traits::<SyncTlsfArena<'static>>();
-  assert_traits::<SyncEpochArena<'static>>();
-  assert_traits::<SyncSlabTlsfArena<'static>>();
-  assert_traits::<SyncTlsfEpochArena<'static>>();
-  assert_traits::<SyncSlabEpochArena<'static>>();
-  assert_traits::<SyncHybridArena<'static>>();
-  assert_traits::<EpochView<&SyncHybridArena<'static>>>();
+  assert_traits::<SlabArena<'static>>();
+  assert_traits::<TlsfArena<'static>>();
+  assert_traits::<EpochArena<'static>>();
+  assert_traits::<SlabTlsfArena<'static>>();
+  assert_traits::<TlsfEpochArena<'static>>();
+  assert_traits::<SlabEpochArena<'static>>();
+  assert_traits::<HybridArena<'static>>();
+  assert_traits::<EpochView<&HybridArena<'static>>>();
 };
 
 #[cfg(test)]

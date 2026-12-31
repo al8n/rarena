@@ -1,6 +1,6 @@
 //! How much memory an arena takes, before it is made.
 
-use super::{options::Options, region::RegionPlan};
+use super::{options::ArenaOptions, region::RegionPlan};
 
 /// How much memory an arena takes. `footprint` of both arenas returns it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, vitrina::View)]
@@ -46,7 +46,7 @@ impl Footprint {
   /// descriptors.
   pub(super) fn new(
     region: RegionPlan,
-    opts: &Options,
+    opts: &ArenaOptions,
     metadata: usize,
     data: usize,
     control: usize,

@@ -10,15 +10,15 @@ use super::{
   Accounting, Backend, OwnerToken, Resize, SliceBackend, build_pool_stats, finish_pool_purge,
 };
 #[cfg(any(feature = "std", feature = "alloc"))]
-use crate::mem::footprint::Footprint;
-use crate::mem::{
+use crate::arena::footprint::Footprint;
+use crate::arena::{
   config::{Config, TlsfProfile},
   engine::{Engine, EpochOf, Hybrid, SlabOf, SpansOf},
   epoch::shorten_in_chunk,
   error::{Busy, InitError},
   granule::{GranulePool, MetadataLayout, PageMapEntry, PageOwner, is_found_at_once},
   math::{granule_size, granules_to_bytes},
-  options::{Metrics, Options, PurgeMode},
+  options::{ArenaOptions, Metrics, PurgeMode},
   region::Region,
   stats::{ArenaStats, MetricsTracker, PoolStats, PurgeReport},
   tlsf::{SpanBounds, TlsfCore},
@@ -44,7 +44,7 @@ pub struct LocalInner<'a, C: Config> {
   slab: SlabOf<C>,
   spans: SpansOf<C>,
   /// What the engines are made of, with the limits of the caches as they are now.
-  opts: Options,
+  opts: ArenaOptions,
 }
 
 // The cursor of the epoch engine and the counts stay close together, before the large index of
@@ -61,7 +61,7 @@ impl<'a, C: Config> LocalInner<'a, C> {
   const EPOCH: bool = <EpochOf<C> as Engine<C>>::PRESENT;
 
   /// The granules that hold the first block of every engine, without the descriptors.
-  fn min_granules(opts: &Options) -> Result<usize, InitError> {
+  fn min_granules(opts: &ArenaOptions) -> Result<usize, InitError> {
     let slab = SlabOf::<C>::min_granules(opts)?;
     let spans = SpansOf::<C>::min_granules(opts)?;
     let epoch = EpochOf::<C>::min_granules(opts)?;
@@ -72,14 +72,14 @@ impl<'a, C: Config> LocalInner<'a, C> {
   }
 
   /// Checks everything that does not depend on the memory.
-  fn validate(opts: &Options, owned: bool) -> Result<(), InitError> {
+  fn validate(opts: &ArenaOptions, owned: bool) -> Result<(), InitError> {
     opts.validate_config(C::GRANULE_SHIFT, owned, Self::EPOCH)?;
     Self::min_granules(opts)?;
     Ok(())
   }
 
   /// How a window of this length is divided, if it is long enough.
-  fn layout(usable_len: usize, opts: &Options) -> Result<MetadataLayout, InitError> {
+  fn layout(usable_len: usize, opts: &ArenaOptions) -> Result<MetadataLayout, InitError> {
     let directories = Self::SLAB as usize + Self::SPANS as usize + Self::EPOCH as usize;
     let places = Self::SLAB.then_some(<SlabOf<C> as Engine<C>>::drawer_places);
     let layout = MetadataLayout::for_granules(C::GRANULE_SHIFT, usable_len, directories, places)?;
@@ -89,7 +89,7 @@ impl<'a, C: Config> LocalInner<'a, C> {
     Ok(layout)
   }
 
-  fn build(mut region: Region<'a>, opts: Options) -> Result<Self, InitError> {
+  fn build(mut region: Region<'a>, opts: ArenaOptions) -> Result<Self, InitError> {
     let layout = Self::layout(region.usable_len, &opts)?;
     region.initialize(layout.metadata_bytes, opts.memory())?;
     // SAFETY: Capacity was validated against this exact window and its prefix was just zeroed. The
@@ -106,7 +106,7 @@ impl<'a, C: Config> LocalInner<'a, C> {
     #[cfg(rarena_asan_poison)]
     if engines.is_err() && region.is_owned() {
       // SAFETY: Nothing was published. The region gives the window back and needs access to it.
-      unsafe { crate::mem::granule::restore(region.usable_base, region.usable_len) };
+      unsafe { crate::arena::granule::restore(region.usable_base, region.usable_len) };
     }
     let (slab, spans, epoch) = engines?;
     let mut counts = Accounting::default();
@@ -125,7 +125,7 @@ impl<'a, C: Config> LocalInner<'a, C> {
   }
 
   /// Makes the engines of a fresh pool, each with a descriptor directory of its own.
-  fn engines(pool: &mut GranulePool<C>, opts: &Options) -> Result<AllEngines<C>, InitError> {
+  fn engines(pool: &mut GranulePool<C>, opts: &ArenaOptions) -> Result<AllEngines<C>, InitError> {
     let spans_dir = Self::SLAB as usize;
     let epoch_dir = spans_dir + Self::SPANS as usize;
     // SAFETY: The pool is fresh, no two engines that are present share a directory, and the arena
@@ -384,7 +384,7 @@ impl<C: Config> Drop for LocalInner<'_, C> {
     if self.region.is_owned() && !self.region.is_leaked() {
       // SAFETY: The last owner has exclusive access to this still-backed window. The region gives it
       // back afterwards and needs access to it.
-      unsafe { crate::mem::granule::restore(self.region.usable_base, self.region.usable_len) };
+      unsafe { crate::arena::granule::restore(self.region.usable_base, self.region.usable_len) };
     }
   }
 }
@@ -392,7 +392,7 @@ impl<C: Config> Drop for LocalInner<'_, C> {
 impl<'a, C: Config> SliceBackend<'a> for LocalInner<'a, C> {
   fn try_borrowed(
     buf: &'a mut [MaybeUninit<u8>],
-    opts: Options,
+    opts: ArenaOptions,
     _token: OwnerToken,
   ) -> Result<Self, InitError> {
     Self::validate(&opts, false)?;
@@ -407,7 +407,7 @@ impl<C: Config> Backend for LocalInner<'_, C> {
   const FALLBACK_GLOBAL: bool = C::ON_EXHAUSTED.falls_back();
 
   #[cfg(any(feature = "std", feature = "alloc"))]
-  fn try_owned(opts: Options, _token: OwnerToken) -> Result<Self, InitError>
+  fn try_owned(opts: ArenaOptions, _token: OwnerToken) -> Result<Self, InitError>
   where
     Self: 'static,
   {
@@ -417,7 +417,7 @@ impl<C: Config> Backend for LocalInner<'_, C> {
   }
 
   #[cfg(any(feature = "std", feature = "alloc"))]
-  fn footprint(opts: &Options, control: usize) -> Result<Footprint, InitError> {
+  fn footprint(opts: &ArenaOptions, control: usize) -> Result<Footprint, InitError> {
     Self::validate(opts, true)?;
     let region = Region::plan(opts.memory(), granule_size(C::GRANULE_SHIFT))?;
     let layout = Self::layout(region.usable_len, opts)?;
@@ -739,7 +739,7 @@ pub struct LocalTlsf<'a, P: TlsfProfile, C: Config> {
 }
 
 impl<'a, P: TlsfProfile, C: Config> LocalTlsf<'a, P, C> {
-  fn build(mut region: Region<'a>, opts: Options) -> Result<Self, InitError> {
+  fn build(mut region: Region<'a>, opts: ArenaOptions) -> Result<Self, InitError> {
     let root = region.usable_base;
     let bounds = SpanBounds::new::<P>(root, region.usable_len, 0, region.usable_len)?;
     region.initialize(0, opts.memory())?;
@@ -812,7 +812,7 @@ impl<P: TlsfProfile, C: Config> Drop for LocalTlsf<'_, P, C> {
     if self.region.is_owned() && !self.region.is_leaked() {
       // SAFETY: the last owner has exclusive access to this still-backed
       // window. Restore it before the region releases the allocation.
-      unsafe { crate::mem::tlsf::restore(self.region.usable_base, self.region.usable_len) };
+      unsafe { crate::arena::tlsf::restore(self.region.usable_base, self.region.usable_len) };
     }
   }
 }
@@ -820,7 +820,7 @@ impl<P: TlsfProfile, C: Config> Drop for LocalTlsf<'_, P, C> {
 impl<'a, P: TlsfProfile, C: Config> SliceBackend<'a> for LocalTlsf<'a, P, C> {
   fn try_borrowed(
     buf: &'a mut [MaybeUninit<u8>],
-    opts: Options,
+    opts: ArenaOptions,
     _token: OwnerToken,
   ) -> Result<Self, InitError> {
     opts.validate_tlsf_standalone::<P>(false)?;
@@ -835,7 +835,7 @@ impl<P: TlsfProfile, C: Config> Backend for LocalTlsf<'_, P, C> {
   const FALLBACK_GLOBAL: bool = C::ON_EXHAUSTED.falls_back();
 
   #[cfg(any(feature = "std", feature = "alloc"))]
-  fn try_owned(opts: Options, _token: OwnerToken) -> Result<Self, InitError>
+  fn try_owned(opts: ArenaOptions, _token: OwnerToken) -> Result<Self, InitError>
   where
     Self: 'static,
   {
@@ -845,7 +845,7 @@ impl<P: TlsfProfile, C: Config> Backend for LocalTlsf<'_, P, C> {
   }
 
   #[cfg(any(feature = "std", feature = "alloc"))]
-  fn footprint(opts: &Options, control: usize) -> Result<Footprint, InitError> {
+  fn footprint(opts: &ArenaOptions, control: usize) -> Result<Footprint, InitError> {
     opts.validate_tlsf_standalone::<P>(true)?;
     let region = Region::plan(opts.memory(), P::MIN_ALIGN)?;
     // The bounds depend on the alignment of the window alone, not on where it is.
@@ -998,7 +998,7 @@ impl<P: TlsfProfile, C: Config> Backend for LocalTlsf<'_, P, C> {
     let (root, len) = self.bounds();
     // SAFETY: exclusive owner access keeps the index and its span stable.
     // The walker inspects only metadata, including while users own payloads.
-    let live = unsafe { crate::mem::tlsf::verify_standalone_invariants(&self.core, root, len) };
+    let live = unsafe { crate::arena::tlsf::verify_standalone_invariants(&self.core, root, len) };
     assert_eq!(self.region_live_allocs, live);
   }
 }

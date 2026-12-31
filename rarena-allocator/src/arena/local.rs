@@ -27,7 +27,7 @@ use super::{
   },
   error::{Busy, InitError},
   granule::GranulePool,
-  options::{Options, PurgeMode},
+  options::{ArenaOptions, PurgeMode},
   region::Region,
   sealed,
   stats::{
@@ -50,7 +50,7 @@ pub struct OwnerToken(pub(super) ());
 pub trait SliceBackend<'a>: Backend {
   fn try_borrowed(
     buf: &'a mut [MaybeUninit<u8>],
-    opts: Options,
+    opts: ArenaOptions,
     token: OwnerToken,
   ) -> Result<Self, InitError>;
 }
@@ -62,12 +62,12 @@ pub trait Backend: Sized {
   type Tracker: MetricsTracker;
   const FALLBACK_GLOBAL: bool;
   #[cfg(any(feature = "std", feature = "alloc"))]
-  fn try_owned(opts: Options, token: OwnerToken) -> Result<Self, InitError>
+  fn try_owned(opts: ArenaOptions, token: OwnerToken) -> Result<Self, InitError>
   where
     Self: 'static;
   /// What an arena with these options takes, if it has a size of `control` bytes itself.
   #[cfg(any(feature = "std", feature = "alloc"))]
-  fn footprint(opts: &Options, control: usize) -> Result<Footprint, InitError>;
+  fn footprint(opts: &ArenaOptions, control: usize) -> Result<Footprint, InitError>;
   #[cfg(any(feature = "std", feature = "alloc"))]
   fn zero_on_free(&self) -> bool;
   fn bounds(&self) -> (NonNull<u8>, usize);
@@ -703,11 +703,11 @@ type LocalOf<'a, C> = <<C as Config>::Engines as Engines>::Local<'a, C>;
 /// [`LocalHybridArena`] name the seven combinations of engines with the default of everything else.
 ///
 /// ```
-/// # use rarena_allocator::mem::InitError;
+/// # use rarena_allocator::arena::InitError;
 /// # #[cfg(any(feature = "std", feature = "alloc"))] {
-/// use rarena_allocator::mem::{LocalHybridArena, MemoryOptions, Options};
+/// use rarena_allocator::arena::{LocalHybridArena, MemoryOptions, ArenaOptions};
 ///
-/// let opts = Options::new().with_memory(MemoryOptions::new().with_virtual_capacity(16 << 20));
+/// let opts = ArenaOptions::new().with_memory(MemoryOptions::new().with_virtual_capacity(16 << 20));
 /// let arena = LocalHybridArena::try_new(opts)?;
 /// let mut names = Vec::new_in(&arena);
 /// names.push("allocated in the arena");
@@ -746,7 +746,7 @@ pub type LocalHybridArena<'a> = LocalArena<'a, Hybrid>;
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 impl<C: Config> LocalArena<'static, C> {
   /// Makes an arena with memory of its own.
-  pub fn try_new(opts: Options) -> Result<Self, InitError> {
+  pub fn try_new(opts: ArenaOptions) -> Result<Self, InitError> {
     const { assert_config::<C>() };
     LocalOf::<'static, C>::try_owned(opts, OwnerToken(())).map(Self::over)
   }
@@ -756,7 +756,7 @@ impl<C: Config> LocalArena<'static, C> {
   ///
   /// If explicit huge pages are missing then, and the options allow ordinary ones, the arena can be
   /// smaller.
-  pub fn footprint(opts: &Options) -> Result<Footprint, InitError> {
+  pub fn footprint(opts: &ArenaOptions) -> Result<Footprint, InitError> {
     const { assert_config::<C>() };
     LocalOf::<'static, C>::footprint(opts, size_of::<Self>())
   }
@@ -775,7 +775,10 @@ impl<'a, C: Config> LocalArena<'a, C> {
   /// The slice decides about the capacity. The arena begins and ends at a multiple of a granule inside
   /// it, or of the alignment of a block if it has a TLSF engine alone. Locked memory and huge pages
   /// are for arenas with memory of their own.
-  pub fn try_from_slice(buf: &'a mut [MaybeUninit<u8>], opts: Options) -> Result<Self, InitError> {
+  pub fn try_from_slice(
+    buf: &'a mut [MaybeUninit<u8>],
+    opts: ArenaOptions,
+  ) -> Result<Self, InitError> {
     const { assert_config::<C>() };
     LocalOf::<'a, C>::try_borrowed(buf, opts, OwnerToken(())).map(Self::over)
   }
@@ -1023,7 +1026,7 @@ fn tlsf_fitting_layouts_account_for_the_entire_physical_payload() {
     metrics.unwrap()
   };
   let mut storage = Storage([MaybeUninit::uninit(); 4096]);
-  let opts = Options::new().with_tlsf(TlsfOptions::new().with_in_place_grow(false));
+  let opts = ArenaOptions::new().with_tlsf(TlsfOptions::new().with_in_place_grow(false));
   let mut arena = Arena::try_from_slice(&mut storage.0, opts).unwrap();
   let small = Layout::new::<u8>();
   let two = Layout::new::<[u8; 2]>();
@@ -1072,7 +1075,7 @@ fn tlsf_forgotten_arena_leaves_every_borrowed_byte_accessible() {
   struct Storage([MaybeUninit<u8>; 4096]);
   let mut storage = Storage([MaybeUninit::uninit(); 4096]);
   {
-    let arena = LocalTlsfArena::try_from_slice(&mut storage.0, Options::new()).unwrap();
+    let arena = LocalTlsfArena::try_from_slice(&mut storage.0, ArenaOptions::new()).unwrap();
     let _block = arena.allocate(Layout::new::<u8>()).unwrap();
     // The caller can end the borrow without ever running the arena's Drop.
     core::mem::forget(Box::new(arena));
@@ -1099,7 +1102,7 @@ fn tlsf_owned_storage_is_poisoned_until_clean_drop() {
     fn __asan_address_is_poisoned(addr: *const u8) -> core::ffi::c_int;
   }
 
-  let opts = Options::new().with_memory(
+  let opts = ArenaOptions::new().with_memory(
     MemoryOptions::new()
       .with_backing(BackingKind::AlignedHeap)
       .with_virtual_capacity(4096),

@@ -1,8 +1,8 @@
 //! Arenas in memory, which are [`Allocator`](core::alloc::Allocator)s: for one thread, or shared.
 //!
-//! - [`LocalArena`] and [`SyncArena`] are the two arenas. A [`Config`] names their engines and all that
+//! - [`LocalArena`] and [`Arena`] are the two arenas. A [`Config`] names their engines and all that
 //!   is fixed at compile time, and the aliases, [`LocalHybridArena`] for example, take the default of
-//!   it. [`Options`] say the rest when an arena is made.
+//!   it. [`ArenaOptions`] say the rest when an arena is made.
 //! - `&`, `Rc` and `Arc` of an arena are allocators too. [`EpochView`] is one for the epoch engine
 //!   alone, and [`thread_local_arena!`](crate::thread_local_arena) and
 //!   [`static_arena!`](crate::static_arena) make types without a size.
@@ -70,14 +70,14 @@ pub use local::{
 #[cfg_attr(
   docsrs,
   doc(cfg(all(
-    feature = "mem",
+    feature = "arena",
     any(feature = "std", feature = "alloc"),
     target_has_atomic = "ptr"
   )))
 )]
 pub use losses::{Losses, losses};
 pub use options::{
-  BackingKind, DetailedMetrics, EpochOptions, MemoryOptions, Metrics, NoMetrics, Options,
+  ArenaOptions, BackingKind, DetailedMetrics, EpochOptions, MemoryOptions, Metrics, NoMetrics,
   PurgeMode, SlabOptions, SyncOptions, TlsfOptions,
 };
 pub use stats::{
@@ -92,15 +92,15 @@ pub use stats::{
 #[cfg_attr(
   docsrs,
   doc(cfg(all(
-    feature = "mem",
+    feature = "arena",
     any(feature = "std", feature = "alloc"),
     target_has_atomic = "64",
     target_has_atomic = "ptr"
   )))
 )]
 pub use sync::{
-  SyncArena, SyncEpochArena, SyncHybridArena, SyncSlabArena, SyncSlabEpochArena, SyncSlabTlsfArena,
-  SyncTlsfArena, SyncTlsfEpochArena,
+  Arena, EpochArena, HybridArena, SlabArena, SlabEpochArena, SlabTlsfArena, TlsfArena,
+  TlsfEpochArena,
 };
 pub use view::{EpochAccess, EpochView};
 

@@ -11,7 +11,7 @@ impl BadOption {
     Self(name)
   }
 
-  /// The way to the option from [`Options`](super::Options), for example `"tlsf.span_size"`.
+  /// The way to the option from [`ArenaOptions`](super::ArenaOptions), for example `"tlsf.span_size"`.
   #[inline]
   pub const fn name(self) -> &'static str {
     self.0

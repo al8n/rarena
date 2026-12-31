@@ -12,9 +12,9 @@
 //! does it.
 
 use super::{MaybeUninit, NonNull, SlabAccess, SlabMeta};
-use crate::mem::config::BitmapTier;
+use crate::arena::config::BitmapTier;
 #[cfg(rarena_asan_poison)]
-use crate::mem::slab::{invalidate, restore};
+use crate::arena::slab::{invalidate, restore};
 
 impl SlabAccess {
   /// # Safety
