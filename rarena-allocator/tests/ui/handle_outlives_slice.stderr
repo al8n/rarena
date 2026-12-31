@@ -12,13 +12,13 @@ error[E0597]: `buf` does not live long enough
    |   - `buf` dropped here while still borrowed
 
 error[E0597]: `buf` does not live long enough
-  --> tests/ui/handle_outlives_slice.rs:15:46
+  --> tests/ui/handle_outlives_slice.rs:15:42
    |
 13 |   let shared = {
    |       ------ borrow later stored here
 14 |     let mut buf = vec![MaybeUninit::uninit(); 8 << 20];
    |         ------- binding `buf` declared here
 15 |     Arc::new(HybridArena::try_from_slice(&mut buf, ArenaOptions::new()).unwrap())
-   |                                              ^^^^^^^^ borrowed value does not live long enough
+   |                                          ^^^^^^^^ borrowed value does not live long enough
 16 |   };
    |   - `buf` dropped here while still borrowed

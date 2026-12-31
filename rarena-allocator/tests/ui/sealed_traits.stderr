@@ -9,26 +9,26 @@ error[E0046]: not all trait items implemented, missing: `Slab`, `Spans`, `Epoch`
   = help: implement the missing item: `type Epoch<C> = /* Type */ where C: Config;`
   = help: implement the missing item: `type Local<'a, C> = /* Type */ where C: Config;`
 
-error[E0277]: the trait bound `Mine: rarena_allocator::arena::sealed::Sealed` is not satisfied
+error[E0277]: the trait bound `Mine: arena::sealed::Sealed` is not satisfied
  --> tests/ui/sealed_traits.rs:7:18
   |
 7 | impl Engines for Mine {}
   |                  ^^^^ unsatisfied trait bound
   |
-help: the trait `rarena_allocator::arena::sealed::Sealed` is not implemented for `Mine`
+help: the trait `arena::sealed::Sealed` is not implemented for `Mine`
  --> tests/ui/sealed_traits.rs:5:1
   |
 5 | struct Mine;
   | ^^^^^^^^^^^
-  = help: the following other types implement trait `rarena_allocator::arena::sealed::Sealed`:
+  = help: the following other types implement trait `arena::sealed::Sealed`:
             &A
             Arc<A>
+            Arena<'_, C>
             Behind<H>
             CompactTlsf
             DetailedMetrics
             Epoch
             FullTlsf
-            Hybrid<P>
           and $N others
 note: required by a bound in `Engines`
  --> src/arena/engine.rs
@@ -47,26 +47,26 @@ note: required by a bound in `Engines`
             rarena_allocator::arena::SlabEpoch
           and $N others
 
-error[E0277]: the trait bound `Mine: rarena_allocator::arena::sealed::Sealed` is not satisfied
+error[E0277]: the trait bound `Mine: arena::sealed::Sealed` is not satisfied
  --> tests/ui/sealed_traits.rs:8:18
   |
 8 | impl HasSlab for Mine {}
   |                  ^^^^ unsatisfied trait bound
   |
-help: the trait `rarena_allocator::arena::sealed::Sealed` is not implemented for `Mine`
+help: the trait `arena::sealed::Sealed` is not implemented for `Mine`
  --> tests/ui/sealed_traits.rs:5:1
   |
 5 | struct Mine;
   | ^^^^^^^^^^^
-  = help: the following other types implement trait `rarena_allocator::arena::sealed::Sealed`:
+  = help: the following other types implement trait `arena::sealed::Sealed`:
             &A
             Arc<A>
+            Arena<'_, C>
             Behind<H>
             CompactTlsf
             DetailedMetrics
             Epoch
             FullTlsf
-            Hybrid<P>
           and $N others
   = note: required for `Mine` to implement `Engines`
 note: required by a bound in `HasSlab`
@@ -84,26 +84,26 @@ error[E0046]: not all trait items implemented, missing: `ENABLED`, `Storage`
   = help: implement the missing item: `const ENABLED: bool = false;`
   = help: implement the missing item: `type Storage = /* Type */;`
 
-error[E0277]: the trait bound `Mine: rarena_allocator::arena::sealed::Sealed` is not satisfied
+error[E0277]: the trait bound `Mine: arena::sealed::Sealed` is not satisfied
  --> tests/ui/sealed_traits.rs:9:18
   |
 9 | impl Metrics for Mine {}
   |                  ^^^^ unsatisfied trait bound
   |
-help: the trait `rarena_allocator::arena::sealed::Sealed` is not implemented for `Mine`
+help: the trait `arena::sealed::Sealed` is not implemented for `Mine`
  --> tests/ui/sealed_traits.rs:5:1
   |
 5 | struct Mine;
   | ^^^^^^^^^^^
-  = help: the following other types implement trait `rarena_allocator::arena::sealed::Sealed`:
+  = help: the following other types implement trait `arena::sealed::Sealed`:
             &A
             Arc<A>
+            Arena<'_, C>
             Behind<H>
             CompactTlsf
             DetailedMetrics
             Epoch
             FullTlsf
-            Hybrid<P>
           and $N others
 note: required by a bound in `Metrics`
  --> src/arena/options.rs
@@ -139,26 +139,26 @@ error[E0046]: not all trait items implemented, missing: `SL_BITS`, `SL_LEN`, `MI
    = help: implement the missing item: `fn zero_sl_bitmap() -> <Self as TlsfProfile>::SlBitmap { todo!() }`
    = help: implement the missing item: `fn empty_blocks() -> <Self as TlsfProfile>::BlockRows { todo!() }`
 
-error[E0277]: the trait bound `Mine: rarena_allocator::arena::sealed::Sealed` is not satisfied
+error[E0277]: the trait bound `Mine: arena::sealed::Sealed` is not satisfied
   --> tests/ui/sealed_traits.rs:10:22
    |
 10 | impl TlsfProfile for Mine {}
    |                      ^^^^ unsatisfied trait bound
    |
-help: the trait `rarena_allocator::arena::sealed::Sealed` is not implemented for `Mine`
+help: the trait `arena::sealed::Sealed` is not implemented for `Mine`
   --> tests/ui/sealed_traits.rs:5:1
    |
  5 | struct Mine;
    | ^^^^^^^^^^^
-   = help: the following other types implement trait `rarena_allocator::arena::sealed::Sealed`:
+   = help: the following other types implement trait `arena::sealed::Sealed`:
              &A
              Arc<A>
+             Arena<'_, C>
              Behind<H>
              CompactTlsf
              DetailedMetrics
              Epoch
              FullTlsf
-             Hybrid<P>
            and $N others
 note: required by a bound in `TlsfProfile`
   --> src/arena/config.rs
