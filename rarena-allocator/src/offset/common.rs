@@ -86,12 +86,9 @@ pub(super) struct AlignedVec {
 impl Drop for AlignedVec {
   #[inline]
   fn drop(&mut self) {
-    if self.cap != 0 {
-      // SAFETY: `self.ptr` was allocated via `common::alloc` / `common::alloc_zeroed` with `self.layout()`.
-      unsafe {
-        dealloc(self.ptr.as_ptr(), self.layout());
-      }
-    }
+    // SAFETY: `try_new` alone makes a block, by `common::alloc` or `common::alloc_zeroed` with
+    // `self.layout()`, and none is empty.
+    unsafe { dealloc(self.ptr.as_ptr(), self.layout()) }
   }
 }
 

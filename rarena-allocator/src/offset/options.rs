@@ -1,4 +1,6 @@
-use super::{Allocator, Error, PreFault, memory::header_meta_for_version};
+use core::{mem::MaybeUninit, ptr::NonNull};
+
+use super::{Allocator, Borrows, Error, PreFault, memory::header_meta_for_version};
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 use super::{HugePageFallback, HugePagePolicy};
 
@@ -527,6 +529,60 @@ impl Options {
   #[inline]
   pub fn alloc<A: Allocator>(self) -> Result<A, Error> {
     constructor!(self.alloc())
+  }
+
+  /// Creates a new [`Allocator`] in `memory`, which it borrows until its last handle is gone.
+  ///
+  /// It begins at the first address there that is a multiple of
+  /// [`maximum_alignment`](Self::maximum_alignment) and of 8. From there it takes all of the slice,
+  /// but at most 4 GiB less one byte, or as much as [`with_capacity`](Self::with_capacity) says.
+  ///
+  /// The arena has some data of its own in front of the blocks: see
+  /// [`data_offset`](Self::data_offset) and [`data_offset_unify`](Self::data_offset_unify). What all
+  /// handles share does not lie in the slice. As for [`alloc`](Self::alloc), that takes a small
+  /// `Box` or two.
+  ///
+  /// The other bytes stay as they are, unless [`with_zeroed(true)`](Self::with_zeroed) is set: then
+  /// the arena is filled with zeros. The slice consists of [`MaybeUninit`], because an arena can leave
+  /// bytes without a value in it, for example in the padding of a type.
+  ///
+  /// # Errors
+  ///
+  /// - [`Error::InsufficientSpace`] if the slice does not hold the capacity, or not even the data of
+  ///   the arena itself.
+  /// - [`Error::OutOfMemory`] if the system has no memory for pages that
+  ///   [`with_prefault`](Self::with_prefault) asks for.
+  /// - `Error::Io(ErrorKind::Unsupported)` for a lock (`with_mlock`) and for huge pages without a
+  ///   fallback, as from [`alloc`](Self::alloc).
+  ///
+  /// ## Example
+  ///
+  /// ```rust
+  /// use core::mem::MaybeUninit;
+  /// use rarena_allocator::offset::{Allocator, Options, sync::Arena};
+  ///
+  /// let mut memory = [MaybeUninit::<u8>::uninit(); 4096];
+  ///
+  /// let arena = Options::new().in_slice::<Arena<'_>>(&mut memory)?;
+  /// let mut bytes = arena.alloc_bytes(5)?;
+  /// bytes.put_slice(b"hello").unwrap();
+  /// assert_eq!(&*bytes, b"hello");
+  /// drop(bytes);
+  /// drop(arena);
+  ///
+  /// // The array is free again, and this arena takes a part of it.
+  /// let arena = Options::new()
+  ///   .with_capacity(1024)
+  ///   .in_slice::<Arena<'_>>(&mut memory[100..])?;
+  /// assert_eq!(arena.capacity(), 1024);
+  /// # Ok::<(), rarena_allocator::offset::Error>(())
+  /// ```
+  #[inline]
+  pub fn in_slice<'a, A: Borrows<'a>>(self, memory: &'a mut [MaybeUninit<u8>]) -> Result<A, Error> {
+    let memory = NonNull::from(memory);
+    // SAFETY: The reference is gone, and its borrow lasts for `'a`. No arena that `Borrows<'a>` lives
+    // longer than that, so nobody else uses the slice while this one is there.
+    unsafe { constructor!(self.in_slice(memory)) }
   }
 }
 

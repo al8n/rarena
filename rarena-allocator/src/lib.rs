@@ -26,8 +26,14 @@ extern crate alloc as std;
 #[doc = include_str!("../README.md")]
 struct Readme;
 
-// The configurations of the unit tests are those of the integration tests, which name this crate.
-#[cfg(all(test, feature = "mem"))]
+// The unit tests share files with the integration tests, which name this crate.
+#[cfg(all(
+  test,
+  any(
+    feature = "mem",
+    all(feature = "offset", any(feature = "std", feature = "alloc"))
+  )
+))]
 extern crate self as rarena_allocator;
 
 #[cfg(any(
@@ -36,13 +42,12 @@ extern crate self as rarena_allocator;
 ))]
 mod page_policy;
 
-// The module has its own documentation. Another line here would make rustdoc look for its links outside
-// the module.
+// This module and the next one have their own documentation. Another line here would make rustdoc look for its
+// links outside the module.
 #[cfg(feature = "mem")]
 #[cfg_attr(docsrs, doc(cfg(feature = "mem")))]
 pub mod mem;
 
-/// Offset-addressed lock-free and single-threaded arena allocators with persistence support.
 #[cfg(all(feature = "offset", any(feature = "std", feature = "alloc")))]
 #[cfg_attr(
   docsrs,

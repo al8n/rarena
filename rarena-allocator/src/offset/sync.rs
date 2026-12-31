@@ -1158,7 +1158,12 @@ impl Allocator for Arena<'_> {
   }
 }
 
+impl<'a> Borrows<'a> for Arena<'a> {}
+
+// SAFETY: The handles share what they change through atomics, and the free list under its guard. The
+// memory is the arena's own, or a `&mut [MaybeUninit<u8>]`, which any thread may have.
 unsafe impl Send for Arena<'_> {}
+// SAFETY: As above.
 unsafe impl Sync for Arena<'_> {}
 impl core::panic::UnwindSafe for Arena<'_> {}
 impl core::panic::RefUnwindSafe for Arena<'_> {}

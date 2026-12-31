@@ -404,8 +404,8 @@ pub trait Allocator: sealed::Sealed {
   /// arena held when `close` was called. What is written later has to be flushed again.
   ///
   /// There is nothing to write for an arena that no file keeps, and `close` returns `Ok`: one on the
-  /// heap or in an anonymous memory map, a read-only or a copy-on-write one, and one that removes
-  /// its file ([`remove_on_drop`](Self::remove_on_drop)).
+  /// heap, in a slice or in an anonymous memory map, a read-only or a copy-on-write one, and one that
+  /// removes its file ([`remove_on_drop`](Self::remove_on_drop)).
   ///
   /// # Errors
   /// Returns the error of the system. The file may lack any of the bytes that were not flushed
@@ -712,7 +712,7 @@ pub trait Allocator: sealed::Sealed {
     self.as_ref().flag.contains(MemoryFlags::ON_DISK)
   }
 
-  /// Returns `true` if backed strictly by in-memory storage (heap or anonymous mmap).
+  /// Returns `true` if backed strictly by in-memory storage (heap, slice or anonymous mmap).
   #[inline]
   fn is_inmemory(&self) -> bool {
     !self.is_ondisk()
@@ -867,7 +867,7 @@ pub trait Allocator: sealed::Sealed {
   /// arena for good.
   ///
   /// # Errors
-  /// - `ErrorKind::Unsupported` on Windows, and for an arena on the heap.
+  /// - `ErrorKind::Unsupported` on Windows, and for an arena on the heap or in a slice.
   /// - `ErrorKind::InvalidInput` for a range that is out of bounds.
   /// - `ErrorKind::QuotaExceeded` if the system does not let the process lock that much memory. The
   ///   text of the error names the limit.
@@ -992,3 +992,9 @@ pub trait Allocator: sealed::Sealed {
   /// Returns the on-disk / unified format version (`0` for v0, `1` for v1).
   fn version(&self) -> u16;
 }
+
+/// An arena that lives no longer than `'a`, so that its memory can be a slice borrowed for `'a`.
+///
+/// [`Options::in_slice`] makes such arenas, and relies on this. The trait is sealed, as [`Allocator`]
+/// is: an arena implements it for the lifetime in its own type, and for no other.
+pub trait Borrows<'a>: Allocator {}
