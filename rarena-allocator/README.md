@@ -52,7 +52,7 @@ An arena has up to three engines over the same memory. The seven combinations ar
 | `Tlsf`  | Blocks of any size, each of which is freed on its own                           |
 | `Epoch` | Blocks that go at about the same time. `arena.epoch()` is the way to this engine |
 
-- **Blocks at hand**: a `LocalArena` keeps up to 64 freed blocks of each size class, and the next allocations of the class take them. They go back to their pages before the arena refuses anything, and `SlabStats` counts them.
+- **Blocks at hand**: a `LocalArena` keeps up to 64 freed blocks of each size class, and the next allocations of the class take them. They go back to their pages before the arena refuses anything, and `SlabStats` counts them. In a `SyncArena` each thread has its own, so most of its blocks take no lock, and those of other threads go back to them many at a time. There, **a block can be refused although memory is free**: a thread that sleeps keeps what it has at hand. `SyncOptions::thread_cache` tells more, and turns it off.
 - **`Config`** is where a type of yours fixes the size classes, the length of a granule, the metrics, and whether a full arena asks the global allocator.
 - **`Options`** say the rest when an arena is made: capacity, huge pages, `mlock`, and the limits of each engine. `Options::strict` is for an arena that never waits for memory later, and `footprint` tells beforehand how much memory one takes.
 - **`thread_local_arena!`** and **`static_arena!`** make an allocator without a size, for collections that should not carry a pointer.
@@ -242,6 +242,42 @@ One thread frees blocks and allocates others. The numbers are the time that a `L
 **On an AMD EPYC 9V74 the rows with 10,000 blocks are slower than with mimalloc 3.** So this processor has columns of its own, from five of the runners. The time of one and the same program also changes there from process to process, by up to 40%.
 
 The benchmark is [`w7_reuse`](https://github.com/al8n/rarena/blob/main/rarena-allocator/benches/w7_reuse.rs), and the CI repeats it for every pull request.
+
+### `mem`: Threads That Share an Arena
+
+The same with threads that share one `SyncHybridArena` with the default options. The numbers are the least and the greatest of 24 runners of GitHub: twelve with an EPYC or a Xeon, and twelve with a Neoverse N2 or V3.
+
+| Row | Threads | What each thread does | mimalloc 3, x86-64 | jemalloc, x86-64 | mimalloc 3, AArch64 | jemalloc, AArch64 |
+|---|---|---|---|---|---|---|
+| `own-512` | 1, 2 and 4 | replaces random blocks in a table of 512, 16 bytes to 4 KiB each | 0.45 to 0.67 | 0.66 to 0.76 | 0.47 to 0.56 | 0.77 to 0.81 |
+| `own-512` | 16 | the same on four processors | 0.49 to 0.75 | 0.55 to 0.84 | 0.13 to 0.18 | 0.28 to 0.46 |
+| `own-4096` | 1, 2 and 4 | the same with a table of 4,096 | 0.54 to 0.81 | 0.66 to 0.78 | 0.54 to 0.76 | 0.72 to 0.89 |
+| `small-4096` | 1 and 4 | the same with 8 to 32 bytes for each block | 0.83 to 1.06 | 0.82 to 0.90 | 1.28 to 1.37 | 0.92 to 0.98 |
+| `pass-512` | 2 and 4 | `own-512`, but every fourth block goes to the next thread, which frees it | 0.64 to 0.74 | 0.86 to 0.99 | 0.52 to 0.60 | 0.95 to 1.01 |
+| `pass-4096` | 2 and 4 | `own-4096` in the same way | 0.65 to 0.79 | 0.83 to 1.02 | 0.54 to 0.66 | 0.96 to 1.04 |
+| `smallpass-4096` | 2 | `small-4096` in the same way | 0.73 to 0.83 | 0.91 to 0.99 | 0.69 to 0.76 | 0.97 to 1.06 |
+| `burst-32` | 1 and 4 | allocates 32 blocks, 16 bytes to 4 KiB each, then frees them, the last one first | 0.36 to 0.55 | 0.64 to 0.87 | 0.38 to 0.49 | 0.78 to 0.82 |
+| `burst-1000` | 1 and 4 | the same with 1,000 blocks, the first one first | 0.41 to 0.59 | 0.26 to 0.31 | 0.34 to 0.48 | 0.73 to 0.78 |
+| `deep-10000` | 1 and 4 | the same with 10,000 blocks, 16 to 512 bytes each, the last one first | 0.90 to 1.45 | 0.44 to 0.57 | 1.12 to 1.51 | 0.52 to 0.61 |
+| `fifo-10000` | 1 | the same, the first one first | 1.13 to 1.42 | 0.42 to 0.52 | 1.19 to 1.47 | 0.52 to 0.57 |
+| `random-10000` | 1 | the same in a random order | 1.71 to 2.04 | 0.65 to 0.75 | 1.39 to 2.11 | 0.77 to 0.81 |
+| `workers` | 2 | one thread allocates, the other one frees, and has allocated something before | 0.40 to 0.56 | 0.27 to 0.40 | 0.41 to 0.45 | 0.98 to 1.08 |
+| `handover` | 2 | the same, but the other one has never allocated anything | 0.40 to 0.56 | 0.27 to 0.40 | 0.40 to 0.46 | 0.98 to 1.08 |
+| `ring` | 3 | each thread allocates for the next one, and frees what comes from the one before | 0.45 to 0.59 | 0.66 to 0.93 | 0.37 to 0.51 | 0.90 to 0.98 |
+| `short` | 2 | one thread allocates, and a hundred others, one after the other, free 10 blocks each and end | 0.94 to 0.98 | 0.94 to 1.00 | 0.97 to 0.98 | 0.98 to 1.01 |
+| `crowd` | 81 | one thread allocates, and 80 others only free; the arena has 64 shards | 0.92 to 1.22 | 0.72 to 0.82 | 1.17 to 1.26 | 1.25 to 1.66 |
+| `turns-512` | 1 | uses two arenas in turn, with `own-512` in each | 0.81 to 1.00 | 1.13 to 1.24 | 1.05 to 1.27 | 1.59 to 1.72 |
+| all 28 |  | geometric mean | 0.68 to 0.76 | 0.64 to 0.70 | 0.64 to 0.67 | 0.83 to 0.86 |
+
+**These rows are slower than with another allocator:**
+
+- **Bursts of 10,000 blocks,** against mimalloc 3. A thread keeps at most 64 blocks of a size class at hand, so most of these come from their pages.
+- **`small-4096` on AArch64,** against mimalloc 3.
+- **`crowd`** on AArch64, and on a Xeon against mimalloc 3. Threads that only free get shards until half of them are taken, which is enough for 31 of the 80. The others keep nothing at hand, and send each block home alone.
+- **`workers` and `handover` on AArch64,** against jemalloc on some machines.
+- **`turns-512`.** A thread remembers its shard in the arena that it used last, and looks for it when it comes to another one.
+
+Without blocks at hand, which is how `Options::strict` begins, freeing a small block and allocating another one takes two to seven times as long. The benchmark is [`w8_threads`](https://github.com/al8n/rarena/blob/main/rarena-allocator/benches/w8_threads.rs), and the CI repeats it for every pull request.
 
 ### `offset`: Allocate and Fill
 
