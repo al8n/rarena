@@ -63,8 +63,9 @@ pub enum BackingKind {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum PurgeMode {
-  /// The blocks that a local arena keeps at hand, and the empty pages, spans and chunks that the engines
-  /// keep. They become free granules, which every engine of the arena can take. The system gets nothing.
+  /// The blocks that a local arena keeps at hand, or a shared one for this thread and for those that have ended,
+  /// and the empty pages, spans and chunks that the engines keep. They become free granules, which every engine of
+  /// the arena can take. The system gets nothing.
   ToPool,
   /// The same, and then the RAM behind all free granules. The arena keeps the addresses, and the system
   /// brings pages in again when they are used. Locked memory stays, and only Linux and Windows take any.
@@ -303,11 +304,11 @@ pub struct SlabOptions {
 }
 
 impl SlabOptions {
-  /// Two empty pages are kept for each size class.
+  /// Eight empty pages are kept for each size class.
   #[inline]
   pub const fn new() -> Self {
     Self {
-      empty_page_cache_limit: 2,
+      empty_page_cache_limit: 8,
     }
   }
 }
@@ -333,7 +334,8 @@ impl Default for SlabOptions {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct SyncOptions {
-  /// How many threads can have a shard of their own at once, from 1 to 4095.
+  /// How many threads can have a shard of their own at once, from 1 to 4095. A thread takes one with its first
+  /// allocation, or with a free, see [`thread_cache`](Self::thread_cache).
   ///
   /// Every shard takes memory from the arena in units of its own: a TLSF span, an epoch chunk, and a
   /// granule for each size class that its thread uses. All shards together need the sum of these,
@@ -344,7 +346,8 @@ pub struct SyncOptions {
   /// every thread on a target without native thread-locals or without `std`.
   max_shards: u16,
   /// After how many allocations a thread collects what others have freed in its shard, and how many
-  /// blocks it takes at most each time. With 0, it does so only when its shard has no room.
+  /// blocks it takes each time. It can be up to 31 more, because blocks that were sent back together
+  /// also come together. With 0, it does so only when its shard has no room.
   ///
   /// The same count decides when a thread that has found no free shard looks for one again. With 0, it
   /// does so at each allocation.
@@ -352,27 +355,65 @@ pub struct SyncOptions {
   /// Whether an allocation that finds no room, or that `EpochOptions::max_chunks` rules out, makes a
   /// pass over all shards and tries once more. The pass gives everything back that no block needs:
   /// what other threads have freed, the empty pages, spans and chunks that a shard keeps, and the
-  /// shards of threads that have ended. A later version may let a running thread keep some free blocks
-  /// at hand, which a pass does not reach.
+  /// shards of threads that have ended. It does not reach the blocks that other running threads keep at hand,
+  /// see [`thread_cache`](Self::thread_cache).
   ///
   /// A pass takes the lock of every shard. Without a fallback there is one for each refusal, so a
   /// cache that is always full, and drops an entry whenever it is refused a block, can be faster
   /// without. With one, a pass that did not help is followed by 63 such allocations that
   /// go to the global allocator at once, or fewer if a thread ends.
+  ///
+  /// Without passes, only [`purge`](super::SyncArena::purge) takes the empty pages, spans and chunks of a shard
+  /// back. With the default options, each shard can keep 8 empty pages for each of 36 size classes, 18 MiB.
   scavenge_on_oom: bool,
+  /// Whether a thread keeps the blocks of small sizes that it has freed at hand for its next allocations: at most
+  /// 64 blocks and 64 KiB of each size class. Most allocations and frees then take neither a lock nor an atomic
+  /// exchange.
+  ///
+  /// If nobody says anything, it is on, and off with [`Options::strict`]. What is said here holds in both cases.
+  ///
+  /// **With it, an arena can refuse a block although memory is free.** It refuses only what it cannot hold beside
+  /// the blocks that other threads keep at hand, and the pages that these blocks lie in. One block of 64 bytes keeps
+  /// its page from everybody else. The refused thread gives its own blocks back first and, unless
+  /// [`scavenge_on_oom`](Self::scavenge_on_oom) is off, those of threads that have ended. A running thread is asked
+  /// for its blocks, and gives them back when it next has none or too many of a size. One that sleeps keeps them.
+  /// The ways out are [`purge`](super::SyncArena::purge) on a thread before it sleeps, and `false` here.
+  ///
+  /// All threads together keep at most an eighth of the arena at hand, so a thread that comes when it is given away
+  /// goes without. A thread that uses every size class wants 1.2 MiB, so give the arena 10 MiB for each such
+  /// thread. The places for the blocks lie outside of the arena's memory and are not locked:
+  /// [`Footprint::heap_bytes`](super::Footprint::heap_bytes) counts them.
+  ///
+  /// An arena of one thread refuses nothing for the blocks that it keeps at hand.
+  ///
+  /// **A thread that only frees keeps blocks at hand as well,** so that it can send many of them back at once: up to
+  /// 64 blocks and 64 KiB of each size class, until it has more or is asked for them. For that it takes a shard, but
+  /// no page, and only if threads have at most half of the shards then. The others stay for threads that allocate.
+  /// In an arena of [`Options::strict`], no free takes a shard.
+  ///
+  /// **What a thread has at hand when it ends** waits for the next thread that gets its shard. It goes back before
+  /// that if a thread that only frees takes a shard, if a thread finds the eighth given away, if a request finds no
+  /// room as said above, or with `purge`.
+  ///
+  /// **Without it, each block takes the lock of its shard.** Freeing a small block and allocating another one then
+  /// takes two to seven times as long. In our benchmarks that is 30 to 100 ns, and 7 to 35 ns with it.
+  #[view(option)]
+  thread_cache: Option<bool>,
 }
 
 impl SyncOptions {
   /// The largest `max_shards`.
   pub const MAX_SHARDS: u16 = 4095;
 
-  /// 32 shards, which collect after 64 allocations, and a pass over all of them if there is no room.
+  /// 32 shards, which collect after 64 allocations, and a pass over all of them if there is no room. Nothing is
+  /// said about `thread_cache`.
   #[inline]
   pub const fn new() -> Self {
     Self {
       max_shards: 32,
       remote_drain_batch: 64,
       scavenge_on_oom: true,
+      thread_cache: None,
     }
   }
 }
@@ -395,8 +436,7 @@ impl Default for SyncOptions {
   set(const, attrs(inline)),
   view = none
 )]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Options {
   /// The memory.
   memory: MemoryOptions,
@@ -408,6 +448,10 @@ pub struct Options {
   slab: SlabOptions,
   /// The shards of a shared arena.
   sync: SyncOptions,
+  /// Whether these options come from `strict`. It decides about `SyncOptions::thread_cache` as long as nobody has
+  /// said anything there, and stands here because others can replace the `SyncOptions` for another reason.
+  #[view(skip)]
+  strict: bool,
 }
 
 impl Options {
@@ -420,6 +464,7 @@ impl Options {
       tlsf: TlsfOptions::new(),
       slab: SlabOptions::new(),
       sync: SyncOptions::new(),
+      strict: false,
     }
   }
 
@@ -435,15 +480,60 @@ impl Options {
   /// thread-local handle or of a shared arena, where the standard library registers a destructor. A
   /// shared arena can also wait in the kernel for one of its locks.
   ///
+  /// The shards of a shared arena are made by the global allocator, and
+  /// [`Footprint::heap_bytes`](super::Footprint::heap_bytes) counts them. The constructor writes to all of them, but
+  /// they are not locked.
+  ///
+  /// The threads of a shared arena keep no blocks at hand, because such an arena has nowhere to go when it refuses
+  /// one. So each block takes the lock of its shard. [`SyncOptions::thread_cache`] tells what that costs, and allows
+  /// it nevertheless.
+  ///
   /// The limit for locked memory is often a few megabytes. `footprint` says how much an arena needs.
+  ///
+  /// With the feature `serde`, a file says all of this with `strict = true` and three options of the memory: `mlock =
+  /// true`, `prefault = "All"` and `huge_page_fallback = "Error"`. One that leaves any of them out is refused.
   #[inline]
   pub const fn strict(capacity: usize) -> Self {
     let mut opts = Self::new();
+    opts.strict = true;
     opts.memory.virtual_capacity = capacity;
     opts.memory.prefault = PreFault::All;
     opts.memory.mlock = true;
     opts.memory.huge_page_fallback = HugePageFallback::Error;
     opts
+  }
+
+  /// Whether the threads of a shared arena keep blocks at hand.
+  #[cfg(all(
+    any(feature = "std", feature = "alloc"),
+    target_has_atomic = "64",
+    target_has_atomic = "ptr"
+  ))]
+  pub(super) const fn thread_cache_enabled(&self) -> bool {
+    match self.sync.thread_cache {
+      Some(said) => said,
+      None => !self.strict,
+    }
+  }
+
+  /// Whether these options come from [`Options::strict`].
+  #[cfg(all(
+    any(feature = "std", feature = "alloc"),
+    target_has_atomic = "64",
+    target_has_atomic = "ptr"
+  ))]
+  pub(super) const fn is_strict(&self) -> bool {
+    self.strict
+  }
+
+  /// Whether everything that the constructor of a shared arena takes has to be in RAM when it returns.
+  #[cfg(all(
+    any(feature = "std", feature = "alloc"),
+    target_has_atomic = "64",
+    target_has_atomic = "ptr"
+  ))]
+  pub(super) const fn prefaults_everything(&self) -> bool {
+    self.strict || self.memory.mlock || matches!(self.memory.prefault, PreFault::All)
   }
 
   /// Whether a shared arena can have so many shards.
@@ -555,5 +645,43 @@ impl Default for Options {
   #[inline]
   fn default() -> Self {
     Self::new()
+  }
+}
+
+/// The fields of [`Options`] as a file has them.
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+#[serde(remote = "Options", default = "Options::new", deny_unknown_fields)]
+struct WrittenOptions {
+  memory: MemoryOptions,
+  epoch: EpochOptions,
+  tlsf: TlsfOptions,
+  slab: SlabOptions,
+  sync: SyncOptions,
+  strict: bool,
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Options {
+  fn deserialize<D: serde::Deserializer<'de>>(source: D) -> Result<Self, D::Error> {
+    let opts = WrittenOptions::deserialize(source)?;
+    let memory = &opts.memory;
+    let missing = |is_there: bool, option: &'static str| if is_there { "" } else { option };
+    let lock = missing(memory.mlock, " `memory.mlock = true`");
+    let prefault = missing(
+      memory.prefault == PreFault::All,
+      " `memory.prefault = \"All\"`",
+    );
+    let huge = missing(
+      memory.huge_page_fallback == HugePageFallback::Error,
+      " `memory.huge_page_fallback = \"Error\"`",
+    );
+    // `strict` alone would lock nothing, and whoever wrote it would believe that it does.
+    if opts.strict && [lock, prefault, huge] != [""; 3] {
+      return Err(serde::de::Error::custom(format_args!(
+        "`strict = true` alone makes no strict arena. Missing:{lock}{prefault}{huge}"
+      )));
+    }
+    Ok(opts)
   }
 }

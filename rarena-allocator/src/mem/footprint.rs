@@ -27,7 +27,8 @@ pub struct Footprint {
   /// The arena itself, `size_of::<Self>()`. The handles without a size take it from the global
   /// allocator.
   control_bytes: usize,
-  /// What a shared arena takes from the global allocator for its shards. A local arena takes nothing.
+  /// What a shared arena takes from the global allocator for its shards, and for the blocks that its threads keep at
+  /// hand. A local arena takes nothing.
   heap_bytes: usize,
 }
 

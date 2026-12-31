@@ -243,6 +243,7 @@ pub struct SyncMetadataLayout {
   directories: usize,
   links_off: usize,
   pub(crate) pagemap_off: usize,
+  slab_map_off: Option<usize>,
   pub(crate) metadata_bytes: usize,
   num_data_granules: u32,
   /// The data granules that hold the descriptors of each engine.
@@ -254,18 +255,21 @@ impl SyncMetadataLayout {
     page_shift: u32,
     usable_len: usize,
     directories: usize,
+    slab: bool,
   ) -> Result<Self, InitError> {
-    Self::with_atomics(
+    Self::tables(
       page_shift,
       usable_len,
       directories,
       size_of::<AtomicPtr<u8>>(),
       size_of::<AtomicU64>(),
       align_of::<AtomicU64>(),
+      slab,
     )
   }
 
   /// Computes layout using explicit pointer and atomic page-map entry sizes/alignments.
+  #[cfg(all(test, not(loom)))]
   pub(crate) fn with_atomics(
     page_shift: u32,
     usable_len: usize,
@@ -273,6 +277,26 @@ impl SyncMetadataLayout {
     ptr_size: usize,
     pm_size: usize,
     pm_align: usize,
+  ) -> Result<Self, InitError> {
+    Self::tables(
+      page_shift,
+      usable_len,
+      directories,
+      ptr_size,
+      pm_size,
+      pm_align,
+      false,
+    )
+  }
+
+  fn tables(
+    page_shift: u32,
+    usable_len: usize,
+    directories: usize,
+    ptr_size: usize,
+    pm_size: usize,
+    pm_align: usize,
+    slab: bool,
   ) -> Result<Self, InitError> {
     // Every configuration has a valid shift and one to three engines.
     if !is_valid_page_shift(page_shift) || !(1..=3).contains(&directories) {
@@ -297,6 +321,13 @@ impl SyncMetadataLayout {
     let end = pagemap_off
       .checked_add(total.checked_mul(pm_size).ok_or(overflow)?)
       .ok_or(overflow)?;
+    let (slab_map_off, end) = if slab {
+      let off = checked_align_up(end, align_of::<AtomicPtr<u8>>()).ok_or(overflow)?;
+      let bytes = total.checked_mul(ptr_size).ok_or(overflow)?;
+      (Some(off), off.checked_add(bytes).ok_or(overflow)?)
+    } else {
+      (None, end)
+    };
     let reserved = bytes_to_granules_ceil(end, page_shift).ok_or(overflow)?;
     if reserved as usize >= total {
       return Err(InitError::CapacityTooSmall);
@@ -311,6 +342,7 @@ impl SyncMetadataLayout {
       directories,
       links_off,
       pagemap_off,
+      slab_map_off,
       metadata_bytes: granules_to_bytes(reserved, page_shift).ok_or(overflow)?,
       num_data_granules,
       descriptor_granules,
@@ -338,7 +370,7 @@ impl SyncMetadataLayout {
       .saturating_sub(self.descriptor_granules * self.directories as u32)
   }
 
-  #[cfg(test)]
+  #[cfg(all(test, not(loom)))]
   pub(crate) fn table_offsets(&self) -> (usize, usize, usize, usize, usize) {
     (
       self.dir_len,
@@ -420,6 +452,10 @@ impl<C: Config> SyncGranulePool<C> {
       {
         for g in 0..(layout.num_data_granules as usize) {
           ptr::write(pages.as_ptr().add(g), AtomicU64::new(0));
+          if let Some(off) = layout.slab_map_off {
+            let map = root.byte_add(off).cast::<AtomicPtr<u8>>();
+            map.add(g).write(AtomicPtr::new(ptr::null_mut()));
+          }
         }
         for d in 0..layout.directories {
           if let Some(dir_off) = layout.directory_offset(d) {
@@ -465,6 +501,9 @@ impl<C: Config> SyncGranulePool<C> {
     unsafe {
       for g in 0..(self.layout.num_data_granules as usize) {
         ptr::drop_in_place(self.pages.as_ptr().add(g));
+        if let Some(map) = self.slab_map_ptr() {
+          ptr::drop_in_place(map.as_ptr().add(g));
+        }
       }
       for d in 0..self.layout.directories {
         if let Some(dir_off) = self.layout.directory_offset(d) {
@@ -485,6 +524,16 @@ impl<C: Config> SyncGranulePool<C> {
   #[inline]
   pub(crate) fn pagemap_ptr(&self) -> NonNull<AtomicU64> {
     self.pages
+  }
+
+  /// The map of the granules, if the arena has slab pages.
+  #[inline]
+  pub(crate) fn slab_map_ptr(&self) -> Option<NonNull<AtomicPtr<u8>>> {
+    // SAFETY: The offset is that of an aligned table in the prefix.
+    self
+      .layout
+      .slab_map_off
+      .map(|off| unsafe { self.root.byte_add(off).cast() })
   }
 
   #[inline]
@@ -1004,6 +1053,11 @@ pub(crate) struct SyncDescriptorPool<T> {
   slots_shift: u32,
   /// The slots, at least one for each granule that can be a span.
   slots: u32,
+  /// The next ID that nobody has had yet: every second one first, and then those between them.
+  ///
+  /// A descriptor fills one cache line, and processors fetch lines in pairs. If two threads had a half of the same
+  /// pair, each block of the one would slow the other one down. So nobody shares a pair until half of all IDs are in
+  /// use.
   bump_next: u32,
   free_head: u32,
   meta_granules: u32,
@@ -1105,7 +1159,9 @@ impl<T> SyncDescriptorPool<T> {
       // SAFETY: A free slot begins with an initialized `u32` free link. Nothing else of it is read.
       self.free_head = unsafe { slot.cast::<u32>().as_ptr().read() };
     } else {
-      self.bump_next += 1;
+      let next = id + 2;
+      let evens_are_gone = next.is_multiple_of(2) && next >= self.slots;
+      self.bump_next = if evens_are_gone { 1 } else { next };
     }
     // SAFETY: Nobody refers to the detached slot, and no `PageMap` entry names `id` yet.
     unsafe { ptr::write(slot.as_ptr(), value) };

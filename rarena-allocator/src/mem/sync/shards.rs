@@ -5,11 +5,14 @@
 //! are accessed strictly via raw field pointers while live so foreign atomic `remote_frees`
 //! updates never alias owner-only field mutations under Stacked or Tree Borrows.
 
+mod bitmap;
+
 #[cfg(not(all(loom, test)))]
 use core::mem::size_of;
 use core::{
   alloc::{AllocError, Layout},
   marker::PhantomData,
+  mem::MaybeUninit,
   num::NonZeroUsize,
   ptr::NonNull,
 };
@@ -19,10 +22,7 @@ use super::super::region::run_physical_purge_with_advisor;
 #[cfg(feature = "std")]
 use super::super::stats::PurgeReport;
 use super::super::{
-  config::{
-    ClassTable, Config, LUT_NONE, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN, TlsfProfile,
-    assert_config,
-  },
+  config::{ClassTable, Config, MAX_SLAB_CLASSES, TlsfProfile, assert_config},
   engine::{Engine, EpochOf, SlabOf, SpansOf},
   epoch::ChunkRules,
   error::InitError,
@@ -31,7 +31,7 @@ use super::super::{
   math::{abs_align_pad, bytes_to_granules_ceil, granule_size, granules_to_bytes},
   options::{EpochOptions, TlsfOptions},
   scrub::scrub,
-  slab::{FREE_NONE, PageListState, SlabAccess, SlabEngine, SlabMeta},
+  slab::{PageListState, SlabAccess, SlabMeta},
   stats::{EpochStats, SlabStats, TlsfStats},
   tlsf::{Carve, SpanBounds, SpanState, SpanWindow, TlsfCore, TlsfSpanMeta},
 };
@@ -157,6 +157,7 @@ pub struct Place {
   pub(crate) metadata_bytes: usize,
   pub(crate) num_data_granules: u32,
   pub(crate) pagemap: NonNull<AtomicU64>,
+  pub(crate) slab_map: Option<NonNull<AtomicPtr<u8>>>,
   #[cfg(rarena_asan_poison)]
   pub(crate) poison: bool,
 }
@@ -172,7 +173,8 @@ pub enum ShardAllocErr {
 
 /// Per-shard small-object slab engine sharing the global atomic `slab_dir` and `pool.lock`.
 pub struct SyncSlabShard<C> {
-  direct_meta: [Option<NonNull<u8>>; 257],
+  slab_map: NonNull<AtomicPtr<u8>>,
+  overflow: u16,
   partial_meta: [Option<NonNull<u8>>; MAX_SLAB_CLASSES],
   /// The first granule of descriptors.
   first_meta_granule: NonNull<u8>,
@@ -194,12 +196,19 @@ pub struct SyncSlabShard<C> {
 unsafe impl<C> Send for SyncSlabShard<C> {}
 
 impl<C: Config> SyncSlabShard<C> {
-  pub(crate) fn new(at: Place, slab_dir: NonNull<AtomicPtr<u8>>, zero_on_free: bool) -> Self {
+  pub(crate) fn new(
+    at: Place,
+    slab_dir: NonNull<AtomicPtr<u8>>,
+    slab_map: NonNull<AtomicPtr<u8>>,
+    overflow: u16,
+    zero_on_free: bool,
+  ) -> Self {
     const {
       assert_config::<C>();
     }
     Self {
-      direct_meta: [None; 257],
+      slab_map,
+      overflow,
       partial_meta: [None; MAX_SLAB_CLASSES],
       // SAFETY: The pool was made with at least one granule of descriptors.
       first_meta_granule: unsafe { lookup_dir_slot(C::GRANULE_SHIFT, slab_dir, 0) },
@@ -257,15 +266,6 @@ impl<C: Config> SyncSlabShard<C> {
   fn set_partial_cache_ptr(&mut self, cls: usize, ptr: Option<NonNull<u8>>) {
     if let Some(slot) = self.partial_meta.get_mut(cls) {
       *slot = ptr;
-    }
-    if let Some(geom) = ClassTable::<C>::CLASS_GEOM.get(cls) {
-      let start = geom.lut_start as usize;
-      let end = geom.lut_end as usize;
-      if start < end
-        && let Some(slice) = self.direct_meta.get_mut(start..end)
-      {
-        slice.fill(ptr);
-      }
     }
   }
 
@@ -392,27 +392,15 @@ impl<C: Config> SyncSlabShard<C> {
     meta_raw: NonNull<u8>,
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, ShardAllocErr> {
-    let access = self.access();
-    let (slot_ptr, slot_size, became_full, cls) = {
-      // SAFETY: `meta_raw` is a Live `Partial` descriptor exclusively owned by this shard.
-      let meta = unsafe { meta_raw.cast::<SlabMeta>().as_mut() };
-      // SAFETY: `meta` has at least one free slot (`used < slot_cap`).
-      let slot_off =
-        unsafe { access.tracker_alloc_slot::<C>(meta) }.ok_or(ShardAllocErr::PoolExhausted)?;
-      let next_used = meta.used.wrapping_add(1);
-      meta.used = next_used;
-      let became_full = next_used == meta.slot_cap;
-      // SAFETY: `slot_off` lies inside this shard's live granule page.
-      let ptr = unsafe { meta.page_base.byte_add(slot_off) };
-      (
-        ptr,
-        meta.slot_size as usize,
-        became_full,
-        meta.class_idx as usize,
-      )
-    };
+    // SAFETY: The page has a free slot, and belongs to this shard, whose lock the caller holds.
+    let meta = unsafe { meta_raw.cast::<SlabMeta>().as_mut() };
+    // SAFETY: As above. The count of the used slots follows.
+    let slot_ptr = unsafe { self.access().take_slot(meta) }.ok_or(ShardAllocErr::PoolExhausted)?;
+    let (slot_size, cls) = (meta.slot_size as usize, meta.class_idx as usize);
+    meta.used += 1;
+    let is_full = meta.used == meta.slot_cap;
     self.live_allocs += 1;
-    if became_full {
+    if is_full {
       self.move_partial_head_to_full(cls);
     }
     #[cfg(rarena_asan_poison)]
@@ -427,17 +415,49 @@ impl<C: Config> SyncSlabShard<C> {
     Ok(NonNull::slice_from_raw_parts(slot_ptr, slot_size))
   }
 
-  /// Resolves the slab class for `layout`, returning `None` if `layout` is not slab-eligible.
+  /// Takes slots from the page at the head of its list, and returns how many places of `out` it has written.
   #[inline(always)]
-  pub(crate) fn class_for(layout: Layout) -> Option<usize> {
-    let size = layout.size();
-    let align = layout.align();
-    if size <= 256 * MIN_GUARANTEED_ALIGN && align <= MIN_GUARANTEED_ALIGN {
-      let idx = (size + (MIN_GUARANTEED_ALIGN - 1)) >> MIN_GUARANTEED_ALIGN.trailing_zeros();
-      let cls = ClassTable::<C>::LUT_SMALL.get(idx).copied()?;
-      return (cls != LUT_NONE).then_some(cls as usize);
+  fn take_from_page(&mut self, page: NonNull<u8>, out: &mut [MaybeUninit<NonNull<u8>>]) -> usize {
+    // SAFETY: The page has a free slot, and belongs to this shard, whose lock the caller holds.
+    let meta = unsafe { page.cast::<SlabMeta>().as_mut() };
+    // SAFETY: As above. The count of the used slots follows.
+    let n = unsafe { self.access().take_slots(meta, out) };
+    let cls = meta.class_idx as usize;
+    meta.used += n as u32;
+    let is_full = meta.used == meta.slot_cap;
+    self.live_allocs += n;
+    if is_full {
+      self.move_partial_head_to_full(cls);
     }
-    ClassTable::<C>::class_for_general(size, align)
+    n
+  }
+
+  /// A page of the class with a free slot: one that is in use, or one that was kept empty.
+  #[inline]
+  fn available_page(&mut self, cls: usize) -> Option<NonNull<u8>> {
+    if let Some(ptr) = self.partial_meta.get(cls).copied().flatten() {
+      return Some(ptr);
+    }
+    let id = self.empty_head.get(cls).copied()?;
+    (id != DESC_NONE).then(|| self.reactivate_empty_page(cls, id))
+  }
+
+  /// See [`ShardEngine::take_many`](super::engine::ShardEngine::take_many).
+  pub(super) fn take_many(
+    &mut self,
+    cls: usize,
+    mut out: &mut [MaybeUninit<NonNull<u8>>],
+  ) -> usize {
+    let want = out.len();
+    while !out.is_empty() {
+      let Some(page) = self.available_page(cls) else {
+        break;
+      };
+      let n = self.take_from_page(page, out);
+      // SAFETY: No more than all places were written.
+      out = unsafe { out.get_unchecked_mut(n..) };
+    }
+    want - out.len()
   }
 
   /// Attempts to allocate strictly from this shard's cached `Partial` or `EmptyCached` pages
@@ -448,36 +468,12 @@ impl<C: Config> SyncSlabShard<C> {
     layout: Layout,
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, ShardAllocErr> {
-    let size = layout.size();
-    let align = layout.align();
-    if size <= 256 * MIN_GUARANTEED_ALIGN && align <= MIN_GUARANTEED_ALIGN {
-      let idx = (size + (MIN_GUARANTEED_ALIGN - 1)) >> MIN_GUARANTEED_ALIGN.trailing_zeros();
-      if let Some(ptr) = self.direct_meta.get(idx).copied().flatten() {
-        return self.alloc_from_partial_meta(ptr, zeroed);
-      }
-      let cls = ClassTable::<C>::LUT_SMALL
-        .get(idx)
-        .copied()
-        .filter(|&c| c != LUT_NONE)
-        .ok_or(ShardAllocErr::NotEligible)? as usize;
-      let empty_id = self.empty_head.get(cls).copied().unwrap_or(DESC_NONE);
-      if empty_id != DESC_NONE {
-        let ptr = self.reactivate_empty_page(cls, empty_id);
-        return self.alloc_from_partial_meta(ptr, zeroed);
-      }
-      return Err(ShardAllocErr::PoolExhausted);
-    }
-
-    let cls = ClassTable::<C>::class_for_general(size, align).ok_or(ShardAllocErr::NotEligible)?;
-    if let Some(ptr) = self.partial_meta.get(cls).copied().flatten() {
-      return self.alloc_from_partial_meta(ptr, zeroed);
-    }
-    let empty_id = self.empty_head.get(cls).copied().unwrap_or(DESC_NONE);
-    if empty_id != DESC_NONE {
-      let ptr = self.reactivate_empty_page(cls, empty_id);
-      return self.alloc_from_partial_meta(ptr, zeroed);
-    }
-    Err(ShardAllocErr::PoolExhausted)
+    let cls = ClassTable::<C>::class_for(layout.size(), layout.align())
+      .ok_or(ShardAllocErr::NotEligible)?;
+    let page = self
+      .available_page(cls)
+      .ok_or(ShardAllocErr::PoolExhausted)?;
+    self.alloc_from_partial_meta(page, zeroed)
   }
 
   /// Acquires one fresh slab page from `pool_lock` for `layout`'s class and allocates a slot.
@@ -491,8 +487,9 @@ impl<C: Config> SyncSlabShard<C> {
     layout: Layout,
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, ShardAllocErr> {
-    let cls = Self::class_for(layout).ok_or(ShardAllocErr::NotEligible)?;
-    let geom = ClassTable::<C>::CLASS_GEOM
+    let cls = ClassTable::<C>::class_for(layout.size(), layout.align())
+      .ok_or(ShardAllocErr::NotEligible)?;
+    let geom = ClassTable::<C>::SHARED_GEOM
       .get(cls)
       .copied()
       .ok_or(ShardAllocErr::NotEligible)?;
@@ -518,7 +515,9 @@ impl<C: Config> SyncSlabShard<C> {
           |span, _| {
             // SAFETY: `span.offset` lies inside `root`'s usable window.
             let page_base = unsafe { root.byte_add(span.offset) };
-            SlabMeta::new::<C>(span, page_base, cls as u8, geom)
+            let mut meta = SlabMeta::new(span, page_base, cls as u8, geom);
+            meta.free_head_off = 0;
+            meta
           },
         )
         .map(|(pid, _, ())| pid)
@@ -528,9 +527,28 @@ impl<C: Config> SyncSlabShard<C> {
 
     // SAFETY: `pid` was just committed and belongs exclusively to this shard.
     let meta_ptr = unsafe { self.meta_ptr(pid) };
-    if ClassTable::<C>::BITMAP {
-      // SAFETY: Fresh page granule is currently unpoisoned and exclusively owned by this shard.
-      unsafe { SlabEngine::<C>::init_fresh_bitmap_words(meta_ptr.cast::<SlabMeta>().as_ref()) };
+    // SAFETY: The page is new and belongs to this shard, and the map has a word for its granule. The address of a
+    // descriptor is a multiple of 64.
+    unsafe {
+      let granule = meta_ptr.cast::<SlabMeta>().as_ref().granule_start;
+      // Blocks of the shard that threads share always go back there. `overflow_live_allocs` counts those that are
+      // live, and it cannot know which of them lie in a drawer.
+      //
+      // A block without bytes has its alignment for an address, a power of two, and a free asks the map before it asks
+      // for the size. A page is one granule and begins at a multiple of its length, so such an address can lie in the
+      // data only where a page begins. Whatever is freed into that page goes the long way.
+      let page = meta_ptr.cast::<SlabMeta>().as_ref().page_base.addr();
+      let row = if shard_idx == self.overflow || page.is_power_of_two() {
+        0
+      } else {
+        super::drawers::drawer(cls + 1)
+      };
+      let tagged = meta_ptr.as_ptr().map_addr(|addr| addr | row);
+      self
+        .slab_map
+        .add(granule as usize)
+        .as_ref()
+        .store(tagged, Ordering::Relaxed);
     }
     #[cfg(rarena_asan_poison)]
     if self.poison {
@@ -571,6 +589,11 @@ impl<C: Config> SyncSlabShard<C> {
       meta.list_state = PageListState::Retired;
       (meta.granule_start, meta.page_base)
     };
+    // The lock of the pool, which gets the granule below, orders this before everything that its next owner hands
+    // out.
+    // SAFETY: The map has a word for each granule.
+    unsafe { self.slab_map.add(granule_start as usize).as_ref() }
+      .store(core::ptr::null_mut(), Ordering::Relaxed);
     // Unpoison the entire retired granule BEFORE clearing `PageMap` and releasing it back to the
     // shared granule pool so cross-engine reuse never encounters stale ASan shadow state.
     #[cfg(rarena_asan_poison)]
@@ -638,10 +661,9 @@ impl<C: Config> SyncSlabShard<C> {
         // SAFETY: `meta_ptr` uniquely refers to detached empty descriptor `pid`.
         unsafe {
           let meta = meta_ptr.cast::<SlabMeta>().as_mut();
-          if !ClassTable::<C>::BITMAP {
-            meta.free_head_off = FREE_NONE;
-            meta.bump_cursor = 0;
-          }
+          meta.inline_bits = 0;
+          meta.free_head_off = 0;
+          meta.bump_cursor = 0;
           meta.prev = DESC_NONE;
           meta.next = old_empty;
           meta.list_state = PageListState::EmptyCached;
@@ -727,7 +749,7 @@ impl<C: Config> SyncSlabShard<C> {
         unsafe { super::super::slab::poison_slot(slot_ptr, slot_size) };
       }
       // SAFETY: `ptr_off_in_page` identifies a live slot in `meta`'s page.
-      unsafe { access.tracker_free_slot::<C>(meta, ptr_off_in_page) };
+      unsafe { access.return_slot(meta, addr) };
       let used = meta.used.wrapping_sub(1);
       meta.used = used;
       (slot_size, used, meta.slot_cap, meta.class_idx as usize)
@@ -737,6 +759,36 @@ impl<C: Config> SyncSlabShard<C> {
       self.transition_on_dealloc(pool_lock, cache_limit, cls, pid, used);
     }
     slot_size
+  }
+
+  /// See [`ShardEngine::return_run`](super::engine::ShardEngine::return_run).
+  ///
+  /// # Safety
+  /// As there.
+  #[inline]
+  pub(super) unsafe fn return_run(
+    &mut self,
+    pool: &SyncLock<PoolState<C>>,
+    limit: &AtomicUsize,
+    pid: u32,
+    addresses: impl ExactSizeIterator<Item = usize>,
+  ) {
+    let count = addresses.len();
+    // SAFETY: The page has used slots, so it is live, and it belongs to this shard.
+    let meta = unsafe { self.meta_ptr(pid).cast::<SlabMeta>().as_mut() };
+    // SAFETY: As the caller guarantees.
+    unsafe { self.access().return_slots(meta, addresses) };
+    let (before, cap, cls) = (meta.used, meta.slot_cap, meta.class_idx as usize);
+    let used = before - count as u32;
+    meta.used = used;
+    self.live_allocs -= count;
+    // A full page can become an empty one at once. It goes through the state between the two.
+    if before == cap {
+      self.transition_on_dealloc(pool, limit, cls, pid, cap - 1);
+    }
+    if used == 0 {
+      self.transition_on_dealloc(pool, limit, cls, pid, 0);
+    }
   }
 
   /// Attempts an in-place resize on a live slab slot owned by this shard.
@@ -2415,3 +2467,6 @@ impl<C: Config> SyncEpochShard<C> {
     live
   }
 }
+
+#[cfg(all(test, feature = "std"))]
+pub(super) mod tests;

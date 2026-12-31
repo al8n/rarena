@@ -1,10 +1,8 @@
 //! Single-threaded small-object slab engine backed by `GranulePool`.
 //!
 //! Each slab page owns one granule, a 64-byte `SlabMeta` descriptor stored in `DescriptorPool`, and
-//! a uniform array of `slot_size`-byte slots tracked either by a list through the free slots or by
-//! a hierarchical 1/2/3-level bitmap, as [`Config::SLOT_TRACKER`] says. Every slot read, freelist
-//! link access, bitmap access, zeroing scrub, and returned pointer derives strictly from
-//! `Region::usable_base`.
+//! a uniform array of slots. A local page links its returned slots through the slots themselves.
+//! Shared pages use a bitmap in front of the slots. Both derive every pointer from the region.
 //!
 //! In front of the pages, the engine keeps the blocks at hand that were freed last (`drawers`).
 
@@ -21,9 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use super::granule::MetadataLayout;
 use super::{
-  config::{
-    BitmapTier, ClassGeom, ClassTable, Config, MAX_SLAB_CLASSES, assert_config, bitmap_words,
-  },
+  config::{BitmapTier, ClassGeom, ClassTable, Config, MAX_SLAB_CLASSES, assert_config},
   error::InitError,
   granule::{DESC_NONE, DescriptorPool, GranulePool, Span, TagMode},
   math::{granule_size, granules_to_bytes},
@@ -49,7 +45,7 @@ unsafe extern "C" {
 /// The caller transfers exclusive ownership of `[start, start + len)` to the allocator.
 #[cfg(rarena_asan_poison)]
 #[inline]
-unsafe fn invalidate(start: NonNull<u8>, len: usize) {
+pub(crate) unsafe fn invalidate(start: NonNull<u8>, len: usize) {
   // SAFETY: The range belongs exclusively to this allocator.
   unsafe { __asan_poison_memory_region(start.as_ptr(), len) };
 }
@@ -120,18 +116,6 @@ pub(crate) unsafe fn poison_fresh_page(page_base: NonNull<u8>, geom: ClassGeom, 
   }
 }
 
-/// Returns a bitmask with the lowest `n` bits set (`0..=64`).
-#[inline]
-pub(crate) const fn mask_low_bits(n: usize) -> u64 {
-  if n == 0 {
-    0
-  } else if n >= 64 {
-    u64::MAX
-  } else {
-    (1u64 << n) - 1
-  }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum PageListState {
@@ -156,6 +140,8 @@ pub(crate) struct SlabMeta {
   pub(crate) slot_cap: u32,
   pub(crate) used: u32,
   pub(crate) data_origin: u32,
+  /// Local pages thread a free list through returned slots. Shared pages use this word
+  /// to count the initialized words at the start of the page.
   pub(crate) free_head_off: u32,
   pub(crate) bump_cursor: u32,
   pub(crate) prev: u32,
@@ -170,24 +156,9 @@ const _: () = assert!(size_of::<SlabMeta>() == 64 && align_of::<SlabMeta>() == 6
 
 impl SlabMeta {
   #[inline]
-  pub(crate) fn new<C: Config>(
-    span: Span,
-    page_base: NonNull<u8>,
-    class_idx: u8,
-    geom: ClassGeom,
-  ) -> Self {
-    let inline_bits = if ClassTable::<C>::BITMAP {
-      let cap = geom.slot_cap as usize;
-      match geom.tier {
-        BitmapTier::TierA => mask_low_bits(cap),
-        BitmapTier::TierB => mask_low_bits(bitmap_words(cap)),
-        BitmapTier::TierC => mask_low_bits(geom.l1_words as usize),
-      }
-    } else {
-      0
-    };
+  pub(crate) fn new(span: Span, page_base: NonNull<u8>, class_idx: u8, geom: ClassGeom) -> Self {
     Self {
-      inline_bits,
+      inline_bits: 0,
       magic_mul: geom.magic_mul,
       page_base,
       granule_start: span.start,
@@ -265,177 +236,28 @@ impl SlabAccess {
     }
   }
 
-  /// # Safety
-  /// `page_base + off` is an 8-byte aligned offset inside an initialized bitmap word.
-  #[inline(always)]
-  unsafe fn read_bitmap_u64(self, page_base: NonNull<u8>, off: usize) -> u64 {
-    // SAFETY: `off` lies inside the 8-byte aligned page-start bitmap region.
-    let ptr = unsafe { page_base.byte_add(off) };
-    #[cfg(rarena_asan_poison)]
-    if self.poison {
-      // SAFETY: This 8-byte aligned granule belongs exclusively to slab bitmap metadata.
-      unsafe { restore(ptr, 8) };
-    }
-    // SAFETY: All page-resident bitmap words are 8-byte aligned and initialized at page creation.
-    let val = unsafe { ptr.cast::<u64>().as_ptr().read() };
-    #[cfg(rarena_asan_poison)]
-    if self.poison {
-      // SAFETY: Re-poison the metadata word so user accesses cannot touch bitmap storage.
-      unsafe { invalidate(ptr, 8) };
-    }
-    val
-  }
-
-  /// # Safety
-  /// `page_base + off` is an 8-byte aligned offset inside an owned bitmap word.
-  #[inline(always)]
-  unsafe fn write_bitmap_u64(self, page_base: NonNull<u8>, off: usize, val: u64) {
-    // SAFETY: `off` lies inside the 8-byte aligned page-start bitmap region.
-    let ptr = unsafe { page_base.byte_add(off) };
-    #[cfg(rarena_asan_poison)]
-    if self.poison {
-      // SAFETY: This 8-byte aligned granule belongs exclusively to slab bitmap metadata.
-      unsafe { restore(ptr, 8) };
-    }
-    // SAFETY: All page-resident bitmap words are 8-byte aligned and exclusively owned.
-    unsafe { ptr.cast::<u64>().as_ptr().write(val) };
-    #[cfg(rarena_asan_poison)]
-    if self.poison {
-      // SAFETY: Re-poison the metadata word so user accesses cannot touch bitmap storage.
-      unsafe { invalidate(ptr, 8) };
-    }
-  }
-
-  /// Out-of-line 3-level Tier C bitmap slot allocation (`4,097..=262,144` slots/page).
-  ///
-  /// # Safety
-  /// `meta` is a Live `TierC` bitmap descriptor with initialized `l1`/`l2` arrays at `page_base`.
-  #[inline(never)]
-  unsafe fn alloc_bitmap_tier_c(self, meta: &mut SlabMeta) -> Option<usize> {
-    let l0 = meta.inline_bits;
-    if l0 == 0 {
-      return None;
-    }
-    let s = l0.trailing_zeros() as usize;
-    let l1_off = s * 8;
-    // SAFETY: `s` is an occupied summary word index `< S`.
-    let l1 = unsafe { self.read_bitmap_u64(meta.page_base, l1_off) };
-    if l1 == 0 {
-      return None;
-    }
-    let b1 = l1.trailing_zeros() as usize;
-    let w = (s << 6) | b1;
-    let l2_off = ((meta.l1_words as usize) + w) * 8;
-    // SAFETY: `w` is an occupied leaf word index `< W`.
-    let l2 = unsafe { self.read_bitmap_u64(meta.page_base, l2_off) };
-    if l2 == 0 {
-      return None;
-    }
-    let b2 = l2.trailing_zeros() as usize;
-    let new_l2 = l2 & (l2 - 1);
-    // SAFETY: `l2_off` is the exact leaf word read above.
-    unsafe { self.write_bitmap_u64(meta.page_base, l2_off, new_l2) };
-    if new_l2 == 0 {
-      let new_l1 = l1 & (l1 - 1);
-      // SAFETY: `l1_off` is the exact summary word read above.
-      unsafe { self.write_bitmap_u64(meta.page_base, l1_off, new_l1) };
-      if new_l1 == 0 {
-        meta.inline_bits = l0 & (l0 - 1);
-      }
-    }
-    let slot_idx = (w << 6) | b2;
-    Some((meta.data_origin as usize) + slot_idx * (meta.slot_size as usize))
-  }
-
-  /// Out-of-line 3-level Tier C bitmap slot release (`4,097..=262,144` slots/page).
-  ///
-  /// # Safety
-  /// `meta` is a Live `TierC` bitmap descriptor and `slot_idx < meta.slot_cap`.
-  #[inline(never)]
-  unsafe fn free_bitmap_tier_c(self, meta: &mut SlabMeta, slot_idx: usize) {
-    let w = slot_idx >> 6;
-    let b2 = slot_idx & 63;
-    let s = w >> 6;
-    let b1 = w & 63;
-    let l2_off = ((meta.l1_words as usize) + w) * 8;
-    // SAFETY: `slot_idx < slot_cap <= 262_144` implies `w < W` and `s < S`.
-    let l2 = unsafe { self.read_bitmap_u64(meta.page_base, l2_off) };
-    // SAFETY: `l2_off` is the exact leaf word read above.
-    unsafe { self.write_bitmap_u64(meta.page_base, l2_off, l2 | (1u64 << b2)) };
-    if l2 == 0 {
-      let l1_off = s * 8;
-      // SAFETY: `s < S` is within `[0..S)`.
-      let l1 = unsafe { self.read_bitmap_u64(meta.page_base, l1_off) };
-      // SAFETY: `l1_off` is the exact summary word read above.
-      unsafe { self.write_bitmap_u64(meta.page_base, l1_off, l1 | (1u64 << b1)) };
-      if s < 64 {
-        meta.inline_bits |= 1u64 << s;
-      }
-    }
-  }
-
   /// Allocates one free slot from `meta`'s tracker and returns its page-relative byte offset.
   ///
   /// # Safety
   /// `meta` is a Live descriptor for a page with at least one free slot (`used < slot_cap`).
   #[inline(always)]
   pub(crate) unsafe fn tracker_alloc_slot<C: Config>(self, meta: &mut SlabMeta) -> Option<usize> {
-    if !ClassTable::<C>::BITMAP {
-      let off = meta.free_head_off;
-      if off != FREE_NONE {
-        // SAFETY: `off` is a valid free-slot offset inside `meta`'s page.
-        let next =
-          unsafe { self.read_free_link(meta.page_base, off as usize, meta.slot_size as usize) };
-        meta.free_head_off = next;
-        return Some(off as usize);
-      }
-      let cursor = meta.bump_cursor;
-      // Neither is longer than a granule, so the sum does not wrap.
-      let next_cursor = cursor.wrapping_add(meta.slot_size);
-      if (next_cursor as usize) > granule_size(C::GRANULE_SHIFT) {
-        return None;
-      }
-      meta.bump_cursor = next_cursor;
-      return Some(cursor as usize);
+    let off = meta.free_head_off;
+    if off != FREE_NONE {
+      // SAFETY: `off` is a valid free-slot offset inside `meta`'s page.
+      let next =
+        unsafe { self.read_free_link(meta.page_base, off as usize, meta.slot_size as usize) };
+      meta.free_head_off = next;
+      return Some(off as usize);
     }
-
-    match meta.tier {
-      BitmapTier::TierA => {
-        let l2 = meta.inline_bits;
-        if l2 == 0 {
-          return None;
-        }
-        let bit = l2.trailing_zeros() as usize;
-        meta.inline_bits = l2 & (l2 - 1);
-        Some(bit * (meta.slot_size as usize))
-      }
-      BitmapTier::TierB => {
-        let l1 = meta.inline_bits;
-        if l1 == 0 {
-          return None;
-        }
-        let w = l1.trailing_zeros() as usize;
-        let l2_off = w * 8;
-        // SAFETY: `w` is an occupied leaf word index `< W`.
-        let l2 = unsafe { self.read_bitmap_u64(meta.page_base, l2_off) };
-        if l2 == 0 {
-          return None;
-        }
-        let b = l2.trailing_zeros() as usize;
-        let new_l2 = l2 & (l2 - 1);
-        // SAFETY: `l2_off` is the exact leaf word read above.
-        unsafe { self.write_bitmap_u64(meta.page_base, l2_off, new_l2) };
-        if new_l2 == 0 {
-          meta.inline_bits = l1 & (l1 - 1);
-        }
-        let slot_idx = (w << 6) | b;
-        Some((meta.data_origin as usize) + slot_idx * (meta.slot_size as usize))
-      }
-      BitmapTier::TierC => {
-        // SAFETY: `meta` is a Live `TierC` descriptor with initialized page-start arrays.
-        unsafe { self.alloc_bitmap_tier_c(meta) }
-      }
+    let cursor = meta.bump_cursor;
+    // Neither is longer than a granule, so the sum does not wrap.
+    let next_cursor = cursor.wrapping_add(meta.slot_size);
+    if (next_cursor as usize) > granule_size(C::GRANULE_SHIFT) {
+      return None;
     }
+    meta.bump_cursor = next_cursor;
+    Some(cursor as usize)
   }
 
   /// Marks `ptr_off_in_page` free inside `meta`'s tracker.
@@ -443,53 +265,18 @@ impl SlabAccess {
   /// # Safety
   /// `ptr_off_in_page` identifies a live allocated slot inside `meta`'s page.
   #[inline(always)]
-  pub(crate) unsafe fn tracker_free_slot<C: Config>(
-    self,
-    meta: &mut SlabMeta,
-    ptr_off_in_page: usize,
-  ) {
-    if !ClassTable::<C>::BITMAP {
-      let prev_head = meta.free_head_off;
-      // SAFETY: The relinquished slot starts at `page_base + ptr_off_in_page`.
-      unsafe {
-        self.write_free_link(
-          meta.page_base,
-          ptr_off_in_page,
-          meta.slot_size as usize,
-          prev_head,
-        )
-      };
-      meta.free_head_off = ptr_off_in_page as u32;
-      return;
-    }
-
-    let Some(rel) = ptr_off_in_page.checked_sub(meta.data_origin as usize) else {
-      return;
+  pub(crate) unsafe fn tracker_free_slot(self, meta: &mut SlabMeta, ptr_off_in_page: usize) {
+    let prev_head = meta.free_head_off;
+    // SAFETY: The relinquished slot starts at `page_base + ptr_off_in_page`.
+    unsafe {
+      self.write_free_link(
+        meta.page_base,
+        ptr_off_in_page,
+        meta.slot_size as usize,
+        prev_head,
+      )
     };
-    let slot_idx = (((rel as u64) * meta.magic_mul) >> 40) as usize;
-    match meta.tier {
-      BitmapTier::TierA => {
-        if slot_idx < 64 {
-          meta.inline_bits |= 1u64 << slot_idx;
-        }
-      }
-      BitmapTier::TierB => {
-        let w = slot_idx >> 6;
-        let b = slot_idx & 63;
-        let l2_off = w * 8;
-        // SAFETY: `slot_idx < slot_cap <= 4096` implies `w < W`.
-        let l2 = unsafe { self.read_bitmap_u64(meta.page_base, l2_off) };
-        // SAFETY: `l2_off` is the exact leaf word read above.
-        unsafe { self.write_bitmap_u64(meta.page_base, l2_off, l2 | (1u64 << b)) };
-        if l2 == 0 && w < 64 {
-          meta.inline_bits |= 1u64 << w;
-        }
-      }
-      BitmapTier::TierC => {
-        // SAFETY: `slot_idx < meta.slot_cap` for this live `TierC` allocation.
-        unsafe { self.free_bitmap_tier_c(meta, slot_idx) };
-      }
-    }
+    meta.free_head_off = ptr_off_in_page as u32;
   }
 }
 
@@ -646,51 +433,6 @@ impl<C: Config> SlabEngine<C> {
     self.set_partial_cache_ptr(cls, ptr);
   }
 
-  /// Initializes page-resident `l1`/`l2` bitmap words on a fresh unpoisoned granule.
-  ///
-  /// # Safety
-  /// `meta` describes a freshly acquired, unpoisoned page with a bitmap.
-  pub(crate) unsafe fn init_fresh_bitmap_words(meta: &SlabMeta) {
-    let cap = meta.slot_cap as usize;
-    match meta.tier {
-      BitmapTier::TierA => {}
-      BitmapTier::TierB => {
-        let w = bitmap_words(cap);
-        let last = w.saturating_sub(1);
-        let tail_bits = cap.saturating_sub(last * 64);
-        // SAFETY: `[0 .. 8 * w)` at `page_base` is an unpoisoned aligned `u64` array.
-        unsafe {
-          let base = meta.page_base.cast::<u64>().as_ptr();
-          for i in 0..last {
-            base.add(i).write(u64::MAX);
-          }
-          base.add(last).write(mask_low_bits(tail_bits));
-        }
-      }
-      BitmapTier::TierC => {
-        let w = bitmap_words(cap);
-        let s = meta.l1_words as usize;
-        let last_s = s.saturating_sub(1);
-        let last_w = w.saturating_sub(1);
-        let l1_tail = w.saturating_sub(last_s * 64);
-        let l2_tail = cap.saturating_sub(last_w * 64);
-        // SAFETY: `[0 .. 8 * (s + w))` at `page_base` is an unpoisoned aligned `u64` array.
-        unsafe {
-          let base = meta.page_base.cast::<u64>().as_ptr();
-          for i in 0..last_s {
-            base.add(i).write(u64::MAX);
-          }
-          base.add(last_s).write(mask_low_bits(l1_tail));
-          let l2 = base.add(s);
-          for i in 0..last_w {
-            l2.add(i).write(u64::MAX);
-          }
-          l2.add(last_w).write(mask_low_bits(l2_tail));
-        }
-      }
-    }
-  }
-
   #[inline]
   fn push_front(
     heads: &mut [u32; MAX_SLAB_CLASSES],
@@ -844,15 +586,9 @@ impl<C: Config> SlabEngine<C> {
       |span, _| {
         // SAFETY: `span.offset` lies within `pool`'s operational window from `root`.
         let page_base = unsafe { root.byte_add(span.offset) };
-        SlabMeta::new::<C>(span, page_base, cls as u8, geom)
+        SlabMeta::new(span, page_base, cls as u8, geom)
       },
     )?;
-    if ClassTable::<C>::BITMAP {
-      // SAFETY: `pid` was just committed and its granule is currently unpoisoned.
-      let meta = unsafe { self.descriptors.get(pid) };
-      // SAFETY: `meta` names the freshly acquired bitmap page.
-      unsafe { Self::init_fresh_bitmap_words(meta) };
-    }
     #[cfg(rarena_asan_poison)]
     if self.poison {
       // SAFETY: `pid` owns the entire fresh granule exclusively.
@@ -1070,10 +806,8 @@ impl<C: Config> SlabEngine<C> {
         // SAFETY: `meta_ptr` uniquely refers to the detached Live empty descriptor `pid`.
         unsafe {
           let meta = meta_ptr.cast::<SlabMeta>().as_mut();
-          if !ClassTable::<C>::BITMAP {
-            meta.free_head_off = FREE_NONE;
-            meta.bump_cursor = 0;
-          }
+          meta.free_head_off = FREE_NONE;
+          meta.bump_cursor = 0;
           meta.prev = DESC_NONE;
           meta.next = old_empty;
           meta.list_state = PageListState::EmptyCached;
@@ -1165,7 +899,7 @@ impl<C: Config> SlabEngine<C> {
       let meta = unsafe { meta_ptr.cast::<SlabMeta>().as_mut() };
       // SAFETY: The offset is that of a used slot in this page.
       unsafe {
-        access.tracker_free_slot::<C>(meta, addr & (granule_size(C::GRANULE_SHIFT) - 1));
+        access.tracker_free_slot(meta, addr & (granule_size(C::GRANULE_SHIFT) - 1));
       }
       let used = meta.used.wrapping_sub(1);
       meta.used = used;
@@ -1217,7 +951,7 @@ impl<C: Config> SlabEngine<C> {
       self.wipe(self.drawers.block(off), size);
       freed(size);
       let used = self.return_slot(pool, meta_ptr, addr);
-      if !ClassTable::<C>::BITMAP && used == Some(self.drawers.capacity(drawer)) {
+      if used == Some(self.drawers.capacity(drawer)) {
         self.close_drawer_in_the_way(pool, drawer, meta_ptr);
       }
     }
@@ -1228,8 +962,7 @@ impl<C: Config> SlabEngine<C> {
   ///
   /// A page that gets its last block back begins anew and hands out one slot behind the other, without a look
   /// at them. That makes it cheap to free very many blocks at once. But a block at hand is a used slot, so a
-  /// few of them from anywhere can keep every page of a class from getting there. A page with bits loses
-  /// nothing by that.
+  /// few of them from anywhere can keep every page of a class from getting there.
   ///
   /// A free that finds the drawer full comes here when its page has as many used slots left as the drawer has
   /// blocks. If at least as many of its slots have come back, the drawer goes: not every short burst is to
@@ -1517,21 +1250,6 @@ impl<C: Config> SlabEngine<C> {
     pages
   }
 
-  /// Whether a page with bits has the slot at `off` as a free one.
-  fn has_free_bit(&self, meta: &SlabMeta, off: u32) -> bool {
-    let slot = ((off - meta.data_origin) / meta.slot_size) as usize;
-    let word = match meta.tier {
-      BitmapTier::TierA => None,
-      BitmapTier::TierB => Some(slot / 64),
-      BitmapTier::TierC => Some(meta.l1_words as usize + slot / 64),
-    };
-    // SAFETY: A page of these tiers begins with its words.
-    let bits = word.map_or(meta.inline_bits, |word| unsafe {
-      self.access().read_bitmap_u64(meta.page_base, word * 8)
-    });
-    bits >> (slot % 64) & 1 != 0
-  }
-
   pub(crate) fn verify_invariants(&self, pool: &GranulePool<C>) {
     pool.verify_invariants();
     let at_hand = self.verify_drawers(pool);
@@ -1579,107 +1297,23 @@ impl<C: Config> SlabEngine<C> {
 
         let cap = meta.slot_cap as usize;
         let expected_free = cap - meta.used as usize;
-        if !ClassTable::<C>::BITMAP {
-          let mut seen_free = BTreeSet::new();
-          let mut cur = meta.free_head_off;
-          while cur != FREE_NONE {
-            assert!((cur as usize) < meta.bump_cursor as usize);
-            assert_eq!(cur % meta.slot_size, 0);
-            assert!(!is_at_hand(cur), "a block at hand is free in its page");
-            assert!(seen_free.insert(cur), "cycle in slab intrusive freelist");
-            // SAFETY: `cur` is a valid free-slot offset inside this live page.
-            cur = unsafe {
-              access.read_free_link(meta.page_base, cur as usize, meta.slot_size as usize)
-            };
-          }
-          assert_eq!(meta.bump_cursor % meta.slot_size, 0);
-          let bumped = (meta.bump_cursor / meta.slot_size) as usize;
-          assert!(bumped <= cap);
-          assert_eq!(bumped, meta.used as usize + seen_free.len());
-          assert_eq!((cap - bumped) + seen_free.len(), expected_free);
-          assert!(at_hand.is_none_or(|blocks| blocks.last() < Some(&meta.bump_cursor)));
-        } else {
-          for &off in at_hand.into_iter().flatten() {
-            assert!(
-              !self.has_free_bit(meta, off),
-              "a block at hand is free in its page"
-            );
-          }
-          let mut free_bits = 0usize;
-          match meta.tier {
-            BitmapTier::TierA => {
-              let valid_mask = mask_low_bits(cap);
-              assert_eq!(
-                meta.inline_bits & !valid_mask,
-                0,
-                "TierA unused tail bit set"
-              );
-              free_bits = meta.inline_bits.count_ones() as usize;
-            }
-            BitmapTier::TierB => {
-              let w = bitmap_words(cap);
-              assert_eq!(
-                meta.inline_bits & !mask_low_bits(w),
-                0,
-                "TierB unused l1 bit set"
-              );
-              for i in 0..w {
-                // SAFETY: `i < w` is within the initialized leaf array.
-                let word = unsafe { access.read_bitmap_u64(meta.page_base, i * 8) };
-                if i == w - 1 {
-                  let tail = cap - (w - 1) * 64;
-                  assert_eq!(
-                    word & !mask_low_bits(tail),
-                    0,
-                    "TierB unused l2 tail bit set"
-                  );
-                }
-                assert_eq!(((meta.inline_bits >> i) & 1) != 0, word != 0);
-                free_bits += word.count_ones() as usize;
-              }
-            }
-            BitmapTier::TierC => {
-              let w = bitmap_words(cap);
-              let s = meta.l1_words as usize;
-              assert_eq!(
-                meta.inline_bits & !mask_low_bits(s),
-                0,
-                "TierC unused l0 bit set"
-              );
-              for si in 0..s {
-                // SAFETY: `si < s` is within the initialized l1 array.
-                let l1 = unsafe { access.read_bitmap_u64(meta.page_base, si * 8) };
-                if si == s - 1 {
-                  let l1_tail = w - (s - 1) * 64;
-                  assert_eq!(
-                    l1 & !mask_low_bits(l1_tail),
-                    0,
-                    "TierC unused l1 tail bit set"
-                  );
-                }
-                assert_eq!(((meta.inline_bits >> si) & 1) != 0, l1 != 0);
-                let w_start = si * 64;
-                let w_end = (w_start + 64).min(w);
-                for wi in w_start..w_end {
-                  let b1 = wi - w_start;
-                  // SAFETY: `wi < w` is within the initialized l2 array.
-                  let l2 = unsafe { access.read_bitmap_u64(meta.page_base, (s + wi) * 8) };
-                  if wi == w - 1 {
-                    let l2_tail = cap - (w - 1) * 64;
-                    assert_eq!(
-                      l2 & !mask_low_bits(l2_tail),
-                      0,
-                      "TierC unused l2 tail bit set"
-                    );
-                  }
-                  assert_eq!(((l1 >> b1) & 1) != 0, l2 != 0);
-                  free_bits += l2.count_ones() as usize;
-                }
-              }
-            }
-          }
-          assert_eq!(free_bits, expected_free);
+        let mut seen_free = BTreeSet::new();
+        let mut cur = meta.free_head_off;
+        while cur != FREE_NONE {
+          assert!((cur as usize) < meta.bump_cursor as usize);
+          assert_eq!(cur % meta.slot_size, 0);
+          assert!(!is_at_hand(cur), "a block at hand is free in its page");
+          assert!(seen_free.insert(cur), "cycle in slab intrusive freelist");
+          // SAFETY: `cur` is a valid free-slot offset inside this live page.
+          cur =
+            unsafe { access.read_free_link(meta.page_base, cur as usize, meta.slot_size as usize) };
         }
+        assert_eq!(meta.bump_cursor % meta.slot_size, 0);
+        let bumped = (meta.bump_cursor / meta.slot_size) as usize;
+        assert!(bumped <= cap);
+        assert_eq!(bumped, meta.used as usize + seen_free.len());
+        assert_eq!((cap - bumped) + seen_free.len(), expected_free);
+        assert!(at_hand.is_none_or(|blocks| blocks.last() < Some(&meta.bump_cursor)));
       };
 
       let mut prev = DESC_NONE;
