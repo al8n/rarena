@@ -1,8 +1,9 @@
 //! Bursts of blocks in several threads, and the pages that they fill.
 
+#[cfg(any(miri, unix))]
+use core::mem::MaybeUninit;
 use core::{
   alloc::{Allocator, Layout},
-  mem::MaybeUninit,
   ptr::NonNull,
 };
 use std::{
