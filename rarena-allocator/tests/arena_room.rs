@@ -19,11 +19,11 @@ use std::{
 };
 
 use rarena_allocator::arena::{
-  Arena as SharedArena, ArenaOptions, ArenaStats, BackingKind, DiagnosticsSnapshot, EpochArena,
-  EpochOptions, Hybrid, HybridArena, InitError, LocalArena, LocalEpochArena, LocalHybridArena,
-  LocalSlabArena, LocalSlabEpochArena, LocalSlabTlsfArena, LocalTlsfArena, LocalTlsfEpochArena,
-  MemoryOptions, PoolStats, PurgeMode, SlabArena, SlabEpochArena, SlabTlsfArena, SyncOptions,
-  TlsfArena, TlsfEpochArena, TlsfOptions,
+  Arena as SharedArena, ArenaOptions, ArenaStats, BackingKind, DiagnosticsSnapshot,
+  EpochArena as SharedEpochArena, EpochOptions, Hybrid, HybridArena, InitError, LocalArena,
+  LocalEpochArena, LocalHybridArena, LocalSlabArena, LocalSlabEpochArena, LocalSlabTlsfArena,
+  LocalTlsfArena, LocalTlsfEpochArena, MemoryOptions, PoolStats, PurgeMode, SlabArena,
+  SlabEpochArena, SlabTlsfArena, SyncOptions, TlsfArena, TlsfEpochArena, TlsfOptions,
 };
 
 mod support;
@@ -267,7 +267,7 @@ impl_arena!(
 impl_arena!(
   1:
   SlabArena,
-  EpochArena,
+  SharedEpochArena,
   TlsfArena,
   SlabEpochArena,
   SlabTlsfArena,
@@ -282,7 +282,7 @@ impl_epoch_arena!(
   LocalTlsfEpochArena,
   LocalHybridArena,
   LocalFallbackArena,
-  EpochArena,
+  SharedEpochArena,
   SlabEpochArena,
   TlsfEpochArena,
   HybridArena,
@@ -371,7 +371,7 @@ test_for!(
     local_slab_tlsf LocalSlabTlsfArena,
     local_tlsf_epoch LocalTlsfEpochArena,
     local_hybrid LocalHybridArena,
-    shared_epoch EpochArena,
+    shared_epoch SharedEpochArena,
     shared_tlsf TlsfArena,
     shared_slab_tlsf SlabTlsfArena,
     shared_tlsf_epoch TlsfEpochArena,
@@ -402,12 +402,12 @@ test_for!(
     local_slab_epoch LocalSlabEpochArena,
     local_tlsf_epoch LocalTlsfEpochArena,
     local_hybrid LocalHybridArena,
-    shared_epoch EpochArena,
+    shared_epoch SharedEpochArena,
     shared_slab_epoch SlabEpochArena,
     shared_tlsf_epoch TlsfEpochArena,
     shared_hybrid HybridArena;
   a_block_in_the_chunk_of_another_thread_becomes_shorter_there:
-    shared_epoch EpochArena,
+    shared_epoch SharedEpochArena,
     shared_slab_epoch SlabEpochArena,
     shared_tlsf_epoch TlsfEpochArena,
     shared_hybrid HybridArena;
@@ -420,13 +420,13 @@ test_for!(
     local_tlsf_epoch LocalTlsfEpochArena,
     local_hybrid LocalHybridArena,
     local_fallback LocalFallbackArena,
-    shared_epoch EpochArena,
+    shared_epoch SharedEpochArena,
     shared_slab_epoch SlabEpochArena,
     shared_tlsf_epoch TlsfEpochArena,
     shared_hybrid HybridArena,
     shared_fallback SyncFallbackArena;
   a_long_block_leaves_the_chunk_of_another_thread_if_it_can:
-    shared_epoch EpochArena,
+    shared_epoch SharedEpochArena,
     shared_slab_epoch SlabEpochArena,
     shared_tlsf_epoch TlsfEpochArena,
     shared_hybrid HybridArena,
@@ -436,7 +436,7 @@ test_for!(
     local_slab_epoch LocalSlabEpochArena,
     local_tlsf_epoch LocalTlsfEpochArena,
     local_hybrid LocalHybridArena,
-    shared_epoch EpochArena,
+    shared_epoch SharedEpochArena,
     shared_slab_epoch SlabEpochArena,
     shared_tlsf_epoch TlsfEpochArena,
     shared_hybrid HybridArena;
@@ -474,7 +474,7 @@ test_for!(
     local_tlsf LocalTlsfArena,
     local_epoch LocalEpochArena,
     local_slab_tlsf LocalSlabTlsfArena,
-    shared_epoch EpochArena,
+    shared_epoch SharedEpochArena,
     shared_tlsf TlsfArena,
     shared_slab_tlsf SlabTlsfArena;
   a_model_agrees_through_the_epoch_view:
