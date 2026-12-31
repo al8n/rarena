@@ -62,6 +62,8 @@ The last releases are 0.6.0 of `rarena-allocator` and 0.4.0 of `rarena`. All tha
   taken until the process ended if the capacity was not a multiple of the page.
 - A constructor that fails removes the file that it has created. So no other process may open the path
   before the constructor has returned.
+- `Options::map` and `map_copy_read_only` open a file for reading alone, so nobody needs the right to
+  write to it. `with_append(false)` and `with_truncate(false)` do not turn on `with_write` any more.
 - Without memory for an arena on the heap, `Options::alloc`, `try_truncate` and, with `memmap`,
   `truncate` return an error. They ended the process.
 - An arena that keeps replacing its objects no longer decays into free spans that are too small for
@@ -84,8 +86,14 @@ takes an allocator can live in one. The feature `mem` is on by default.
 - There are three engines: `Slab` for small objects of a few sizes, `Tlsf` for blocks of any size, and `Epoch`
   for blocks that go at about the same time. An arena has one, two or all three of them over the same memory,
   and each of the seven combinations has a name, `LocalHybridArena` for example.
-- A `LocalArena` keeps the small blocks that were freed last at hand and gives them out again first. They go
-  back to their pages before it refuses anything, and `SlabStats` counts them.
+- An arena keeps the small blocks that were freed last at hand and gives them out again first. In a `SyncArena`
+  each thread has its own, so most of its blocks take no lock, and those of other threads go back to them many at
+  a time. A thread gives its blocks back to their pages before the arena refuses it anything, and `SlabStats`
+  counts them.
+- A `SyncArena` can refuse a block although memory is free, because another thread that sleeps keeps what it has
+  at hand. All threads together have at most an eighth of the arena there. With
+  `SyncOptions::with_thread_cache(false)` and with `Options::strict` they have nothing. Then each block takes a
+  lock, and a small one two to seven times as long.
 - An arena takes back what it keeps without need before it refuses a block. Then it looks at everything that is
   free, every run of granules and every block in the TLSF spans of the caller, for a place at the alignment that
   was asked for. A block that grows and finds none can still stay where it is, also one from the shard of
