@@ -8,7 +8,7 @@ use rarena_allocator::offset::{Allocator, Options, unsync};
 fn msan_negative_control_reads_uninitialized_alloc_uninit_byte() {
   let arena = Options::new()
     .with_capacity(4096)
-    .alloc::<unsync::Arena>()
+    .alloc::<unsync::Arena<'static>>()
     .unwrap();
   let mut vacant = arena.alloc_uninit(64).unwrap();
   let ptr = vacant.spare_capacity_mut().as_ptr().cast::<u8>();

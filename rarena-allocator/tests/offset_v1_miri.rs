@@ -15,8 +15,8 @@ const fn assert_send<T: Send>() {}
 
 #[cfg(target_has_atomic = "64")]
 const _: () = {
-  assert_send::<SubBump<'static, sync::Arena>>();
-  assert_send::<SubBumpOwned<sync::Arena>>();
+  assert_send::<SubBump<'static, sync::Arena<'static>>>();
+  assert_send::<SubBumpOwned<sync::Arena<'static>>>();
 };
 
 #[test]
@@ -55,7 +55,7 @@ fn contiguous_layout_and_strict_usize_bounds() {
   {
     let arena = Options::new()
       .with_capacity(512)
-      .alloc::<unsync::Arena>()
+      .alloc::<unsync::Arena<'static>>()
       .unwrap();
     let (layout, p0) = ContiguousLayout::new().push_bytes(0).unwrap();
     let mut res = arena.alloc_contiguous(&layout).unwrap();
@@ -85,7 +85,7 @@ fn pre_zero_size_validation_and_dealloc_zero_contract() {
     let arena = Options::new()
       .with_capacity(256)
       .with_freelist(fl)
-      .alloc::<unsync::Arena>()
+      .alloc::<unsync::Arena<'static>>()
       .unwrap();
     assert_eq!(
       arena.alloc_uninit_aligned(0, 3).unwrap_err(),
@@ -105,7 +105,7 @@ fn non_shrinking_try_reclaim_tail_preserves_small_absorbed_slack() {
       .with_capacity(512)
       .with_freelist(fl)
       .with_minimum_segment_size(16)
-      .alloc::<unsync::Arena>()
+      .alloc::<unsync::Arena<'static>>()
       .unwrap();
 
     // Align bump cursor to 8 bytes.
@@ -162,9 +162,9 @@ fn allocated_ptr_survives_clear_across_self_and_clones() {
     }
   }
 
-  check::<unsync::Arena>();
+  check::<unsync::Arena<'static>>();
   #[cfg(target_has_atomic = "64")]
-  check::<sync::Arena>();
+  check::<sync::Arena<'static>>();
 }
 
 #[test]
@@ -173,7 +173,7 @@ fn sub_bump_generation_invalidation_clamping_oversized_and_shared_clones() {
     .with_capacity(256)
     .with_zeroed(true)
     .with_freelist(Freelist::Optimistic)
-    .alloc::<unsync::Arena>()
+    .alloc::<unsync::Arena<'static>>()
     .unwrap();
 
   let mut sb = arena.sub_bump(NonZeroU32::new(64).unwrap()).unwrap();
@@ -241,7 +241,7 @@ fn sub_bump_generation_invalidation_clamping_oversized_and_shared_clones() {
 fn a_sub_bump_names_its_arena() {
   let arena = Options::new()
     .with_capacity(256)
-    .alloc::<unsync::Arena>()
+    .alloc::<unsync::Arena<'static>>()
     .unwrap();
   let chunk = NonZeroU32::new(32).unwrap();
 
@@ -263,7 +263,7 @@ fn segregated_freelist_overaligned_multi_bin_walk_and_conservation() {
       .with_unify(false)
       .with_minimum_segment_size(16)
       .with_freelist(fl)
-      .alloc::<unsync::Arena>()
+      .alloc::<unsync::Arena<'static>>()
       .unwrap();
     // Bump cursor starts at 1; allocate 71 bytes to reach offset 72.
     let _p0 = arena.alloc_uninit(71).unwrap().commit();
@@ -303,7 +303,7 @@ fn segregated_freelist_overaligned_multi_bin_walk_and_conservation() {
       .with_unify(true)
       .with_minimum_segment_size(16)
       .with_freelist(fl)
-      .alloc::<unsync::Arena>()
+      .alloc::<unsync::Arena<'static>>()
       .unwrap();
     let initial = arena.alloc_uninit(64).unwrap().commit();
     let pin = arena
@@ -340,7 +340,7 @@ fn v1_rewind_pruning_and_discard_freelist_conservation() {
       .with_unify(true)
       .with_minimum_segment_size(16)
       .with_freelist(fl)
-      .alloc::<unsync::Arena>()
+      .alloc::<unsync::Arena<'static>>()
       .unwrap();
     let d0 = arena.data_offset() as u32; // 56 (8-byte aligned)
     let a = arena.alloc_uninit(32).unwrap().commit(); // [56..88)
@@ -389,7 +389,7 @@ fn v1_allocator_api2_strict_provenance_roundtrip() {
   let arena = Options::new()
     .with_capacity(4096)
     .with_freelist(Freelist::Pessimistic)
-    .alloc::<unsync::Arena>()
+    .alloc::<unsync::Arena<'static>>()
     .unwrap();
   for align in [1, 8, 16, 64] {
     let layout = Layout::from_size_align(48, align).unwrap();
@@ -410,7 +410,7 @@ fn sync_miri_sub_bump_two_threads_disjoint_and_conserved() {
     .with_capacity(4096)
     .with_freelist(Freelist::Optimistic)
     .with_minimum_segment_size(16)
-    .alloc::<sync::Arena>()
+    .alloc::<sync::Arena<'static>>()
     .unwrap();
   let barrier = Arc::new(Barrier::new(2));
 
@@ -485,7 +485,7 @@ fn offset_enums_and_stats_are_serde_compatible() {
 fn emit_offset_stats_snapshot_executes_cleanly() {
   let arena = Options::new()
     .with_capacity(256)
-    .alloc::<unsync::Arena>()
+    .alloc::<unsync::Arena<'static>>()
     .unwrap();
   let stats = arena.stats();
   rarena_allocator::tracing::emit_offset_stats(&stats);
@@ -498,9 +498,9 @@ fn object_guards_propagate_unwind_safety_for_sync_arena() {
   use rarena_allocator::offset::{Owned, RefMut};
 
   fn assert_unwind_safe<T: UnwindSafe + RefUnwindSafe>() {}
-  assert_unwind_safe::<sync::Arena>();
-  assert_unwind_safe::<Owned<u64, sync::Arena>>();
-  assert_unwind_safe::<RefMut<'static, u64, sync::Arena>>();
+  assert_unwind_safe::<sync::Arena<'static>>();
+  assert_unwind_safe::<Owned<u64, sync::Arena<'static>>>();
+  assert_unwind_safe::<RefMut<'static, u64, sync::Arena<'static>>>();
 }
 
 #[test]
@@ -528,12 +528,12 @@ fn pages_of_the_heap_that_are_brought_in_stay_usable() {
         .with_capacity(10_000)
         .with_zeroed(zeroed)
         .with_prefault(prefault);
-      let mut arena = options.alloc::<unsync::Arena>().unwrap();
+      let mut arena = options.alloc::<unsync::Arena<'static>>().unwrap();
       check(&arena, zeroed);
       arena.try_truncate(20_000).unwrap();
       check(&arena, zeroed);
       #[cfg(target_has_atomic = "64")]
-      check(&options.alloc::<sync::Arena>().unwrap(), zeroed);
+      check(&options.alloc::<sync::Arena<'static>>().unwrap(), zeroed);
     }
   }
 }

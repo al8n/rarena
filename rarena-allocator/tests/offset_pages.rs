@@ -25,7 +25,7 @@ macro_rules! test_both {
         #[test]
         $(#[$attr])*
         fn $name() {
-          super::$name::<rarena_allocator::offset::unsync::Arena>();
+          super::$name::<rarena_allocator::offset::unsync::Arena<'static>>();
         }
       )+
     }
@@ -36,7 +36,7 @@ macro_rules! test_both {
         #[test]
         $(#[$attr])*
         fn $name() {
-          super::$name::<rarena_allocator::offset::sync::Arena>();
+          super::$name::<rarena_allocator::offset::sync::Arena<'static>>();
         }
       )+
     }
@@ -134,7 +134,7 @@ fn a_capacity_without_whole_pages_is_refused() {
       .with_capacity(u32::MAX)
       .with_huge_pages(HugePagePolicy::ExplicitShift(shift))
       .with_huge_page_fallback(HugePageFallback::Error)
-      .map_anon::<unsync::Arena>()
+      .map_anon::<unsync::Arena<'static>>()
       .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
   }
@@ -252,9 +252,9 @@ fn an_arena_keeps_its_settings_when_it_gets_another_capacity() {
     .with_huge_pages(HugePagePolicy::Transparent)
     .with_prefault(PreFault::All);
   for mut arena in [
-    options.alloc::<unsync::Arena>().unwrap(),
-    options.map_anon::<unsync::Arena>().unwrap(),
-    create::<unsync::Arena>(options, &dir.path().join("arena")).unwrap(),
+    options.alloc::<unsync::Arena<'static>>().unwrap(),
+    options.map_anon::<unsync::Arena<'static>>().unwrap(),
+    create::<unsync::Arena<'static>>(options, &dir.path().join("arena")).unwrap(),
   ] {
     let mut span = arena.alloc_uninit(TEXT.len() as u32).unwrap();
     span.put_slice(TEXT).unwrap();
@@ -442,7 +442,9 @@ mod system {
   #[ignore = "asks the system"]
   fn a_grown_map_gives_its_pages_back() {
     let before = Pool::with_room();
-    let mut arena = explicit(2 * MIB).map_anon::<unsync::Arena>().unwrap();
+    let mut arena = explicit(2 * MIB)
+      .map_anon::<unsync::Arena<'static>>()
+      .unwrap();
     arena.truncate(3 * MIB as usize).unwrap();
     assert_eq!(arena.capacity(), 4 << 20);
     arena.truncate(MIB as usize).unwrap();
@@ -561,7 +563,7 @@ mod system {
     let mut arena = Options::new()
       .with_capacity(MIB)
       .with_mlock(true)
-      .map_anon::<unsync::Arena>()
+      .map_anon::<unsync::Arena<'static>>()
       .unwrap();
     arena.truncate(2 * MIB as usize).unwrap();
     assert_eq!(locked() - before, 2 << 20);

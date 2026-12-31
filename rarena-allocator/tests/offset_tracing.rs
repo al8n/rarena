@@ -117,7 +117,7 @@ fn a_split_zeroes_before_its_events() {
     let arena = OPTIONS
       .with_zeroed(true)
       .with_freelist(policy)
-      .alloc::<unsync::Arena>()
+      .alloc::<unsync::Arena<'static>>()
       .unwrap();
     let mut dirty = arena.alloc_bytes(128).unwrap();
     dirty.set_len(128);
@@ -147,8 +147,8 @@ fn a_split_zeroes_before_its_events() {
 
 #[test]
 fn a_subscriber_in_the_middle_of_an_operation() {
-  a_rewind_is_over_before_its_event::<unsync::Arena>();
+  a_rewind_is_over_before_its_event::<unsync::Arena<'static>>();
   #[cfg(target_has_atomic = "64")]
-  a_rewind_is_over_before_its_event::<sync::Arena>();
+  a_rewind_is_over_before_its_event::<sync::Arena<'static>>();
   a_split_zeroes_before_its_events();
 }

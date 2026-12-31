@@ -5,19 +5,19 @@ use std::thread;
 
 // --- Helpers ---
 
-fn make_sync_arena(cap: u32, freelist: Freelist) -> offset::sync::Arena {
+fn make_sync_arena(cap: u32, freelist: Freelist) -> offset::sync::Arena<'static> {
   Options::new()
     .with_capacity(cap)
     .with_freelist(freelist)
-    .alloc::<offset::sync::Arena>()
+    .alloc::<offset::sync::Arena<'static>>()
     .unwrap()
 }
 
-fn make_unsync_arena(cap: u32, freelist: Freelist) -> offset::unsync::Arena {
+fn make_unsync_arena(cap: u32, freelist: Freelist) -> offset::unsync::Arena<'static> {
   Options::new()
     .with_capacity(cap)
     .with_freelist(freelist)
-    .alloc::<offset::unsync::Arena>()
+    .alloc::<offset::unsync::Arena<'static>>()
     .unwrap()
 }
 
