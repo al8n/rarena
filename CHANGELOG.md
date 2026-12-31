@@ -7,6 +7,9 @@ The last releases are 0.6.0 of `rarena-allocator` and 0.4.0 of `rarena`. All tha
 
 - The module stands behind the feature `offset`, which is not on by default. `sync::Arena` is
   `offset::sync::Arena`, and so on. `memmap` needs `offset` and `std`, and turns neither of them on.
+- `sync::Arena` and `unsync::Arena` have a lifetime, which is how long their memory is there. Every
+  constructor of 0.6 gives an `Arena<'static>`: write that as the type of a field, or as what a function
+  returns. `alloc::<Arena>()` goes on as it is.
 - The oldest compiler is Rust 1.100.
 - A new file has format v1. Its header has 48 bytes instead of 24, so its data begins 24 bytes later. A
   file of 0.4 to 0.6 still opens, but only for reading, unless
@@ -44,6 +47,9 @@ The last releases are 0.6.0 of `rarena-allocator` and 0.4.0 of `rarena`. All tha
   reserves room for several values at once.
 - `SubBump` takes a chunk of an arena for one thread, which then allocates from it without an atomic
   operation.
+- `Options::in_slice` makes an arena in memory of yours: in an array on the stack, in a part of a `Vec`, or
+  in a block of another arena. It borrows the slice until its last handle is gone, and
+  `unsync::Arena::truncate` can give it more or less of the slice.
 - With format v1, the free spans are in lists by size, so finding one is `O(1)`.
 - `Options::with_huge_pages(HugePagePolicy::Transparent)`: on Linux, an anonymous arena begins at a
   huge page and gets them wherever the system has one, without any setup. `Allocator::huge_pages`
