@@ -476,46 +476,114 @@ mod tls_binding {
     drop(pref);
   }
 
-  /// The binding for the arena that the thread used last.
+  /// Fast inline binding and two-entry drawer cache in a single `const`-initialized TLS variable.
   ///
-  /// The short way to a block reads `binding.drawers` and `with_drawers`. They lie side by side, so that one load can
-  /// fetch both.
-  #[derive(Clone, Copy)]
+  /// Storing each field in its own `Cell` lets `drawers` and `hint` load only the fields they
+  /// inspect (16 bytes on a primary drawer hit, 8 bytes on a no-drawer miss) instead of copying
+  /// the entire struct on every lookup.
+  ///
+  /// Invariants:
+  /// - `with_drawers` is a non-zero arena ID iff `drawers` is `Some`.
+  /// - `second_with_drawers` is a non-zero arena ID iff `second_drawers` is `Some`.
+  /// - `with_drawers == 0` implies `second_with_drawers == 0`.
+  /// - Every non-zero cached drawer entry belongs to a shard currently retained in `SYNC_TLS_CACHE`.
   #[repr(C)]
   struct FastTlsHint {
-    binding: Binding,
-    /// The ID of the arena if the binding has drawers, and otherwise 0, which no arena has. So the short way asks one
-    /// question.
-    with_drawers: u64,
-    arena_id: u64,
+    with_drawers: Cell<u64>,
+    drawers: Cell<Option<NonNull<u8>>>,
+    second_with_drawers: Cell<u64>,
+    second_drawers: Cell<Option<NonNull<u8>>>,
+    arena_id: Cell<u64>,
+    binding: Cell<Binding>,
   }
 
   impl FastTlsHint {
-    const EMPTY: Self = Self {
-      binding: Binding::overflow(0),
-      with_drawers: 0,
-      arena_id: 0,
-    };
+    const fn new() -> Self {
+      Self {
+        with_drawers: Cell::new(0),
+        drawers: Cell::new(None),
+        second_with_drawers: Cell::new(0),
+        second_drawers: Cell::new(None),
+        arena_id: Cell::new(0),
+        binding: Cell::new(Binding::overflow(0)),
+      }
+    }
 
-    /// Makes this binding the one that the thread finds first.
+    #[inline]
+    fn clear_self(&self) {
+      self.with_drawers.set(0);
+      self.drawers.set(None);
+      self.second_with_drawers.set(0);
+      self.second_drawers.set(None);
+      self.arena_id.set(0);
+      self.binding.set(Binding::overflow(0));
+    }
+
+    #[inline]
+    fn clear() {
+      let _ = SYNC_FAST_HINT.try_with(Self::clear_self);
+    }
+
+    #[inline]
+    fn evict_drawer_self(&self, arena_id: u64) {
+      if arena_id == 0 {
+        return;
+      }
+      if self.with_drawers.get() == arena_id {
+        // Promote the secondary slot so `with_drawers == 0` always implies
+        // `second_with_drawers == 0`.
+        self.with_drawers.set(self.second_with_drawers.get());
+        self.drawers.set(self.second_drawers.get());
+        self.second_with_drawers.set(0);
+        self.second_drawers.set(None);
+      } else if self.second_with_drawers.get() == arena_id {
+        self.second_with_drawers.set(0);
+        self.second_drawers.set(None);
+      }
+    }
+
+    #[inline]
+    fn evict(arena_id: u64) {
+      if arena_id == 0 {
+        return;
+      }
+      let _ = SYNC_FAST_HINT.try_with(|h| {
+        if h.arena_id.get() == arena_id {
+          h.arena_id.set(0);
+          h.binding.set(Binding::overflow(0));
+        }
+        h.evict_drawer_self(arena_id);
+      });
+    }
+
+    /// Makes this binding the one that the thread finds first, and caches up to two arenas with
+    /// drawers on the inline short path.
     #[inline]
     fn set(arena_id: u64, binding: Binding) {
-      let hint = Self {
-        binding,
-        with_drawers: if binding.drawers.is_some() {
-          arena_id
+      let _ = SYNC_FAST_HINT.try_with(|h| {
+        h.arena_id.set(arena_id);
+        h.binding.set(binding);
+        if let Some(ptr) = binding.drawers {
+          if h.with_drawers.get() == arena_id {
+            h.drawers.set(Some(ptr));
+          } else if h.second_with_drawers.get() == arena_id {
+            h.second_drawers.set(Some(ptr));
+          } else {
+            h.second_with_drawers.set(h.with_drawers.get());
+            h.second_drawers.set(h.drawers.get());
+            h.with_drawers.set(arena_id);
+            h.drawers.set(Some(ptr));
+          }
         } else {
-          0
-        },
-        arena_id,
-      };
-      let _ = SYNC_FAST_HINT.try_with(|last| last.set(hint));
+          h.evict_drawer_self(arena_id);
+        }
+      });
     }
   }
 
   impl Drop for TlsShardCache {
     fn drop(&mut self) {
-      let _ = SYNC_FAST_HINT.try_with(|hint| hint.set(FastTlsHint::EMPTY));
+      FastTlsHint::clear();
       let _ = SYNC_TEARDOWN_TERMINATED.try_with(|flag| flag.set(true));
       for slot in &self.slots {
         // Move evicted metadata onto the stack before releasing the `PresenceRef` so reentrant
@@ -534,7 +602,7 @@ mod tls_binding {
   #[cfg(not(all(loom, test)))]
   std::thread_local! {
     static SYNC_TEARDOWN_TERMINATED: Cell<bool> = const { Cell::new(false) };
-    static SYNC_FAST_HINT: Cell<FastTlsHint> = const { Cell::new(FastTlsHint::EMPTY) };
+    static SYNC_FAST_HINT: FastTlsHint = const { FastTlsHint::new() };
     /// How many more frees do not ask for a shard, because the last one that did was refused.
     static SYNC_FREES_TO_WAIT: Cell<usize> = const { Cell::new(0) };
     static SYNC_TLS_CACHE: TlsShardCache = const { TlsShardCache::new() };
@@ -543,7 +611,7 @@ mod tls_binding {
   #[cfg(all(loom, test))]
   loom::thread_local! {
     static SYNC_TEARDOWN_TERMINATED: Cell<bool> = Cell::new(false);
-    static SYNC_FAST_HINT: Cell<FastTlsHint> = Cell::new(FastTlsHint::EMPTY);
+    static SYNC_FAST_HINT: FastTlsHint = FastTlsHint::new();
     static SYNC_FREES_TO_WAIT: Cell<usize> = Cell::new(0);
     static SYNC_TLS_CACHE: TlsShardCache = TlsShardCache::new();
   }
@@ -554,7 +622,7 @@ mod tls_binding {
   /// exit, so models testing thread-exit abandonment invoke this right before returning.
   #[cfg(all(loom, test))]
   pub(super) fn flush_current_thread_for_loom() {
-    let _ = SYNC_FAST_HINT.try_with(|hint| hint.set(FastTlsHint::EMPTY));
+    FastTlsHint::clear();
     let _ = SYNC_TEARDOWN_TERMINATED.try_with(|flag| flag.set(true));
     let _ = SYNC_TLS_CACHE.try_with(|cache| {
       for slot in &cache.slots {
@@ -622,22 +690,32 @@ mod tls_binding {
     }
   }
 
-  /// The drawers of the calling thread, if this is the arena that it used last, and it has some there.
+  /// The drawers of the calling thread, if this is one of the two cached drawer-bearing arenas.
   #[inline(always)]
   pub(super) fn drawers(arena_id: u64) -> Option<NonNull<u8>> {
-    let hint = SYNC_FAST_HINT.try_with(Cell::get).ok()?;
-    if hint.with_drawers != arena_id {
-      return None;
-    }
-    // SAFETY: `set` writes this ID only beside drawers, and an arena never has the ID 0.
-    Some(unsafe { hint.binding.drawers.unwrap_unchecked() })
+    SYNC_FAST_HINT
+      .try_with(|h| {
+        let first = h.with_drawers.get();
+        if first == arena_id {
+          // SAFETY: `with_drawers` is set to a non-zero `arena_id` only when `drawers` is `Some`.
+          return Some(unsafe { h.drawers.get().unwrap_unchecked() });
+        }
+        if first != 0 && h.second_with_drawers.get() == arena_id {
+          // SAFETY: `second_with_drawers` is set to a non-zero `arena_id` only when
+          // `second_drawers` is `Some`.
+          return Some(unsafe { h.second_drawers.get().unwrap_unchecked() });
+        }
+        None
+      })
+      .ok()?
   }
 
   /// The binding of the calling thread, if this is the arena that it used last.
   #[inline(always)]
   fn hint(arena_id: u64) -> Option<Binding> {
-    let hint = SYNC_FAST_HINT.try_with(Cell::get).ok()?;
-    (hint.arena_id == arena_id).then_some(hint.binding)
+    SYNC_FAST_HINT
+      .try_with(|h| (h.arena_id.get() == arena_id).then(|| h.binding.get()))
+      .ok()?
   }
 
   /// The binding of the calling thread in this arena, if it has one. It never looks for a shard.
@@ -649,12 +727,16 @@ mod tls_binding {
   /// `peek` for an arena that is not the one that the thread used last.
   #[inline(never)]
   fn search(arena_id: u64) -> Option<Binding> {
-    with_cache(|cache| {
+    let binding = with_cache(|cache| {
       let mut slots = cache.slots.iter();
       slots
         .find(|slot| slot.arena_id.get() == arena_id)
         .map(|slot| slot.binding.get())
-    })?
+    })??;
+    if binding.drawers.is_some() {
+      FastTlsHint::set(arena_id, binding);
+    }
+    Some(binding)
   }
 
   /// Binds the calling thread to a dynamic shard on `allocate`/`resize`, preferring `Abandoned`
@@ -734,11 +816,7 @@ mod tls_binding {
         }
       }
     });
-    let _ = SYNC_FAST_HINT.try_with(|h| {
-      if h.get().arena_id == arena_id {
-        h.set(FastTlsHint::EMPTY);
-      }
-    });
+    FastTlsHint::evict(arena_id);
   }
 
   /// A shard that the calling thread has just taken: its number, its generation, and its wrap epoch.
@@ -861,8 +939,11 @@ mod tls_binding {
       let old_ptr = slot.presence.replace(Some(new_ptr));
       let old = slot.binding.replace(binding);
       let old_wrap = slot.wrap_epoch.replace(wrap_epoch);
-      slot.arena_id.set(arena_id);
+      let old_arena_id = slot.arena_id.replace(arena_id);
       slot.last_use.set(tick);
+      if old_ptr.is_some() {
+        FastTlsHint::evict(old_arena_id);
+      }
       // First the hint, and then the old shard. So no hint names a shard that was given up.
       FastTlsHint::set(arena_id, binding);
       old_ptr.map(|p| (p, old, old_wrap))
@@ -871,7 +952,7 @@ mod tls_binding {
     match evicted {
       None => {
         // Thread entered teardown before installing into TLS; abandon the newly claimed shard.
-        let _ = SYNC_FAST_HINT.try_with(|h| h.set(FastTlsHint::EMPTY));
+        FastTlsHint::clear();
         abandon_slot(new_ptr, binding, wrap_epoch);
         Binding::overflow(max_shards)
       }
