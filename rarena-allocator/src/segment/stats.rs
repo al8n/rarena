@@ -5,7 +5,7 @@ use super::FormatVersion;
 #[view(get(by = copy, const, attrs(inline)), view = none)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct SegmentStats {
-  /// Total capacity of the arena in bytes.
+  /// Total capacity of the segment in bytes.
   pub(crate) capacity: u32,
   /// Byte offset where allocatable data starts.
   pub(crate) data_offset: u32,
@@ -21,12 +21,12 @@ pub struct SegmentStats {
   pub(crate) freelist_bytes: u32,
   /// Configured minimum segment size threshold.
   pub(crate) minimum_segment_size: u32,
-  /// On-disk / unified memory format version of this arena.
+  /// On-disk / unified memory format version of this segment.
   pub(crate) format_version: FormatVersion,
-  /// Whether this arena is mapped read-only.
+  /// Whether this segment is mapped read-only.
   pub(crate) read_only: bool,
-  /// Whether the arena uses the unified inline-header memory layout.
+  /// Whether the segment uses the unified inline-header memory layout.
   pub(crate) unify: bool,
-  /// Whether the arena is backed by a persistent on-disk file mapping.
+  /// Whether the segment is backed by a persistent on-disk file mapping.
   pub(crate) on_disk: bool,
 }

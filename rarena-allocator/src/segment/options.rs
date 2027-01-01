@@ -17,7 +17,7 @@ impl core::fmt::Display for UnknownFreelist {
 
 impl core::error::Error for UnknownFreelist {}
 
-/// The freelist configuration for an `offset` arena.
+/// The freelist configuration for a segment.
 #[derive(Default, Debug, Clone, Copy, Eq, PartialEq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(u8)]
@@ -30,7 +30,7 @@ pub enum Freelist {
   /// v0).
   ///
   /// It splits the largest span for every request, so under steady replacement no large span is
-  /// left and allocations fail early. Use it for arenas that free little.
+  /// left and allocations fail early. Use it for segments that free little.
   Optimistic = 1,
 
   /// Takes the smallest free span that fits (`O(1)` segregated lowest-fitting-bin lookup in v1;
@@ -64,7 +64,7 @@ impl TryFrom<u8> for Freelist {
   }
 }
 
-/// On-disk and unified-memory format version of an `offset` arena.
+/// On-disk and unified-memory format version of a segment.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(u16)]
@@ -96,7 +96,7 @@ pub enum LegacyV0Policy {
 
 /// What to do with the freelist that an existing file stores.
 ///
-/// The bytes of a discarded list are lost to the arena until it is cleared, and
+/// The bytes of a discarded list are lost to the segment until it is cleared, and
 /// [`discarded`](AnySegment::discarded) does not count them.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -113,11 +113,11 @@ pub enum RecoveryMode {
   /// Validate the preamble and header strictly, and discard the freelist without looking at it.
   ///
   /// This is the mode for a file that is not trusted. A freelist can be in perfect order and list
-  /// bytes that the application still refers to, and the arena would hand them out again.
+  /// bytes that the application still refers to, and the segment would hand them out again.
   DiscardFreelist,
 }
 
-/// Configuration options for creating or opening an `offset` arena.
+/// Configuration options for creating or opening a segment.
 #[derive(Debug, Clone, Copy)]
 pub struct SegmentOptions {
   maximum_alignment: usize,
@@ -241,7 +241,7 @@ impl SegmentOptions {
     .map(|(_, data_offset)| data_offset)
   }
 
-  /// Returns the data offset of the arena in unified memory layout for `self.format_version()`.
+  /// Returns the data offset of the segment in unified memory layout for `self.format_version()`.
   ///
   /// # Panics
   /// Panics if `reserved` plus the unified header prefix overflows `u32`.
@@ -276,7 +276,7 @@ impl SegmentOptions {
       .expect("reserved prefix exceeds u32::MAX")
   }
 
-  /// Returns the data offset of the arena in non-unified memory layout.
+  /// Returns the data offset of the segment in non-unified memory layout.
   ///
   /// # Panics
   /// Panics if `reserved + 1` overflows `u32`.
@@ -287,7 +287,7 @@ impl SegmentOptions {
       .expect("reserved prefix exceeds u32::MAX")
   }
 
-  /// Sets the format version for newly created arenas.
+  /// Sets the format version for newly created segments.
   ///
   /// Defaults to [`FormatVersion::V1`].
   #[inline]
@@ -296,7 +296,7 @@ impl SegmentOptions {
     self
   }
 
-  /// Returns the configured format version for newly created arenas.
+  /// Returns the configured format version for newly created segments.
   #[inline]
   pub const fn format_version(&self) -> FormatVersion {
     self.format_version
@@ -332,7 +332,7 @@ impl SegmentOptions {
     self.recovery_mode
   }
 
-  /// Sets the number of caller-reserved prefix bytes at the start of the arena.
+  /// Sets the number of caller-reserved prefix bytes at the start of the segment.
   #[inline]
   pub const fn with_reserved(mut self, reserved: u32) -> Self {
     self.reserved = reserved;
@@ -353,14 +353,14 @@ impl SegmentOptions {
     self
   }
 
-  /// Sets the capacity of the arena in bytes.
+  /// Sets the capacity of the segment in bytes.
   #[inline]
   pub const fn with_capacity(mut self, capacity: u32) -> Self {
     self.capacity = Some(capacity);
     self
   }
 
-  /// Sets or clears the optional capacity of the arena in bytes.
+  /// Sets or clears the optional capacity of the segment in bytes.
   #[inline]
   pub const fn maybe_capacity(mut self, capacity: Option<u32>) -> Self {
     self.capacity = capacity;
@@ -381,9 +381,9 @@ impl SegmentOptions {
     self
   }
 
-  /// Sets whether in-memory arenas use the unified inline-header layout.
+  /// Sets whether in-memory segments use the unified inline-header layout.
   ///
-  /// File-backed arenas always use the unified layout.
+  /// File-backed segments always use the unified layout.
   #[inline]
   pub const fn with_unify(mut self, unify: bool) -> Self {
     self.unify = unify;
@@ -422,20 +422,20 @@ impl SegmentOptions {
     self.zeroed
   }
 
-  /// Sets which pages are brought into RAM when the arena is created, and when it grows.
+  /// Sets which pages are brought into RAM when the segment is created, and when it grows.
   ///
   /// [`PreFault::Bytes`] counts from [`data_offset`](AnySegment::data_offset). Defaults to
   /// [`PreFault::None`]: the first use of each page waits until the system has provided it.
   ///
   /// The pages of a file are read, and not written to. The first write to each of them still takes
-  /// a short fault. A locked arena (`with_mlock`) has all of its pages in RAM anyway.
+  /// a short fault. A locked segment (`with_mlock`) has all of its pages in RAM anyway.
   #[inline]
   pub const fn with_prefault(mut self, prefault: PreFault) -> Self {
     self.prefault = prefault;
     self
   }
 
-  /// Returns which pages are brought into RAM when the arena is created.
+  /// Returns which pages are brought into RAM when the segment is created.
   #[inline]
   pub const fn prefault(&self) -> PreFault {
     self.prefault
@@ -474,7 +474,7 @@ impl SegmentOptions {
     self.maximum_retries
   }
 
-  /// Returns whether unified memory layout is enabled for in-memory arenas.
+  /// Returns whether unified memory layout is enabled for in-memory segments.
   #[inline]
   pub const fn unify(&self) -> bool {
     self.unify
@@ -510,11 +510,11 @@ impl SegmentOptions {
   /// Creates a new [`AnySegment`] backed by an aligned heap allocation.
   ///
   /// It fails with [`Error::OutOfMemory`] if there is no memory for the capacity, and with
-  /// [`Error::InsufficientSpace`] if the capacity does not hold the data of the arena itself, so a
-  /// capacity is required. Every arena also takes a small `Box` or two for itself: without memory
+  /// [`Error::InsufficientSpace`] if the capacity does not hold the data of the segment itself, so a
+  /// capacity is required. Every segment also takes a small `Box` or two for itself: without memory
   /// for these, the process ends.
   ///
-  /// The heap can neither lock the arena in RAM (`with_mlock`) nor give it explicit huge pages: that
+  /// The heap can neither lock the segment in RAM (`with_mlock`) nor give it explicit huge pages: that
   /// takes `map_anon`. So it also fails, with `Error::Io(ErrorKind::Unsupported)`, for a lock and
   /// for huge pages without a fallback.
   ///
@@ -537,18 +537,18 @@ impl SegmentOptions {
   /// [`maximum_alignment`](Self::maximum_alignment) and of 8. From there it takes all of the slice,
   /// but at most 4 GiB less one byte, or as much as [`with_capacity`](Self::with_capacity) says.
   ///
-  /// The arena has some data of its own in front of the blocks: see
+  /// The segment has some data of its own in front of the blocks: see
   /// [`data_offset`](Self::data_offset) and [`data_offset_unify`](Self::data_offset_unify). The rest
   /// of what all handles share takes a small `Box` or two, as for [`alloc`](Self::alloc).
   ///
   /// The other bytes stay as they are, unless [`with_zeroed(true)`](Self::with_zeroed) is set: then
-  /// the arena is filled with zeros. The slice consists of [`MaybeUninit`], because an arena can leave
+  /// the segment is filled with zeros. The slice consists of [`MaybeUninit`], because a segment can leave
   /// bytes without a value in it, for example in the padding of a type.
   ///
   /// # Errors
   ///
   /// - [`Error::InsufficientSpace`] if the slice does not hold the capacity, or not even the data of
-  ///   the arena itself.
+  ///   the segment itself.
   /// - [`Error::OutOfMemory`] if the system has no memory for pages that
   ///   [`with_prefault`](Self::with_prefault) asks for, or, on Linux, does not know these pages
   ///   yet: a part of a stack that nobody has touched.
@@ -570,7 +570,7 @@ impl SegmentOptions {
   /// drop(bytes);
   /// drop(arena);
   ///
-  /// // The array is free again, and this arena takes a part of it.
+  /// // The array is free again, and this segment takes a part of it.
   /// let arena = SegmentOptions::new()
   ///   .with_capacity(1024)
   ///   .in_slice::<Segment<'_>>(&mut memory[100..])?;

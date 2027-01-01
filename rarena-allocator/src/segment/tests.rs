@@ -18,12 +18,12 @@ pub(crate) fn run(f: impl Fn() + Send + Sync + 'static) {
   loom::model(f);
 }
 
-/// Runs `suite` with arenas on the heap, and in slices with each format and each layout.
+/// Runs `suite` with segments on the heap, and in slices with each format and each layout.
 pub(crate) fn everywhere(suite: impl Fn(Place<'_>) + Send + Sync + 'static) {
   run_in(every_kind(DEFAULT_ARENA_OPTIONS), suite);
 }
 
-/// Runs `suite`, which chooses the format and the layout, with arenas on the heap and in slices.
+/// Runs `suite`, which chooses the format and the layout, with segments on the heap and in slices.
 pub(crate) fn in_both_places(suite: impl Fn(Place<'_>) + Send + Sync + 'static) {
   run_in([DEFAULT_ARENA_OPTIONS], suite);
 }
@@ -7975,7 +7975,7 @@ pub(crate) fn mmap_set_remove_on_drop<A: AnySegment>(prefix: &str) {
   assert!(p.exists());
 }
 
-/// Exercises mmap read-only arena.
+/// Exercises mmap read-only segment.
 #[cfg(all(
   feature = "memmap",
   feature = "std",
@@ -8022,7 +8022,7 @@ pub(crate) fn mmap_read_only<A: AnySegment + core::fmt::Debug>(prefix: &str) {
 }
 
 /// Exercises the alloc_aligned_bytes_in slow path for both optimistic and pessimistic.
-/// This fills the main arena, creates segments, then allocates aligned bytes from freelist.
+/// This fills the main segment, creates free spans, then allocates aligned bytes from freelist.
 #[cfg(not(all(loom, test)))]
 pub(crate) fn alloc_aligned_freelist_slow_path<A: AnySegment>(a: A) {
   // Create large segments
@@ -8312,7 +8312,7 @@ pub(crate) fn mmap_mlock_munlock<A: AnySegment>(prefix: &str) {
   check_mlock(&a, a.data_offset(), 64);
 }
 
-/// Locks and unlocks a range of an arena in a memory map.
+/// Locks and unlocks a range of a segment in a memory map.
 #[cfg(all(
   feature = "memmap",
   feature = "std",
@@ -8387,7 +8387,7 @@ pub(crate) fn bytes_owned_zst<A: AnySegment>(a: A) {
   drop(buf);
 }
 
-/// Opens a previously-written arena file with a corrupted magic version, expecting an error.
+/// Opens a previously-written segment file with a corrupted magic version, expecting an error.
 #[cfg(all(
   feature = "memmap",
   feature = "std",
@@ -8433,7 +8433,7 @@ pub(crate) fn mmap_corrupt_magic_version<A: AnySegment + Debug>(prefix: &str) {
   assert!(result.is_err());
 }
 
-/// Opens a previously-written arena file with a corrupted version, expecting an error.
+/// Opens a previously-written segment file with a corrupted version, expecting an error.
 #[cfg(all(
   feature = "memmap",
   feature = "std",
@@ -8478,7 +8478,7 @@ pub(crate) fn mmap_corrupt_version<A: AnySegment + Debug>(prefix: &str) {
   assert!(result.is_err());
 }
 
-/// Opens a previously-written arena file with corrupted magic text, expecting an error.
+/// Opens a previously-written segment file with corrupted magic text, expecting an error.
 #[cfg(all(
   feature = "memmap",
   feature = "std",
@@ -8523,7 +8523,7 @@ pub(crate) fn mmap_corrupt_magic_text<A: AnySegment + Debug>(prefix: &str) {
   assert!(result.is_err());
 }
 
-/// Opens an arena file that has a free list with a setting that has none.
+/// Opens a segment file that has a free list with a setting that has none.
 #[cfg(all(
   feature = "memmap",
   feature = "std",
@@ -8797,7 +8797,7 @@ pub(crate) fn bytes_owned_write_flush<A: AnySegment>(a: A) {
   assert_eq!(buf.len(), 3);
 }
 
-/// Exercises lock_meta functionality — arena created with lock_meta
+/// Exercises lock_meta functionality — segment created with lock_meta
 /// will mlock the header on creation and munlock on drop.
 #[cfg(all(
   feature = "memmap",
@@ -8827,7 +8827,7 @@ pub(crate) fn mmap_lock_meta<A: AnySegment + Debug>(prefix: &str) {
   drop(arena);
 }
 
-/// Test mlock/munlock on anonymous mmap backed arena
+/// Test mlock/munlock on anonymous mmap backed segment
 #[cfg(all(
   feature = "memmap",
   feature = "std",
@@ -8932,7 +8932,7 @@ pub(crate) fn mmap_flush_async_header_and_range<A: AnySegment + Debug>(prefix: &
     .unwrap();
 }
 
-/// Test all operations that should fail on a read-only arena
+/// Test all operations that should fail on a read-only segment
 #[cfg(all(
   feature = "memmap",
   feature = "std",
