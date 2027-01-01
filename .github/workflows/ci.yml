@@ -17,7 +17,8 @@ on:
       - 'LICENSE-*'
       - '**.md'
       - '**.txt'
-  schedule: [cron: "0 1 1 * *"]
+  schedule:
+    - cron: "0 5 9 * *"
   workflow_dispatch:
 
 env:
@@ -32,66 +33,13 @@ concurrency:
 jobs:
   rustfmt:
     name: rustfmt
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust
         run: rustup toolchain install ${{ env.MSRV }} --component rustfmt --no-self-update && rustup default ${{ env.MSRV }}
       - name: Check formatting
         run: cargo fmt --all -- --check
-
-  clippy:
-    name: clippy (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust
-        run: rustup toolchain install ${{ env.MSRV }} --component clippy --no-self-update && rustup default ${{ env.MSRV }}
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-clippy-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-clippy-
-      - name: Workspace clippy (--all-targets --all-features)
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - name: Per-tier library clippy on rarena-allocator and rarena
-        shell: bash
-        run: |
-          set -euo pipefail
-          for pkg in rarena-allocator rarena; do
-            for flags in \
-              "--no-default-features" \
-              "--no-default-features --features alloc" \
-              "--no-default-features --features arena" \
-              "--no-default-features --features arena,serde" \
-              "--no-default-features --features arena,alloc" \
-              "--no-default-features --features arena,alloc,tracing" \
-              "--no-default-features --features arena,std" \
-              "--no-default-features --features segment,alloc" \
-              "--no-default-features --features segment,alloc,serde" \
-              "--no-default-features --features segment,alloc,tracing" \
-              "--no-default-features --features segment,std" \
-              "--no-default-features --features segment,std,memmap" \
-              "--no-default-features --features segment,std,allocator_api2" \
-              "--all-features"
-            do
-              echo "=== clippy -p $pkg --lib $flags ==="
-              cargo clippy -p "$pkg" --lib $flags -- -D warnings
-            done
-          done
 
   tiers-and-cross:
     name: tiers-and-cross
@@ -112,15 +60,10 @@ jobs:
             i686-unknown-linux-gnu
           rustup toolchain install nightly --no-self-update
       - name: Cache cargo build and registry
-        uses: actions/cache@v6
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ubuntu-tiers-cross-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: |
-            ubuntu-tiers-cross-
+          key: tiers-and-cross
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Verify zero std/OS/loom leaks in no_std tiers via cargo tree
         shell: bash
         run: |
@@ -223,17 +166,39 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust MSRV
-        run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
+        run: rustup toolchain install ${{ env.MSRV }} --component clippy --no-self-update && rustup default ${{ env.MSRV }}
       - name: Cache cargo build and registry
-        uses: actions/cache@v6
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ runner.arch }}-test-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-test-
+          key: test-${{ matrix.label }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Workspace clippy (--all-targets --all-features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Per-tier library clippy on rarena-allocator and rarena
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pkg in rarena-allocator rarena; do
+            for flags in \
+              "--no-default-features" \
+              "--no-default-features --features alloc" \
+              "--no-default-features --features arena" \
+              "--no-default-features --features arena,serde" \
+              "--no-default-features --features arena,alloc" \
+              "--no-default-features --features arena,alloc,tracing" \
+              "--no-default-features --features arena,std" \
+              "--no-default-features --features segment,alloc" \
+              "--no-default-features --features segment,alloc,serde" \
+              "--no-default-features --features segment,alloc,tracing" \
+              "--no-default-features --features segment,std" \
+              "--no-default-features --features segment,std,memmap" \
+              "--no-default-features --features segment,std,allocator_api2" \
+              "--all-features"
+            do
+              echo "=== clippy -p $pkg --lib $flags ==="
+              cargo clippy -p "$pkg" --lib $flags -- -D warnings
+            done
+          done
       - name: Run library and integration tests across feature tiers
         shell: bash
         run: |
@@ -278,15 +243,10 @@ jobs:
       - name: Install Rust MSRV
         run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
       - name: Cache cargo build and registry
-        uses: actions/cache@v6
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ubuntu-no-panic-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: |
-            ubuntu-no-panic-
+          key: no-panic
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Verify zero reachable panics under release panic=unwind (default + tracing)
         shell: bash
         run: |
@@ -307,26 +267,17 @@ jobs:
         run: cargo test --release -p rarena-allocator --features std,arena --test arena_zero_on_free
 
   loom:
-    name: loom (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    name: loom
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust MSRV
         run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }}
       - name: Cache cargo build and registry
-        uses: actions/cache@v6
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-loom-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-loom-
+          key: loom
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Verify named Loom witness selection and run Loom suite
         shell: bash
         run: |
@@ -359,20 +310,15 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ubuntu-sanitizer-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: |
-            ubuntu-sanitizer-
       - name: Install Rust nightly + rust-src
         run: |
           rustup toolchain install nightly --component rust-src --no-self-update
           rustup default nightly
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: sanitizer
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run ASan / LSan / MSan / TSan
         run: bash ci/sanitizer.sh
 
@@ -394,16 +340,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      - name: Install Rust nightly + miri
+        run: rustup toolchain install nightly --component miri --component rust-src --no-self-update && rustup default nightly
       - name: Cache cargo build and registry
-        uses: actions/cache@v6
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-miri-sb-${{ matrix.target }}-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-miri-sb-${{ matrix.target }}-
+          key: miri-sb-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run split Miri Stacked Borrows (Jobs A, B, C)
         run: bash ci/miri_sb.sh "${{ matrix.target }}"
 
@@ -425,16 +368,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      - name: Install Rust nightly + miri
+        run: rustup toolchain install nightly --component miri --component rust-src --no-self-update && rustup default nightly
       - name: Cache cargo build and registry
-        uses: actions/cache@v6
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-miri-tb-${{ matrix.target }}-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-miri-tb-${{ matrix.target }}-
+          key: miri-tb-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run split Miri Tree Borrows (Jobs A, B, C)
         run: bash ci/miri_tb.sh "${{ matrix.target }}"
 

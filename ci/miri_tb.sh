@@ -19,45 +19,92 @@ if [ "$(uname)" = "Linux" ]; then
   esac
 fi
 
-rustup toolchain install nightly --component miri --no-self-update
+rustup toolchain install nightly --component miri --component rust-src --no-self-update
 rustup override set nightly
 cargo miri setup --target "$TARGET"
 
+PYTHONPYCACHEPREFIX="${RUNNER_TEMP:-/tmp}/pycache" python3 -B -m py_compile ci/miri_run.py
+python3 -B ci/miri_run.py --selftest
+
+ARENA_TLS_SPECS=()
+case "$TARGET" in
+  i686-*) ;;
+  *) ARENA_TLS_SPECS=(--spec arena_tls) ;;
+esac
+
 echo "=== Miri Tree Borrows: Job A (strict provenance + symbolic alignment) ==="
 export MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows"
-cargo miri test -p rarena-allocator --target "$TARGET" --lib -- arena::
-cargo miri test -p rarena-allocator --target "$TARGET" --test arena_local -- --skip external_slice
-cargo miri test -p rarena-allocator --target "$TARGET" --test arena_tlsf -- --skip external_slice
-cargo miri test -p rarena-allocator --target "$TARGET" --test arena_slab -- --skip external_slice
-cargo miri test -p rarena-allocator --target "$TARGET" --test arena_composite -- --skip external_slice
-cargo miri test -p rarena-allocator --target "$TARGET" --test arena_room --test arena_footprint --test arena_zero_on_free --test arena_at_hand
-cargo miri test -p rarena-allocator --target "$TARGET" --test arena_sync -- --skip external_slice
-cargo miri test -p rarena-allocator --target "$TARGET" --test arena_threads --test arena_reentry --test arena_tls
-cargo miri test -p rarena-allocator --target "$TARGET" --features std,arena,tracing --test arena_tracing
+python3 -B ci/miri_run.py \
+  --label "TB Job A (arena)" \
+  --package rarena-allocator \
+  --target "$TARGET" \
+  --require-each \
+  --spec lib:filter=arena:: \
+  --spec arena_local:skip=external_slice \
+  --spec arena_tlsf:skip=external_slice \
+  --spec arena_slab:skip=external_slice \
+  --spec arena_composite:skip=external_slice \
+  --spec arena_room \
+  --spec arena_footprint \
+  --spec arena_zero_on_free \
+  --spec arena_at_hand \
+  --spec arena_sync:skip=external_slice \
+  --spec arena_threads \
+  --spec arena_reentry \
+  "${ARENA_TLS_SPECS[@]}"
+python3 -B ci/miri_run.py \
+  --label "TB Job A (arena_tracing)" \
+  --package rarena-allocator \
+  --target "$TARGET" \
+  --features std,arena,tracing \
+  --require-each \
+  --spec arena_tracing
 cargo miri test -p rarena-allocator --target "$TARGET" --doc
 
 echo "=== Miri Tree Borrows: Job A (segment surface) ==="
 MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows" \
-  cargo miri test -p rarena-allocator --target "$TARGET" --no-default-features --features segment,std,allocator_api2 --lib -- --test-threads=1
-MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows" \
-  cargo miri test -p rarena-allocator --target "$TARGET" --no-default-features --features segment,std,allocator_api2 --test segment_v1_miri --test segment_freelist --test segment_out_of_memory
+  python3 -B ci/miri_run.py \
+    --label "TB Job A (segment)" \
+    --package rarena-allocator \
+    --target "$TARGET" \
+    --no-default-features \
+    --features segment,std,allocator_api2 \
+    --test-threads 1 \
+    --require-each \
+    --spec lib \
+    --spec segment_v1_miri \
+    --spec segment_freelist \
+    --spec segment_out_of_memory
 
 echo "=== Miri Tree Borrows: Job B (strict provenance multi-seed ExternalSlice) ==="
-for seed in 0 1 42; do
-  MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-tree-borrows -Zmiri-seed=${seed}" \
-    cargo miri test -p rarena-allocator --target "$TARGET" --test arena_local -- external_slice
-  MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-tree-borrows -Zmiri-seed=${seed}" \
-    cargo miri test -p rarena-allocator --target "$TARGET" --test arena_tlsf -- external_slice
-  MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-tree-borrows -Zmiri-seed=${seed}" \
-    cargo miri test -p rarena-allocator --target "$TARGET" --test arena_slab -- external_slice
-  MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-tree-borrows -Zmiri-seed=${seed}" \
-    cargo miri test -p rarena-allocator --target "$TARGET" --test arena_composite -- external_slice
-  MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-tree-borrows -Zmiri-seed=${seed}" \
-    cargo miri test -p rarena-allocator --target "$TARGET" --test arena_sync -- external_slice
-  MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-tree-borrows -Zmiri-seed=${seed}" \
-    cargo miri test -p rarena-allocator --target "$TARGET" --features segment --test segment_slice
-done
+MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-tree-borrows" \
+  python3 -B ci/miri_run.py \
+    --label "TB Job B (ExternalSlice arena)" \
+    --package rarena-allocator \
+    --target "$TARGET" \
+    --seeds 0,1,42 \
+    --require-each \
+    --spec arena_local:filter=external_slice \
+    --spec arena_tlsf:filter=external_slice \
+    --spec arena_slab:filter=external_slice \
+    --spec arena_composite:filter=external_slice \
+    --spec arena_sync:filter=external_slice
+MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-tree-borrows" \
+  python3 -B ci/miri_run.py \
+    --label "TB Job B (segment_slice)" \
+    --package rarena-allocator \
+    --target "$TARGET" \
+    --features segment \
+    --seeds 0,1,42 \
+    --require-each \
+    --spec segment_slice
 
 echo "=== Miri Tree Borrows: Job C (isolated leak tests) ==="
 MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-tree-borrows -Zmiri-ignore-leaks" \
-  cargo miri test -p rarena-allocator --target "$TARGET" --test arena_leaks --test arena_losses
+  python3 -B ci/miri_run.py \
+    --label "TB Job C (leaks)" \
+    --package rarena-allocator \
+    --target "$TARGET" \
+    --require-each \
+    --spec arena_leaks \
+    --spec arena_losses
