@@ -497,7 +497,8 @@ mod tls_binding {
       arena_id: 0,
     };
 
-    /// Makes this binding the one that the thread finds first.
+    /// Makes this binding the one that the thread finds first, demoting a distinct previous hint
+    /// to `SYNC_SECOND_HINT` so alternating between two arenas avoids scanning `SYNC_TLS_CACHE`.
     #[inline]
     fn set(arena_id: u64, binding: Binding) {
       let hint = Self {
@@ -509,13 +510,41 @@ mod tls_binding {
         },
         arena_id,
       };
-      let _ = SYNC_FAST_HINT.try_with(|last| last.set(hint));
+      let _ = SYNC_FAST_HINT.try_with(|last| {
+        let prev = last.replace(hint);
+        if prev.arena_id != 0 && prev.arena_id != arena_id {
+          let _ = SYNC_SECOND_HINT.try_with(|second| second.set(prev));
+        }
+      });
+    }
+
+    #[inline]
+    fn clear_all() {
+      let _ = SYNC_FAST_HINT.try_with(|hint| hint.set(Self::EMPTY));
+      let _ = SYNC_SECOND_HINT.try_with(|hint| hint.set(Self::EMPTY));
+    }
+
+    #[inline]
+    fn evict(arena_id: u64) {
+      if arena_id == 0 {
+        return;
+      }
+      let _ = SYNC_FAST_HINT.try_with(|h| {
+        if h.get().arena_id == arena_id {
+          h.set(Self::EMPTY);
+        }
+      });
+      let _ = SYNC_SECOND_HINT.try_with(|h| {
+        if h.get().arena_id == arena_id {
+          h.set(Self::EMPTY);
+        }
+      });
     }
   }
 
   impl Drop for TlsShardCache {
     fn drop(&mut self) {
-      let _ = SYNC_FAST_HINT.try_with(|hint| hint.set(FastTlsHint::EMPTY));
+      FastTlsHint::clear_all();
       let _ = SYNC_TEARDOWN_TERMINATED.try_with(|flag| flag.set(true));
       for slot in &self.slots {
         // Move evicted metadata onto the stack before releasing the `PresenceRef` so reentrant
@@ -535,6 +564,7 @@ mod tls_binding {
   std::thread_local! {
     static SYNC_TEARDOWN_TERMINATED: Cell<bool> = const { Cell::new(false) };
     static SYNC_FAST_HINT: Cell<FastTlsHint> = const { Cell::new(FastTlsHint::EMPTY) };
+    static SYNC_SECOND_HINT: Cell<FastTlsHint> = const { Cell::new(FastTlsHint::EMPTY) };
     /// How many more frees do not ask for a shard, because the last one that did was refused.
     static SYNC_FREES_TO_WAIT: Cell<usize> = const { Cell::new(0) };
     static SYNC_TLS_CACHE: TlsShardCache = const { TlsShardCache::new() };
@@ -544,6 +574,7 @@ mod tls_binding {
   loom::thread_local! {
     static SYNC_TEARDOWN_TERMINATED: Cell<bool> = Cell::new(false);
     static SYNC_FAST_HINT: Cell<FastTlsHint> = Cell::new(FastTlsHint::EMPTY);
+    static SYNC_SECOND_HINT: Cell<FastTlsHint> = Cell::new(FastTlsHint::EMPTY);
     static SYNC_FREES_TO_WAIT: Cell<usize> = Cell::new(0);
     static SYNC_TLS_CACHE: TlsShardCache = TlsShardCache::new();
   }
@@ -554,7 +585,7 @@ mod tls_binding {
   /// exit, so models testing thread-exit abandonment invoke this right before returning.
   #[cfg(all(loom, test))]
   pub(super) fn flush_current_thread_for_loom() {
-    let _ = SYNC_FAST_HINT.try_with(|hint| hint.set(FastTlsHint::EMPTY));
+    FastTlsHint::clear_all();
     let _ = SYNC_TEARDOWN_TERMINATED.try_with(|flag| flag.set(true));
     let _ = SYNC_TLS_CACHE.try_with(|cache| {
       for slot in &cache.slots {
@@ -646,9 +677,20 @@ mod tls_binding {
     hint(arena_id).or_else(|| search(arena_id))
   }
 
+  /// The binding of the calling thread in the second cached arena, consulted only after `hint`
+  /// misses so single-arena hot paths never touch this TLS slot.
+  #[inline(always)]
+  fn second_hint(arena_id: u64) -> Option<Binding> {
+    let hint = SYNC_SECOND_HINT.try_with(Cell::get).ok()?;
+    (hint.arena_id == arena_id).then_some(hint.binding)
+  }
+
   /// `peek` for an arena that is not the one that the thread used last.
   #[inline(never)]
   fn search(arena_id: u64) -> Option<Binding> {
+    if let Some(binding) = second_hint(arena_id) {
+      return Some(binding);
+    }
     with_cache(|cache| {
       let mut slots = cache.slots.iter();
       slots
@@ -672,6 +714,9 @@ mod tls_binding {
     drawers_of: impl FnOnce(u16) -> Option<NonNull<u8>>,
   ) -> Binding {
     if let Some(binding) = hint(arena_id) {
+      return binding;
+    }
+    if let Some(binding) = second_hint(arena_id) {
       return binding;
     }
 
@@ -734,11 +779,7 @@ mod tls_binding {
         }
       }
     });
-    let _ = SYNC_FAST_HINT.try_with(|h| {
-      if h.get().arena_id == arena_id {
-        h.set(FastTlsHint::EMPTY);
-      }
-    });
+    FastTlsHint::evict(arena_id);
   }
 
   /// A shard that the calling thread has just taken: its number, its generation, and its wrap epoch.
@@ -858,12 +899,14 @@ mod tls_binding {
       else {
         return Some((new_ptr, binding, wrap_epoch));
       };
+      let old_arena = slot.arena_id.get();
       let old_ptr = slot.presence.replace(Some(new_ptr));
       let old = slot.binding.replace(binding);
       let old_wrap = slot.wrap_epoch.replace(wrap_epoch);
       slot.arena_id.set(arena_id);
       slot.last_use.set(tick);
-      // First the hint, and then the old shard. So no hint names a shard that was given up.
+      // First the hints, and then the old shard. So no hint names a shard that was given up.
+      FastTlsHint::evict(old_arena);
       FastTlsHint::set(arena_id, binding);
       old_ptr.map(|p| (p, old, old_wrap))
     });
@@ -871,7 +914,7 @@ mod tls_binding {
     match evicted {
       None => {
         // Thread entered teardown before installing into TLS; abandon the newly claimed shard.
-        let _ = SYNC_FAST_HINT.try_with(|h| h.set(FastTlsHint::EMPTY));
+        FastTlsHint::clear_all();
         abandon_slot(new_ptr, binding, wrap_epoch);
         Binding::overflow(max_shards)
       }
