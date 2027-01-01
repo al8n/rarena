@@ -1,0 +1,36 @@
+[package]
+name = "rarena-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rarena-allocator = { path = "../rarena-allocator", default-features = false, features = ["std", "arena", "segment"] }
+
+[[bin]]
+name = "arena_local_model"
+path = "fuzz_targets/arena_local_model.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "arena_sync_model"
+path = "fuzz_targets/arena_sync_model.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "segment_model"
+path = "fuzz_targets/segment_model.rs"
+test = false
+doc = false
+bench = false
+
+# Standalone workspace so workspace builds of `rarena` do not compile libfuzzer-sys.
+[workspace]
