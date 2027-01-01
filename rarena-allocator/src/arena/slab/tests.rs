@@ -592,7 +592,7 @@ fn cache_drain_reuse_and_limit_reduction() {
 #[cfg(rarena_asan_poison)]
 #[test]
 fn slab_forgotten_borrowed_arena_leaves_every_byte_accessible() {
-  use super::super::{LocalArena, Options};
+  use super::super::{ArenaOptions, LocalArena};
   use core::{alloc::Allocator, ptr};
 
   unsafe extern "C" {
@@ -603,7 +603,7 @@ fn slab_forgotten_borrowed_arena_leaves_every_byte_accessible() {
   {
     let arena = LocalArena::<Classes<Pages4K<Slab>, TierB4K>>::try_from_slice(
       backing.as_mut_slice(),
-      Options::new(),
+      ArenaOptions::new(),
     )
     .unwrap();
     let p = arena
@@ -624,14 +624,14 @@ fn slab_forgotten_borrowed_arena_leaves_every_byte_accessible() {
 #[cfg(all(rarena_asan_poison, any(feature = "std", feature = "alloc")))]
 #[test]
 fn slab_owned_storage_slot_uaf_and_redzone_poisoned_until_clean_drop() {
-  use super::super::{BackingKind, LocalArena, MemoryOptions, Options, PurgeMode};
+  use super::super::{ArenaOptions, BackingKind, LocalArena, MemoryOptions, PurgeMode};
   use core::alloc::Allocator;
 
   unsafe extern "C" {
     fn __asan_address_is_poisoned(addr: *const u8) -> core::ffi::c_int;
   }
 
-  let opts = Options::new()
+  let opts = ArenaOptions::new()
     .with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AlignedHeap)
@@ -764,10 +764,10 @@ fn slab_poison_fresh_page_respects_sub_8_byte_slot_granules() {
 ))]
 #[test]
 fn slab_owned_32bit_odd_4b_classes_remain_accessible_under_asan() {
-  use super::super::{BackingKind, LocalArena, MemoryOptions, Options, PurgeMode};
+  use super::super::{ArenaOptions, BackingKind, LocalArena, MemoryOptions, PurgeMode};
   use core::alloc::Allocator;
 
-  let opts = Options::new()
+  let opts = ArenaOptions::new()
     .with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AlignedHeap)
@@ -797,13 +797,13 @@ fn slab_owned_32bit_odd_4b_classes_remain_accessible_under_asan() {
 
 #[test]
 fn local_slab_arena_verify_invariants() {
-  use super::super::{LocalArena, Options, PurgeMode};
+  use super::super::{ArenaOptions, LocalArena, PurgeMode};
   use core::alloc::Allocator;
 
   let mut backing = AlignedBacking::new(32 * 1024, 0x22);
   let mut arena = LocalArena::<Classes<Pages4K<Slab>, TierB4K>>::try_from_slice(
     backing.as_mut_slice(),
-    Options::new(),
+    ArenaOptions::new(),
   )
   .unwrap();
   let l32 = Layout::from_size_align(32, 8).unwrap();

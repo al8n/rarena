@@ -47,8 +47,8 @@ fn blocks_come_home_in_every_unit() {
   use core::alloc::{Allocator, Layout};
   use std::{thread, vec::Vec};
 
-  use crate::mem::{
-    BackingKind, Config, MemoryOptions, Options, PurgeMode, Slab, SyncArena, SyncOptions,
+  use crate::arena::{
+    Arena, ArenaOptions, BackingKind, Config, MemoryOptions, PurgeMode, Slab, SyncOptions,
   };
 
   struct Block(NonNull<u8>);
@@ -59,11 +59,11 @@ fn blocks_come_home_in_every_unit() {
   let memory = MemoryOptions::new()
     .with_backing(BackingKind::AlignedHeap)
     .with_virtual_capacity(4 << 20);
-  let opts = Options::new()
+  let opts = ArenaOptions::new()
     .with_memory(memory)
     .with_sync(SyncOptions::new().with_max_shards(2));
   for unit_shift in [3, 4, 5, 8, 12] {
-    let mut arena = SyncArena::<Slab>::try_new(opts).unwrap();
+    let mut arena = Arena::<Slab>::try_new(opts).unwrap();
     // As if the region had `1 << (32 + unit_shift)` bytes.
     arena.cell.unit_shift = unit_shift;
     let fresh = arena.stats().pool().free_granules();

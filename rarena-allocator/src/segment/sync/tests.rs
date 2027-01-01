@@ -1,13 +1,13 @@
 #![allow(dead_code)]
 
 use super::*;
-use crate::offset::tests::place::AllocIn;
+use crate::segment::tests::place::AllocIn;
 
 mod optimistic_slow_path;
 mod pessimistic_slow_path;
 
-common_unit_tests!("sync": Arena<'_> {
-  type Header = crate::offset::sync::sealed::HeaderV0;
+common_unit_tests!("sync": Segment<'_> {
+  type Header = crate::segment::sync::sealed::HeaderV0;
   type SegmentNode = super::SegmentNode;
 });
 
@@ -24,10 +24,10 @@ fn test_meta_eq() {
 #[cfg(all(target_pointer_width = "64", not(all(loom, test))))]
 fn oversized_typed_allocation_preserves_arena() {
   for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
-    let arena = Options::new()
+    let arena = SegmentOptions::new()
       .with_capacity(256)
       .with_freelist(freelist)
-      .alloc::<Arena<'static>>()
+      .alloc::<Segment<'static>>()
       .unwrap();
     let allocated = arena.allocated();
     // SAFETY: Oversized type fails validation before touching storage.
@@ -57,12 +57,12 @@ fn over_page_aligned_typed_allocation_rejected_on_disk() {
   let path = dir.path().join("sync_over_page_aligned");
   // SAFETY: Fresh exclusive temporary file for this test.
   let arena = unsafe {
-    Options::new()
+    SegmentOptions::new()
       .with_capacity(512 * 1024)
       .with_read(true)
       .with_write(true)
       .with_create_new(true)
-      .map_mut::<Arena<'static>, _>(&path)
+      .map_mut::<Segment<'static>, _>(&path)
   }
   .unwrap();
   assert!(arena.is_ondisk());
@@ -80,37 +80,37 @@ fn over_page_aligned_typed_allocation_rejected_on_disk() {
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_type_in_slow_path_optimistic() {
-  crate::offset::tests::in_both_places(|place| {
-    crate::offset::tests::reuse::typed::<Arena<'_>>(place, Freelist::Optimistic)
+  crate::segment::tests::in_both_places(|place| {
+    crate::segment::tests::reuse::typed::<Segment<'_>>(place, Freelist::Optimistic)
   });
 }
 
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_type_in_slow_path_pessimistic() {
-  crate::offset::tests::in_both_places(|place| {
-    crate::offset::tests::reuse::typed::<Arena<'_>>(place, Freelist::Pessimistic)
+  crate::segment::tests::in_both_places(|place| {
+    crate::segment::tests::reuse::typed::<Segment<'_>>(place, Freelist::Pessimistic)
   });
 }
 
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_aligned_in_slow_path_optimistic() {
-  crate::offset::tests::in_both_places(|place| {
-    crate::offset::tests::reuse::aligned::<Arena<'_>>(place, Freelist::Optimistic)
+  crate::segment::tests::in_both_places(|place| {
+    crate::segment::tests::reuse::aligned::<Segment<'_>>(place, Freelist::Optimistic)
   });
 }
 
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_alloc_aligned_in_slow_path_pessimistic() {
-  crate::offset::tests::in_both_places(|place| {
-    crate::offset::tests::reuse::aligned::<Arena<'_>>(place, Freelist::Pessimistic)
+  crate::segment::tests::in_both_places(|place| {
+    crate::segment::tests::reuse::aligned::<Segment<'_>>(place, Freelist::Pessimistic)
   });
 }
 
 #[cfg(all(not(all(loom, test)), feature = "std"))]
-fn allocate_slow_path_concurrent_create_segments(l: Arena<'_>) {
+fn allocate_slow_path_concurrent_create_segments(l: Segment<'_>) {
   use std::sync::{Arc, Barrier};
 
   let b = Arc::new(Barrier::new(5));
@@ -147,7 +147,7 @@ fn allocate_slow_path_concurrent_create_segments(l: Arena<'_>) {
 }
 
 #[cfg(all(not(all(loom, test)), feature = "std"))]
-fn allocate_slow_path_concurrent_acquire_from_segment(l: Arena<'_>) {
+fn allocate_slow_path_concurrent_acquire_from_segment(l: Segment<'_>) {
   use std::sync::{Arc, Barrier};
 
   let b = Arc::new(Barrier::new(5));
@@ -184,7 +184,7 @@ fn allocate_slow_path_concurrent_acquire_from_segment(l: Arena<'_>) {
 }
 
 #[cfg(all(not(all(loom, test)), feature = "std"))]
-fn allocate_slow_path_concurrent_create_segment_and_acquire_from_segment(l: Arena<'_>) {
+fn allocate_slow_path_concurrent_create_segment_and_acquire_from_segment(l: Segment<'_>) {
   use std::sync::{Arc, Barrier};
 
   let b = Arc::new(Barrier::new(5));
@@ -230,11 +230,11 @@ fn allocate_slow_path_concurrent_create_segment_and_acquire_from_segment(l: Aren
 #[test]
 #[cfg(all(feature = "std", not(all(loom, test))))]
 fn test_print_segment_list_optimistic() {
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
+  crate::segment::tests::run(|| {
+    let arena = SegmentOptions::new()
       .with_capacity(4096)
-      .with_freelist(crate::offset::Freelist::Optimistic)
-      .alloc::<Arena<'static>>()
+      .with_freelist(crate::segment::Freelist::Optimistic)
+      .alloc::<Segment<'static>>()
       .unwrap();
 
     let mut blocks = Vec::new();
@@ -261,11 +261,11 @@ fn test_print_segment_list_optimistic() {
 #[test]
 #[cfg(all(feature = "std", not(all(loom, test))))]
 fn test_print_segment_list_pessimistic() {
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
+  crate::segment::tests::run(|| {
+    let arena = SegmentOptions::new()
       .with_capacity(4096)
-      .with_freelist(crate::offset::Freelist::Pessimistic)
-      .alloc::<Arena<'static>>()
+      .with_freelist(crate::segment::Freelist::Pessimistic)
+      .alloc::<Segment<'static>>()
       .unwrap();
 
     let mut blocks = Vec::new();
@@ -292,11 +292,11 @@ fn test_print_segment_list_pessimistic() {
 #[test]
 #[cfg(all(feature = "std", not(all(loom, test))))]
 fn test_print_segment_list_empty() {
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
+  crate::segment::tests::run(|| {
+    let arena = SegmentOptions::new()
       .with_capacity(4096)
-      .with_freelist(crate::offset::Freelist::Optimistic)
-      .alloc::<Arena<'static>>()
+      .with_freelist(crate::segment::Freelist::Optimistic)
+      .alloc::<Segment<'static>>()
       .unwrap();
 
     arena.print_segment_list();
@@ -309,11 +309,11 @@ fn test_print_segment_list_empty() {
 fn test_high_contention_alloc_dealloc_optimistic() {
   use std::sync::{Arc, Barrier};
 
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
+  crate::segment::tests::run(|| {
+    let arena = SegmentOptions::new()
       .with_capacity(256 << 10)
-      .with_freelist(crate::offset::Freelist::Optimistic)
-      .alloc::<Arena<'static>>()
+      .with_freelist(crate::segment::Freelist::Optimistic)
+      .alloc::<Segment<'static>>()
       .unwrap();
 
     let barrier = Arc::new(Barrier::new(8));
@@ -351,11 +351,11 @@ fn test_high_contention_alloc_dealloc_optimistic() {
 fn test_high_contention_alloc_dealloc_pessimistic() {
   use std::sync::{Arc, Barrier};
 
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
+  crate::segment::tests::run(|| {
+    let arena = SegmentOptions::new()
       .with_capacity(256 << 10)
-      .with_freelist(crate::offset::Freelist::Pessimistic)
-      .alloc::<Arena<'static>>()
+      .with_freelist(crate::segment::Freelist::Pessimistic)
+      .alloc::<Segment<'static>>()
       .unwrap();
 
     let barrier = Arc::new(Barrier::new(8));
@@ -392,11 +392,11 @@ fn test_high_contention_alloc_dealloc_pessimistic() {
 fn test_concurrent_discard_freelist_optimistic() {
   use std::sync::{Arc, Barrier};
 
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
+  crate::segment::tests::run(|| {
+    let arena = SegmentOptions::new()
       .with_capacity(256 << 10)
-      .with_freelist(crate::offset::Freelist::Optimistic)
-      .alloc::<Arena<'static>>()
+      .with_freelist(crate::segment::Freelist::Optimistic)
+      .alloc::<Segment<'static>>()
       .unwrap();
 
     // Pre-populate freelist with many segments
@@ -450,11 +450,11 @@ fn test_concurrent_discard_freelist_optimistic() {
 fn test_concurrent_discard_freelist_pessimistic() {
   use std::sync::{Arc, Barrier};
 
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
+  crate::segment::tests::run(|| {
+    let arena = SegmentOptions::new()
       .with_capacity(256 << 10)
-      .with_freelist(crate::offset::Freelist::Pessimistic)
-      .alloc::<Arena<'static>>()
+      .with_freelist(crate::segment::Freelist::Pessimistic)
+      .alloc::<Segment<'static>>()
       .unwrap();
 
     let mut offsets = Vec::new();
@@ -505,11 +505,11 @@ fn test_concurrent_discard_freelist_pessimistic() {
 fn test_concurrent_slow_path_alloc_pessimistic() {
   use std::sync::{Arc, Barrier};
 
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
+  crate::segment::tests::run(|| {
+    let arena = SegmentOptions::new()
       .with_capacity(256 << 10)
-      .with_freelist(crate::offset::Freelist::Pessimistic)
-      .alloc::<Arena<'static>>()
+      .with_freelist(crate::segment::Freelist::Pessimistic)
+      .alloc::<Segment<'static>>()
       .unwrap();
 
     let mut offsets = Vec::new();
@@ -549,13 +549,13 @@ fn test_concurrent_slow_path_alloc_pessimistic() {
 #[cfg(not(all(loom, test)))]
 fn aligned_reuse_skips_node_and_preserves_split_tail() {
   for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
-    let arena = Options::new()
+    let arena = SegmentOptions::new()
       .with_capacity(256)
       .with_unify(true)
       .with_format_version(FormatVersion::V0)
       .with_zeroed(true)
       .with_freelist(freelist)
-      .alloc::<Arena<'static>>()
+      .alloc::<Segment<'static>>()
       .unwrap();
     let mut block = arena.alloc_bytes(128).unwrap();
     let offset = block.buffer_offset();
@@ -586,14 +586,17 @@ mod loom_freelist {
 
   const NODE: u32 = SEGMENT_NODE_SIZE as u32;
 
-  fn full_arena<const N: usize>(freelist: Freelist, sizes: [u32; N]) -> (Arena<'static>, [u32; N]) {
-    let arena = Options::new()
+  fn full_arena<const N: usize>(
+    freelist: Freelist,
+    sizes: [u32; N],
+  ) -> (Segment<'static>, [u32; N]) {
+    let arena = SegmentOptions::new()
       .with_capacity(512)
       .with_unify(true)
       .with_format_version(FormatVersion::V0)
       .with_maximum_retries(1)
       .with_freelist(freelist)
-      .alloc::<Arena<'static>>()
+      .alloc::<Segment<'static>>()
       .unwrap();
     let blocks = sizes.map(|size| arena.alloc_bytes(size + NODE).unwrap());
     let offsets = blocks.each_ref().map(|block| block.buffer_offset() as u32);
@@ -606,7 +609,7 @@ mod loom_freelist {
   }
 
   // Follow exactly the expected links so a cycle or duplicate fails immediately.
-  fn assert_list(arena: &Arena<'static>, expected: &[(u32, u32)]) {
+  fn assert_list(arena: &Segment<'static>, expected: &[(u32, u32)]) {
     let guard = arena.lock_freelist();
     let mut offset = Link::load(&arena.header_v0().sentinel).next;
     for &(expected_offset, size) in expected {
@@ -677,13 +680,13 @@ mod loom_freelist {
   fn bump_recheck_after_freelist_miss() {
     for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
       loom::model(move || {
-        let arena = Options::new()
+        let arena = SegmentOptions::new()
           .with_capacity(512)
           .with_unify(true)
           .with_format_version(FormatVersion::V0)
           .with_maximum_retries(1)
           .with_freelist(freelist)
-          .alloc::<Arena<'static>>()
+          .alloc::<Segment<'static>>()
           .unwrap();
         let free_block = arena.alloc_bytes(256 + NODE).unwrap();
         let mut fill = arena.alloc_bytes(arena.remaining() as u32 - 32).unwrap();
@@ -721,14 +724,14 @@ mod loom_freelist {
       let mut builder = loom::model::Builder::new();
       builder.preemption_bound = Some(3);
       builder.check(move || {
-        let arena = Options::new()
+        let arena = SegmentOptions::new()
           .with_capacity(512)
           .with_unify(true)
           .with_format_version(FormatVersion::V0)
           .with_minimum_segment_size(1)
           .with_maximum_retries(1)
           .with_freelist(freelist)
-          .alloc::<Arena<'static>>()
+          .alloc::<Segment<'static>>()
           .unwrap();
         let seg_a = arena.alloc_bytes(72 + NODE).unwrap();
         let mut fill = arena.alloc_bytes(arena.remaining() as u32 - 64).unwrap();
@@ -769,14 +772,14 @@ mod loom_freelist {
   fn dealloc_rechecks_tail_after_sampling_minimum_segment_size() {
     for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
       loom::model(move || {
-        let arena = Options::new()
+        let arena = SegmentOptions::new()
           .with_capacity(512)
           .with_unify(true)
           .with_format_version(FormatVersion::V0)
           .with_minimum_segment_size(16)
           .with_maximum_retries(1)
           .with_freelist(freelist)
-          .alloc::<Arena<'static>>()
+          .alloc::<Segment<'static>>()
           .unwrap();
         let align = mem::align_of::<SegmentNode>() as u32;
         let block_size = 120 + NODE;
@@ -819,14 +822,14 @@ mod loom_freelist {
       let mut builder = loom::model::Builder::new();
       builder.preemption_bound = Some(3);
       builder.check(move || {
-        let arena = Options::new()
+        let arena = SegmentOptions::new()
           .with_capacity(512)
           .with_unify(true)
           .with_format_version(FormatVersion::V0)
           .with_minimum_segment_size(16)
           .with_maximum_retries(1)
           .with_freelist(freelist)
-          .alloc::<Arena<'static>>()
+          .alloc::<Segment<'static>>()
           .unwrap();
         let align = mem::align_of::<SegmentNode>() as u32;
         let block_a_size = 56 + NODE;
@@ -871,14 +874,14 @@ mod loom_freelist {
   fn rejected_dealloc_publishes_discarded_before_unlock() {
     for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
       loom::model(move || {
-        let arena = Options::new()
+        let arena = SegmentOptions::new()
           .with_capacity(512)
           .with_unify(true)
           .with_format_version(FormatVersion::V0)
           .with_minimum_segment_size(64)
           .with_maximum_retries(1)
           .with_freelist(freelist)
-          .alloc::<Arena<'static>>()
+          .alloc::<Segment<'static>>()
           .unwrap();
         let align = mem::align_of::<SegmentNode>() as u32;
         let block_size = 56 + NODE;
@@ -921,14 +924,14 @@ mod loom_freelist {
   fn discarded_serializes_with_pending_dealloc_decision() {
     for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
       loom::model(move || {
-        let arena = Options::new()
+        let arena = SegmentOptions::new()
           .with_capacity(512)
           .with_unify(true)
           .with_format_version(FormatVersion::V0)
           .with_minimum_segment_size(64)
           .with_maximum_retries(1)
           .with_freelist(freelist)
-          .alloc::<Arena<'static>>()
+          .alloc::<Segment<'static>>()
           .unwrap();
         let x_start = arena.allocated();
         // 4 bytes is smaller than `SegmentNode`, so non-tail deallocation must discard it.
@@ -961,13 +964,13 @@ mod loom_freelist {
   fn none_and_discard_dealloc_serializes_with_discarded() {
     for freelist in [Freelist::None, Freelist::Discard] {
       loom::model(move || {
-        let arena = Options::new()
+        let arena = SegmentOptions::new()
           .with_capacity(512)
           .with_unify(true)
           .with_format_version(FormatVersion::V0)
           .with_maximum_retries(1)
           .with_freelist(freelist)
-          .alloc::<Arena<'static>>()
+          .alloc::<Segment<'static>>()
           .unwrap();
         let mut a = arena.alloc_bytes(4).unwrap();
         let a_offset = a.buffer_offset() as u32;
@@ -1008,14 +1011,14 @@ mod loom_freelist {
   fn slow_path_prefers_recovered_bump_before_splitting_freelist() {
     for freelist in [Freelist::Optimistic, Freelist::Pessimistic] {
       loom::model(move || {
-        let arena = Options::new()
+        let arena = SegmentOptions::new()
           .with_capacity(1024)
           .with_unify(true)
           .with_format_version(FormatVersion::V0)
           .with_minimum_segment_size(16)
           .with_maximum_retries(1)
           .with_freelist(freelist)
-          .alloc::<Arena<'static>>()
+          .alloc::<Segment<'static>>()
           .unwrap();
         let align = mem::align_of::<SegmentNode>() as u32;
         let pad_len = (align - (arena.allocated() as u32 % align)) % align;
@@ -1062,11 +1065,11 @@ mod loom_freelist {
 #[test]
 fn loom_offset_v1_witness_active() {
   loom::model(|| {
-    let arena = Options::new()
+    let arena = SegmentOptions::new()
       .with_capacity(256)
       .with_unify(false)
       .with_freelist(Freelist::Optimistic)
-      .alloc::<Arena<'static>>()
+      .alloc::<Segment<'static>>()
       .unwrap();
     assert_eq!(arena.version(), FormatVersion::V1 as u16);
     let mut sb = arena
@@ -1078,11 +1081,11 @@ fn loom_offset_v1_witness_active() {
     assert_eq!(span.len(), 8);
     let _ = sb.flush();
 
-    let unified = Options::new()
+    let unified = SegmentOptions::new()
       .with_capacity(1024)
       .with_unify(true)
       .with_freelist(Freelist::Optimistic)
-      .alloc::<Arena<'static>>()
+      .alloc::<Segment<'static>>()
       .unwrap();
     assert_eq!(unified.version(), FormatVersion::V1 as u16);
     let mut b = unified.alloc_uninit(16).unwrap();
@@ -1097,7 +1100,7 @@ mod loom_offset_v1 {
 
   use super::*;
 
-  fn assert_v1_bijection_and_conservation(arena: &Arena<'static>, live_bytes: u32) {
+  fn assert_v1_bijection_and_conservation(arena: &Segment<'static>, live_bytes: u32) {
     let stats = arena.stats();
     assert_eq!(stats.allocated() + stats.remaining(), stats.capacity());
     assert_eq!(
@@ -1158,12 +1161,12 @@ mod loom_offset_v1 {
       let mut builder = loom::model::Builder::new();
       builder.preemption_bound = Some(3);
       builder.check(move || {
-        let arena = Options::new()
+        let arena = SegmentOptions::new()
           .with_capacity(512)
           .with_unify(false)
           .with_minimum_segment_size(16)
           .with_freelist(freelist)
-          .alloc::<Arena<'static>>()
+          .alloc::<Segment<'static>>()
           .unwrap();
 
         let other = arena.clone();
@@ -1205,13 +1208,13 @@ mod loom_offset_v1 {
       let mut builder = loom::model::Builder::new();
       builder.preemption_bound = Some(2);
       builder.check(move || {
-        let arena = Options::new()
+        let arena = SegmentOptions::new()
           .with_capacity(512)
           .with_unify(false)
           .with_minimum_segment_size(16)
           .with_maximum_retries(1)
           .with_freelist(freelist)
-          .alloc::<Arena<'static>>()
+          .alloc::<Segment<'static>>()
           .unwrap();
         let mut pad = arena.alloc_bytes(7).unwrap();
         // SAFETY: Keep 7-byte prefix live so subsequent allocations start 8-byte aligned.
@@ -1259,13 +1262,13 @@ mod loom_offset_v1 {
       let mut builder = loom::model::Builder::new();
       builder.preemption_bound = Some(3);
       builder.check(move || {
-        let arena = Options::new()
+        let arena = SegmentOptions::new()
           .with_capacity(256)
           .with_unify(false)
           .with_minimum_segment_size(16)
           .with_maximum_retries(1)
           .with_freelist(freelist)
-          .alloc::<Arena<'static>>()
+          .alloc::<Segment<'static>>()
           .unwrap();
         let mut pad = arena.alloc_bytes(7).unwrap();
         // SAFETY: Align following block to 8 bytes.
@@ -1321,13 +1324,13 @@ mod loom_offset_v1 {
       let mut builder = loom::model::Builder::new();
       builder.preemption_bound = Some(3);
       builder.check(move || {
-        let arena = Options::new()
+        let arena = SegmentOptions::new()
           .with_capacity(512)
           .with_unify(false)
           .with_minimum_segment_size(16)
           .with_maximum_retries(1)
           .with_freelist(freelist)
-          .alloc::<Arena<'static>>()
+          .alloc::<Segment<'static>>()
           .unwrap();
         let mut pad = arena.alloc_bytes(7).unwrap();
         // SAFETY: Align following block to 8 bytes.
@@ -1369,12 +1372,12 @@ mod loom_offset_v1 {
       let mut builder = loom::model::Builder::new();
       builder.preemption_bound = Some(2);
       builder.check(move || {
-        let arena = Options::new()
+        let arena = SegmentOptions::new()
           .with_capacity(512)
           .with_unify(false)
           .with_minimum_segment_size(16)
           .with_freelist(freelist)
-          .alloc::<Arena<'static>>()
+          .alloc::<Segment<'static>>()
           .unwrap();
         let (layout, p0) = ContiguousLayout::new().push_typed::<u64>().unwrap();
         let (layout, p1) = layout.push_bytes(48).unwrap();
@@ -1403,12 +1406,12 @@ mod loom_offset_v1 {
       let mut builder = loom::model::Builder::new();
       builder.preemption_bound = Some(2);
       builder.check(move || {
-        let arena = Options::new()
+        let arena = SegmentOptions::new()
           .with_capacity(512)
           .with_unify(false)
           .with_minimum_segment_size(16)
           .with_freelist(freelist)
-          .alloc::<Arena<'static>>()
+          .alloc::<Segment<'static>>()
           .unwrap();
         let mut pad = arena.alloc_bytes(7).unwrap();
         // SAFETY: Align blocks to 8 bytes.
@@ -1447,11 +1450,11 @@ mod loom_offset_v1 {
   }
 }
 
-/// Test SegmentNode Debug impl for sync Arena
+/// Test SegmentNode Debug impl for sync Segment
 #[test]
 #[cfg(not(all(loom, test)))]
 fn test_sync_segment_node_debug() {
-  use crate::offset::sync::AtomicU64;
+  use crate::segment::sync::AtomicU64;
   let node = SegmentNode {
     size_and_next: AtomicU64::new(encode_segment_node(100, 200)),
   };
@@ -1463,10 +1466,10 @@ fn test_sync_segment_node_debug() {
 
 #[test]
 fn test_non_zero_offset() {
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
+  crate::segment::tests::run(|| {
+    let arena = SegmentOptions::new()
       .with_capacity(4096)
-      .alloc::<Arena<'static>>()
+      .alloc::<Segment<'static>>()
       .unwrap();
     let buf = arena.alloc_bytes(16).unwrap();
     let ptr = buf.as_ptr();
@@ -1483,10 +1486,10 @@ fn test_allocator_api2_basic() {
   #[allow(unused_imports)]
   use allocator_api2::alloc::Allocator as Api2Allocator;
 
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
+  crate::segment::tests::run(|| {
+    let arena = SegmentOptions::new()
       .with_capacity(4096)
-      .alloc::<Arena<'static>>()
+      .alloc::<Segment<'static>>()
       .unwrap();
 
     let b = allocator_api2::boxed::Box::new_in(42u64, &arena);
@@ -1508,10 +1511,10 @@ fn test_allocator_api2_aligned() {
   use allocator_api2::alloc::Allocator as Api2Allocator;
   use core::alloc::Layout;
 
-  crate::offset::tests::run(|| {
-    let arena = Options::new()
+  crate::segment::tests::run(|| {
+    let arena = SegmentOptions::new()
       .with_capacity(8192)
-      .alloc::<Arena<'static>>()
+      .alloc::<Segment<'static>>()
       .unwrap();
 
     for align in [1, 2, 4, 8, 16, 32, 64] {

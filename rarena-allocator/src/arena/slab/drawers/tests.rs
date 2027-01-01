@@ -6,7 +6,7 @@ use core::{
 
 use super::{
   super::super::{
-    Hybrid, LocalArena, Options, PurgeMode, Slab, TlsfOptions,
+    ArenaOptions, Hybrid, LocalArena, PurgeMode, Slab, TlsfOptions,
     config::{ClassTable, Config},
     granule::MetadataLayout,
     options::EpochOptions,
@@ -181,8 +181,8 @@ impl Block {
   }
 }
 
-fn options() -> Options {
-  Options::new()
+fn options() -> ArenaOptions {
+  ArenaOptions::new()
     .with_epoch(
       EpochOptions::new()
         .with_chunk_size(16 << 10)

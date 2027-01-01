@@ -8,7 +8,7 @@ error[E0277]: `*mut ()` cannot be sent between threads safely
 note: required because it appears within the type `PhantomData<*mut ()>`
   --> $RUST/core/src/marker.rs
 note: required because it appears within the type `LocalArena<'static>`
-  --> src/mem/local.rs
+  --> src/arena/local.rs
    |
    | pub struct LocalArena<'a, C: Config = Hybrid> {
    |            ^^^^^^^^^^
@@ -25,25 +25,25 @@ error[E0277]: `NonNull<u8>` cannot be sent between threads safely
    |          ^^^^^^^^^^^^^^^^^^^^^^^^^ `NonNull<u8>` cannot be sent between threads safely
    |
    = help: within `LocalArena<'static>`, the trait `Send` is not implemented for `NonNull<u8>`
-note: required because it appears within the type `rarena_allocator::mem::epoch::EpochEngine<Hybrid>`
-  --> src/mem/epoch.rs
+note: required because it appears within the type `rarena_allocator::arena::epoch::EpochEngine<Hybrid>`
+  --> src/arena/epoch.rs
    |
    | pub struct EpochEngine<C> {
    |            ^^^^^^^^^^^
-note: required because it appears within the type `rarena_allocator::mem::local::inner::LocalInner<'static, Hybrid>`
-  --> src/mem/local/inner.rs
+note: required because it appears within the type `rarena_allocator::arena::local::inner::LocalInner<'static, Hybrid>`
+  --> src/arena/local/inner.rs
    |
    | pub struct LocalInner<'a, C: Config> {
    |            ^^^^^^^^^^
-note: required because it appears within the type `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, Hybrid>>`
+note: required because it appears within the type `UnsafeCell<rarena_allocator::arena::local::inner::LocalInner<'static, Hybrid>>`
   --> $RUST/core/src/cell.rs
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, Hybrid>>`
-  --> src/mem/local.rs
+note: required because it appears within the type `rarena_allocator::arena::local::LocalCell<rarena_allocator::arena::local::inner::LocalInner<'static, Hybrid>>`
+  --> src/arena/local.rs
    |
    | pub(crate) struct LocalCell<A: Backend> {
    |                   ^^^^^^^^^
 note: required because it appears within the type `LocalArena<'static>`
-  --> src/mem/local.rs
+  --> src/arena/local.rs
    |
    | pub struct LocalArena<'a, C: Config = Hybrid> {
    |            ^^^^^^^^^^
@@ -53,32 +53,32 @@ note: required by a bound in `send`
 10 | fn send<T: Send>() {}
    |            ^^^^ required by this bound in `send`
 
-error[E0277]: `NonNull<rarena_allocator::mem::granule::SpanLink>` cannot be sent between threads safely
+error[E0277]: `NonNull<rarena_allocator::arena::granule::SpanLink>` cannot be sent between threads safely
   --> tests/ui/local_not_send_sync.rs:14:10
    |
 14 |   send::<LocalHybridArena<'static>>();
-   |          ^^^^^^^^^^^^^^^^^^^^^^^^^ `NonNull<rarena_allocator::mem::granule::SpanLink>` cannot be sent between threads safely
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^ `NonNull<rarena_allocator::arena::granule::SpanLink>` cannot be sent between threads safely
    |
-   = help: within `LocalArena<'static>`, the trait `Send` is not implemented for `NonNull<rarena_allocator::mem::granule::SpanLink>`
-note: required because it appears within the type `rarena_allocator::mem::granule::GranulePool<Hybrid>`
-  --> src/mem/granule.rs
+   = help: within `LocalArena<'static>`, the trait `Send` is not implemented for `NonNull<rarena_allocator::arena::granule::SpanLink>`
+note: required because it appears within the type `rarena_allocator::arena::granule::GranulePool<Hybrid>`
+  --> src/arena/granule.rs
    |
    | pub struct GranulePool<C> {
    |            ^^^^^^^^^^^
-note: required because it appears within the type `rarena_allocator::mem::local::inner::LocalInner<'static, Hybrid>`
-  --> src/mem/local/inner.rs
+note: required because it appears within the type `rarena_allocator::arena::local::inner::LocalInner<'static, Hybrid>`
+  --> src/arena/local/inner.rs
    |
    | pub struct LocalInner<'a, C: Config> {
    |            ^^^^^^^^^^
-note: required because it appears within the type `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, Hybrid>>`
+note: required because it appears within the type `UnsafeCell<rarena_allocator::arena::local::inner::LocalInner<'static, Hybrid>>`
   --> $RUST/core/src/cell.rs
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, Hybrid>>`
-  --> src/mem/local.rs
+note: required because it appears within the type `rarena_allocator::arena::local::LocalCell<rarena_allocator::arena::local::inner::LocalInner<'static, Hybrid>>`
+  --> src/arena/local.rs
    |
    | pub(crate) struct LocalCell<A: Backend> {
    |                   ^^^^^^^^^
 note: required because it appears within the type `LocalArena<'static>`
-  --> src/mem/local.rs
+  --> src/arena/local.rs
    |
    | pub struct LocalArena<'a, C: Config = Hybrid> {
    |            ^^^^^^^^^^
@@ -88,32 +88,32 @@ note: required by a bound in `send`
 10 | fn send<T: Send>() {}
    |            ^^^^ required by this bound in `send`
 
-error[E0277]: `NonNull<rarena_allocator::mem::granule::PageMapEntry>` cannot be sent between threads safely
+error[E0277]: `NonNull<rarena_allocator::arena::granule::PageMapEntry>` cannot be sent between threads safely
   --> tests/ui/local_not_send_sync.rs:14:10
    |
 14 |   send::<LocalHybridArena<'static>>();
-   |          ^^^^^^^^^^^^^^^^^^^^^^^^^ `NonNull<rarena_allocator::mem::granule::PageMapEntry>` cannot be sent between threads safely
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^ `NonNull<rarena_allocator::arena::granule::PageMapEntry>` cannot be sent between threads safely
    |
-   = help: within `LocalArena<'static>`, the trait `Send` is not implemented for `NonNull<rarena_allocator::mem::granule::PageMapEntry>`
-note: required because it appears within the type `rarena_allocator::mem::granule::GranulePool<Hybrid>`
-  --> src/mem/granule.rs
+   = help: within `LocalArena<'static>`, the trait `Send` is not implemented for `NonNull<rarena_allocator::arena::granule::PageMapEntry>`
+note: required because it appears within the type `rarena_allocator::arena::granule::GranulePool<Hybrid>`
+  --> src/arena/granule.rs
    |
    | pub struct GranulePool<C> {
    |            ^^^^^^^^^^^
-note: required because it appears within the type `rarena_allocator::mem::local::inner::LocalInner<'static, Hybrid>`
-  --> src/mem/local/inner.rs
+note: required because it appears within the type `rarena_allocator::arena::local::inner::LocalInner<'static, Hybrid>`
+  --> src/arena/local/inner.rs
    |
    | pub struct LocalInner<'a, C: Config> {
    |            ^^^^^^^^^^
-note: required because it appears within the type `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, Hybrid>>`
+note: required because it appears within the type `UnsafeCell<rarena_allocator::arena::local::inner::LocalInner<'static, Hybrid>>`
   --> $RUST/core/src/cell.rs
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, Hybrid>>`
-  --> src/mem/local.rs
+note: required because it appears within the type `rarena_allocator::arena::local::LocalCell<rarena_allocator::arena::local::inner::LocalInner<'static, Hybrid>>`
+  --> src/arena/local.rs
    |
    | pub(crate) struct LocalCell<A: Backend> {
    |                   ^^^^^^^^^
 note: required because it appears within the type `LocalArena<'static>`
-  --> src/mem/local.rs
+  --> src/arena/local.rs
    |
    | pub struct LocalArena<'a, C: Config = Hybrid> {
    |            ^^^^^^^^^^
@@ -130,30 +130,30 @@ error[E0277]: `NonNull<*mut u8>` cannot be sent between threads safely
    |          ^^^^^^^^^^^^^^^^^^^^^^^^^ `NonNull<*mut u8>` cannot be sent between threads safely
    |
    = help: within `LocalArena<'static>`, the trait `Send` is not implemented for `NonNull<*mut u8>`
-note: required because it appears within the type `rarena_allocator::mem::granule::DescriptorPool<rarena_allocator::mem::epoch::ChunkMeta>`
-  --> src/mem/granule.rs
+note: required because it appears within the type `rarena_allocator::arena::granule::DescriptorPool<rarena_allocator::arena::epoch::ChunkMeta>`
+  --> src/arena/granule.rs
    |
    | pub(crate) struct DescriptorPool<T> {
    |                   ^^^^^^^^^^^^^^
-note: required because it appears within the type `rarena_allocator::mem::epoch::EpochEngine<Hybrid>`
-  --> src/mem/epoch.rs
+note: required because it appears within the type `rarena_allocator::arena::epoch::EpochEngine<Hybrid>`
+  --> src/arena/epoch.rs
    |
    | pub struct EpochEngine<C> {
    |            ^^^^^^^^^^^
-note: required because it appears within the type `rarena_allocator::mem::local::inner::LocalInner<'static, Hybrid>`
-  --> src/mem/local/inner.rs
+note: required because it appears within the type `rarena_allocator::arena::local::inner::LocalInner<'static, Hybrid>`
+  --> src/arena/local/inner.rs
    |
    | pub struct LocalInner<'a, C: Config> {
    |            ^^^^^^^^^^
-note: required because it appears within the type `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, Hybrid>>`
+note: required because it appears within the type `UnsafeCell<rarena_allocator::arena::local::inner::LocalInner<'static, Hybrid>>`
   --> $RUST/core/src/cell.rs
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, Hybrid>>`
-  --> src/mem/local.rs
+note: required because it appears within the type `rarena_allocator::arena::local::LocalCell<rarena_allocator::arena::local::inner::LocalInner<'static, Hybrid>>`
+  --> src/arena/local.rs
    |
    | pub(crate) struct LocalCell<A: Backend> {
    |                   ^^^^^^^^^
 note: required because it appears within the type `LocalArena<'static>`
-  --> src/mem/local.rs
+  --> src/arena/local.rs
    |
    | pub struct LocalArena<'a, C: Config = Hybrid> {
    |            ^^^^^^^^^^
@@ -163,20 +163,20 @@ note: required by a bound in `send`
 10 | fn send<T: Send>() {}
    |            ^^^^ required by this bound in `send`
 
-error[E0277]: `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, Hybrid>>` cannot be shared between threads safely
+error[E0277]: `UnsafeCell<rarena_allocator::arena::local::inner::LocalInner<'static, Hybrid>>` cannot be shared between threads safely
   --> tests/ui/local_not_send_sync.rs:15:10
    |
 15 |   sync::<LocalHybridArena<'static>>();
-   |          ^^^^^^^^^^^^^^^^^^^^^^^^^ `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, Hybrid>>` cannot be shared between threads safely
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^ `UnsafeCell<rarena_allocator::arena::local::inner::LocalInner<'static, Hybrid>>` cannot be shared between threads safely
    |
-   = help: within `LocalArena<'static>`, the trait `Sync` is not implemented for `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, Hybrid>>`
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, Hybrid>>`
-  --> src/mem/local.rs
+   = help: within `LocalArena<'static>`, the trait `Sync` is not implemented for `UnsafeCell<rarena_allocator::arena::local::inner::LocalInner<'static, Hybrid>>`
+note: required because it appears within the type `rarena_allocator::arena::local::LocalCell<rarena_allocator::arena::local::inner::LocalInner<'static, Hybrid>>`
+  --> src/arena/local.rs
    |
    | pub(crate) struct LocalCell<A: Backend> {
    |                   ^^^^^^^^^
 note: required because it appears within the type `LocalArena<'static>`
-  --> src/mem/local.rs
+  --> src/arena/local.rs
    |
    | pub struct LocalArena<'a, C: Config = Hybrid> {
    |            ^^^^^^^^^^
@@ -194,13 +194,13 @@ error[E0277]: `Cell<usize>` cannot be shared between threads safely
    |
    = help: within `LocalArena<'static>`, the trait `Sync` is not implemented for `Cell<usize>`
    = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicUsize` instead
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, Hybrid>>`
-  --> src/mem/local.rs
+note: required because it appears within the type `rarena_allocator::arena::local::LocalCell<rarena_allocator::arena::local::inner::LocalInner<'static, Hybrid>>`
+  --> src/arena/local.rs
    |
    | pub(crate) struct LocalCell<A: Backend> {
    |                   ^^^^^^^^^
 note: required because it appears within the type `LocalArena<'static>`
-  --> src/mem/local.rs
+  --> src/arena/local.rs
    |
    | pub struct LocalArena<'a, C: Config = Hybrid> {
    |            ^^^^^^^^^^
@@ -220,7 +220,7 @@ error[E0277]: `*mut ()` cannot be shared between threads safely
 note: required because it appears within the type `PhantomData<*mut ()>`
   --> $RUST/core/src/marker.rs
 note: required because it appears within the type `LocalArena<'static>`
-  --> src/mem/local.rs
+  --> src/arena/local.rs
    |
    | pub struct LocalArena<'a, C: Config = Hybrid> {
    |            ^^^^^^^^^^
@@ -230,26 +230,26 @@ note: required by a bound in `sync`
 11 | fn sync<T: Sync>() {}
    |            ^^^^ required by this bound in `sync`
 
-error[E0277]: `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, Hybrid>>` cannot be shared between threads safely
+error[E0277]: `UnsafeCell<rarena_allocator::arena::local::inner::LocalInner<'static, Hybrid>>` cannot be shared between threads safely
   --> tests/ui/local_not_send_sync.rs:16:10
    |
 16 |   send::<EpochView<&LocalHybridArena<'static>>>();
-   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, Hybrid>>` cannot be shared between threads safely
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `UnsafeCell<rarena_allocator::arena::local::inner::LocalInner<'static, Hybrid>>` cannot be shared between threads safely
    |
-   = help: within `LocalArena<'static>`, the trait `Sync` is not implemented for `UnsafeCell<rarena_allocator::mem::local::inner::LocalInner<'static, Hybrid>>`
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, Hybrid>>`
-  --> src/mem/local.rs
+   = help: within `LocalArena<'static>`, the trait `Sync` is not implemented for `UnsafeCell<rarena_allocator::arena::local::inner::LocalInner<'static, Hybrid>>`
+note: required because it appears within the type `rarena_allocator::arena::local::LocalCell<rarena_allocator::arena::local::inner::LocalInner<'static, Hybrid>>`
+  --> src/arena/local.rs
    |
    | pub(crate) struct LocalCell<A: Backend> {
    |                   ^^^^^^^^^
 note: required because it appears within the type `LocalArena<'static>`
-  --> src/mem/local.rs
+  --> src/arena/local.rs
    |
    | pub struct LocalArena<'a, C: Config = Hybrid> {
    |            ^^^^^^^^^^
    = note: required for `&LocalArena<'static>` to implement `Send`
 note: required because it appears within the type `EpochView<&LocalArena<'static>>`
-  --> src/mem/view.rs
+  --> src/arena/view.rs
    |
    | pub struct EpochView<A>(A);
    |            ^^^^^^^^^
@@ -267,19 +267,19 @@ error[E0277]: `Cell<usize>` cannot be shared between threads safely
    |
    = help: within `LocalArena<'static>`, the trait `Sync` is not implemented for `Cell<usize>`
    = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicUsize` instead
-note: required because it appears within the type `rarena_allocator::mem::local::LocalCell<rarena_allocator::mem::local::inner::LocalInner<'static, Hybrid>>`
-  --> src/mem/local.rs
+note: required because it appears within the type `rarena_allocator::arena::local::LocalCell<rarena_allocator::arena::local::inner::LocalInner<'static, Hybrid>>`
+  --> src/arena/local.rs
    |
    | pub(crate) struct LocalCell<A: Backend> {
    |                   ^^^^^^^^^
 note: required because it appears within the type `LocalArena<'static>`
-  --> src/mem/local.rs
+  --> src/arena/local.rs
    |
    | pub struct LocalArena<'a, C: Config = Hybrid> {
    |            ^^^^^^^^^^
    = note: required for `&LocalArena<'static>` to implement `Send`
 note: required because it appears within the type `EpochView<&LocalArena<'static>>`
-  --> src/mem/view.rs
+  --> src/arena/view.rs
    |
    | pub struct EpochView<A>(A);
    |            ^^^^^^^^^
@@ -299,13 +299,13 @@ error[E0277]: `*mut ()` cannot be shared between threads safely
 note: required because it appears within the type `PhantomData<*mut ()>`
   --> $RUST/core/src/marker.rs
 note: required because it appears within the type `LocalArena<'static>`
-  --> src/mem/local.rs
+  --> src/arena/local.rs
    |
    | pub struct LocalArena<'a, C: Config = Hybrid> {
    |            ^^^^^^^^^^
    = note: required for `&LocalArena<'static>` to implement `Send`
 note: required because it appears within the type `EpochView<&LocalArena<'static>>`
-  --> src/mem/view.rs
+  --> src/arena/view.rs
    |
    | pub struct EpochView<A>(A);
    |            ^^^^^^^^^
@@ -372,12 +372,12 @@ note: required because it appears within the type `Scratch`
  8 | thread_local_arena! { struct Scratch: Hybrid; }
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this field
 note: required because it appears within the type `Behind<Scratch>`
-  --> src/mem/handle.rs
+  --> src/arena/handle.rs
    |
    | pub struct Behind<H>(H);
    |            ^^^^^^
 note: required because it appears within the type `EpochView<Behind<Scratch>>`
-  --> src/mem/view.rs
+  --> src/arena/view.rs
    |
    | pub struct EpochView<A>(A);
    |            ^^^^^^^^^

@@ -6,20 +6,20 @@ error[E0046]: not all trait items implemented, missing: `allocate_epoch`, `deall
   |
   = help: implement the missing item: `fn allocate_epoch(&self, _: std::alloc::Layout, _: bool) -> Result<NonNull<[u8]>, std::alloc::AllocError> { todo!() }`
   = help: implement the missing item: `unsafe fn deallocate_epoch(&self, _: NonNull<u8>, _: std::alloc::Layout) { todo!() }`
-  = help: implement the missing item: `unsafe fn resize_epoch(&self, _: NonNull<u8>, _: std::alloc::Layout, _: std::alloc::Layout, _: rarena_allocator::mem::local::Resize) -> Result<NonNull<[u8]>, std::alloc::AllocError> { todo!() }`
+  = help: implement the missing item: `unsafe fn resize_epoch(&self, _: NonNull<u8>, _: std::alloc::Layout, _: std::alloc::Layout, _: rarena_allocator::arena::local::Resize) -> Result<NonNull<[u8]>, std::alloc::AllocError> { todo!() }`
 
-error[E0277]: the trait bound `Mine: rarena_allocator::mem::sealed::Sealed` is not satisfied
+error[E0277]: the trait bound `Mine: rarena_allocator::arena::sealed::Sealed` is not satisfied
  --> tests/ui/sealed_epoch_access.rs:7:22
   |
 7 | impl EpochAccess for Mine {}
   |                      ^^^^ unsatisfied trait bound
   |
-help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `Mine`
+help: the trait `rarena_allocator::arena::sealed::Sealed` is not implemented for `Mine`
  --> tests/ui/sealed_epoch_access.rs:5:1
   |
 5 | struct Mine;
   | ^^^^^^^^^^^
-  = help: the following other types implement trait `rarena_allocator::mem::sealed::Sealed`:
+  = help: the following other types implement trait `rarena_allocator::arena::sealed::Sealed`:
             &A
             Arc<A>
             Behind<H>
@@ -30,18 +30,18 @@ help: the trait `rarena_allocator::mem::sealed::Sealed` is not implemented for `
             Hybrid<P>
           and $N others
 note: required by a bound in `EpochAccess`
- --> src/mem/view.rs
+ --> src/arena/view.rs
   |
   | pub trait EpochAccess: sealed::Sealed {
   |                        ^^^^^^^^^^^^^^ required by this bound in `EpochAccess`
-  = note: `EpochAccess` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::mem::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+  = note: `EpochAccess` is a "sealed trait", because to implement it you also need to implement `rarena_allocator::arena::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
   = help: the following types implement the trait:
-            rarena_allocator::mem::FullTlsf
-            rarena_allocator::mem::CompactTlsf
-            rarena_allocator::mem::Slab
-            rarena_allocator::mem::Tlsf<P>
-            rarena_allocator::mem::Epoch
-            rarena_allocator::mem::SlabTlsf<P>
-            rarena_allocator::mem::TlsfEpoch<P>
-            rarena_allocator::mem::SlabEpoch
+            rarena_allocator::arena::FullTlsf
+            rarena_allocator::arena::CompactTlsf
+            rarena_allocator::arena::Slab
+            rarena_allocator::arena::Tlsf<P>
+            rarena_allocator::arena::Epoch
+            rarena_allocator::arena::SlabTlsf<P>
+            rarena_allocator::arena::TlsfEpoch<P>
+            rarena_allocator::arena::SlabEpoch
           and $N others

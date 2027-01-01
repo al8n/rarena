@@ -10,13 +10,13 @@ mod unit {
     unpack_presence_gen, unpack_presence_state, unpack_presence_wrap_epoch,
   };
   #[cfg(feature = "std")]
-  use crate::mem::{
-    BackingKind, MemoryOptions, PurgeMode, Slab, SyncArena, Tlsf, TlsfOptions, test_config::Pages4K,
+  use crate::arena::{
+    Arena, BackingKind, MemoryOptions, PurgeMode, Slab, Tlsf, TlsfOptions, test_config::Pages4K,
   };
-  use crate::mem::{
+  use crate::arena::{
     error::{BadOption, OsError},
     math::{MAX_GRANULES, granule_size},
-    options::{Options, SyncOptions},
+    options::{ArenaOptions, SyncOptions},
     stats::SyncStats,
   };
   #[cfg(feature = "std")]
@@ -151,25 +151,25 @@ mod unit {
     assert_eq!(ZERO_STATS.huge_live_allocs(), 3);
 
     assert_eq!(
-      Options::new()
+      ArenaOptions::new()
         .with_sync(SyncOptions::new().with_max_shards(0))
         .validate_sync(),
       Err(InitError::InvalidOption(BadOption::new("sync.max_shards")))
     );
     assert_eq!(
-      Options::new()
+      ArenaOptions::new()
         .with_sync(SyncOptions::new().with_max_shards(SyncOptions::MAX_SHARDS + 1))
         .validate_sync(),
       Err(InitError::InvalidOption(BadOption::new("sync.max_shards")))
     );
     assert!(
-      Options::new()
+      ArenaOptions::new()
         .with_sync(SyncOptions::new().with_max_shards(1))
         .validate_sync()
         .is_ok()
     );
     assert!(
-      Options::new()
+      ArenaOptions::new()
         .with_sync(SyncOptions::new().with_max_shards(SyncOptions::MAX_SHARDS))
         .validate_sync()
         .is_ok()
@@ -232,7 +232,7 @@ mod unit {
   #[cfg(feature = "std")]
   #[test]
   fn purge_with_advisor_skips_live_granules_and_conserves_bytes() {
-    let opts = Options::new()
+    let opts = ArenaOptions::new()
       .with_memory(
         MemoryOptions::new()
           .with_backing(BackingKind::AlignedHeap)
@@ -245,7 +245,7 @@ mod unit {
       )
       .with_sync(SyncOptions::new().with_max_shards(2));
 
-    let arena = SyncArena::<Pages4K<Tlsf>>::try_new(opts).unwrap();
+    let arena = Arena::<Pages4K<Tlsf>>::try_new(opts).unwrap();
     let l_huge = Layout::from_size_align(4096, 4096).unwrap();
     let l_small = Layout::from_size_align(128, 16).unwrap();
 
@@ -286,12 +286,12 @@ mod unit {
   #[cfg(feature = "std")]
   #[test]
   fn a_shard_that_was_given_up_is_looked_at_once() {
-    let opts = Options::new().with_memory(
+    let opts = ArenaOptions::new().with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AlignedHeap)
         .with_virtual_capacity(16 << 12),
     );
-    let arena = SyncArena::<Pages4K<Slab>>::try_new(opts).unwrap();
+    let arena = Arena::<Pages4K<Slab>>::try_new(opts).unwrap();
     let layout = Layout::from_size_align(64, 8).unwrap();
     assert!(!arena.cell.flush_abandoned_drawers_once());
     for _ in 0..2 {
@@ -318,14 +318,14 @@ mod unit {
   #[cfg(feature = "std")]
   #[test]
   fn pages_share_no_pair_of_cache_lines_before_they_have_to() {
-    let opts = Options::new()
+    let opts = ArenaOptions::new()
       .with_memory(
         MemoryOptions::new()
           .with_backing(BackingKind::AlignedHeap)
           .with_virtual_capacity(if cfg!(miri) { 24 << 12 } else { 256 << 12 }),
       )
       .with_sync(SyncOptions::new().with_thread_cache(false));
-    let arena = SyncArena::<Pages4K<Slab>>::try_new(opts).unwrap();
+    let arena = Arena::<Pages4K<Slab>>::try_new(opts).unwrap();
     let free = || arena.stats().pool().free_granules() as usize;
     let descriptors = || -> BTreeSet<usize> {
       let shards = arena.cell.shards.as_slice().iter();
@@ -383,9 +383,9 @@ mod loom_models {
     pool::{AtomicBool, AtomicPtr, AtomicUsize},
     pop_remote, push_remote, push_remote_chain, tls_binding,
   };
-  use crate::mem::{
-    BackingKind, Config, Epoch, EpochOptions, MemoryOptions, Options, PurgeMode, Slab, SlabOptions,
-    SyncArena, SyncOptions, Tlsf, TlsfOptions,
+  use crate::arena::{
+    Arena, ArenaOptions, BackingKind, Config, Epoch, EpochOptions, MemoryOptions, PurgeMode, Slab,
+    SlabOptions, SyncOptions, Tlsf, TlsfOptions,
     stats::NoMetricsStorage,
     test_config::{Detailed, Pages4K, Reuse},
   };
@@ -406,7 +406,7 @@ mod loom_models {
   }
 
   /// Every other owner is gone.
-  fn destroy<C: Config>(arena: Arc<SyncArena<'static, C>>) {
+  fn destroy<C: Config>(arena: Arc<Arena<'static, C>>) {
     let Ok(arena) = Arc::try_unwrap(arena) else {
       panic!("somebody else has the arena");
     };
@@ -604,7 +604,7 @@ mod loom_models {
   #[test]
   fn loom_l2_shard_abandon_adopt_reap_and_peek_only_free() {
     check(|| {
-      let opts = Options::new()
+      let opts = ArenaOptions::new()
         .with_memory(
           MemoryOptions::new()
             .with_backing(BackingKind::AlignedHeap)
@@ -613,7 +613,7 @@ mod loom_models {
         .with_slab(SlabOptions::new().with_empty_page_cache_limit(1))
         .with_sync(SyncOptions::new().with_max_shards(1));
 
-      let handle = Arc::new(SyncArena::<Pages4K<Slab>>::try_new(opts).unwrap());
+      let handle = Arc::new(Arena::<Pages4K<Slab>>::try_new(opts).unwrap());
       let handoff = Arc::new(AtomicPtr::new(ptr::null_mut()));
       let layout = Layout::from_size_align(64, 8).unwrap();
 
@@ -670,7 +670,7 @@ mod loom_models {
   #[test]
   fn loom_l2b_idle_producer_purge_reclaims_remote_free() {
     check(|| {
-      let opts = Options::new()
+      let opts = ArenaOptions::new()
         .with_memory(
           MemoryOptions::new()
             .with_backing(BackingKind::AlignedHeap)
@@ -683,7 +683,7 @@ mod loom_models {
             .with_thread_cache(false),
         );
 
-      let handle = Arc::new(SyncArena::<Pages4K<Slab>>::try_new(opts).unwrap());
+      let handle = Arc::new(Arena::<Pages4K<Slab>>::try_new(opts).unwrap());
       let handoff = Arc::new(AtomicPtr::new(ptr::null_mut()));
       let release_producer = Arc::new(AtomicBool::new(false));
       let layout = Layout::from_size_align(64, 8).unwrap();
@@ -728,7 +728,7 @@ mod loom_models {
   fn loom_l3_pagemap_publication_and_gen_wraparound() {
     // Part A: wraparound `gen = 2 -> 1`, `wrap_epoch = 0 -> 1` rejects stale pre-wrap CAS.
     check(|| {
-      let opts = Options::new()
+      let opts = ArenaOptions::new()
         .with_memory(
           MemoryOptions::new()
             .with_backing(BackingKind::AlignedHeap)
@@ -736,7 +736,7 @@ mod loom_models {
         )
         .with_sync(SyncOptions::new().with_max_shards(1));
 
-      let arena = SyncArena::<Pages4K<Slab>>::try_new(opts).unwrap();
+      let arena = Arena::<Pages4K<Slab>>::try_new(opts).unwrap();
       arena.cell.presence.set_wrap_limits_for_test(2, 1);
       arena.cell.presence.state(0).unwrap().store(
         pack_presence_word(SHARD_STATE_ABANDONED, 2, 0),
@@ -776,7 +776,7 @@ mod loom_models {
 
     // Part B: terminal Exhausted transition falls back cleanly to OVERFLOW_SHARD without deadlock.
     check(|| {
-      let opts = Options::new()
+      let opts = ArenaOptions::new()
         .with_memory(
           MemoryOptions::new()
             .with_backing(BackingKind::AlignedHeap)
@@ -784,7 +784,7 @@ mod loom_models {
         )
         .with_sync(SyncOptions::new().with_max_shards(1));
 
-      let arena = SyncArena::<Pages4K<Slab>>::try_new(opts).unwrap();
+      let arena = Arena::<Pages4K<Slab>>::try_new(opts).unwrap();
       arena.cell.presence.set_wrap_limits_for_test(1, 0);
       let handle = Arc::new(arena);
       let handoff = Arc::new(AtomicPtr::new(ptr::null_mut()));
@@ -826,7 +826,7 @@ mod loom_models {
   #[test]
   fn loom_l4_epoch_counter_remote_free_and_auto_reset() {
     check(|| {
-      let opts = Options::new()
+      let opts = ArenaOptions::new()
         .with_memory(
           MemoryOptions::new()
             .with_backing(BackingKind::AlignedHeap)
@@ -836,7 +836,7 @@ mod loom_models {
         .with_epoch(EpochOptions::new().with_chunk_size(4096))
         .with_sync(SyncOptions::new().with_max_shards(2));
 
-      let handle = Arc::new(SyncArena::<Detailed<Pages4K<Epoch>>>::try_new(opts).unwrap());
+      let handle = Arc::new(Arena::<Detailed<Pages4K<Epoch>>>::try_new(opts).unwrap());
       let handoff_small = Arc::new(AtomicPtr::new(ptr::null_mut()));
       let handoff_over = Arc::new(AtomicPtr::new(ptr::null_mut()));
       let l1 = Layout::from_size_align(1, 1).unwrap();
@@ -906,7 +906,7 @@ mod loom_models {
   #[test]
   fn loom_l5a_purge_release_physical_vs_foreign_free_and_huge_resize() {
     check(|| {
-      let opts = Options::new()
+      let opts = ArenaOptions::new()
         .with_memory(
           MemoryOptions::new()
             .with_backing(BackingKind::AlignedHeap)
@@ -919,7 +919,7 @@ mod loom_models {
         )
         .with_sync(SyncOptions::new().with_max_shards(2));
 
-      let handle = Arc::new(SyncArena::<Pages4K<Tlsf>>::try_new(opts).unwrap());
+      let handle = Arc::new(Arena::<Pages4K<Tlsf>>::try_new(opts).unwrap());
       let l4k = Layout::from_size_align(4096, 4096).unwrap();
       let l8k = Layout::from_size_align(8192, 4096).unwrap();
       let l64 = Layout::from_size_align(64, 16).unwrap();
@@ -973,7 +973,7 @@ mod loom_models {
   #[test]
   fn loom_l5b_coalesced_scavenge_prevents_spurious_oom() {
     check(|| {
-      let opts = Options::new()
+      let opts = ArenaOptions::new()
         .with_memory(
           MemoryOptions::new()
             .with_backing(BackingKind::AlignedHeap)
@@ -987,7 +987,7 @@ mod loom_models {
             .with_scavenge_on_oom(true),
         );
 
-      let handle = Arc::new(SyncArena::<Pages4K<Slab>>::try_new(opts).unwrap());
+      let handle = Arc::new(Arena::<Pages4K<Slab>>::try_new(opts).unwrap());
       let l64 = Layout::from_size_align(64, 8).unwrap();
       let l256 = Layout::from_size_align(256, 8).unwrap();
       let l512 = Layout::from_size_align(512, 8).unwrap();
@@ -1033,7 +1033,7 @@ mod loom_models {
   const L64: Layout = Layout::new::<[u64; 8]>();
   const L256: Layout = Layout::new::<[u64; 32]>();
 
-  type Handle<C> = Arc<SyncArena<'static, C>>;
+  type Handle<C> = Arc<Arena<'static, C>>;
 
   /// The arena has one granule, and `f` gets the block that takes it. Meanwhile another thread makes a
   /// pass over all shards, for nothing if it comes too early.
@@ -1041,11 +1041,11 @@ mod loom_models {
   /// The block lies in the shard of the thread that calls `f`. Every other thread uses the overflow
   /// shard.
   fn during_a_pass<C: Config>(
-    make: fn(Options) -> Handle<C>,
+    make: fn(ArenaOptions) -> Handle<C>,
     f: impl Fn(&Handle<C>, SendPtr) + Sync + Send + 'static,
   ) {
     check(move || {
-      let opts = Options::new()
+      let opts = ArenaOptions::new()
         .with_memory(
           MemoryOptions::new()
             .with_backing(BackingKind::AlignedHeap)
@@ -1068,12 +1068,12 @@ mod loom_models {
     });
   }
 
-  fn slab_handle(opts: Options) -> Handle<Pages4K<Slab>> {
-    Arc::new(SyncArena::try_new(opts).unwrap())
+  fn slab_handle(opts: ArenaOptions) -> Handle<Pages4K<Slab>> {
+    Arc::new(Arena::try_new(opts).unwrap())
   }
 
-  fn epoch_handle(opts: Options) -> Handle<Pages4K<Epoch>> {
-    Arc::new(SyncArena::try_new(opts).unwrap())
+  fn epoch_handle(opts: ArenaOptions) -> Handle<Pages4K<Epoch>> {
+    Arc::new(Arena::try_new(opts).unwrap())
   }
 
   /// Gives back the block that takes the only granule.
@@ -1137,7 +1137,7 @@ mod loom_models {
     /// The neighbour is freed by the thread that has the shard, or by one more that has not.
     fn model(by_the_owner: bool) {
       check(move || {
-        let opts = Options::new()
+        let opts = ArenaOptions::new()
           .with_memory(
             MemoryOptions::new()
               .with_backing(BackingKind::AlignedHeap)
@@ -1149,7 +1149,7 @@ mod loom_models {
               .with_huge_direct_threshold(4096),
           )
           .with_sync(SyncOptions::new().with_max_shards(1));
-        let handle: Handle<Pages4K<Tlsf>> = Arc::new(SyncArena::try_new(opts).unwrap());
+        let handle: Handle<Pages4K<Tlsf>> = Arc::new(Arena::try_new(opts).unwrap());
         let block = SendPtr(handle.allocate(SMALL).unwrap().cast());
         let neighbour = SendPtr(handle.allocate(LARGE).unwrap().cast());
         // SAFETY: The block is new, and has as many words as its layout.
@@ -1299,7 +1299,7 @@ mod loom_models {
   #[test]
   fn loom_l6a_try_reset_epochs_ascending_barrier() {
     check(|| {
-      let opts = Options::new()
+      let opts = ArenaOptions::new()
         .with_memory(
           MemoryOptions::new()
             .with_backing(BackingKind::AlignedHeap)
@@ -1308,8 +1308,7 @@ mod loom_models {
         .with_epoch(EpochOptions::new().with_chunk_size(4096))
         .with_sync(SyncOptions::new().with_max_shards(2));
 
-      let handle =
-        Arc::new(SyncArena::<Reuse<Pages4K<Epoch>, true, false>>::try_new(opts).unwrap());
+      let handle = Arc::new(Arena::<Reuse<Pages4K<Epoch>, true, false>>::try_new(opts).unwrap());
       let phase = Arc::new(AtomicUsize::new(0)); // 0 = before alloc, 1 = live, 2 = freed.
       let layout = Layout::from_size_align(16, 8).unwrap();
 
@@ -1354,7 +1353,7 @@ mod loom_models {
   /// An arena with so many granules for its pages. An eighth of one granule pays for four blocks of 64 bytes in a
   /// drawer.
   fn with_drawers(granules: usize, max_shards: u16) -> Handle<Pages4K<Slab>> {
-    let opts = Options::new()
+    let opts = ArenaOptions::new()
       .with_memory(
         MemoryOptions::new()
           .with_backing(BackingKind::AlignedHeap)
@@ -1459,7 +1458,7 @@ mod loom_models {
   /// Someone writes to the drawers of a shard and gives it up with this order. This thread takes a block meanwhile.
   fn give_up(order: Ordering) {
     check(move || {
-      let opts = Options::new()
+      let opts = ArenaOptions::new()
         .with_memory(
           MemoryOptions::new()
             .with_backing(BackingKind::AlignedHeap)
@@ -1467,9 +1466,9 @@ mod loom_models {
         )
         .with_sync(SyncOptions::new().with_max_shards(1));
       // A model that fails drops nothing, so nobody owns the arena until the end.
-      let ptr = Box::into_raw(Box::new(SyncArena::<Pages4K<Slab>>::try_new(opts).unwrap()));
+      let ptr = Box::into_raw(Box::new(Arena::<Pages4K<Slab>>::try_new(opts).unwrap()));
       // SAFETY: It lives until both threads are done with it.
-      let arena: &'static SyncArena<'static, Pages4K<Slab>> = unsafe { &*ptr };
+      let arena: &'static Arena<'static, Pages4K<Slab>> = unsafe { &*ptr };
       let state = arena.cell.presence.state(0).unwrap();
       let [active, abandoned] =
         [SHARD_STATE_ACTIVE, SHARD_STATE_ABANDONED].map(|state| pack_presence_word(state, 1, 0));

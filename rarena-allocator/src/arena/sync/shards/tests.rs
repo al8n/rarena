@@ -24,7 +24,7 @@ impl<C: Config> SyncSlabShard<C> {
   /// Checks the lists of the shard and the bits of each page, and returns the pages.
   ///
   /// `at_hand` has the addresses of all blocks that lie in drawers. For their pages, they are used slots.
-  pub(in crate::mem::sync) fn verify_invariants(&self, at_hand: &BTreeSet<usize>) -> Vec<Page> {
+  pub(in crate::arena::sync) fn verify_invariants(&self, at_hand: &BTreeSet<usize>) -> Vec<Page> {
     let mut pages: Vec<Page> = Vec::new();
     let mut used = 0;
     for class in 0..MAX_SLAB_CLASSES {
