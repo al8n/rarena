@@ -14,8 +14,8 @@ crate root, with supporting items in `arena` and `segment`:
 
 `segment`, BREAKING CHANGES
 
-- The module stands behind the feature `segment`, which is not on by default. `Segment` is
-  `Segment` (and `segment::Segment`), `LocalSegment` is `LocalSegment`, `AnySegment` is
+- The module stands behind the feature `segment`, which is not on by default. `offset::sync::Arena` is
+  `Segment` (and `segment::Segment`), `offset::unsync::Arena` is `LocalSegment`, `offset::Allocator` is
   `AnySegment`, `OffsetStats` is `SegmentStats`, `ArenaPosition` is `Position`, and
   `emit_offset_stats` is `emit_segment_stats`. `memmap` needs `segment` and `std`, and turns neither of them on.
 - `Segment` and `LocalSegment` have a lifetime, which is how long their memory is there. Every

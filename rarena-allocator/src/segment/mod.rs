@@ -1,17 +1,17 @@
 //! Offset-addressed lock-free and single-threaded arena allocators with persistence support.
 //!
-//! Threads share a [`Segment`], and an [`LocalSegment`] is for one thread. [`SegmentOptions`] make
+//! Threads share a [`Segment`], and a [`LocalSegment`] is for one thread. [`SegmentOptions`] make
 //! either, in one of these places:
 //!
-//! | Memory     | Constructor                                                    | What it is                                       |
-//! |------------|----------------------------------------------------------------|--------------------------------------------------|
-//! | The heap   | [`SegmentOptions::alloc`]                                             | One block of the global allocator                |
-//! | The system | `SegmentOptions::map_anon`                                            | An anonymous memory map                          |
-//! | A file     | `SegmentOptions::map_mut`, `map`, `map_copy` and `map_copy_read_only` | A map of the file, which can be opened again     |
-//! | Yours      | [`SegmentOptions::in_slice`]                                          | A slice of any lifetime, which the arena borrows |
+//! | Memory     | Constructor                                                               | What it is                                       |
+//! |------------|---------------------------------------------------------------------------|--------------------------------------------------|
+//! | The heap   | [`SegmentOptions::alloc`]                                                 | One block of the global allocator                |
+//! | The system | `SegmentOptions::map_anon`                                                | An anonymous memory map                          |
+//! | A file     | `SegmentOptions::map_mut`, `map`, `map_copy` and `map_copy_read_only`     | A map of the file, which can be opened again     |
+//! | Yours      | [`SegmentOptions::in_slice`]                                              | A slice of any lifetime, which the arena borrows |
 //!
 //! The lifetime of an arena says how long its memory is there. The first three have memory of their
-//! own, so they are an `Segment<'static>`.
+//! own, so they are a `Segment<'static>`.
 
 mod allocator;
 mod bytes;

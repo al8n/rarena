@@ -26,7 +26,7 @@ Arenas in memory that are allocators, and lock-free arenas that can live in a fi
 
 ## `arena`: Arenas That Are Allocators
 
-`LocalArena` is for one thread, and threads share a `Arena`. Both take one region of memory from the system, from the global allocator or from you, and hand out blocks from nothing else.
+`LocalArena` is for one thread, and threads share an `Arena`. Both take one region of memory from the system, from the global allocator or from you, and hand out blocks from nothing else.
 
 ```rust
 use std::sync::Arc;
@@ -52,7 +52,7 @@ An arena has up to three engines over the same memory. The seven combinations ar
 | `Tlsf`  | Blocks of any size, each of which is freed on its own                           |
 | `Epoch` | Blocks that go at about the same time. `arena.epoch()` is the way to this engine |
 
-- **Blocks at hand**: a `LocalArena` keeps up to 64 freed blocks of each size class, and the next allocations of the class take them. They go back to their pages before the arena refuses anything, and `SlabStats` counts them. In a `Arena` each thread has its own, so most of its blocks take no lock, and those of other threads go back to them many at a time. There, **a block can be refused although memory is free**: a thread that sleeps keeps what it has at hand. `SyncOptions::thread_cache` tells more, and turns it off.
+- **Blocks at hand**: a `LocalArena` keeps up to 64 freed blocks of each size class, and the next allocations of the class take them. They go back to their pages before the arena refuses anything, and `SlabStats` counts them. In an `Arena` each thread has its own, so most of its blocks take no lock, and those of other threads go back to them many at a time. There, **a block can be refused although memory is free**: a thread that sleeps keeps what it has at hand. `SyncOptions::thread_cache` tells more, and turns it off.
 - **`Config`** is where a type of yours fixes the size classes, the length of a granule, the metrics, and whether a full arena asks the global allocator.
 - **`ArenaOptions`** say the rest when an arena is made: capacity, huge pages, `mlock`, and the limits of each engine. `ArenaOptions::strict` is for an arena that never waits for memory later, and `footprint` tells beforehand how much memory one takes.
 - **`thread_local_arena!`** and **`static_arena!`** make an allocator without a size, for collections that should not carry a pointer.
