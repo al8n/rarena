@@ -174,7 +174,7 @@ pub(crate) struct DrawerLayout {
 }
 
 impl DrawerLayout {
-  const MOST: u32 = 64;
+  const MOST: u32 = 256;
 
   /// Puts both behind the other tables, which end at `tables`, and returns the new end.
   ///
