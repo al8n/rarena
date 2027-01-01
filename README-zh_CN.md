@@ -23,8 +23,8 @@
 
 `rarena` 提供两类 arena，各由一个 feature 开启：
 
-- **`mem`**（默认开启）：实现 `core::alloc::Allocator` 的内存 arena。`Box`、`Vec` 以及所有接受分配器的集合都可以放进 arena。有单线程的版本，也有多线程共享的版本。
-- **`offset`**：无锁 arena，内存块以偏移量而不是地址标识。底层内存可以是映射的文件，进程重启后能够重新打开。
+- **`arena`**（默认开启）：实现 `core::alloc::Allocator` 的内存 arena。`Box`、`Vec` 以及所有接受分配器的集合都可以放进 arena。有单线程的版本，也有多线程共享的版本。
+- **`segment`**：无锁 arena，内存块以偏移量而不是地址标识。底层内存可以是映射的文件，进程重启后能够重新打开。
 
 两者都在 CI 中经过 Miri、Loom 与各种 sanitizer 的检查。
 
@@ -39,27 +39,27 @@
 
 ```rust
 use std::sync::Arc;
-use rarena::mem::{LocalHybridArena, Options, SyncHybridArena};
+use rarena::{ArenaOptions, HybridArena, LocalHybridArena};
 
 // 64 MiB 的地址空间，只有真正用到的部分才占用物理内存。
-let arena = LocalHybridArena::try_new(Options::new()).unwrap();
+let arena = LocalHybridArena::try_new(ArenaOptions::new()).unwrap();
 let mut names = Vec::new_in(&arena);
 names.push("in the arena");
 
 // arena 的 `Arc` 同样是分配器，因此内存块可以交给其他线程。
-let shared = Arc::new(SyncHybridArena::try_new(Options::new()).unwrap());
+let shared = Arc::new(HybridArena::try_new(ArenaOptions::new()).unwrap());
 let page = Box::new_in([0u8; 4096], shared.clone());
 std::thread::spawn(move || drop(page)).join().unwrap();
 ```
 
-开启 `offset` 之后：
+开启 `segment` 之后：
 
 ```rust
-use rarena::offset::{Allocator, Options, sync::Arena};
+use rarena::{Segment, SegmentOptions, segment::AnySegment};
 
-let arena = Options::new()
+let arena = SegmentOptions::new()
     .with_capacity(1024 * 1024)
-    .alloc::<Arena>()
+    .alloc::<Segment>()
     .unwrap();
 
 let mut record = arena.alloc_uninit(5).unwrap();
@@ -81,33 +81,14 @@ rarena = "0.7"
 |------------------|------|-----------------------------------------------------------|
 | `std`            | 是   | 标准库，与 `alloc` 相互独立                               |
 | `alloc`          | 否   | `no_std`，使用 `alloc` crate                              |
-| `mem`            | 是   | 实现 `core::alloc::Allocator` 的内存 arena                |
-| `offset`         | 否   | 以偏移量寻址的无锁 arena                                  |
-| `memmap`         | 否   | 基于文件映射或匿名映射的 `offset` arena，需要 `std`       |
-| `allocator_api2` | 否   | 为 `offset` arena 实现 `allocator-api2` 的 trait          |
-| `serde`          | 否   | 序列化 `mem` 的选项、统计与诊断数据                       |
+| `arena`            | 是   | 实现 `core::alloc::Allocator` 的内存 arena                |
+| `segment`         | 否   | 以偏移量寻址的无锁 arena                                  |
+| `memmap`         | 否   | 基于文件映射或匿名映射的 `segment` arena，需要 `std`       |
+| `allocator_api2` | 否   | 为 `segment` arena 实现 `allocator-api2` 的 trait          |
+| `serde`          | 否   | 序列化 `arena` 的选项、统计与诊断数据                       |
 | `tracing`        | 否   | 提供把统计数据输出为 `tracing` 事件的函数，由调用者触发   |
 
-`mem` 的各个引擎，以及 `offset` 的文件格式和空闲链表，见 [`rarena-allocator` 的 README](rarena-allocator/README.md)。
-
-## 示例
-
-可运行的示例位于 [`rarena/examples/`](rarena/examples/)：
-
-```sh
-# 在单线程和共享 arena 中使用 Vec 与 Box
-cargo run -p rarena --example vec_and_box
-
-# 基于普通栈数组的 arena，无需堆分配
-cargo run -p rarena --no-default-features --features mem --example plain_array
-
-# 写入、关闭并重新打开文件映射的 offset arena
-cargo run -p rarena --features offset,memmap --example file_reopen
-```
-
-## 从 0.6 迁移到 0.7
-
-完整的升级指南见 [`MIGRATING.md`](MIGRATING.md)。
+`arena` 的各个引擎，以及 `segment` 的文件格式和空闲链表，见 [`rarena-allocator` 的 README](rarena-allocator/README.md)。
 
 #### License
 

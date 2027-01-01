@@ -14,7 +14,7 @@ tracing = ["rarena-allocator/tracing"]
 
 [dependencies]
 no-panic = "0.1"
-rarena-allocator = { workspace = true, features = ["std", "mem"] }
+rarena-allocator = { workspace = true, features = ["std", "arena"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rarena_no_panic_lie)'] }

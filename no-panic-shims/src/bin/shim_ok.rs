@@ -7,10 +7,10 @@ use core::{
 #[cfg(not(debug_assertions))]
 use no_panic::no_panic;
 
-use rarena_allocator::mem::{
-  BackingKind, Epoch, EpochOptions, Hybrid, LocalArena, LocalEpochArena, LocalSlabArena,
-  LocalTlsfArena, MemoryOptions, Options, PurgeMode, Slab, SlabEpoch, SlabOptions, SlabTlsf,
-  SyncArena, SyncOptions, Tlsf, TlsfEpoch, TlsfOptions,
+use rarena_allocator::arena::{
+  Arena, ArenaOptions, BackingKind, Epoch, EpochOptions, Hybrid, LocalArena, LocalEpochArena,
+  LocalSlabArena, LocalTlsfArena, MemoryOptions, PurgeMode, Slab, SlabEpoch, SlabOptions, SlabTlsf,
+  SyncOptions, Tlsf, TlsfEpoch, TlsfOptions,
 };
 
 #[path = "../../../rarena-allocator/tests/support/mod.rs"]
@@ -32,7 +32,7 @@ fn exercise_local_external_no_metrics(
   let Ok(l2) = Layout::from_size_align(sz2, align) else {
     return 0;
   };
-  let opts = Options::new().with_epoch(EpochOptions::new().with_chunk_size(4096));
+  let opts = ArenaOptions::new().with_epoch(EpochOptions::new().with_chunk_size(4096));
   let Ok(arena) = LocalArena::<Pages4K<Epoch>>::try_from_slice(buf, opts) else {
     return 0;
   };
@@ -87,7 +87,7 @@ fn exercise_local_external_detailed(
   let Ok(l2) = Layout::from_size_align(sz2, align) else {
     return 0;
   };
-  let opts = Options::new()
+  let opts = ArenaOptions::new()
     .with_memory(MemoryOptions::new().with_zero_on_free(true))
     .with_epoch(EpochOptions::new().with_chunk_size(4096));
   let Ok(arena) =
@@ -131,7 +131,7 @@ fn exercise_local_owned_fallback(sz1: usize, sz2: usize, align: usize) -> usize 
   let Ok(l2) = Layout::from_size_align(sz2, align) else {
     return 0;
   };
-  let opts = Options::new()
+  let opts = ArenaOptions::new()
     .with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AlignedHeap)
@@ -167,7 +167,7 @@ fn exercise_local_mmap(sz1: usize, align: usize) -> usize {
   let Ok(l1) = Layout::from_size_align(sz1, align) else {
     return 0;
   };
-  let opts = Options::new()
+  let opts = ArenaOptions::new()
     .with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AnonymousMmap)
@@ -204,7 +204,7 @@ fn exercise_tlsf_external_no_metrics(
   let Ok(l2) = Layout::from_size_align(sz2, align) else {
     return 0;
   };
-  let Ok(arena) = LocalTlsfArena::try_from_slice(buf, Options::new()) else {
+  let Ok(arena) = LocalTlsfArena::try_from_slice(buf, ArenaOptions::new()) else {
     return 0;
   };
 
@@ -257,7 +257,7 @@ fn exercise_tlsf_external_detailed(
   let Ok(l2) = Layout::from_size_align(sz2, align) else {
     return 0;
   };
-  let opts = Options::new()
+  let opts = ArenaOptions::new()
     .with_memory(MemoryOptions::new().with_zero_on_free(true))
     .with_tlsf(TlsfOptions::new().with_in_place_grow(true));
   let Ok(arena) = LocalArena::<Detailed<Tlsf>>::try_from_slice(buf, opts) else {
@@ -301,7 +301,7 @@ fn exercise_tlsf_owned_fallback(sz1: usize, sz2: usize, align: usize) -> usize {
   let Ok(l2) = Layout::from_size_align(sz2, align) else {
     return 0;
   };
-  let opts = Options::new().with_memory(
+  let opts = ArenaOptions::new().with_memory(
     MemoryOptions::new()
       .with_backing(BackingKind::AlignedHeap)
       .with_virtual_capacity(256 * 1024),
@@ -341,7 +341,7 @@ fn exercise_tlsf_mmap(sz1: usize, align: usize) -> usize {
   let Ok(l1) = Layout::from_size_align(sz1, align) else {
     return 0;
   };
-  let opts = Options::new().with_memory(
+  let opts = ArenaOptions::new().with_memory(
     MemoryOptions::new()
       .with_backing(BackingKind::AnonymousMmap)
       .with_virtual_capacity(256 * 1024),
@@ -374,7 +374,7 @@ fn exercise_slab_external_no_metrics(
   let Ok(l2) = Layout::from_size_align(sz2, align) else {
     return 0;
   };
-  let Ok(arena) = LocalArena::<Pages4K<Slab>>::try_from_slice(buf, Options::new()) else {
+  let Ok(arena) = LocalArena::<Pages4K<Slab>>::try_from_slice(buf, ArenaOptions::new()) else {
     return 0;
   };
 
@@ -429,7 +429,7 @@ fn exercise_slab_external_detailed(
   let Ok(l2) = Layout::from_size_align(sz2, align) else {
     return 0;
   };
-  let opts = Options::new()
+  let opts = ArenaOptions::new()
     .with_memory(MemoryOptions::new().with_zero_on_free(true))
     .with_slab(SlabOptions::new().with_empty_page_cache_limit(2));
   let Ok(arena) = LocalArena::<Detailed<Pages4K<Slab>>>::try_from_slice(buf, opts) else {
@@ -474,7 +474,7 @@ fn exercise_slab_owned_fallback(sz1: usize, sz2: usize, align: usize) -> usize {
   let Ok(l2) = Layout::from_size_align(sz2, align) else {
     return 0;
   };
-  let opts = Options::new().with_memory(
+  let opts = ArenaOptions::new().with_memory(
     MemoryOptions::new()
       .with_backing(BackingKind::AlignedHeap)
       .with_virtual_capacity(256 * 1024),
@@ -514,7 +514,7 @@ fn exercise_slab_mmap(sz1: usize, align: usize) -> usize {
   let Ok(l1) = Layout::from_size_align(sz1, align) else {
     return 0;
   };
-  let opts = Options::new().with_memory(
+  let opts = ArenaOptions::new().with_memory(
     MemoryOptions::new()
       .with_backing(BackingKind::AnonymousMmap)
       .with_virtual_capacity(256 * 1024),
@@ -547,7 +547,7 @@ fn exercise_composite_external(
   let Ok(l2) = Layout::from_size_align(sz2, align) else {
     return 0;
   };
-  let opts = Options::new()
+  let opts = ArenaOptions::new()
     .with_memory(MemoryOptions::new().with_zero_on_free(true))
     .with_epoch(EpochOptions::new().with_chunk_size(4096))
     .with_tlsf(
@@ -653,7 +653,7 @@ fn exercise_hybrid_owned_fallback(sz1: usize, sz2: usize, align: usize) -> usize
   let Ok(l2) = Layout::from_size_align(sz2, align) else {
     return 0;
   };
-  let opts = Options::new()
+  let opts = ArenaOptions::new()
     .with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AlignedHeap)
@@ -751,7 +751,7 @@ mod tls_shims {
     let Ok(l2) = Layout::from_size_align(sz2, align) else {
       return 0;
     };
-    let opts = Options::new()
+    let opts = ArenaOptions::new()
       .with_memory(
         MemoryOptions::new()
           .with_backing(BackingKind::AlignedHeap)
@@ -794,7 +794,7 @@ mod tls_shims {
     let Ok(l2) = Layout::from_size_align(sz2, align) else {
       return 0;
     };
-    let opts = Options::new()
+    let opts = ArenaOptions::new()
       .with_memory(
         MemoryOptions::new()
           .with_backing(BackingKind::AlignedHeap)
@@ -834,7 +834,7 @@ mod tls_shims {
     let Ok(l2) = Layout::from_size_align(sz2, align) else {
       return 0;
     };
-    let opts = Options::new().with_memory(
+    let opts = ArenaOptions::new().with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AlignedHeap)
         .with_virtual_capacity(256 * 1024),
@@ -877,7 +877,7 @@ mod tls_shims {
     let Ok(l2) = Layout::from_size_align(sz2, align) else {
       return 0;
     };
-    let opts = Options::new().with_memory(
+    let opts = ArenaOptions::new().with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AlignedHeap)
         .with_virtual_capacity(256 * 1024),
@@ -920,7 +920,7 @@ mod tls_shims {
     let Ok(l2) = Layout::from_size_align(sz2, align) else {
       return 0;
     };
-    let opts = Options::new().with_memory(
+    let opts = ArenaOptions::new().with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AlignedHeap)
         .with_virtual_capacity(256 * 1024),
@@ -964,7 +964,7 @@ mod tls_shims {
     let Ok(l2) = Layout::from_size_align(sz2, align) else {
       return 0;
     };
-    let opts = Options::new().with_memory(
+    let opts = ArenaOptions::new().with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AlignedHeap)
         .with_virtual_capacity(256 * 1024),
@@ -1008,7 +1008,7 @@ mod tls_shims {
     let Ok(l2) = Layout::from_size_align(sz2, align) else {
       return 0;
     };
-    let opts = Options::new()
+    let opts = ArenaOptions::new()
       .with_memory(
         MemoryOptions::new()
           .with_backing(BackingKind::AlignedHeap)
@@ -1246,12 +1246,12 @@ fn main() {
 }
 
 #[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
-type SyncHybridShim<'a> = SyncArena<'a, Pages4K<Hybrid>>;
+type SyncHybridShim<'a> = Arena<'a, Pages4K<Hybrid>>;
 
 #[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
 #[inline]
-fn sync_external_opts() -> Options {
-  Options::new()
+fn sync_external_opts() -> ArenaOptions {
+  ArenaOptions::new()
     .with_epoch(EpochOptions::new().with_chunk_size(4096))
     .with_tlsf(
       TlsfOptions::new()
@@ -1385,7 +1385,7 @@ fn exercise_sync_hybrid_owned_fallback_detailed(sz1: usize, sz2: usize, align: u
   let Ok(l2) = Layout::from_size_align(sz2, align) else {
     return 0;
   };
-  let opts = Options::new()
+  let opts = ArenaOptions::new()
     .with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AlignedHeap)
@@ -1401,7 +1401,7 @@ fn exercise_sync_hybrid_owned_fallback_detailed(sz1: usize, sz2: usize, align: u
     .with_sync(SyncOptions::new().with_max_shards(4));
 
   let mut acc = 0usize;
-  if let Ok(arena) = SyncArena::<Detailed<Fallback<Pages4K<Slab>>>>::try_new(opts) {
+  if let Ok(arena) = Arena::<Detailed<Fallback<Pages4K<Slab>>>>::try_new(opts) {
     if let Ok(p) = arena.allocate(l1) {
       acc = acc.wrapping_add(p.len());
       // SAFETY: `p` is live with `l1`.
@@ -1411,7 +1411,7 @@ fn exercise_sync_hybrid_owned_fallback_detailed(sz1: usize, sz2: usize, align: u
     let _ = arena.try_destroy();
   }
 
-  if let Ok(arena) = SyncArena::<Detailed<Fallback<Pages4K<Tlsf>>>>::try_new(opts) {
+  if let Ok(arena) = Arena::<Detailed<Fallback<Pages4K<Tlsf>>>>::try_new(opts) {
     if let Ok(p) = arena.allocate_zeroed(l1) {
       acc = acc.wrapping_add(p.len());
       // SAFETY: `p` is live with `l1`.
@@ -1421,7 +1421,7 @@ fn exercise_sync_hybrid_owned_fallback_detailed(sz1: usize, sz2: usize, align: u
     let _ = arena.try_destroy();
   }
 
-  if let Ok(arena) = SyncArena::<Detailed<Fallback<Pages4K<Epoch>>>>::try_new(opts) {
+  if let Ok(arena) = Arena::<Detailed<Fallback<Pages4K<Epoch>>>>::try_new(opts) {
     if let Ok(p) = arena.allocate(l1) {
       acc = acc.wrapping_add(p.len());
       // SAFETY: `p` is live with `l1`.
@@ -1433,7 +1433,7 @@ fn exercise_sync_hybrid_owned_fallback_detailed(sz1: usize, sz2: usize, align: u
     let _ = arena.try_destroy();
   }
 
-  if let Ok(arena) = SyncArena::<Detailed<Fallback<Pages4K<Hybrid>>>>::try_new(opts) {
+  if let Ok(arena) = Arena::<Detailed<Fallback<Pages4K<Hybrid>>>>::try_new(opts) {
     if let Ok(p) = arena.allocate(l1) {
       let (p, cur) = if l2.size() >= l1.size() {
         // SAFETY: `p` is live with `l1`.

@@ -10,11 +10,11 @@ categories = ["data-structures", "memory-management", "concurrency", "no-std"]
 keywords = ["arena", "allocator", "lock-free", "no-std"]
 
 [features]
-default = ["std", "mem"]
+default = ["std", "arena"]
 alloc = ["rarena-allocator/alloc"]
 std = ["rarena-allocator/std"]
-mem = ["rarena-allocator/mem"]
-offset = ["rarena-allocator/offset"]
+arena = ["rarena-allocator/arena"]
+segment = ["rarena-allocator/segment"]
 memmap = ["rarena-allocator/memmap"]
 allocator_api2 = ["rarena-allocator/allocator_api2"]
 serde = ["rarena-allocator/serde"]
@@ -22,18 +22,6 @@ tracing = ["rarena-allocator/tracing"]
 
 [dependencies]
 rarena-allocator.workspace = true
-
-[[example]]
-name = "vec_and_box"
-required-features = ["std", "mem"]
-
-[[example]]
-name = "plain_array"
-required-features = ["mem"]
-
-[[example]]
-name = "file_reopen"
-required-features = ["std", "offset", "memmap"]
 
 [package.metadata.docs.rs]
 all-features = true

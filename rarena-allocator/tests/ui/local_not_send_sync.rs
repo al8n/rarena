@@ -1,7 +1,7 @@
 //! A local arena stays on its thread, with everything that leads to it.
 
 use rarena_allocator::{
-  mem::{Behind, EpochView, Hybrid, LocalHybridArena},
+  arena::{Behind, EpochView, Hybrid, LocalHybridArena},
   thread_local_arena,
 };
 

@@ -6,8 +6,8 @@
 #![deny(missing_docs)]
 
 #[cfg(any(
-  feature = "mem",
-  all(feature = "offset", any(feature = "std", feature = "alloc"))
+  feature = "arena",
+  all(feature = "segment", any(feature = "std", feature = "alloc"))
 ))]
 pub use rarena_allocator::*;
 
@@ -15,8 +15,8 @@ pub use rarena_allocator::*;
 // are tests here, where all features are that they use.
 #[cfg(all(
   doctest,
-  feature = "mem",
-  feature = "offset",
+  feature = "arena",
+  feature = "segment",
   feature = "std",
   target_has_atomic = "64"
 ))]

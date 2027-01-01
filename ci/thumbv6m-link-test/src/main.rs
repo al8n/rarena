@@ -8,8 +8,8 @@ use core::{
   panic::PanicInfo,
 };
 
-use rarena_allocator::mem::{
-  Config, Epoch, EpochOptions, Hybrid, LocalArena, LocalTlsfArena, NoMetrics, Options, PurgeMode,
+use rarena_allocator::arena::{
+  Config, Epoch, EpochOptions, Hybrid, LocalArena, LocalTlsfArena, NoMetrics, ArenaOptions, PurgeMode,
   Slab, TlsfOptions,
 };
 
@@ -44,7 +44,7 @@ fn panic(_info: &PanicInfo<'_>) -> ! {
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
   let mut backing = [MaybeUninit::<u8>::uninit(); 36 * 1024];
-  let opts = Options::new().with_epoch(EpochOptions::new().with_chunk_size(4096));
+  let opts = ArenaOptions::new().with_epoch(EpochOptions::new().with_chunk_size(4096));
   if let Ok(arena) = LocalArena::<SmallEpoch>::try_from_slice(black_box(&mut backing), opts) {
     if let Ok(layout) = Layout::from_size_align(64, 8)
       && let Ok(block) = arena.allocate(layout)
@@ -59,7 +59,7 @@ pub extern "C" fn _start() -> ! {
     let _ = black_box(arena.stats());
     let _ = black_box(arena.purge(PurgeMode::ToPool));
   }
-  if let Ok(tlsf) = LocalTlsfArena::try_from_slice(black_box(&mut backing), Options::new()) {
+  if let Ok(tlsf) = LocalTlsfArena::try_from_slice(black_box(&mut backing), ArenaOptions::new()) {
     if let Ok(layout) = Layout::from_size_align(64, 16)
       && let Ok(block) = tlsf.allocate(layout)
     {
@@ -71,7 +71,7 @@ pub extern "C" fn _start() -> ! {
     let _ = black_box(tlsf.purge(PurgeMode::ToPool));
   }
   if let Ok(slab) =
-    LocalArena::<SmallSlab>::try_from_slice(black_box(&mut backing), Options::new())
+    LocalArena::<SmallSlab>::try_from_slice(black_box(&mut backing), ArenaOptions::new())
   {
     if let Ok(layout) = Layout::from_size_align(64, 8)
       && let Ok(block) = slab.allocate(layout)
@@ -84,7 +84,7 @@ pub extern "C" fn _start() -> ! {
     let _ = black_box(slab.stats());
     let _ = black_box(slab.purge(PurgeMode::ToPool));
   }
-  let hyb_opts = Options::new()
+  let hyb_opts = ArenaOptions::new()
     .with_epoch(EpochOptions::new().with_chunk_size(4096))
     .with_tlsf(
       TlsfOptions::new()

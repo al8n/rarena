@@ -10,7 +10,7 @@
   not(feature = "std"),
   not(test),
   feature = "alloc",
-  any(feature = "mem", feature = "offset")
+  any(feature = "arena", feature = "segment")
 ))]
 extern crate alloc as std;
 
@@ -18,8 +18,8 @@ extern crate alloc as std;
 // are tests here, where all features are that they use.
 #[cfg(all(
   doctest,
-  feature = "mem",
-  feature = "offset",
+  feature = "arena",
+  feature = "segment",
   feature = "std",
   target_has_atomic = "64"
 ))]
@@ -30,34 +30,96 @@ struct Readme;
 #[cfg(all(
   test,
   any(
-    feature = "mem",
-    all(feature = "offset", any(feature = "std", feature = "alloc"))
+    feature = "arena",
+    all(feature = "segment", any(feature = "std", feature = "alloc"))
   )
 ))]
 extern crate self as rarena_allocator;
 
 #[cfg(any(
-  feature = "mem",
-  all(feature = "offset", any(feature = "std", feature = "alloc"))
+  feature = "arena",
+  all(feature = "segment", any(feature = "std", feature = "alloc"))
 ))]
 mod page_policy;
 
 // This module and the next one have their own documentation. Another line here would make rustdoc look for its
 // links outside the module.
-#[cfg(feature = "mem")]
-#[cfg_attr(docsrs, doc(cfg(feature = "mem")))]
-pub mod mem;
+#[cfg(feature = "arena")]
+#[cfg_attr(docsrs, doc(cfg(feature = "arena")))]
+pub mod arena;
 
-#[cfg(all(feature = "offset", any(feature = "std", feature = "alloc")))]
+#[cfg(all(feature = "segment", any(feature = "std", feature = "alloc")))]
 #[cfg_attr(
   docsrs,
-  doc(cfg(all(feature = "offset", any(feature = "std", feature = "alloc"))))
+  doc(cfg(all(feature = "segment", any(feature = "std", feature = "alloc"))))
 )]
-pub mod offset;
+pub mod segment;
 
-/// Caller-driven `tracing` snapshot export (`emit_stats`, `emit_purge`, `emit_diagnostics`, `emit_offset_stats`).
+#[cfg(any(
+  feature = "arena",
+  all(feature = "segment", any(feature = "std", feature = "alloc"))
+))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(any(
+    feature = "arena",
+    all(feature = "segment", any(feature = "std", feature = "alloc"))
+  )))
+)]
+pub use page_policy::{HugePageFallback, HugePagePolicy, PreFault};
+
+#[cfg(feature = "arena")]
+#[cfg_attr(docsrs, doc(cfg(feature = "arena")))]
+pub use arena::{
+  ArenaOptions, LocalArena, LocalEpochArena, LocalHybridArena, LocalSlabArena, LocalSlabEpochArena,
+  LocalSlabTlsfArena, LocalTlsfArena, LocalTlsfEpochArena,
+};
+
 #[cfg(all(
-  any(feature = "mem", feature = "offset"),
+  feature = "arena",
+  any(feature = "std", feature = "alloc"),
+  target_has_atomic = "64",
+  target_has_atomic = "ptr"
+))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(
+    feature = "arena",
+    any(feature = "std", feature = "alloc"),
+    target_has_atomic = "64",
+    target_has_atomic = "ptr"
+  )))
+)]
+pub use arena::{
+  Arena, EpochArena, HybridArena, SlabArena, SlabEpochArena, SlabTlsfArena, TlsfArena,
+  TlsfEpochArena,
+};
+
+#[cfg(all(feature = "segment", any(feature = "std", feature = "alloc")))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(feature = "segment", any(feature = "std", feature = "alloc"))))
+)]
+pub use segment::{LocalSegment, SegmentOptions};
+
+#[cfg(all(
+  feature = "segment",
+  any(feature = "std", feature = "alloc"),
+  target_has_atomic = "64"
+))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(
+    feature = "segment",
+    any(feature = "std", feature = "alloc"),
+    target_has_atomic = "64"
+  )))
+)]
+pub use segment::Segment;
+
+/// Caller-driven `tracing` snapshot export (`emit_stats`, `emit_purge`, `emit_diagnostics`, `emit_segment_stats`).
+#[cfg(all(
+  any(feature = "arena", feature = "segment"),
   feature = "tracing",
   any(feature = "std", feature = "alloc"),
   target_has_atomic = "ptr"
@@ -65,18 +127,18 @@ pub mod offset;
 #[cfg_attr(
   docsrs,
   doc(cfg(all(
-    any(feature = "mem", feature = "offset"),
+    any(feature = "arena", feature = "segment"),
     feature = "tracing",
     any(feature = "std", feature = "alloc"),
     target_has_atomic = "ptr"
   )))
 )]
 pub mod tracing {
-  #[cfg(feature = "mem")]
-  #[cfg_attr(docsrs, doc(cfg(feature = "mem")))]
-  pub use crate::mem::tracing_export::{emit_diagnostics, emit_purge, emit_stats};
+  #[cfg(feature = "arena")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "arena")))]
+  pub use crate::arena::tracing_export::{emit_diagnostics, emit_purge, emit_stats};
 
-  #[cfg(feature = "offset")]
-  #[cfg_attr(docsrs, doc(cfg(feature = "offset")))]
-  pub use crate::offset::tracing_export::emit_offset_stats;
+  #[cfg(feature = "segment")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "segment")))]
+  pub use crate::segment::tracing_export::emit_segment_stats;
 }

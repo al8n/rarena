@@ -21,30 +21,30 @@ Arenas in memory that are allocators, and lock-free arenas that can live in a fi
 
 `rarena-allocator` has arenas for two purposes, each behind a feature of its own:
 
-- **`mem`** (on by default): arenas in memory that implement `core::alloc::Allocator`. A `Box`, a `Vec` and every other collection that takes an allocator can live in one.
-- **`offset`**: lock-free arenas whose blocks have an offset instead of an address. The memory can be a mapped file, which can be opened again after a restart.
+- **`arena`** (on by default): arenas in memory that implement `core::alloc::Allocator`. A `Box`, a `Vec` and every other collection that takes an allocator can live in one.
+- **`segment`**: lock-free arenas whose blocks have an offset instead of an address. The memory can be a mapped file, which can be opened again after a restart.
 
-## `mem`: Arenas That Are Allocators
+## `arena`: Arenas That Are Allocators
 
-`LocalArena` is for one thread, and threads share a `SyncArena`. Both take one region of memory from the system, from the global allocator or from you, and hand out blocks from nothing else.
+`LocalArena` is for one thread, and threads share an `Arena`. Both take one region of memory from the system, from the global allocator or from you, and hand out blocks from nothing else.
 
 ```rust
 use std::sync::Arc;
-use rarena_allocator::mem::{LocalHybridArena, Options, SyncHybridArena};
+use rarena_allocator::{ArenaOptions, HybridArena, LocalHybridArena};
 
 // 64 MiB of address space. The system gives RAM only for what is used.
-let arena = LocalHybridArena::try_new(Options::new()).unwrap();
+let arena = LocalHybridArena::try_new(ArenaOptions::new()).unwrap();
 let mut names = Vec::new_in(&arena);
 names.push("in the arena");
 
 // An `Arc` of an arena is an allocator too, so its blocks can go to other threads.
-let shared = Arc::new(SyncHybridArena::try_new(Options::new()).unwrap());
+let shared = Arc::new(HybridArena::try_new(ArenaOptions::new()).unwrap());
 let page = Box::new_in([0u8; 4096], shared.clone());
 std::thread::spawn(move || drop(page)).join().unwrap();
 assert_eq!(shared.stats().region_live_allocs(), 0);
 ```
 
-An arena has up to three engines over the same memory. The seven combinations are types, and each has an alias for either arena, such as `LocalSlabArena` and `SyncTlsfEpochArena`:
+An arena has up to three engines over the same memory. The seven combinations are types, and each has an alias for either arena, such as `LocalSlabArena` and `TlsfEpochArena`:
 
 | Engine  | Good for                                                                        |
 |---------|---------------------------------------------------------------------------------|
@@ -52,13 +52,13 @@ An arena has up to three engines over the same memory. The seven combinations ar
 | `Tlsf`  | Blocks of any size, each of which is freed on its own                           |
 | `Epoch` | Blocks that go at about the same time. `arena.epoch()` is the way to this engine |
 
-- **Blocks at hand**: a `LocalArena` keeps up to 64 freed blocks of each size class, and the next allocations of the class take them. They go back to their pages before the arena refuses anything, and `SlabStats` counts them. In a `SyncArena` each thread has its own, so most of its blocks take no lock, and those of other threads go back to them many at a time. There, **a block can be refused although memory is free**: a thread that sleeps keeps what it has at hand. `SyncOptions::thread_cache` tells more, and turns it off.
+- **Blocks at hand**: a `LocalArena` keeps up to 64 freed blocks of each size class, and the next allocations of the class take them. They go back to their pages before the arena refuses anything, and `SlabStats` counts them. In an `Arena` each thread has its own, so most of its blocks take no lock, and those of other threads go back to them many at a time. There, **a block can be refused although memory is free**: a thread that sleeps keeps what it has at hand. `SyncOptions::thread_cache` tells more, and turns it off.
 - **`Config`** is where a type of yours fixes the size classes, the length of a granule, the metrics, and whether a full arena asks the global allocator.
-- **`Options`** say the rest when an arena is made: capacity, huge pages, `mlock`, and the limits of each engine. `Options::strict` is for an arena that never waits for memory later, and `footprint` tells beforehand how much memory one takes.
+- **`ArenaOptions`** say the rest when an arena is made: capacity, huge pages, `mlock`, and the limits of each engine. `ArenaOptions::strict` is for an arena that never waits for memory later, and `footprint` tells beforehand how much memory one takes.
 - **`thread_local_arena!`** and **`static_arena!`** make an allocator without a size, for collections that should not carry a pointer.
 - **Without `std` and `alloc`**, a `LocalArena` works on a slice of yours.
 
-## `offset`: Arenas Whose Blocks Have an Offset
+## `segment`: Arenas Whose Blocks Have an Offset
 
 ### Key Features
 
@@ -71,20 +71,20 @@ An arena has up to three engines over the same memory. The seven combinations ar
 
 ### Arena Types
 
-- **`sync::Arena`** -- Thread-safe, can be shared across threads (`Send + Sync`). Uses atomic operations for lock-free allocation.
-- **`unsync::Arena`** -- Single-threaded, lower overhead. Not `Send` or `Sync`.
+- **`Segment`** -- Thread-safe, can be shared across threads (`Send + Sync`). Uses atomic operations for lock-free allocation.
+- **`LocalSegment`** -- Single-threaded, lower overhead. Not `Send` or `Sync`.
 
-Both implement the `Allocator` trait, which provides methods for allocating bytes, typed values, and aligned memory, as well as reading/writing integers in various byte orders and LEB128 varint encoding.
+Both implement the `AnySegment` trait, which provides methods for allocating bytes, typed values, and aligned memory, as well as reading/writing integers in various byte orders and LEB128 varint encoding.
 
 ### Quick Start
 
 ```rust
-use rarena_allocator::offset::{Allocator, Options};
+use rarena_allocator::{Segment, SegmentOptions, segment::AnySegment};
 
 // Create a thread-safe arena with 1MB capacity
-let arena = Options::new()
+let arena = SegmentOptions::new()
     .with_capacity(1024 * 1024)
-    .alloc::<rarena_allocator::offset::sync::Arena>()
+    .alloc::<Segment>()
     .unwrap();
 
 // Allocate bytes from the arena
@@ -102,19 +102,19 @@ std::thread::spawn(move || {
 
 | Memory     | Constructor                                                    | What it is                                                                                |
 |------------|----------------------------------------------------------------|-------------------------------------------------------------------------------------------|
-| The heap   | `Options::alloc`                                               | One block of the global allocator                                                         |
-| The system | `Options::map_anon`                                            | An anonymous memory map. It can have huge pages and be locked in RAM                      |
-| A file     | `Options::map_mut`, `map`, `map_copy` and `map_copy_read_only` | A map of the file, which can be opened again after a restart                              |
-| Yours      | `Options::in_slice`                                            | A slice that the arena borrows: an array, a part of a `Vec`, or a block of another arena  |
+| The heap   | `SegmentOptions::alloc`                                               | One block of the global allocator                                                         |
+| The system | `SegmentOptions::map_anon`                                            | An anonymous memory map. It can have huge pages and be locked in RAM                      |
+| A file     | `SegmentOptions::map_mut`, `map`, `map_copy` and `map_copy_read_only` | A map of the file, which can be opened again after a restart                              |
+| Yours      | `SegmentOptions::in_slice`                                            | A slice that the arena borrows: an array, a part of a `Vec`, or a block of another arena  |
 
 An array on the stack, for example:
 
 ```rust
 use std::mem::MaybeUninit;
-use rarena_allocator::offset::{Allocator, Options, sync::Arena};
+use rarena_allocator::{Segment, SegmentOptions, segment::AnySegment};
 
 let mut memory = [MaybeUninit::<u8>::uninit(); 4096];
-let arena = Options::new().in_slice::<Arena>(&mut memory).unwrap();
+let arena = SegmentOptions::new().in_slice::<Segment>(&mut memory).unwrap();
 
 // The threads of a scope share it like any other.
 std::thread::scope(|scope| {
@@ -130,21 +130,21 @@ drop(arena);
 memory[0].write(1);
 ```
 
-**The type of an arena says how long its memory is there.** One with memory of its own is an `Arena<'static>`, and that is what to write as the type of a field. One in a slice is an `Arena<'a>`. The compiler holds the slice until the last handle is gone: every clone, and every buffer that has one.
+**The type of an arena says how long its memory is there.** One with memory of its own is an `Segment<'static>`, and that is what to write as the type of a field. One in a slice is an `Segment<'a>`. The compiler holds the slice until the last handle is gone: every clone, and every buffer that has one.
 
 ### File-backed Arena (Persistence)
 
 ```rust,ignore
-use rarena_allocator::offset::{Allocator, Options};
+use rarena_allocator::{Segment, SegmentOptions, segment::AnySegment};
 
 // Create a file-backed arena
 let arena = unsafe {
-    Options::new()
+    SegmentOptions::new()
         .with_capacity(1024 * 1024)
         .with_create_new(true)
         .with_read(true)
         .with_write(true)
-        .map_mut::<rarena_allocator::offset::sync::Arena, _>("my_arena.db")
+        .map_mut::<Segment, _>("my_arena.db")
         .unwrap()
 };
 
@@ -157,10 +157,10 @@ arena.close().unwrap();
 
 // Reopen later to recover the data
 let arena = unsafe {
-    Options::new()
+    SegmentOptions::new()
         .with_read(true)
         .with_write(true)
-        .map_mut::<rarena_allocator::offset::sync::Arena, _>("my_arena.db")
+        .map_mut::<Segment, _>("my_arena.db")
         .unwrap()
 };
 assert_eq!(unsafe { arena.get_bytes(offset, 5) }, b"hello");
@@ -196,7 +196,7 @@ The allocation policy first tries the main (bump) allocator, which is increase-o
    result:   34 -> 42 -> 100
    ```
 
-Remaining segments are reinserted only if they are larger than `Options::minimum_segment_size()`.
+Remaining segments are reinserted only if they are larger than `SegmentOptions::minimum_segment_size()`.
 
 ### Memory Layout
 
@@ -210,7 +210,7 @@ Remaining segments are reinserted only if they are larger than `Options::minimum
   +---------------------------+--------+
   ```
 
-- **Unify layout** -- Used for file-backed persistence. Enabled via `Options::with_unify(true)`.
+- **Unify layout** -- Used for file-backed persistence. Enabled via `SegmentOptions::with_unify(true)`.
 
   ```text
   +---------------------------+-----------+----------+-----------+---------+----------+--------+
@@ -233,36 +233,30 @@ rarena-allocator = "0.7"
 |------------------|---------|----------------------------------------------------------------------------------|
 | `std`            | Yes     | Standard library support (independent capability tier)                           |
 | `alloc`          | No      | `no_std` with `alloc` crate (independent capability tier)                        |
-| `mem`            | Yes     | Arenas in memory that implement `core::alloc::Allocator`                         |
-| `offset`         | No      | Lock-free arenas whose blocks have an offset                                     |
-| `memmap`         | No      | File-backed and anonymous memory-mapped arenas (requires `std` + `offset`)       |
-| `allocator_api2` | No      | Optional `allocator-api2` trait integration on `offset` arenas                   |
-| `serde`          | No      | Serialization for `mem` options, statistics, and diagnostics snapshots           |
+| `arena`            | Yes     | Arenas in memory that implement `core::alloc::Allocator`                         |
+| `segment`         | No      | Lock-free arenas whose blocks have an offset                                     |
+| `memmap`         | No      | File-backed and anonymous memory-mapped arenas (requires `std` + `segment`)       |
+| `allocator_api2` | No      | Optional `allocator-api2` trait integration on `segment` arenas                   |
+| `serde`          | No      | Serialization for `arena` options, statistics, and diagnostics snapshots           |
 | `tracing`        | No      | Caller-driven `tracing` snapshot export (`tracing::emit_*`)                      |
 
 - `no_std` setup (`core` only, external slice backing):
 
   ```toml
   [dependencies]
-  rarena-allocator = { version = "0.7", default-features = false, features = ["mem"] }
+  rarena-allocator = { version = "0.7", default-features = false, features = ["arena"] }
   ```
 
-- `offset` with `std` and memory-mapped files:
+- `segment` with `std` and memory-mapped files:
 
   ```toml
   [dependencies]
-  rarena-allocator = { version = "0.7", features = ["offset", "memmap"] }
+  rarena-allocator = { version = "0.7", features = ["segment", "memmap"] }
   ```
-
-## Examples and Migration
-
-Runnable examples (`vec_and_box`, `plain_array`, `file_reopen`) live in [`rarena/examples/`](https://github.com/al8n/rarena/tree/main/rarena/examples).
-
-Upgrading from `0.6.0`? See [`MIGRATING.md`](https://github.com/al8n/rarena/blob/main/MIGRATING.md).
 
 ## Benchmarks
 
-### `mem`: Blocks That Are Used Again
+### `arena`: Blocks That Are Used Again
 
 One thread frees blocks and allocates others. The numbers are the time that a `LocalHybridArena` with the default options takes, divided by the time of another allocator, so 0.50 is half of it. They are the least and the greatest of 22 runners of GitHub: 17 with six kinds of processors in the first two columns, and five with an EPYC 9V74 in the last two.
 
@@ -283,9 +277,9 @@ One thread frees blocks and allocates others. The numbers are the time that a `L
 
 The benchmark is [`w7_reuse`](https://github.com/al8n/rarena/blob/main/rarena-allocator/benches/w7_reuse.rs), and the CI repeats it for every pull request.
 
-### `mem`: Threads That Share an Arena
+### `arena`: Threads That Share an Arena
 
-The same with threads that share one `SyncHybridArena` with the default options. The numbers are the least and the greatest of 24 runners of GitHub: twelve with an EPYC or a Xeon, and twelve with a Neoverse N2 or V3.
+The same with threads that share one `HybridArena` with the default options. The numbers are the least and the greatest of 24 runners of GitHub: twelve with an EPYC or a Xeon, and twelve with a Neoverse N2 or V3.
 
 | Row | Threads | What each thread does | mimalloc 3, x86-64 | jemalloc, x86-64 | mimalloc 3, AArch64 | jemalloc, AArch64 |
 |---|---|---|---|---|---|---|
@@ -317,9 +311,9 @@ The same with threads that share one `SyncHybridArena` with the default options.
 - **`workers` and `handover` on AArch64,** against jemalloc on some machines.
 - **`turns-512`.** A thread remembers its shard in the arena that it used last, and looks for it when it comes to another one.
 
-Without blocks at hand, which is how `Options::strict` begins, freeing a small block and allocating another one takes two to seven times as long. The benchmark is [`w8_threads`](https://github.com/al8n/rarena/blob/main/rarena-allocator/benches/w8_threads.rs), and the CI repeats it for every pull request.
+Without blocks at hand, which is how `ArenaOptions::strict` begins, freeing a small block and allocating another one takes two to seven times as long. The benchmark is [`w8_threads`](https://github.com/al8n/rarena/blob/main/rarena-allocator/benches/w8_threads.rs), and the CI repeats it for every pull request.
 
-### `offset`: Allocate and Fill
+### `segment`: Allocate and Fill
 
 Each benchmark allocates 1000 chunks per iteration. Mutex-based allocators use a simple bump allocator behind a lock for a fair comparison. Results collected on Apple M-series, `cargo bench`.
 
@@ -329,7 +323,7 @@ With a `Mutex<Vec<u8>>`, the lock must be held during both allocation **and** us
 
 ```text
 Mutex<Vec<u8>>:   [--- lock: bump offset + fill buffer ---]  ← other threads blocked
-sync::Arena:      [CAS] [--- fill buffer (no lock) ---]      ← other threads proceed
+Segment:          [CAS] [--- fill buffer (no lock) ---]      ← other threads proceed
 ```
 
 #### Alloc + Fill Buffer (1000 iterations)
@@ -340,7 +334,7 @@ Each iteration allocates a buffer, then fills it with data.
 
 ##### Single-Thread (1t)
 
-| Alloc Size | `sync::Arena` | `std::sync::Mutex` | `parking_lot::Mutex` |
+| Alloc Size | `Segment` | `std::sync::Mutex` | `parking_lot::Mutex` |
 |----------:|-------------:|------------------:|--------------------:|
 | 32 B | **6.38 µs** | 10.41 µs | 7.75 µs |
 | 512 B | **7.25 µs** | 16.47 µs | 11.95 µs |
@@ -350,7 +344,7 @@ The arena wins across the board single-threaded. Its allocation time is constant
 
 ##### 2 Threads
 
-| Alloc Size | `sync::Arena` | `std::sync::Mutex` | `parking_lot::Mutex` |
+| Alloc Size | `Segment` | `std::sync::Mutex` | `parking_lot::Mutex` |
 |----------:|-------------:|------------------:|--------------------:|
 | 32 B | 34.60 µs | 42.54 µs | **34.60 µs** |
 | 512 B | **31.03 µs** | 114.82 µs | 77.09 µs |
@@ -360,7 +354,7 @@ At 2 threads with 4096 B buffers, the arena is **4.6x faster** than `std::sync::
 
 ##### 4 Threads
 
-| Alloc Size | `sync::Arena` | `std::sync::Mutex` | `parking_lot::Mutex` |
+| Alloc Size | `Segment` | `std::sync::Mutex` | `parking_lot::Mutex` |
 |----------:|-------------:|------------------:|--------------------:|
 | 32 B | 11.05 ms | 277.01 µs | **112.23 µs** |
 | 512 B | 10.02 ms | 366.63 µs | **212.57 µs** |
@@ -368,7 +362,7 @@ At 2 threads with 4096 B buffers, the arena is **4.6x faster** than `std::sync::
 
 ##### 8 Threads
 
-| Alloc Size | `sync::Arena` | `std::sync::Mutex` | `parking_lot::Mutex` |
+| Alloc Size | `Segment` | `std::sync::Mutex` | `parking_lot::Mutex` |
 |----------:|-------------:|------------------:|--------------------:|
 | 32 B | 7.61 ms | 285.57 µs | **190.30 µs** |
 | 512 B | 6.45 ms | 535.97 µs | **225.30 µs** |
@@ -376,7 +370,7 @@ At 2 threads with 4096 B buffers, the arena is **4.6x faster** than `std::sync::
 
 ##### 50 Threads
 
-| Alloc Size | `sync::Arena` | `std::sync::Mutex` | `parking_lot::Mutex` |
+| Alloc Size | `Segment` | `std::sync::Mutex` | `parking_lot::Mutex` |
 |----------:|-------------:|------------------:|--------------------:|
 | 32 B | 28.38 ms | 2.42 ms | **1.03 ms** |
 | 512 B | 32.85 ms | 2.58 ms | **1.30 ms** |
@@ -384,7 +378,7 @@ At 2 threads with 4096 B buffers, the arena is **4.6x faster** than `std::sync::
 
 ##### 100 Threads
 
-| Alloc Size | `sync::Arena` | `std::sync::Mutex` | `parking_lot::Mutex` |
+| Alloc Size | `Segment` | `std::sync::Mutex` | `parking_lot::Mutex` |
 |----------:|-------------:|------------------:|--------------------:|
 | 32 B | 57.80 ms | **1.98 ms** | 1.73 ms |
 | 512 B | 50.06 ms | 8.68 ms | **2.81 ms** |

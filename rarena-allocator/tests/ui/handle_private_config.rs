@@ -1,7 +1,7 @@
 //! A public handle needs a public configuration, because its arena names it.
 
 use rarena_allocator::{
-  mem::{Config, Hybrid, NoMetrics},
+  arena::{Config, Hybrid, NoMetrics},
   static_arena,
 };
 
