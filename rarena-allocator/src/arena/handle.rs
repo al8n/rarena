@@ -10,7 +10,7 @@ use super::{
   error::{InitError, OsError},
   local::Resize,
   losses,
-  options::Options,
+  options::ArenaOptions,
   sealed,
   view::{EpochAccess, EpochView, allocator_methods},
 };
@@ -20,7 +20,7 @@ use super::{
 pub trait ArenaSlot {
   type Arena;
 
-  fn init(&self, opts: Options) -> Result<(), InitError>;
+  fn init(&self, opts: ArenaOptions) -> Result<(), InitError>;
 
   /// The arena, for one operation of an allocator. No code of a user runs in it but `Global`.
   fn get(&self) -> Option<&Self::Arena>;
@@ -48,7 +48,7 @@ pub unsafe trait ArenaHandle: Copy + 'static {
   fn reach<R>(f: impl FnOnce(&Self::Slot) -> R) -> Option<R>;
 
   /// Makes the arena. Until then, the handle refuses every request.
-  fn init(self, opts: Options) -> Result<(), InitError> {
+  fn init(self, opts: ArenaOptions) -> Result<(), InitError> {
     Self::reach(|slot| slot.init(opts)).unwrap_or(Err(InitError::ThreadTeardown))
   }
 
@@ -244,13 +244,13 @@ mod fixed {
   use std::boxed::Box;
 
   use super::*;
-  use crate::mem::{config::Config, sync::SyncArena};
+  use crate::arena::{config::Config, sync::Arena};
 
   /// The slot behind a static handle. Its arena is never dropped, because nobody can prove that no copy
   /// of the handle is left.
   #[doc(hidden)]
   pub struct StaticSlot<C: Config> {
-    arena: AtomicPtr<SyncArena<'static, C>>,
+    arena: AtomicPtr<Arena<'static, C>>,
   }
 
   #[allow(
@@ -265,20 +265,20 @@ mod fixed {
     }
 
     #[inline]
-    pub fn get(&'static self) -> Option<&'static SyncArena<'static, C>> {
+    pub fn get(&'static self) -> Option<&'static Arena<'static, C>> {
       // SAFETY: `init` has published a complete arena, and nobody drops it.
       unsafe { self.arena.load(Ordering::Acquire).as_ref() }
     }
   }
 
   impl<C: Config> ArenaSlot for StaticSlot<C> {
-    type Arena = SyncArena<'static, C>;
+    type Arena = Arena<'static, C>;
 
-    fn init(&self, opts: Options) -> Result<(), InitError> {
+    fn init(&self, opts: ArenaOptions) -> Result<(), InitError> {
       if !self.arena.load(Ordering::Relaxed).is_null() {
         return Err(InitError::AlreadyInitialized);
       }
-      let arena = try_box(SyncArena::try_new(opts)?)?;
+      let arena = try_box(Arena::try_new(opts)?)?;
       self
         .arena
         .compare_exchange(
@@ -314,20 +314,20 @@ pub use fixed::StaticSlot;
 
 /// Defines a type that stands for one arena of the whole process.
 ///
-/// It takes the name of the type and its [`Config`](crate::mem::Config). The type has no size, is `Copy`,
-/// `Send` and `Sync`, and is an allocator, like `&'static SyncArena`. It needs an arena before it can
+/// It takes the name of the type and its [`Config`](crate::arena::Config). The type has no size, is `Copy`,
+/// `Send` and `Sync`, and is an allocator, like `&'static Arena`. It needs an arena before it can
 /// serve anything, and that one lives as long as the process.
 ///
 /// ```
-/// use rarena_allocator::{mem::{Hybrid, Options}, static_arena};
-/// # use rarena_allocator::mem::InitError;
+/// use rarena_allocator::{arena::{Hybrid, ArenaOptions}, static_arena};
+/// # use rarena_allocator::arena::InitError;
 ///
 /// static_arena! {
 ///   /// The arena for everything that threads pass to each other.
 ///   pub struct Shared: Hybrid;
 /// }
 ///
-/// Shared.init(Options::new())?;
+/// Shared.init(ArenaOptions::new())?;
 /// let mut lines = Vec::new_in(Shared);
 /// lines.push(1_u8);
 /// std::thread::spawn(move || assert_eq!(lines, [1])).join().unwrap();
@@ -374,13 +374,13 @@ macro_rules! __arena_handle {
 
     $($all)*
     const _: () = {
-      static SLOT: $crate::mem::__private::StaticSlot<$config> =
-        $crate::mem::__private::StaticSlot::new();
+      static SLOT: $crate::arena::__private::StaticSlot<$config> =
+        $crate::arena::__private::StaticSlot::new();
 
       // SAFETY: The static above belongs to this type alone.
-      unsafe impl $crate::mem::ArenaHandle for $name {
-        type Arena = $crate::mem::SyncArena<'static, $config>;
-        type Slot = $crate::mem::__private::StaticSlot<$config>;
+      unsafe impl $crate::arena::ArenaHandle for $name {
+        type Arena = $crate::arena::Arena<'static, $config>;
+        type Slot = $crate::arena::__private::StaticSlot<$config>;
 
         #[inline]
         fn reach<R>(f: impl ::core::ops::FnOnce(&Self::Slot) -> R) -> ::core::option::Option<R> {
@@ -394,7 +394,7 @@ macro_rules! __arena_handle {
         #[inline]
         $vis fn get(
           self,
-        ) -> ::core::option::Option<&'static $crate::mem::SyncArena<'static, $config>> {
+        ) -> ::core::option::Option<&'static $crate::arena::Arena<'static, $config>> {
           SLOT.get()
         }
       }
@@ -420,20 +420,20 @@ macro_rules! __arena_handle {
 
     $($all)*
     const _: () = {
-      $crate::mem::tls::thread_local! {
-        static SLOT: $crate::mem::tls::ThreadSlot<$config> =
-          const { $crate::mem::tls::ThreadSlot::new() };
+      $crate::arena::tls::thread_local! {
+        static SLOT: $crate::arena::tls::ThreadSlot<$config> =
+          const { $crate::arena::tls::ThreadSlot::new() };
       }
 
       // SAFETY: The key above belongs to this type alone, and making its value runs no code.
-      unsafe impl $crate::mem::ArenaHandle for $name {
-        type Arena = $crate::mem::LocalArena<'static, $config>;
-        type Slot = $crate::mem::tls::ThreadSlot<$config>;
+      unsafe impl $crate::arena::ArenaHandle for $name {
+        type Arena = $crate::arena::LocalArena<'static, $config>;
+        type Slot = $crate::arena::tls::ThreadSlot<$config>;
 
         #[inline]
         fn reach<R>(f: impl ::core::ops::FnOnce(&Self::Slot) -> R) -> ::core::option::Option<R> {
           // SAFETY: `SLOT` is a constant-initialized key.
-          unsafe { $crate::mem::tls::with_slot(&SLOT, f) }
+          unsafe { $crate::arena::tls::with_slot(&SLOT, f) }
         }
       }
 
@@ -441,9 +441,9 @@ macro_rules! __arena_handle {
         /// Destroys the arena of this thread, if nobody uses it and none of its blocks is live. After
         /// that, `init` can make another one.
         #[allow(dead_code)]
-        $vis fn try_destroy(self) -> ::core::result::Result<(), $crate::mem::DestroyError> {
-          <Self as $crate::mem::ArenaHandle>::reach(|slot| slot.try_destroy())
-            .unwrap_or(::core::result::Result::Err($crate::mem::DestroyError::NoArena))
+        $vis fn try_destroy(self) -> ::core::result::Result<(), $crate::arena::DestroyError> {
+          <Self as $crate::arena::ArenaHandle>::reach(|slot| slot.try_destroy())
+            .unwrap_or(::core::result::Result::Err($crate::arena::DestroyError::NoArena))
         }
       }
 
@@ -457,30 +457,30 @@ macro_rules! __arena_handle {
       /// Makes the arena. Until then, the handle refuses every request.
       $vis fn init(
         self,
-        opts: $crate::mem::Options,
-      ) -> ::core::result::Result<(), $crate::mem::InitError> {
-        $crate::mem::ArenaHandle::init(self, opts)
+        opts: $crate::arena::ArenaOptions,
+      ) -> ::core::result::Result<(), $crate::arena::InitError> {
+        $crate::arena::ArenaHandle::init(self, opts)
       }
 
       /// Runs `f` on the arena. `None` if there is none.
       #[inline]
       $vis fn with<R>(
         self,
-        f: impl ::core::ops::FnOnce(&<Self as $crate::mem::ArenaHandle>::Arena) -> R,
+        f: impl ::core::ops::FnOnce(&<Self as $crate::arena::ArenaHandle>::Arena) -> R,
       ) -> ::core::option::Option<R> {
-        $crate::mem::ArenaHandle::with(self, f)
+        $crate::arena::ArenaHandle::with(self, f)
       }
 
       /// The epoch engine of the arena, as an allocator without a size.
       #[inline]
-      $vis fn epoch<A>(self) -> $crate::mem::EpochView<$crate::mem::Behind<Self>>
+      $vis fn epoch<A>(self) -> $crate::arena::EpochView<$crate::arena::Behind<Self>>
       where
         // `A` puts the question off until the method is called. A type without an epoch engine is no
         // error as long as nobody asks for one.
-        Self: $crate::mem::ArenaHandle<Arena = A>,
-        A: $crate::mem::EpochAccess,
+        Self: $crate::arena::ArenaHandle<Arena = A>,
+        A: $crate::arena::EpochAccess,
       {
-        $crate::mem::EpochView::__new($crate::mem::Behind::new(self))
+        $crate::arena::EpochView::__new($crate::arena::Behind::new(self))
       }
     }
 
@@ -491,7 +491,7 @@ macro_rules! __arena_handle {
         &self,
         layout: ::core::alloc::Layout,
       ) -> ::core::result::Result<::core::ptr::NonNull<[u8]>, ::core::alloc::AllocError> {
-        ::core::alloc::Allocator::allocate(&$crate::mem::Behind::new(*self), layout)
+        ::core::alloc::Allocator::allocate(&$crate::arena::Behind::new(*self), layout)
       }
 
       #[inline]
@@ -499,14 +499,14 @@ macro_rules! __arena_handle {
         &self,
         layout: ::core::alloc::Layout,
       ) -> ::core::result::Result<::core::ptr::NonNull<[u8]>, ::core::alloc::AllocError> {
-        ::core::alloc::Allocator::allocate_zeroed(&$crate::mem::Behind::new(*self), layout)
+        ::core::alloc::Allocator::allocate_zeroed(&$crate::arena::Behind::new(*self), layout)
       }
 
       #[inline]
       unsafe fn deallocate(&self, ptr: ::core::ptr::NonNull<u8>, layout: ::core::alloc::Layout) {
         // SAFETY: Forwarded unchanged.
         unsafe {
-          ::core::alloc::Allocator::deallocate(&$crate::mem::Behind::new(*self), ptr, layout)
+          ::core::alloc::Allocator::deallocate(&$crate::arena::Behind::new(*self), ptr, layout)
         }
       }
 
@@ -518,7 +518,7 @@ macro_rules! __arena_handle {
         new: ::core::alloc::Layout,
       ) -> ::core::result::Result<::core::ptr::NonNull<[u8]>, ::core::alloc::AllocError> {
         // SAFETY: Forwarded unchanged.
-        unsafe { ::core::alloc::Allocator::grow(&$crate::mem::Behind::new(*self), ptr, old, new) }
+        unsafe { ::core::alloc::Allocator::grow(&$crate::arena::Behind::new(*self), ptr, old, new) }
       }
 
       #[inline]
@@ -530,7 +530,7 @@ macro_rules! __arena_handle {
       ) -> ::core::result::Result<::core::ptr::NonNull<[u8]>, ::core::alloc::AllocError> {
         // SAFETY: Forwarded unchanged.
         unsafe {
-          ::core::alloc::Allocator::grow_zeroed(&$crate::mem::Behind::new(*self), ptr, old, new)
+          ::core::alloc::Allocator::grow_zeroed(&$crate::arena::Behind::new(*self), ptr, old, new)
         }
       }
 
@@ -542,7 +542,7 @@ macro_rules! __arena_handle {
         new: ::core::alloc::Layout,
       ) -> ::core::result::Result<::core::ptr::NonNull<[u8]>, ::core::alloc::AllocError> {
         // SAFETY: Forwarded unchanged.
-        unsafe { ::core::alloc::Allocator::shrink(&$crate::mem::Behind::new(*self), ptr, old, new) }
+        unsafe { ::core::alloc::Allocator::shrink(&$crate::arena::Behind::new(*self), ptr, old, new) }
       }
     }
   };

@@ -43,9 +43,9 @@ impl OnExhausted {
 /// needs:
 ///
 /// ```
-/// # use rarena_allocator::mem::InitError;
+/// # use rarena_allocator::arena::InitError;
 /// # #[cfg(any(feature = "std", feature = "alloc"))] {
-/// use rarena_allocator::mem::{Config, LocalArena, NoMetrics, Options, SlabTlsf};
+/// use rarena_allocator::arena::{Config, LocalArena, NoMetrics, ArenaOptions, SlabTlsf};
 ///
 /// /// Records of a few sizes, and now and then something larger.
 /// struct Records;
@@ -57,9 +57,9 @@ impl OnExhausted {
 /// }
 ///
 /// // An error in the configuration appears here, and not only where an arena is made.
-/// const _: () = rarena_allocator::mem::assert_config::<Records>();
+/// const _: () = rarena_allocator::arena::assert_config::<Records>();
 ///
-/// let arena = LocalArena::<Records>::try_new(Options::new())?;
+/// let arena = LocalArena::<Records>::try_new(ArenaOptions::new())?;
 /// # let _ = arena;
 /// # }
 /// # Ok::<(), InitError>(())
@@ -331,7 +331,7 @@ pub(crate) const fn check_config<C: Config>() -> Result<(), ConfigError> {
 /// the configuration, and `cargo check` finds it as well.
 ///
 /// ```compile_fail
-/// use rarena_allocator::mem::{Config, LocalArena, NoMetrics, Options, Slab};
+/// use rarena_allocator::arena::{Config, LocalArena, NoMetrics, ArenaOptions, Slab};
 ///
 /// struct Unsorted;
 /// impl Config for Unsorted {
@@ -340,7 +340,7 @@ pub(crate) const fn check_config<C: Config>() -> Result<(), ConfigError> {
 ///   const SIZE_CLASSES: &'static [usize] = &[64, 32, 128];
 /// }
 ///
-/// let _ = LocalArena::<Unsorted>::try_new(Options::new());
+/// let _ = LocalArena::<Unsorted>::try_new(ArenaOptions::new());
 /// ```
 pub const fn assert_config<C: Config>() {
   if let Err(err) = check_config::<C>() {

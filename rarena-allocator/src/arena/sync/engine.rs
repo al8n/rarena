@@ -9,7 +9,7 @@ use super::{
     error::InitError,
     local::Resize,
     math::bytes_to_granules_ceil,
-    options::{EpochOptions, Options},
+    options::{ArenaOptions, EpochOptions},
     slab::SlabEngine,
     stats::ArenaStats,
   },
@@ -27,7 +27,7 @@ type Allocated = Result<NonNull<[u8]>, ShardAllocErr>;
 /// passes the pool that the shard was made with to every call.
 pub trait ShardEngine<C: Config>: Send + Sized {
   /// The granules that the engine needs for its first block, without its descriptors.
-  fn min_granules(_opts: &Options) -> Result<usize, InitError> {
+  fn min_granules(_opts: &ArenaOptions) -> Result<usize, InitError> {
     Ok(0)
   }
 
@@ -35,7 +35,7 @@ pub trait ShardEngine<C: Config>: Send + Sized {
   fn new(
     at: Place,
     directory: Option<NonNull<AtomicPtr<u8>>>,
-    opts: &Options,
+    opts: &ArenaOptions,
   ) -> Result<Self, InitError>;
 
   /// Allocate from a page or a span that the shard holds already.
@@ -224,14 +224,14 @@ impl<C: Config> ShardEngine<C> for Absent {
   fn new(
     _at: Place,
     _directory: Option<NonNull<AtomicPtr<u8>>>,
-    _opts: &Options,
+    _opts: &ArenaOptions,
   ) -> Result<Self, InitError> {
     Ok(Self)
   }
 }
 
 impl<C: Config> ShardEngine<C> for SyncSlabShard<C> {
-  fn min_granules(opts: &Options) -> Result<usize, InitError> {
+  fn min_granules(opts: &ArenaOptions) -> Result<usize, InitError> {
     // As in a local arena: one granule for the first page.
     <SlabEngine<C> as Engine<C>>::min_granules(opts)
   }
@@ -239,7 +239,7 @@ impl<C: Config> ShardEngine<C> for SyncSlabShard<C> {
   fn new(
     at: Place,
     directory: Option<NonNull<AtomicPtr<u8>>>,
-    opts: &Options,
+    opts: &ArenaOptions,
   ) -> Result<Self, InitError> {
     let directory = directory.ok_or(InitError::CapacityTooSmall)?;
     Ok(SyncSlabShard::new(
@@ -350,7 +350,7 @@ impl<C: Config> ShardEngine<C> for SyncSlabShard<C> {
 }
 
 impl<P: TlsfProfile, C: Config> ShardEngine<C> for SyncTlsfShard<P, C> {
-  fn min_granules(opts: &Options) -> Result<usize, InitError> {
+  fn min_granules(opts: &ArenaOptions) -> Result<usize, InitError> {
     // A shared arena has the same spans as a local one.
     <Spans<P, C> as Engine<C>>::min_granules(opts)
   }
@@ -358,7 +358,7 @@ impl<P: TlsfProfile, C: Config> ShardEngine<C> for SyncTlsfShard<P, C> {
   fn new(
     at: Place,
     directory: Option<NonNull<AtomicPtr<u8>>>,
-    opts: &Options,
+    opts: &ArenaOptions,
   ) -> Result<Self, InitError> {
     let directory = directory.ok_or(InitError::CapacityTooSmall)?;
     let span_granules = opts.tlsf().span_granules::<P>(C::GRANULE_SHIFT)?;
@@ -445,7 +445,7 @@ impl<P: TlsfProfile, C: Config> ShardEngine<C> for SyncTlsfShard<P, C> {
 
 impl<C: Config> ShardEngine<C> for SyncEpochShard<C> {
   /// A shard takes its first chunk with its first block, whatever `initial_chunks` says.
-  fn min_granules(opts: &Options) -> Result<usize, InitError> {
+  fn min_granules(opts: &ArenaOptions) -> Result<usize, InitError> {
     bytes_to_granules_ceil(opts.epoch().chunk_size(), C::GRANULE_SHIFT)
       .map(|chunk| chunk as usize)
       .ok_or(EpochOptions::BAD_CHUNK_SIZE)
@@ -454,7 +454,7 @@ impl<C: Config> ShardEngine<C> for SyncEpochShard<C> {
   fn new(
     at: Place,
     directory: Option<NonNull<AtomicPtr<u8>>>,
-    opts: &Options,
+    opts: &ArenaOptions,
   ) -> Result<Self, InitError> {
     let directory = directory.ok_or(InitError::CapacityTooSmall)?;
     SyncEpochShard::new(at, directory, opts.epoch(), opts.memory().zero_on_free())
@@ -560,7 +560,7 @@ pub struct Shard<C: Config> {
 
 impl<C: Config> Shard<C> {
   /// The granules that hold the first block of every engine, without the descriptors.
-  pub(super) fn min_granules(opts: &Options) -> Result<usize, InitError> {
+  pub(super) fn min_granules(opts: &ArenaOptions) -> Result<usize, InitError> {
     let slab = SlabShardOf::<C>::min_granules(opts)?;
     let spans = SpansShardOf::<C>::min_granules(opts)?;
     let epoch = EpochShardOf::<C>::min_granules(opts)?;
@@ -570,7 +570,11 @@ impl<C: Config> Shard<C> {
       .ok_or(InitError::CapacityTooSmall)
   }
 
-  pub(super) fn new(pool: &PoolState<C>, at: Place, opts: &Options) -> Result<Self, InitError> {
+  pub(super) fn new(
+    pool: &PoolState<C>,
+    at: Place,
+    opts: &ArenaOptions,
+  ) -> Result<Self, InitError> {
     let slab_dir = pool.slab_descs.as_ref().map(SyncDescriptorPool::directory);
     let spans_dir = pool.tlsf_descs.as_ref().map(SyncDescriptorPool::directory);
     let epoch_dir = pool.epoch_descs.as_ref().map(SyncDescriptorPool::directory);

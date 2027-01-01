@@ -7,7 +7,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-rarena-allocator = { path = "../../rarena-allocator", default-features = false, features = ["mem"] }
+rarena-allocator = { path = "../../rarena-allocator", default-features = false, features = ["arena"] }
 
 [profile.release]
 panic = "abort"

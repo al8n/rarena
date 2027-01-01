@@ -17,7 +17,7 @@ use super::{
   error::{Busy, InitError},
   granule::{DESC_NONE, DescriptorPool, GranulePool, Span, TagMode},
   math::{abs_align_pad, bytes_to_granules_ceil, granule_size, granules_to_bytes, run_for},
-  options::{EpochOptions, Options},
+  options::{ArenaOptions, EpochOptions},
   scrub::scrub,
   stats::EpochStats,
 };
@@ -104,7 +104,7 @@ pub(crate) unsafe fn shorten_in_chunk<C: Config>(
   block: NonNull<u8>,
   old: Layout,
   new: Layout,
-  opts: &Options,
+  opts: &ArenaOptions,
   last: bool,
 ) -> Option<NonNull<[u8]>> {
   let given_up = old.size().checked_sub(new.size())?;

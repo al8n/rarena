@@ -320,7 +320,7 @@ impl Default for SlabOptions {
   }
 }
 
-/// The options that only a [`SyncArena`](super::SyncArena) has.
+/// The options that only a [`Arena`](super::Arena) has.
 ///
 /// Each thread allocates from a shard of its own, and a shard has its own engines. What another thread
 /// frees waits in the shard until its thread collects it.
@@ -363,21 +363,21 @@ pub struct SyncOptions {
   /// without. With one, a pass that did not help is followed by 63 such allocations that
   /// go to the global allocator at once, or fewer if a thread ends.
   ///
-  /// Without passes, only [`purge`](super::SyncArena::purge) takes the empty pages, spans and chunks of a shard
+  /// Without passes, only [`purge`](super::Arena::purge) takes the empty pages, spans and chunks of a shard
   /// back. With the default options, each shard can keep 8 empty pages for each of 36 size classes, 18 MiB.
   scavenge_on_oom: bool,
   /// Whether a thread keeps the blocks of small sizes that it has freed at hand for its next allocations: at most
   /// 64 blocks and 64 KiB of each size class. Most allocations and frees then take neither a lock nor an atomic
   /// exchange.
   ///
-  /// If nobody says anything, it is on, and off with [`Options::strict`]. What is said here holds in both cases.
+  /// If nobody says anything, it is on, and off with [`ArenaOptions::strict`]. What is said here holds in both cases.
   ///
   /// **With it, an arena can refuse a block although memory is free.** It refuses only what it cannot hold beside
   /// the blocks that other threads keep at hand, and the pages that these blocks lie in. One block of 64 bytes keeps
   /// its page from everybody else. The refused thread gives its own blocks back first and, unless
   /// [`scavenge_on_oom`](Self::scavenge_on_oom) is off, those of threads that have ended. A running thread is asked
   /// for its blocks, and gives them back when it next has none or too many of a size. One that sleeps keeps them.
-  /// The ways out are [`purge`](super::SyncArena::purge) on a thread before it sleeps, and `false` here.
+  /// The ways out are [`purge`](super::Arena::purge) on a thread before it sleeps, and `false` here.
   ///
   /// All threads together keep at most an eighth of the arena at hand, so a thread that comes when it is given away
   /// goes without. A thread that uses every size class wants 1.2 MiB, so give the arena 10 MiB for each such
@@ -389,7 +389,7 @@ pub struct SyncOptions {
   /// **A thread that only frees keeps blocks at hand as well,** so that it can send many of them back at once: up to
   /// 64 blocks and 64 KiB of each size class, until it has more or is asked for them. For that it takes a shard, but
   /// no page, and only if threads have at most half of the shards then. The others stay for threads that allocate.
-  /// In an arena of [`Options::strict`], no free takes a shard.
+  /// In an arena of [`ArenaOptions::strict`], no free takes a shard.
   ///
   /// **What a thread has at hand when it ends** waits for the next thread that gets its shard. It goes back before
   /// that if a thread that only frees takes a shard, if a thread finds the eighth given away, if a request finds no
@@ -437,7 +437,7 @@ impl Default for SyncOptions {
   view = none
 )]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
-pub struct Options {
+pub struct ArenaOptions {
   /// The memory.
   memory: MemoryOptions,
   /// The epoch engine.
@@ -454,7 +454,7 @@ pub struct Options {
   strict: bool,
 }
 
-impl Options {
+impl ArenaOptions {
   /// The defaults of all parts.
   #[inline]
   pub const fn new() -> Self {
@@ -468,7 +468,7 @@ impl Options {
     }
   }
 
-  /// Options for an arena of which nothing is left to chance: its memory is there and locked in RAM
+  /// ArenaOptions for an arena of which nothing is left to chance: its memory is there and locked in RAM
   /// before the constructor returns, and a constructor that cannot promise that returns an error.
   ///
   /// `capacity` is rounded up to whole granules and pages.
@@ -516,7 +516,7 @@ impl Options {
     }
   }
 
-  /// Whether these options come from [`Options::strict`].
+  /// Whether these options come from [`ArenaOptions::strict`].
   #[cfg(all(
     any(feature = "std", feature = "alloc"),
     target_has_atomic = "64",
@@ -641,17 +641,21 @@ impl Options {
   }
 }
 
-impl Default for Options {
+impl Default for ArenaOptions {
   #[inline]
   fn default() -> Self {
     Self::new()
   }
 }
 
-/// The fields of [`Options`] as a file has them.
+/// The fields of [`ArenaOptions`] as a file has them.
 #[cfg(feature = "serde")]
 #[derive(serde::Deserialize)]
-#[serde(remote = "Options", default = "Options::new", deny_unknown_fields)]
+#[serde(
+  remote = "ArenaOptions",
+  default = "ArenaOptions::new",
+  deny_unknown_fields
+)]
 struct WrittenOptions {
   memory: MemoryOptions,
   epoch: EpochOptions,
@@ -662,7 +666,7 @@ struct WrittenOptions {
 }
 
 #[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for Options {
+impl<'de> serde::Deserialize<'de> for ArenaOptions {
   fn deserialize<D: serde::Deserializer<'de>>(source: D) -> Result<Self, D::Error> {
     let opts = WrittenOptions::deserialize(source)?;
     let memory = &opts.memory;

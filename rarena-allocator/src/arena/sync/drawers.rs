@@ -12,12 +12,12 @@ use core::{alloc::Layout, marker::PhantomData, mem::MaybeUninit, ptr::NonNull};
 use loom::cell::UnsafeCell;
 
 use super::{
-  AtomicPtr, AtomicU64, AtomicUsize, Binding, CachePad128, Config, CountsOf, InnerOf,
-  MetricsSnapshot, Options, Ordering, Place, REMOTE_BUNDLE_FLAG, REMOTE_COUNTED_FLAG, REMOTE_NONE,
+  ArenaOptions, AtomicPtr, AtomicU64, AtomicUsize, Binding, CachePad128, Config, CountsOf, InnerOf,
+  MetricsSnapshot, Ordering, Place, REMOTE_BUNDLE_FLAG, REMOTE_COUNTED_FLAG, REMOTE_NONE,
   RemoteLink, ShardEngine, SlotOf, StorageOf, SyncCell, SyncMetricsTracker, bundle,
   push_remote_chain, scrub, tls_binding,
 };
-use crate::mem::config::{ClassTable, LUT_LEN, LUT_NONE, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN};
+use crate::arena::config::{ClassTable, LUT_LEN, LUT_NONE, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN};
 
 const CLASSES: usize = MAX_SLAB_CLASSES;
 /// The most blocks of a drawer, and the most bytes that they have together.
@@ -149,7 +149,7 @@ impl Counts for () {
   fn add_to(&self, _sum: &mut MetricsSnapshot) {}
 }
 
-/// What [`DetailedMetrics`](crate::mem::DetailedMetrics) count here.
+/// What [`DetailedMetrics`](crate::arena::DetailedMetrics) count here.
 pub struct Events {
   allocations: AtomicU64,
   frees: AtomicU64,
@@ -246,7 +246,7 @@ pub(super) struct Drawers<E> {
 }
 
 /// How many places the drawers of a thread have together. 0 if it has none.
-pub(super) fn places<C: Config>(opts: &Options) -> usize {
+pub(super) fn places<C: Config>(opts: &ArenaOptions) -> usize {
   if !tls_binding::ENABLED || !SyncCell::<C>::SLAB || !opts.thread_cache_enabled() {
     return 0;
   }
@@ -266,7 +266,7 @@ impl<E: Counts> Drawers<E> {
     first: NonNull<Block>,
     map: SlabMap,
     at: Place,
-    opts: &Options,
+    opts: &ArenaOptions,
   ) -> Self {
     let mut bottoms = [first.as_ptr(); CLASSES];
     let mut end = first;
@@ -574,7 +574,7 @@ impl<E: Counts> Drawers<E> {
           bundle::len(named.len())
         };
         // SAFETY: The slot belongs to this thread. Whoever takes it out of the stack poisons it again.
-        unsafe { crate::mem::slab::unpoison_slot(head, len) };
+        unsafe { crate::arena::slab::unpoison_slot(head, len) };
       }
       let mut link = offset(head);
       if first == REMOTE_NONE {
@@ -913,7 +913,7 @@ impl<C: Config> SyncCell<'_, C> {
     #[cfg(rarena_asan_poison)]
     if drawers.poison {
       // SAFETY: The slot has just left the drawer.
-      unsafe { crate::mem::slab::unpoison_slot(block, size) };
+      unsafe { crate::arena::slab::unpoison_slot(block, size) };
     }
     if zeroed {
       // SAFETY: The slot has just left the drawer, and has `size` bytes.
@@ -962,7 +962,7 @@ impl<C: Config> SyncCell<'_, C> {
         }
         #[cfg(rarena_asan_poison)]
         if drawers.poison {
-          crate::mem::slab::poison_slot(block, size);
+          crate::arena::slab::poison_slot(block, size);
         }
         top.write(MaybeUninit::new(block));
         drawers.tops[row].store(top.add(1), Ordering::Relaxed);

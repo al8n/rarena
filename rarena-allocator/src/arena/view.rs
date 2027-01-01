@@ -38,7 +38,7 @@ macro_rules! allocator_methods {
       new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
       // SAFETY: The caller satisfies the contract of `grow`.
-      unsafe { self$(.$field)?.$resize$(::<$view>)?(ptr, old, new, $crate::mem::local::Resize::Grow) }
+      unsafe { self$(.$field)?.$resize$(::<$view>)?(ptr, old, new, $crate::arena::local::Resize::Grow) }
     }
     #[inline(always)]
     unsafe fn grow_zeroed(
@@ -48,7 +48,7 @@ macro_rules! allocator_methods {
       new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
       // SAFETY: The caller satisfies the contract of `grow_zeroed`.
-      unsafe { self$(.$field)?.$resize$(::<$view>)?(ptr, old, new, $crate::mem::local::Resize::GrowZeroed) }
+      unsafe { self$(.$field)?.$resize$(::<$view>)?(ptr, old, new, $crate::arena::local::Resize::GrowZeroed) }
     }
     #[inline(always)]
     unsafe fn shrink(
@@ -58,7 +58,7 @@ macro_rules! allocator_methods {
       new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
       // SAFETY: The caller satisfies the contract of `shrink`.
-      unsafe { self$(.$field)?.$resize$(::<$view>)?(ptr, old, new, $crate::mem::local::Resize::Shrink) }
+      unsafe { self$(.$field)?.$resize$(::<$view>)?(ptr, old, new, $crate::arena::local::Resize::Shrink) }
     }
   };
 }
@@ -131,12 +131,12 @@ epoch_through!(Arc<A>);
 /// through any view of it, whichever engine it came from.
 ///
 /// ```
-/// # use rarena_allocator::mem::InitError;
+/// # use rarena_allocator::arena::InitError;
 /// # #[cfg(any(feature = "std", feature = "alloc"))] {
 /// use std::rc::Rc;
-/// use rarena_allocator::mem::{EpochView, LocalHybridArena, Options};
+/// use rarena_allocator::arena::{EpochView, LocalHybridArena, ArenaOptions};
 ///
-/// let arena = Rc::new(LocalHybridArena::try_new(Options::new())?);
+/// let arena = Rc::new(LocalHybridArena::try_new(ArenaOptions::new())?);
 /// // A view that borrows the arena, and one that keeps it alive.
 /// let borrowed = Vec::<u8, _>::with_capacity_in(64, arena.epoch());
 /// let owned = Vec::<u8, _>::with_capacity_in(64, EpochView::new(arena.clone()));

@@ -45,7 +45,7 @@ use super::{
   error::{Busy, DestroyError, InitError},
   handle::{ArenaSlot, try_box},
   local::LocalArena,
-  options::Options,
+  options::ArenaOptions,
 };
 
 pub use std::thread_local;
@@ -130,7 +130,7 @@ impl<C: Config> ThreadSlot<C> {
 impl<C: Config> ArenaSlot for ThreadSlot<C> {
   type Arena = LocalArena<'static, C>;
 
-  fn init(&self, opts: Options) -> Result<(), InitError> {
+  fn init(&self, opts: ArenaOptions) -> Result<(), InitError> {
     self.accepts()?;
     let arena = try_box(LocalArena::try_new(opts)?)?;
     // `Global` can have called code that has initialized the slot.
@@ -217,20 +217,20 @@ pub unsafe fn with_slot<C: Config, R>(
 
 /// Defines a type that stands for an arena of the calling thread.
 ///
-/// It takes the name of the type and its [`Config`](crate::mem::Config). The type has no size, is
+/// It takes the name of the type and its [`Config`](crate::arena::Config). The type has no size, is
 /// `Copy`, and is an allocator. It stays on its thread, like the
-/// [`LocalArena`](crate::mem::LocalArena) behind it, and each thread has to make its own.
+/// [`LocalArena`](crate::arena::LocalArena) behind it, and each thread has to make its own.
 ///
 /// ```
-/// use rarena_allocator::{mem::{DestroyError, Hybrid, Options}, thread_local_arena};
-/// # use rarena_allocator::mem::InitError;
+/// use rarena_allocator::{arena::{DestroyError, Hybrid, ArenaOptions}, thread_local_arena};
+/// # use rarena_allocator::arena::InitError;
 ///
 /// thread_local_arena! {
 ///   /// Memory for what one request needs.
 ///   pub struct Scratch: Hybrid;
 /// }
 ///
-/// Scratch.init(Options::new())?;
+/// Scratch.init(ArenaOptions::new())?;
 /// let mut words = Vec::new_in(Scratch);
 /// words.push("as small as an ordinary `Vec`");
 /// assert!(matches!(Scratch.try_destroy(), Err(DestroyError::Busy(_))));
@@ -281,7 +281,7 @@ fn handles_of_every_kind_reach_their_arena() {
   let busy = |live| Err(DestroyError::Busy(Busy::new(live, ())));
 
   TlsfSlot
-    .init(Options::new().with_memory(heap(16 << 10)))
+    .init(ArenaOptions::new().with_memory(heap(16 << 10)))
     .unwrap();
   let layout = Layout::new::<u8>();
   let block = TlsfSlot.allocate_zeroed(layout).unwrap();
@@ -310,7 +310,7 @@ fn handles_of_every_kind_reach_their_arena() {
 
   EpochSlot
     .init(
-      Options::new()
+      ArenaOptions::new()
         .with_memory(heap(512 << 10))
         .with_epoch(EpochOptions::new().with_chunk_size(64 << 10)),
     )
@@ -325,7 +325,7 @@ fn handles_of_every_kind_reach_their_arena() {
   assert_eq!(EpochSlot.try_destroy(), Ok(()));
 
   SlabSlot
-    .init(Options::new().with_memory(heap(256 << 10)))
+    .init(ArenaOptions::new().with_memory(heap(256 << 10)))
     .unwrap();
   let layout = Layout::from_size_align(64, 8).unwrap();
   let block = SlabSlot.allocate(layout).unwrap();
@@ -343,7 +343,7 @@ fn handles_of_every_kind_reach_their_arena() {
 
   HybridSlot
     .init(
-      Options::new()
+      ArenaOptions::new()
         .with_memory(heap(2 << 20))
         .with_epoch(EpochOptions::new().with_chunk_size(64 << 10))
         .with_tlsf(
