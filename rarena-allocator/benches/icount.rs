@@ -1,7 +1,7 @@
 //! Deterministic instruction-count and zero-noise allocation benchmark driver for `rarena`.
 //!
-//! Exercises core `mem` (`LocalHybridArena`, `SyncHybridArena` with per-thread drawers) and
-//! `offset` (`sync::Arena`, `unsync::Arena`, `SubBump`) workloads for `ci/bench/icount_run.py`
+//! Exercises core `arena` (`LocalHybridArena`, `HybridArena` with per-thread drawers) and
+//! `segment` (`Segment`, `LocalSegment`, `SubBump`) workloads for `ci/bench/icount_run.py`
 //! under Valgrind Callgrind (two-point `k1`/`k2` iteration differencing) and for exact zero-noise
 //! allocation counting.
 
@@ -20,10 +20,8 @@ mod driver {
   };
 
   use rarena_allocator::{
-    mem::{BackingKind, LocalHybridArena, MemoryOptions, Options, SyncHybridArena, SyncOptions},
-    offset::{
-      Allocator as _, Options as OffsetOptions, sync as offset_sync, unsync as offset_unsync,
-    },
+    arena::{ArenaOptions, BackingKind, HybridArena, LocalHybridArena, MemoryOptions, SyncOptions},
+    segment::{AnySegment as _, LocalSegment, Segment, SegmentOptions},
   };
 
   const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -255,16 +253,16 @@ mod driver {
     },
   ];
 
-  fn local_mem_options(capacity: usize) -> Options {
-    Options::new().with_memory(
+  fn local_mem_options(capacity: usize) -> ArenaOptions {
+    ArenaOptions::new().with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AlignedHeap)
         .with_virtual_capacity(capacity),
     )
   }
 
-  fn sync_mem_options(capacity: usize) -> Options {
-    Options::new()
+  fn sync_mem_options(capacity: usize) -> ArenaOptions {
+    ArenaOptions::new()
       .with_memory(
         MemoryOptions::new()
           .with_backing(BackingKind::AlignedHeap)
@@ -304,14 +302,14 @@ mod driver {
       arena: LocalHybridArena<'static>,
       steps: Vec<MixedStep>,
     },
-    SyncDrawers(SyncHybridArena<'static>),
+    SyncDrawers(HybridArena<'static>),
     OffsetSyncPool {
-      arenas: Vec<offset_sync::Arena<'static>>,
+      arenas: Vec<Segment<'static>>,
       reqs: Vec<OffsetReq>,
       next: Cell<usize>,
     },
     OffsetUnsyncPool {
-      arenas: Vec<offset_unsync::Arena<'static>>,
+      arenas: Vec<LocalSegment<'static>>,
       reqs: Vec<OffsetReq>,
       next: Cell<usize>,
     },
@@ -334,18 +332,18 @@ mod driver {
           }
         }
         CaseKind::MemSyncDrawers => {
-          let arena = SyncHybridArena::try_new(sync_mem_options(16 * 1024 * 1024))
-            .expect("allocate SyncHybridArena");
+          let arena =
+            HybridArena::try_new(sync_mem_options(16 * 1024 * 1024)).expect("allocate HybridArena");
           Self::SyncDrawers(arena)
         }
         CaseKind::OffsetBump | CaseKind::OffsetSubBump => {
           let reqs = build_offset_reqs();
           let arenas = (0..pool_size)
             .map(|_| {
-              OffsetOptions::new()
+              SegmentOptions::new()
                 .with_capacity(OFFSET_ARENA_CAP)
                 .with_zeroed(false)
-                .alloc::<offset_sync::Arena<'static>>()
+                .alloc::<Segment<'static>>()
                 .expect("allocate offset sync arena")
             })
             .collect();
@@ -359,10 +357,10 @@ mod driver {
           let reqs = build_offset_reqs();
           let arenas = (0..pool_size)
             .map(|_| {
-              OffsetOptions::new()
+              SegmentOptions::new()
                 .with_capacity(OFFSET_ARENA_CAP)
                 .with_zeroed(false)
-                .alloc::<offset_unsync::Arena<'static>>()
+                .alloc::<LocalSegment<'static>>()
                 .expect("allocate offset unsync arena")
             })
             .collect();
@@ -445,7 +443,7 @@ mod driver {
       (CaseKind::MemSyncDrawers, Fixture::SyncDrawers(arena)) => {
         let arena = black_box(arena);
         let mut acc = ACC_INIT;
-        let mut ring: [Option<Box<[u64; 8], &SyncHybridArena<'static>>>; DRAWER_BURST] =
+        let mut ring: [Option<Box<[u64; 8], &HybridArena<'static>>>; DRAWER_BURST] =
           [const { None }; DRAWER_BURST];
         for round in 0..DRAWER_ROUNDS {
           for (i, slot) in ring.iter_mut().enumerate() {

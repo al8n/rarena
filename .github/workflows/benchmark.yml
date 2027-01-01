@@ -21,11 +21,34 @@ on:
         required: false
         default: '100'
         type: string
+      base:
+        description: 'Base git ref/SHA for icount comparison (empty = --self)'
+        required: false
+        default: ''
+        type: string
+      filter:
+        description: 'Optional icount case regex filter (empty = all cases)'
+        required: false
+        default: ''
+        type: string
+      icount_only:
+        description: "Run only the icount job (skip bench-check and ABBA jobs): 'true' or 'false'"
+        required: false
+        default: 'false'
+        type: string
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  PYTHONDONTWRITEBYTECODE: 1
   MSRV: "1.100.0"
+  ICOUNT_PACKAGE: "rarena-allocator"
+  ICOUNT_K1: "16"
+  ICOUNT_K2: "32"
+  ICOUNT_MAX_IR_REGRESSION_PCT: "1.0"
+  ICOUNT_RELEASE_MAX_IR_REGRESSION_PCT: "2.0"
+  ICOUNT_MAX_ALLOC_COUNT_DELTA: "0"
+  ICOUNT_ENFORCE_GATE: "true"
   # How rarena compares with another allocator, or file format v1 with v0, depends on the processor that
   # a job gets. So such a row fails only a run that was started by hand, and warns in a pull request.
   # What fails a pull request is a comparison with its own base.
@@ -41,6 +64,7 @@ concurrency:
 jobs:
   bench-check:
     name: bench-check (${{ matrix.label }})
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.icount_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -84,18 +108,144 @@ jobs:
           cargo bench -p rarena-allocator --bench w7_reuse -- --verify
           cargo bench -p rarena-allocator --bench w8_threads -- --verify
           cargo bench -p rarena-allocator --no-default-features --features segment,std --bench segment_perf -- --verify
+          cargo bench -p rarena-allocator --all-features --bench icount -- --list
+          cargo bench -p rarena-allocator --all-features --bench icount -- --check
+          cargo bench -p rarena-allocator --all-features --bench icount -- --alloc --check
       - name: Selftest benchmark Python evaluators
         if: matrix.label == 'ubuntu-x86_64'
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m py_compile ci/abba_w3.py ci/check_nometrics_parity.py ci/check_segment_callgrind.py
-          python3 ci/abba_w3.py --selftest
-          python3 ci/check_nometrics_parity.py --selftest
-          python3 ci/check_segment_callgrind.py --selftest
+          bash -n ci/bench/resolve_base_rev.sh
+          python3 -B -m py_compile ci/abba_w3.py ci/check_nometrics_parity.py ci/check_segment_callgrind.py ci/bench/icount_run.py
+          python3 -B ci/abba_w3.py --selftest
+          python3 -B ci/check_nometrics_parity.py --selftest
+          python3 -B ci/check_segment_callgrind.py --selftest
+          python3 -B ci/bench/icount_run.py --selftest
+
+  icount:
+    name: icount (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: ubuntu-x86_64
+          - os: ubuntu-24.04-arm
+            label: ubuntu-aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - name: Selftest icount tooling before compiling
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n ci/bench/resolve_base_rev.sh
+          PYTHONPYCACHEPREFIX="$RUNNER_TEMP/pycache" python3 -B -m py_compile ci/bench/icount_run.py
+          python3 -B ci/bench/icount_run.py --selftest
+      - name: Resolve icount comparison mode and base revision
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_INPUT: ${{ inputs.base || '' }}
+          BASE_REF: ${{ github.base_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base_rev="$(bash ci/bench/resolve_base_rev.sh "" "$BASE_REF")"
+            echo "ICOUNT_MODE=ab" >> "$GITHUB_ENV"
+            echo "ICOUNT_BASE_REV=$base_rev" >> "$GITHUB_ENV"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$BASE_INPUT" ]; then
+            base_rev="$(bash ci/bench/resolve_base_rev.sh "$BASE_INPUT" "$BASE_REF")"
+            echo "ICOUNT_MODE=ab" >> "$GITHUB_ENV"
+            echo "ICOUNT_BASE_REV=$base_rev" >> "$GITHUB_ENV"
+          else
+            echo "ICOUNT_MODE=self" >> "$GITHUB_ENV"
+            echo "ICOUNT_BASE_REV=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          fi
+      - name: Cache cargo registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-icount-reg-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-icount-reg-
+      - name: Install Rust MSRV
+        run: rustup toolchain install ${{ env.MSRV }} --no-self-update && rustup default ${{ env.MSRV }} && rustc --version
+      - name: Install Valgrind
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends valgrind
+          valgrind --version
+      - name: Run Valgrind Callgrind + zero-noise allocation gate
+        shell: bash
+        env:
+          LABEL: ${{ matrix.label }}
+          EVENT_NAME: ${{ github.event_name }}
+          FILTER_INPUT: ${{ inputs.filter || '' }}
+        run: |
+          set -euo pipefail
+          case "$FILTER_INPUT" in
+            -* | *$'\n'* | *$'\r'*)
+              echo "::error::filter must be single-line and must not start with '-'"
+              exit 1
+              ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/icount"
+          summary_md="$RUNNER_TEMP/icount/icount-summary.md"
+          results_json="$RUNNER_TEMP/icount/icount-results.json"
+          results_csv="$RUNNER_TEMP/icount/icount-results.csv"
+          args=(
+            --head-tree "$PWD"
+            --work-dir "$RUNNER_TEMP/icount/work"
+            --package "$ICOUNT_PACKAGE"
+            --label "$LABEL"
+            --release-rev auto
+            --allowed-file "$PWD/ci/bench/allowed.toml"
+            --json-out "$results_json"
+            --csv-out "$results_csv"
+          )
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$FILTER_INPUT" ]; then
+            args+=(--filter "$FILTER_INPUT")
+          fi
+          if [ "$ICOUNT_MODE" = "self" ]; then
+            args+=(--self)
+          else
+            args+=(--base-rev "$ICOUNT_BASE_REV")
+          fi
+          status=0
+          python3 -B ci/bench/icount_run.py "${args[@]}" | tee "$summary_md" || status=$?
+          if [ -s "$summary_md" ]; then
+            cat "$summary_md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if ! grep -q '^|' "$summary_md"; then
+            echo "::error::ci/bench/icount_run.py produced no Markdown table"
+            exit 1
+          fi
+          exit "$status"
+      - name: Upload icount artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: icount-${{ matrix.label }}
+          path: |
+            ${{ runner.temp }}/icount/icount-summary.md
+            ${{ runner.temp }}/icount/icount-results.json
+            ${{ runner.temp }}/icount/icount-results.csv
+          if-no-files-found: warn
+          retention-days: 30
 
   w1-w2-w7-abba:
     name: w1-w2-w7-abba (${{ matrix.label }})
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.icount_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -218,6 +368,7 @@ jobs:
 
   w3-abba:
     name: w3-abba (${{ matrix.label }})
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.icount_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -291,6 +442,7 @@ jobs:
 
   w4-w5-abba:
     name: w4-w5-abba (${{ matrix.label }})
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.icount_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -372,6 +524,7 @@ jobs:
 
   w6-w8-abba:
     name: w6-w8-abba (${{ matrix.label }})
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.icount_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -502,6 +655,7 @@ jobs:
 
   nometrics-callgrind-parity:
     name: nometrics-callgrind-parity
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.icount_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -541,6 +695,7 @@ jobs:
 
   segment-abba:
     name: segment-abba (${{ matrix.label }})
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.icount_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -615,6 +770,7 @@ jobs:
 
   segment-callgrind:
     name: segment-callgrind
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.icount_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
