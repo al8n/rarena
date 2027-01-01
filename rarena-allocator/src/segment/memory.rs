@@ -32,9 +32,9 @@ pub(crate) enum HeaderStorage<H0, H1> {
 enum MemoryBackend<P: PathRefCounter> {
   #[allow(dead_code)]
   Vec(AlignedVec, PhantomData<P>),
-  /// A slice that somebody has lent. The arena does not move in it, and nobody frees it here.
+  /// A slice that somebody has lent. The segment does not move in it, and nobody frees it here.
   Borrowed {
-    /// How many bytes there are from the start of the arena on. Its capacity can be less.
+    /// How many bytes there are from the start of the segment on. Its capacity can be less.
     whole: u32,
   },
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -86,8 +86,8 @@ pub(crate) struct Memory<R, P: PathRefCounter, H0, H1, G> {
   prefault: PreFault,
 }
 
-/// Readies more of a lent slice for the arena at `start`, which has `held` bytes of it and gets
-/// `size`: brings the pages of the first `resident` bytes of the arena into RAM, and fills what is
+/// Readies more of a lent slice for the segment at `start`, which has `held` bytes of it and gets
+/// `size`: brings the pages of the first `resident` bytes of the segment into RAM, and fills what is
 /// new with zeros if it wants that. Otherwise no byte changes.
 ///
 /// Returns `None` if there is no memory for these pages.
@@ -195,7 +195,7 @@ fn read_u64_ne(bytes: &[u8], off: usize) -> u64 {
   u64::from_ne_bytes(bytes[off..off + 8].try_into().unwrap())
 }
 
-/// Validates a persisted v0 or v1 arena image strictly on raw bytes.
+/// Validates a persisted v0 or v1 segment image strictly on raw bytes.
 ///
 /// Executes identically on live file mappings and in-memory byte-slice tests (including Miri).
 #[cfg(all(
@@ -891,7 +891,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     }
   }
 
-  /// Resets the arena in-place via `&self`, never forming `&mut Memory` so cached raw pointers
+  /// Resets the segment in-place via `&self`, never forming `&mut Memory` so cached raw pointers
   /// into `HeaderStorage` remain valid across `self` and all sibling clones.
   pub(crate) unsafe fn clear(&self) {
     let old_allocated = self.load_allocated() as usize;
@@ -1160,7 +1160,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     }
   }
 
-  /// The greatest capacity that the memory of the arena has room for.
+  /// The greatest capacity that the memory of the segment has room for.
   #[inline]
   pub(crate) const fn room(&self) -> u32 {
     match self.backend {
@@ -1183,11 +1183,11 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     Ok(unsafe { Self::new_at(ptr, cap, offsets, &opts, backend) })
   }
 
-  /// Makes an arena in a slice that somebody has lent.
+  /// Makes a segment in a slice that somebody has lent.
   ///
   /// # Safety
   /// `memory` comes from a `&mut` to the slice, and nobody uses the slice in another way for as long
-  /// as the arena lives.
+  /// as the segment lives.
   pub(crate) unsafe fn in_slice(
     memory: NonNull<[MaybeUninit<u8>]>,
     opts: SegmentOptions,
@@ -1219,7 +1219,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     }
   }
 
-  /// How an arena on the heap or in a slice is aligned: a power of two, and 8 at least. These have
+  /// How a segment on the heap or in a slice is aligned: a power of two, and 8 at least. These have
   /// neither locks nor huge pages.
   fn alignment(opts: &SegmentOptions) -> Result<usize, Error> {
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -1233,7 +1233,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     Ok(opts.maximum_alignment().max(header).max(8))
   }
 
-  /// Where the header and the blocks of such an arena begin, if `cap` bytes hold its own data.
+  /// Where the header and the blocks of such a segment begin, if `cap` bytes hold its own data.
   fn offsets(opts: &SegmentOptions, cap: u32) -> Result<(usize, usize), Error> {
     let reserved = opts.reserved() as usize;
     check_capacity_for_version::<H0, H1>(
@@ -1244,7 +1244,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     )
   }
 
-  /// Makes such an arena in the `cap` bytes from `ptr` on, and writes its own data to the first of
+  /// Makes such a segment in the `cap` bytes from `ptr` on, and writes its own data to the first of
   /// them.
   ///
   /// # Safety
@@ -2004,9 +2004,9 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     }
   }
 
-  /// Writes the whole arena to its file and waits until the file has it.
+  /// Writes the whole segment to its file and waits until the file has it.
   ///
-  /// Does nothing for an arena that no file keeps: one without a file, a read-only or a
+  /// Does nothing for a segment that no file keeps: one without a file, a read-only or a
   /// copy-on-write one, and one whose file goes with it.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn persist(&self) -> std::io::Result<()> {
@@ -2167,10 +2167,10 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     &self.refs
   }
 
-  /// Releases file mappings on final arena drop.
+  /// Releases file mappings on final segment drop.
   ///
   /// # Safety
-  /// Must be called exclusively from the last live `Arena`'s `Drop` implementation.
+  /// Must be called exclusively from the last live segment's `Drop` implementation.
   #[allow(unused_unsafe)]
   pub(crate) unsafe fn unmount(&mut self) {
     // SAFETY: Caller guarantees exclusive last-owner access during `Arena::drop`.

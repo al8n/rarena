@@ -158,7 +158,7 @@ impl ContiguousLayout {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(get(by = copy, const, attrs(inline)), view = none)]
 pub struct ContiguousPublished {
-  /// Accessible aligned base offset (`ptr_offset`) in the arena.
+  /// Accessible aligned base offset (`ptr_offset`) in the segment.
   base_offset: u32,
   /// Backing allocation start offset (pass to [`AnySegment::dealloc`]).
   memory_offset: u32,
@@ -173,7 +173,7 @@ pub struct ContiguousPublished {
 }
 
 impl ContiguousPublished {
-  /// Returns the absolute arena byte offset of part `idx`, or `None` if out of range.
+  /// Returns the absolute segment byte offset of part `idx`, or `None` if out of range.
   #[inline]
   pub const fn part_offset(&self, idx: usize) -> Option<u32> {
     if idx < self.part_count as usize {
@@ -196,7 +196,7 @@ impl ContiguousPublished {
 }
 
 /// Exclusive uninitialized reservation covering all parts of a [`ContiguousLayout`] in one
-/// contiguous arena allocation.
+/// contiguous segment allocation.
 ///
 /// Dropping without calling [`commit`](Self::commit) or [`commit_trim_last`](Self::commit_trim_last)
 /// aborts the reservation and returns the entire backing range.
@@ -241,13 +241,13 @@ impl<'a, A: AnySegment> ContiguousReservation<'a, A> {
     self
   }
 
-  /// Returns the accessible aligned base offset in the arena.
+  /// Returns the accessible aligned base offset in the segment.
   #[inline]
   pub const fn base_offset(&self) -> u32 {
     self.meta.ptr_offset
   }
 
-  /// Returns the backing allocation start offset in the arena.
+  /// Returns the backing allocation start offset in the segment.
   #[inline]
   pub const fn memory_offset(&self) -> u32 {
     self.meta.memory_offset
@@ -265,7 +265,7 @@ impl<'a, A: AnySegment> ContiguousReservation<'a, A> {
     self.layout.part_count()
   }
 
-  /// Returns the absolute arena byte offset of part `idx`, or `None` if out of range.
+  /// Returns the absolute segment byte offset of part `idx`, or `None` if out of range.
   #[inline(always)]
   pub const fn part_offset(&self, idx: usize) -> Option<u32> {
     match self.layout.part(idx) {

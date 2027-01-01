@@ -2,10 +2,10 @@ use core::{hash::BuildHasher, num::NonZeroUsize, slice};
 
 use super::{AnySegment, DecodeVarintError, Error};
 
-/// Safe read-only view over a read-only file-backed `offset` arena.
+/// Safe read-only view over a read-only file-backed segment.
 ///
-/// Constructed exclusively via [`AnySegment::as_read_only`] when `arena.read_only() == true`.
-/// Because read-only arenas are OS file mappings with all bytes initialized and zero in-process
+/// Constructed exclusively via [`AnySegment::as_read_only`] when `segment.read_only() == true`.
+/// Because read-only segments are OS file mappings with all bytes initialized and zero in-process
 /// writers, every offset reader and whole-slice accessor on `ReadOnlyView` is 100% safe and
 /// overflow-checked.
 pub struct ReadOnlyView<'a, A: AnySegment> {
@@ -87,7 +87,7 @@ impl<'a, A: AnySegment> ReadOnlyView<'a, A> {
     self.arena.reserved_slice()
   }
 
-  /// Returns the entire mapped arena bytes `[0..capacity)`.
+  /// Returns the entire mapped segment bytes `[0..capacity)`.
   #[inline]
   pub fn memory(&self) -> &'a [u8] {
     // SAFETY: Read-only arena is fully initialized and immutable in-process.

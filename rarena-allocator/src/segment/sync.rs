@@ -382,10 +382,10 @@ impl Drop for FreelistGuard<'_> {
   }
 }
 
-/// A concurrent arena with lock-free bump allocation. A process-local guard
-/// serializes free-list operations across clones of this arena.
+/// A concurrent segment with lock-free bump allocation. A process-local guard
+/// serializes free-list operations across clones of this segment.
 ///
-/// `'a` is how long its memory is there. An arena that has memory of its own is an `Segment<'static>`,
+/// `'a` is how long its memory is there. A segment that has memory of its own is a `Segment<'static>`,
 /// and this is what to write as the type of a field. One [in a slice](SegmentOptions::in_slice) lives no
 /// longer than the borrow of the slice, and neither does what holds a handle to it.
 pub struct Segment<'a> {
@@ -1671,7 +1671,7 @@ impl FreelistGuard<'_> {
   }
 }
 
-/// The last handle lets go of the memory. An arena that is kept in a file is written to it, but an
+/// The last handle lets go of the memory. A segment that is kept in a file is written to it, but an
 /// error of that is lost: `AnySegment::close` reports it.
 impl Drop for Segment<'_> {
   fn drop(&mut self) {

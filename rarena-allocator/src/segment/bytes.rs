@@ -4,7 +4,7 @@ use either::Either;
 
 use super::{vacant::ReservationTarget, *};
 
-/// An owned byte buffer allocated from an `offset` arena.
+/// An owned byte buffer allocated from a segment.
 pub struct BytesMut<A: AnySegment> {
   arena: Either<A, NonNull<u8>>,
   detach: bool,
@@ -178,7 +178,7 @@ impl<A: AnySegment> Drop for BytesMut<A> {
   }
 }
 
-/// A borrowed mutable byte buffer allocated from an `offset` arena or [`SubBump`](super::SubBump).
+/// A borrowed mutable byte buffer allocated from a segment or [`SubBump`](super::SubBump).
 pub struct BytesRefMut<'a, A: AnySegment> {
   arena: ReservationTarget<'a, A>,
   len: usize,
