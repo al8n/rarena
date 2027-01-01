@@ -21,7 +21,7 @@ use crate::arena::config::{ClassTable, LUT_LEN, LUT_NONE, MAX_SLAB_CLASSES, MIN_
 
 const CLASSES: usize = MAX_SLAB_CLASSES;
 /// The most blocks of a drawer, and the most bytes that they have together.
-pub(super) const MAX_SLOTS: usize = 64;
+pub(super) const MAX_SLOTS: usize = 256;
 const MAX_BYTES: usize = 64 << 10;
 /// If the shard has no block for an empty drawer, or if a thread has given everything back, so many of the next
 /// allocations ask for their own block alone. A look for more would be in vain, and cost as much again. Meanwhile no
