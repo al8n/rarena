@@ -1684,26 +1684,29 @@ impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
     granules_to_bytes(self.descriptors.meta_granules(), C::GRANULE_SHIFT).unwrap_or(0)
   }
 
-  /// The outer allocator handles empty layouts and admission.
-  #[inline]
-  pub(crate) fn allocate(
+  /// Allocates from an existing span if any candidate fits, without acquiring a fresh span.
+  #[inline(always)]
+  fn allocate_existing(
     &mut self,
-    pool: &mut GranulePool<C>,
+    pool: &GranulePool<C>,
     layout: Layout,
     zeroed: bool,
-  ) -> Result<NonNull<[u8]>, AllocError> {
+  ) -> Option<Result<NonNull<[u8]>, AllocError>> {
     // SAFETY: Every bucket points into a retained span of this region.
-    let Some(plan) = (unsafe { self.core.find_candidate(self.root, layout) }) else {
-      return self.acquire_fresh(pool, layout, zeroed);
+    let plan = unsafe { self.core.find_candidate(self.root, layout) }?;
+    let Some(id) = pool.tlsf_span_id(plan.hdr) else {
+      return Some(Err(AllocError));
     };
-    let id = pool.tlsf_span_id(plan.hdr).ok_or(AllocError)?;
     // SAFETY: The plan is unchanged since the search. Resolve the checked
     // head slot before changing the descriptor or the cache links.
-    let block = unsafe {
+    let block = match unsafe {
       self
         .core
         .allocate_from_block(self.root, plan, self.options.split_threshold(), zeroed)
-    }?;
+    } {
+      Ok(block) => block,
+      Err(err) => return Some(Err(err)),
+    };
     // SAFETY: A linked free block belongs to a Live descriptor. The full
     // fit was checked while that block was still linked.
     let cached_links = {
@@ -1734,7 +1737,21 @@ impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
       self.active_spans += 1;
     }
     self.live_allocs += 1;
-    Ok(block)
+    Some(Ok(block))
+  }
+
+  /// The outer allocator handles empty layouts and admission.
+  #[inline]
+  pub(crate) fn allocate(
+    &mut self,
+    pool: &mut GranulePool<C>,
+    layout: Layout,
+    zeroed: bool,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    match self.allocate_existing(pool, layout, zeroed) {
+      Some(result) => result,
+      None => self.acquire_fresh(pool, layout, zeroed),
+    }
   }
 
   /// `allocate` with a look at every free block of the spans that could hold this one.
@@ -1746,8 +1763,13 @@ impl<P: TlsfProfile, C: Config> SpanTlsf<P, C> {
     layout: Layout,
     zeroed: bool,
   ) -> Result<NonNull<[u8]>, AllocError> {
+    if self.core.is_full() {
+      return Err(AllocError);
+    }
     self.core.look_at_every_block(true);
-    let block = self.allocate(pool, layout, zeroed);
+    let block = self
+      .allocate_existing(pool, layout, zeroed)
+      .unwrap_or(Err(AllocError));
     self.core.look_at_every_block(false);
     block
   }
