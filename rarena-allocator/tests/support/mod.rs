@@ -1,6 +1,6 @@
 //! What several tests and benches share.
 
-use rarena_allocator::mem::InitError;
+use rarena_allocator::arena::InitError;
 
 pub mod config;
 

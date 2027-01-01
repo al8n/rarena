@@ -6,9 +6,9 @@ use core::{
 };
 use std::{alloc::Global, time::Instant};
 
-use rarena_allocator::mem::{
-  BackingKind, Config, EpochOptions, Hybrid, LocalArena, LocalHybridArena, LocalSlabArena,
-  MemoryOptions, MetricsSnapshot, NoMetrics, Options, Slab, TlsfOptions,
+use rarena_allocator::arena::{
+  ArenaOptions, BackingKind, Config, EpochOptions, Hybrid, LocalArena, LocalHybridArena,
+  LocalSlabArena, MemoryOptions, MetricsSnapshot, NoMetrics, Slab, TlsfOptions,
 };
 
 #[path = "../tests/support/mod.rs"]
@@ -232,8 +232,8 @@ fn run_w1_iter<T: W1Target, const DEPTH: usize, const CORRUPT_FIRST: bool>(
   Ok(acc)
 }
 
-fn make_rarena_opts() -> Options {
-  Options::new().with_memory(
+fn make_rarena_opts() -> ArenaOptions {
+  ArenaOptions::new().with_memory(
     MemoryOptions::new()
       .with_backing(BackingKind::AnonymousMmap)
       .with_virtual_capacity(W1_POOL_BYTES),
@@ -265,8 +265,8 @@ fn verify_slab(name: &str, stack: &mut Vec<W1Entry>) {
   );
 }
 
-fn make_hybrid_opts() -> Options {
-  Options::new()
+fn make_hybrid_opts() -> ArenaOptions {
+  ArenaOptions::new()
     .with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AnonymousMmap)
@@ -560,8 +560,8 @@ fn run_callgrind_freelist(detailed: bool) {
   let mut storage = vec![MaybeUninit::<u8>::uninit(); 4 * 1024 * 1024 + 65536];
   let mut stack = Vec::with_capacity(1_000);
   if detailed {
-    let mut arena =
-      LocalArena::<Detailed<Slab>>::try_from_slice(&mut storage, Options::new()).expect("arena");
+    let mut arena = LocalArena::<Detailed<Slab>>::try_from_slice(&mut storage, ArenaOptions::new())
+      .expect("arena");
     let cks = black_box(rarena_w1_freelist_hot_detailed(&mut arena, &mut stack));
     assert_ne!(cks, 0);
     println!(
@@ -569,7 +569,8 @@ fn run_callgrind_freelist(detailed: bool) {
       arena.stats().metrics().unwrap().alloc_count()
     );
   } else {
-    let mut arena = LocalSlabArena::try_from_slice(&mut storage, Options::new()).expect("arena");
+    let mut arena =
+      LocalSlabArena::try_from_slice(&mut storage, ArenaOptions::new()).expect("arena");
     let cks = black_box(rarena_w1_freelist_hot_nometrics(&mut arena, &mut stack));
     assert_ne!(cks, 0);
   }
@@ -595,7 +596,7 @@ pub fn rarena_w1_hybrid_hot_detailed(
 
 fn run_callgrind_hybrid(detailed: bool) {
   let mut storage = vec![MaybeUninit::<u8>::uninit(); 4 * 1024 * 1024 + 65536];
-  let opts = Options::new()
+  let opts = ArenaOptions::new()
     .with_epoch(
       EpochOptions::new()
         .with_chunk_size(64 * 1024)
@@ -654,7 +655,7 @@ mod tls_handle {
   }
 
   pub fn run_callgrind() {
-    let opts = Options::new()
+    let opts = ArenaOptions::new()
       .with_memory(
         MemoryOptions::new()
           .with_backing(BackingKind::AlignedHeap)

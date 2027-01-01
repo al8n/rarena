@@ -83,16 +83,16 @@ jobs:
           cargo bench -p rarena-allocator --bench w6_concurrent -- --verify
           cargo bench -p rarena-allocator --bench w7_reuse -- --verify
           cargo bench -p rarena-allocator --bench w8_threads -- --verify
-          cargo bench -p rarena-allocator --no-default-features --features offset,std --bench offset_perf -- --verify
+          cargo bench -p rarena-allocator --no-default-features --features segment,std --bench segment_perf -- --verify
       - name: Selftest benchmark Python evaluators
         if: matrix.label == 'ubuntu-x86_64'
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m py_compile ci/abba_w3.py ci/check_nometrics_parity.py ci/check_offset_callgrind.py
+          python3 -m py_compile ci/abba_w3.py ci/check_nometrics_parity.py ci/check_segment_callgrind.py
           python3 ci/abba_w3.py --selftest
           python3 ci/check_nometrics_parity.py --selftest
-          python3 ci/check_offset_callgrind.py --selftest
+          python3 ci/check_segment_callgrind.py --selftest
 
   w1-w2-w7-abba:
     name: w1-w2-w7-abba (${{ matrix.label }})
@@ -439,14 +439,14 @@ jobs:
           rc=0
           # Callgrind cannot count what threads do to each other, so W6a has a gate in time.
           if [ -n "${W6_BASE_BIN:-}" ]; then
-            python3 ci/abba_w3.py --bench-bin "$W6_BIN" --base-bin "$W6_BASE_BIN" --workload W6a_concurrent_mix --max-cv inf --label "W6a[SyncHybrid]" --variant sync_hybrid --threshold 1.10 --blocks "$BLOCKS" --samples 25 --json-out "$RUNNER_TEMP/w6/w6_hyb_base.json" --enforce | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
+            python3 ci/abba_w3.py --bench-bin "$W6_BIN" --base-bin "$W6_BASE_BIN" --workload W6a_concurrent_mix --max-cv inf --label "W6a[Hybrid]" --variant sync_hybrid --threshold 1.10 --blocks "$BLOCKS" --samples 25 --json-out "$RUNNER_TEMP/w6/w6_hyb_base.json" --enforce | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
           fi
-          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --max-cv inf --label "W6a[SyncHybrid]" --variant sync_hybrid --contender system --threshold 0.30 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_hyb_system.json" $ENFORCE | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --max-cv inf --label "W6a[SyncHybrid]" --variant sync_hybrid --contender mimalloc3 --threshold 0.80 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_hyb_mimalloc3.json" $ENFORCE | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --max-cv inf --label "W6a[SyncHybrid]" --variant sync_hybrid --contender jemalloc --threshold 1.05 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_hyb_jemalloc.json" $ENFORCE | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --max-cv inf --label "W6a[SyncSlabTlsf]" --variant sync_slab_tlsf --contender system --threshold 0.30 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_st_system.json" $ENFORCE | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --max-cv inf --label "W6a[SyncSlabTlsf]" --variant sync_slab_tlsf --contender mimalloc3 --threshold 0.80 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_st_mimalloc3.json" $ENFORCE | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --max-cv inf --label "W6a[SyncSlabTlsf]" --variant sync_slab_tlsf --contender jemalloc --threshold 1.05 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_st_jemalloc.json" $ENFORCE | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --max-cv inf --label "W6a[Hybrid]" --variant sync_hybrid --contender system --threshold 0.30 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_hyb_system.json" $ENFORCE | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --max-cv inf --label "W6a[Hybrid]" --variant sync_hybrid --contender mimalloc3 --threshold 0.80 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_hyb_mimalloc3.json" $ENFORCE | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --max-cv inf --label "W6a[Hybrid]" --variant sync_hybrid --contender jemalloc --threshold 1.05 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_hyb_jemalloc.json" $ENFORCE | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --max-cv inf --label "W6a[SlabTlsf]" --variant sync_slab_tlsf --contender system --threshold 0.30 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_st_system.json" $ENFORCE | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --max-cv inf --label "W6a[SlabTlsf]" --variant sync_slab_tlsf --contender mimalloc3 --threshold 0.80 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_st_mimalloc3.json" $ENFORCE | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$W6_BIN" --workload W6a_concurrent_mix --max-cv inf --label "W6a[SlabTlsf]" --variant sync_slab_tlsf --contender jemalloc --threshold 1.05 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/w6/w6_st_jemalloc.json" $ENFORCE | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
           echo "" >> "$RUNNER_TEMP/w6/summary.md"
           "$W6_BIN" --scaling-report | tee -a "$RUNNER_TEMP/w6/summary.md" || rc=1
           echo "" >> "$RUNNER_TEMP/w6/summary.md"
@@ -539,8 +539,8 @@ jobs:
             git worktree remove --force "$RUNNER_TEMP/merge-base"
           fi
 
-  offset-abba:
-    name: offset-abba (${{ matrix.label }})
+  segment-abba:
+    name: segment-abba (${{ matrix.label }})
     strategy:
       fail-fast: false
       matrix:
@@ -566,15 +566,15 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-${{ runner.arch }}-offset-abba-reg-${{ hashFiles('**/Cargo.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-segment-abba-reg-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-offset-abba-reg-
-      - name: Build offset_perf benchmark binary
+            ${{ runner.os }}-${{ runner.arch }}-segment-abba-reg-
+      - name: Build segment_perf benchmark binary
         shell: bash
         run: |
           set -euo pipefail
-          bin_path="$(cargo bench -p rarena-allocator --no-default-features --features offset,std --bench offset_perf --target "${{ matrix.target }}" --no-run --message-format=json \
-            | python3 -c 'import json,sys; exes=[m["executable"] for line in sys.stdin if (m:=json.loads(line)).get("reason")=="compiler-artifact" and m.get("executable") and m.get("target",{}).get("name")=="offset_perf"]; assert exes, "offset_perf binary not found"; print(exes[-1])')"
+          bin_path="$(cargo bench -p rarena-allocator --no-default-features --features segment,std --bench segment_perf --target "${{ matrix.target }}" --no-run --message-format=json \
+            | python3 -c 'import json,sys; exes=[m["executable"] for line in sys.stdin if (m:=json.loads(line)).get("reason")=="compiler-artifact" and m.get("executable") and m.get("target",{}).get("name")=="segment_perf"]; assert exes, "segment_perf binary not found"; print(exes[-1])')"
           echo "OFFSET_BIN=$bin_path" >> "$GITHUB_ENV"
       - name: Run O1-O4 ABBA contender gates
         shell: bash
@@ -583,38 +583,38 @@ jobs:
           SAMPLES: ${{ inputs.samples || '100' }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/offset-abba"
+          mkdir -p "$RUNNER_TEMP/segment-abba"
           {
-            echo "## Offset O1-O4 ABBA Results (${{ matrix.label }})"
+            echo "## Segment O1-O4 ABBA Results (${{ matrix.label }})"
             echo ""
             echo "CPU: $(bash ci/cpu_model.sh)"
             echo ""
             echo "| Comparison | Geom Mean | 95% CI | Gate | Verdict |"
             echo "| :--- | :---: | :---: | :---: | :---: |"
-          } | tee "$RUNNER_TEMP/offset-abba/summary.md"
+          } | tee "$RUNNER_TEMP/segment-abba/summary.md"
           rc=0
-          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O1_single_bump_uninit --label O1 --contender o1_vs_v0 --threshold 0.45 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o1_vs_v0.json" $ENFORCE | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O1_single_bump_uninit --label O1-unsync --contender o1_unsync_vs_v0 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o1_unsync_vs_v0.json" | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O2_skl_contiguous_vs_3way --label O2-insert --contender o2_insert_vs_v0 --threshold 0.50 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o2_insert_vs_v0.json" $ENFORCE | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O2_skl_contiguous_vs_3way --label O2-combined --contender o2_vs_v0 --threshold 0.68 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o2_vs_v0.json" $ENFORCE | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O2_skl_contiguous_vs_3way --label O2-direct --contender o2_direct_vs_v0 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o2_direct_vs_v0.json" | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O3_mt_sub_bump_throughput --label O3-vs-v0 --contender o3_vs_v0 --threshold 0.25 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o3_vs_v0.json" $ENFORCE | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O3_mt_sub_bump_throughput --label O3-vs-direct --contender o3_vs_direct --threshold 0.65 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o3_vs_direct.json" $ENFORCE | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O4_freelist_churn_o1 --label O4-opt --contender o4_opt --threshold 0.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o4_opt.json" $ENFORCE | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
-          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O4_freelist_churn_o1 --label O4-pess --contender o4_pess --threshold 0.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/offset-abba/o4_pess.json" $ENFORCE | tee -a "$RUNNER_TEMP/offset-abba/summary.md" || rc=1
-          python3 ci/abba_w3.py --tally "$RUNNER_TEMP/offset-abba" | tee -a "$RUNNER_TEMP/offset-abba/summary.md"
-          cat "$RUNNER_TEMP/offset-abba/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O1_single_bump_uninit --label O1 --contender o1_vs_v0 --threshold 0.45 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/segment-abba/o1_vs_v0.json" $ENFORCE | tee -a "$RUNNER_TEMP/segment-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O1_single_bump_uninit --label O1-unsync --contender o1_unsync_vs_v0 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/segment-abba/o1_unsync_vs_v0.json" | tee -a "$RUNNER_TEMP/segment-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O2_skl_contiguous_vs_3way --label O2-insert --contender o2_insert_vs_v0 --threshold 0.50 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/segment-abba/o2_insert_vs_v0.json" $ENFORCE | tee -a "$RUNNER_TEMP/segment-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O2_skl_contiguous_vs_3way --label O2-combined --contender o2_vs_v0 --threshold 0.68 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/segment-abba/o2_vs_v0.json" $ENFORCE | tee -a "$RUNNER_TEMP/segment-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O2_skl_contiguous_vs_3way --label O2-direct --contender o2_direct_vs_v0 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/segment-abba/o2_direct_vs_v0.json" | tee -a "$RUNNER_TEMP/segment-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O3_mt_sub_bump_throughput --label O3-vs-v0 --contender o3_vs_v0 --threshold 0.25 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/segment-abba/o3_vs_v0.json" $ENFORCE | tee -a "$RUNNER_TEMP/segment-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O3_mt_sub_bump_throughput --label O3-vs-direct --contender o3_vs_direct --threshold 0.65 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/segment-abba/o3_vs_direct.json" $ENFORCE | tee -a "$RUNNER_TEMP/segment-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O4_freelist_churn_o1 --label O4-opt --contender o4_opt --threshold 0.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/segment-abba/o4_opt.json" $ENFORCE | tee -a "$RUNNER_TEMP/segment-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --bench-bin "$OFFSET_BIN" --workload O4_freelist_churn_o1 --label O4-pess --contender o4_pess --threshold 0.10 --blocks "$BLOCKS" --samples "$SAMPLES" --json-out "$RUNNER_TEMP/segment-abba/o4_pess.json" $ENFORCE | tee -a "$RUNNER_TEMP/segment-abba/summary.md" || rc=1
+          python3 ci/abba_w3.py --tally "$RUNNER_TEMP/segment-abba" | tee -a "$RUNNER_TEMP/segment-abba/summary.md"
+          cat "$RUNNER_TEMP/segment-abba/summary.md" >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
       - name: Upload Offset ABBA artifacts
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
-          name: offset-abba-${{ matrix.label }}
-          path: ${{ runner.temp }}/offset-abba/
+          name: segment-abba-${{ matrix.label }}
+          path: ${{ runner.temp }}/segment-abba/
           retention-days: 30
 
-  offset-callgrind:
-    name: offset-callgrind
+  segment-callgrind:
+    name: segment-callgrind
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -631,18 +631,18 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ubuntu-offset-callgrind-reg-${{ hashFiles('**/Cargo.toml') }}
+          key: ubuntu-segment-callgrind-reg-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: |
-            ubuntu-offset-callgrind-reg-
+            ubuntu-segment-callgrind-reg-
       - name: Run deterministic Callgrind (Ir, D1mr, DLmr) gates for O1, O2, O4
         shell: bash
         run: |
           set -euo pipefail
-          python3 ci/check_offset_callgrind.py --repo-root . --work-dir "$RUNNER_TEMP/offset-callgrind" --summary-out "$GITHUB_STEP_SUMMARY"
+          python3 ci/check_segment_callgrind.py --repo-root . --work-dir "$RUNNER_TEMP/segment-callgrind" --summary-out "$GITHUB_STEP_SUMMARY"
       - name: Upload Offset Callgrind artifacts
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
-          name: offset-callgrind
-          path: ${{ runner.temp }}/offset-callgrind/
+          name: segment-callgrind
+          path: ${{ runner.temp }}/segment-callgrind/
           retention-days: 30

@@ -36,7 +36,7 @@ pub(crate) const fn bounded_prefault_end(
 #[cfg(all(
   target_os = "linux",
   feature = "std",
-  any(feature = "mem", all(feature = "offset", feature = "memmap"))
+  any(feature = "arena", all(feature = "segment", feature = "memmap"))
 ))]
 pub(crate) mod transparent {
   use core::sync::atomic::{AtomicUsize, Ordering};
@@ -96,7 +96,7 @@ pub(crate) mod transparent {
     Some(size)
   }
 
-  #[cfg(all(feature = "offset", feature = "memmap"))]
+  #[cfg(all(feature = "segment", feature = "memmap"))]
   pub(crate) fn setting(name: &str) -> std::io::Result<String> {
     std::fs::read_to_string(format!("/sys/kernel/mm/transparent_hugepage/{name}"))
   }
@@ -154,7 +154,7 @@ impl HugePagePolicy {
 
   /// The exponent of the page size, if the policy names one.
   #[cfg(all(
-    feature = "offset",
+    feature = "segment",
     feature = "memmap",
     feature = "std",
     not(target_family = "wasm")

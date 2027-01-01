@@ -1,9 +1,9 @@
 //! The epoch view borrows the arena.
 
-use rarena_allocator::mem::{EpochView, LocalHybridArena, Options};
+use rarena_allocator::arena::{EpochView, LocalHybridArena, ArenaOptions};
 
 fn view<'a>() -> EpochView<&'a LocalHybridArena<'static>> {
-  let arena = LocalHybridArena::try_new(Options::new()).unwrap();
+  let arena = LocalHybridArena::try_new(ArenaOptions::new()).unwrap();
   arena.epoch()
 }
 

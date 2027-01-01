@@ -23,8 +23,8 @@ English | [简体中文][zh-cn-url]
 
 `rarena` has arenas for two purposes, each behind a feature of its own:
 
-- **`mem`**, on by default, has arenas in memory that implement `core::alloc::Allocator`. A `Box`, a `Vec` and every other collection that takes an allocator can live in one. There is an arena for one thread, and one that threads share.
-- **`offset`** has lock-free arenas whose blocks have an offset instead of an address. The memory can be a mapped file, which can be opened again after a restart.
+- **`arena`**, on by default, has arenas in memory that implement `core::alloc::Allocator`. A `Box`, a `Vec` and every other collection that takes an allocator can live in one. There is an arena for one thread, and one that threads share.
+- **`segment`** has lock-free arenas whose blocks have an offset instead of an address. The memory can be a mapped file, which can be opened again after a restart.
 
 Miri, Loom and the sanitizers check both in CI.
 
@@ -39,27 +39,27 @@ Miri, Loom and the sanitizers check both in CI.
 
 ```rust
 use std::sync::Arc;
-use rarena::mem::{LocalHybridArena, Options, SyncHybridArena};
+use rarena::{ArenaOptions, HybridArena, LocalHybridArena};
 
 // 64 MiB of address space. The system gives RAM only for what is used.
-let arena = LocalHybridArena::try_new(Options::new()).unwrap();
+let arena = LocalHybridArena::try_new(ArenaOptions::new()).unwrap();
 let mut names = Vec::new_in(&arena);
 names.push("in the arena");
 
 // An `Arc` of an arena is an allocator too, so its blocks can go to other threads.
-let shared = Arc::new(SyncHybridArena::try_new(Options::new()).unwrap());
+let shared = Arc::new(HybridArena::try_new(ArenaOptions::new()).unwrap());
 let page = Box::new_in([0u8; 4096], shared.clone());
 std::thread::spawn(move || drop(page)).join().unwrap();
 ```
 
-With the feature `offset`:
+With the feature `segment`:
 
 ```rust
-use rarena::offset::{Allocator, Options, sync::Arena};
+use rarena::{Segment, SegmentOptions, segment::AnySegment};
 
-let arena = Options::new()
+let arena = SegmentOptions::new()
     .with_capacity(1024 * 1024)
-    .alloc::<Arena>()
+    .alloc::<Segment>()
     .unwrap();
 
 let mut record = arena.alloc_uninit(5).unwrap();
@@ -81,14 +81,14 @@ rarena = "0.7"
 |------------------|---------|----------------------------------------------------------------------------|
 | `std`            | Yes     | The standard library. It is independent of `alloc`                         |
 | `alloc`          | No      | `no_std` with the `alloc` crate                                            |
-| `mem`            | Yes     | Arenas in memory that implement `core::alloc::Allocator`                   |
-| `offset`         | No      | Lock-free arenas whose blocks have an offset                               |
-| `memmap`         | No      | `offset` arenas in files and in anonymous memory maps. It needs `std`      |
-| `allocator_api2` | No      | The traits of `allocator-api2` for `offset` arenas                         |
-| `serde`          | No      | Options, statistics and diagnostics of `mem` can be serialized             |
+| `arena`            | Yes     | Arenas in memory that implement `core::alloc::Allocator`                   |
+| `segment`         | No      | Lock-free arenas whose blocks have an offset                               |
+| `memmap`         | No      | `segment` arenas in files and in anonymous memory maps. It needs `std`      |
+| `allocator_api2` | No      | The traits of `allocator-api2` for `segment` arenas                         |
+| `serde`          | No      | Options, statistics and diagnostics of `arena` can be serialized             |
 | `tracing`        | No      | Functions that emit the statistics as `tracing` events, when you call them |
 
-The [README of `rarena-allocator`](rarena-allocator/README.md) has the engines of the `mem` arenas, and the file format and the free lists of the `offset` arenas.
+The [README of `rarena-allocator`](rarena-allocator/README.md) has the engines of the `arena` arenas, and the file format and the free lists of the `segment` arenas.
 
 #### License
 
