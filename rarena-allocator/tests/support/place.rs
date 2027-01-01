@@ -5,7 +5,7 @@
 use core::{cell::RefCell, mem::MaybeUninit, ptr::NonNull, slice};
 use std::alloc::{Layout, alloc, dealloc};
 
-use rarena_allocator::offset::{Borrows, Error, FormatVersion, Options};
+use rarena_allocator::segment::{Borrows, Error, FormatVersion, SegmentOptions};
 
 /// Lends blocks of memory, and takes them back when it goes.
 ///
@@ -38,14 +38,14 @@ impl Drop for Lender {
 /// Where a suite has its arenas.
 #[derive(Clone, Copy)]
 pub struct Place<'m> {
-  options: Options,
+  options: SegmentOptions,
   /// Lends a slice for each arena. Without it, they lie on the heap.
   lender: Option<&'m Lender>,
 }
 
 impl Place<'_> {
   /// The heap.
-  pub fn heap(options: Options) -> Self {
+  pub fn heap(options: SegmentOptions) -> Self {
     Self {
       options,
       lender: None,
@@ -53,21 +53,21 @@ impl Place<'_> {
   }
 
   /// What a suite begins with, unless it chooses the format and the layout itself.
-  pub fn options(self) -> Options {
+  pub fn options(self) -> SegmentOptions {
     self.options
   }
 }
 
 /// Runs `suite` with arenas on the heap, and in slices of each of these kinds.
-pub fn everywhere(slices: &[Options], suite: impl Fn(Place<'_>)) {
-  suite(Place::heap(Options::new()));
+pub fn everywhere(slices: &[SegmentOptions], suite: impl Fn(Place<'_>)) {
+  suite(Place::heap(SegmentOptions::new()));
   for &options in slices {
     in_slices(options, &suite);
   }
 }
 
 /// Runs `suite` with arenas in slices.
-pub fn in_slices(options: Options, suite: impl Fn(Place<'_>)) {
+pub fn in_slices(options: SegmentOptions, suite: impl Fn(Place<'_>)) {
   let (version, unify) = (options.format_version(), options.unify());
   std::println!("in slices, format {version:?}, unify {unify}");
   let lender = Lender::default();
@@ -78,7 +78,7 @@ pub fn in_slices(options: Options, suite: impl Fn(Place<'_>)) {
 }
 
 /// `options` with each format and each layout.
-pub fn every_kind(options: Options) -> [Options; 4] {
+pub fn every_kind(options: SegmentOptions) -> [SegmentOptions; 4] {
   let v0 = options.with_format_version(FormatVersion::V0);
   [options, options.with_unify(true), v0, v0.with_unify(true)]
 }
@@ -88,7 +88,7 @@ pub trait AllocIn {
   fn alloc_in<'m, A: Borrows<'m>>(self, place: Place<'m>) -> Result<A, Error>;
 }
 
-impl AllocIn for Options {
+impl AllocIn for SegmentOptions {
   fn alloc_in<'m, A: Borrows<'m>>(self, place: Place<'m>) -> Result<A, Error> {
     match place.lender {
       None => self.alloc(),

@@ -1,6 +1,6 @@
 //! A wrong value in a configuration appears beside it.
 
-use rarena_allocator::mem::{Config, NoMetrics, Slab, assert_config};
+use rarena_allocator::arena::{Config, NoMetrics, Slab, assert_config};
 
 struct Unsorted;
 impl Config for Unsorted {

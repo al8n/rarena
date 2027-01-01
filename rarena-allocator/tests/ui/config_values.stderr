@@ -9,7 +9,7 @@ note: inside `assert_config::<Unsorted>`
    |
    = note: the failure occurred here
    |
-  ::: src/mem/config.rs
+  ::: src/arena/config.rs
    |
    |     panic!("{}", err.message());
    |     --------------------------- in this macro invocation
@@ -25,7 +25,7 @@ note: inside `assert_config::<TooLarge>`
    |
    = note: the failure occurred here
    |
-  ::: src/mem/config.rs
+  ::: src/arena/config.rs
    |
    |     panic!("{}", err.message());
    |     --------------------------- in this macro invocation

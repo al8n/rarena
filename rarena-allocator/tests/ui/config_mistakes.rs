@@ -1,7 +1,7 @@
 //! What can go wrong in a configuration, apart from its values.
 
-use rarena_allocator::mem::{
-  Config, DetailedMetrics, Epoch, Hybrid, LocalArena, NoMetrics, Options, Slab,
+use rarena_allocator::arena::{
+  Config, DetailedMetrics, Epoch, Hybrid, LocalArena, NoMetrics, ArenaOptions, Slab,
 };
 
 struct NoMetricsNamed;
@@ -25,5 +25,5 @@ impl Config for Misspelled {
 struct NoConfig;
 
 fn main() {
-  LocalArena::<NoConfig>::try_new(Options::new());
+  LocalArena::<NoConfig>::try_new(ArenaOptions::new());
 }

@@ -6,7 +6,7 @@
 
 use core::marker::PhantomData;
 
-use rarena_allocator::mem::{Config, DetailedMetrics, Metrics, OnExhausted};
+use rarena_allocator::arena::{Config, DetailedMetrics, Metrics, OnExhausted};
 
 /// Takes the named parts of a configuration over.
 macro_rules! same {
