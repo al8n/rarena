@@ -1,11 +1,11 @@
-//! Writing a file-backed `offset` arena, closing it cleanly, and reopening it.
+//! Writing a file-backed `Segment`, closing it cleanly, and reopening it.
 //!
 //! Run with:
-//! `cargo run -p rarena --features offset,memmap --example file_reopen`
+//! `cargo run -p rarena --features segment,memmap --example file_reopen`
 
 use std::{env, fs, io};
 
-use rarena::offset::{Allocator, Options, sync};
+use rarena::{Segment, SegmentOptions, segment::AnySegment};
 
 fn main() -> io::Result<()> {
   let path = env::temp_dir().join(format!(
@@ -19,29 +19,29 @@ fn main() -> io::Result<()> {
 
   let (first_off, second_off) = {
     // SAFETY: This example owns the freshly created temporary file exclusively.
-    let arena = unsafe {
-      Options::new()
+    let segment = unsafe {
+      SegmentOptions::new()
         .with_capacity(64 * 1024)
         .with_create_new(true)
         .with_read(true)
         .with_write(true)
-        .map_mut::<sync::Arena<'static>, _>(&path)?
+        .map_mut::<Segment<'static>, _>(&path)?
     };
 
-    let mut first = arena
+    let mut first = segment
       .alloc_uninit(first_msg.len() as u32)
       .expect("reserve space for first record");
     first.put_slice(first_msg).expect("write first record");
     let first_off = first.commit().offset() as usize;
 
-    let mut second = arena
+    let mut second = segment
       .alloc_uninit(second_msg.len() as u32)
       .expect("reserve space for second record");
     second.put_slice(second_msg).expect("write second record");
     let second_off = second.commit().offset() as usize;
 
     // `close` flushes all data and header metadata to disk and returns any I/O error.
-    arena.close()?;
+    segment.close()?;
     (first_off, second_off)
   };
 
@@ -49,9 +49,9 @@ fn main() -> io::Result<()> {
   {
     // SAFETY: No other process modifies this temporary file while it is mapped.
     let reopened = unsafe {
-      Options::new()
+      SegmentOptions::new()
         .with_read(true)
-        .map::<sync::Arena<'static>, _>(&path)?
+        .map::<Segment<'static>, _>(&path)?
     };
 
     let view = reopened

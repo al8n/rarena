@@ -1,16 +1,16 @@
-//! Using standard `Vec` and `Box` inside `rarena::mem` arenas.
+//! Using standard `Vec` and `Box` inside `rarena` arenas.
 //!
 //! Run with:
 //! `cargo run -p rarena --example vec_and_box`
 
 use std::{sync::Arc, thread};
 
-use rarena::mem::{LocalHybridArena, Options, SyncHybridArena};
+use rarena::{ArenaOptions, HybridArena, LocalHybridArena};
 
 fn main() {
   // Single-threaded arena: reserves 64 MiB of virtual address space by default;
   // the OS commits physical pages only as blocks are used.
-  let arena = LocalHybridArena::try_new(Options::new()).expect("create local arena");
+  let arena = LocalHybridArena::try_new(ArenaOptions::new()).expect("create local arena");
 
   let mut items = Vec::new_in(&arena);
   for i in 0..128u32 {
@@ -35,7 +35,7 @@ fn main() {
   arena.try_destroy().expect("no live allocations remain");
 
   // Shared arena: wrapping in `Arc` lets `Box` and `Vec` move across threads.
-  let shared = Arc::new(SyncHybridArena::try_new(Options::new()).expect("create sync arena"));
+  let shared = Arc::new(HybridArena::try_new(ArenaOptions::new()).expect("create shared arena"));
 
   let payload = Box::new_in([7u8; 4096], Arc::clone(&shared));
   let mut log = Vec::new_in(Arc::clone(&shared));

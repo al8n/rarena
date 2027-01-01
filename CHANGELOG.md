@@ -2,7 +2,9 @@
 
 The last releases are 0.6.0 of `rarena-allocator` and 0.4.0 of `rarena`. In 0.6, `sync::Arena` was
 what is `Segment` now (and `unsync::Arena` is `LocalSegment`); the main types now lie flat at the
-crate root, with supporting items in `arena` and `segment`:
+crate root, with supporting items in `arena` and `segment`. For step-by-step upgrade instructions
+see [`MIGRATING.md`](MIGRATING.md). Runnable examples for `Vec`/`Box` in an arena, a stack-array
+arena without a heap, and file persistence across close/reopen live in `rarena/examples/`:
 
 | Before | From 0.7.0 on | What it is |
 |---|---|---|

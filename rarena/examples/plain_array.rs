@@ -4,21 +4,21 @@
 //! requiring `std` or `alloc`, aligning the usable window inside the slice.
 //!
 //! Run with:
-//! `cargo run -p rarena --no-default-features --features mem --example plain_array`
+//! `cargo run -p rarena --no-default-features --features arena --example plain_array`
 
 use core::{
   alloc::{Allocator, Layout},
   mem::MaybeUninit,
 };
 
-use rarena::mem::{LocalTlsfArena, Options};
+use rarena::{ArenaOptions, LocalTlsfArena};
 
 fn main() {
   // Plain array on the stack — no heap, no mmap, no custom alignment wrapper.
   let mut backing = [MaybeUninit::<u8>::uninit(); 4096];
 
-  let arena =
-    LocalTlsfArena::try_from_slice(&mut backing, Options::new()).expect("create arena over array");
+  let arena = LocalTlsfArena::try_from_slice(&mut backing, ArenaOptions::new())
+    .expect("create arena over array");
 
   let small_layout = Layout::from_size_align(64, 8).expect("valid layout");
   let block = arena
