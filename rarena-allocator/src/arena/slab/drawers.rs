@@ -84,6 +84,22 @@ const REST: u32 = 64;
 /// A place in a drawer. It has a block if it lies below the top.
 type Place = NonNull<*mut u8>;
 
+/// The pointers of one drawer packed into a single 32-byte half-cache-line so `take`, `put`, and
+/// `open` fetch `top`, `bottom`, `limit`, and `end` from one line instead of three arrays 512 bytes
+/// apart.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct DrawerSlot {
+  /// The place for the next block of this drawer.
+  top: Place,
+  /// Where this drawer begins.
+  bottom: Place,
+  /// The place where this drawer is full. For a closed one, that is `bottom`.
+  limit: Place,
+  /// Where this drawer ends when open.
+  end: Place,
+}
+
 /// The drawers of an engine, and the map that knows the page of a block by its address.
 pub(super) struct Drawers<C> {
   /// The first byte behind the tables of the region.
@@ -91,12 +107,8 @@ pub(super) struct Drawers<C> {
   granules: usize,
   /// A [`PageRef`] for each granule.
   map: NonNull<*mut u8>,
-  /// The place for the next block of each drawer.
-  tops: [Place; DRAWERS],
-  /// The place where a drawer is full. For a closed one, that is where it begins.
-  limits: [Place; DRAWERS],
-  /// Where each drawer begins, and the one before it ends.
-  bottoms: [Place; DRAWERS + 1],
+  /// Per-drawer stack pointers packed side by side.
+  slots: [DrawerSlot; DRAWERS],
   /// How many blocks each drawer takes.
   capacities: [u32; DRAWERS],
   /// A bit for each drawer that is open. The others have no block.
@@ -166,24 +178,29 @@ impl<C: Config> Drawers<C> {
       )
     };
     let capacities = Self::capacities(layout.most);
-    let mut bottoms = [first; DRAWERS + 1];
+    let mut slots = [DrawerSlot {
+      top: first,
+      bottom: first,
+      limit: first,
+      end: first,
+    }; DRAWERS];
     let mut end = first;
-    for (bottom, &capacity) in bottoms.iter_mut().skip(1).zip(&capacities) {
+    for (slot, &capacity) in slots.iter_mut().zip(&capacities) {
+      let bottom = end;
       // SAFETY: The layout has room for the places of all drawers.
       end = unsafe { end.add(capacity as usize) };
-      *bottom = end;
-    }
-    let mut tops = [first; DRAWERS];
-    for (top, bottom) in tops.iter_mut().zip(&bottoms) {
-      *top = *bottom;
+      *slot = DrawerSlot {
+        top: bottom,
+        bottom,
+        limit: bottom,
+        end,
+      };
     }
     Self {
       data,
       granules: pool.num_data_granules() as usize,
       map,
-      tops,
-      limits: tops,
-      bottoms,
+      slots,
       capacities,
       opened: 0,
       rest: 0,
@@ -248,14 +265,14 @@ impl<C: Config> Drawers<C> {
   /// Takes the block out that came last.
   #[inline(always)]
   pub(super) fn take(&mut self, drawer: Drawer) -> Option<NonNull<u8>> {
-    let top = &mut self.tops[drawer.index()];
-    if *top == self.bottoms[drawer.index()] {
+    let slot = &mut self.slots[drawer.index()];
+    if slot.top == slot.bottom {
       return None;
     }
     // SAFETY: Between the bottom and the top of a drawer, each place has a block.
     unsafe {
-      *top = top.sub(1);
-      Some(NonNull::new_unchecked(top.read()))
+      slot.top = slot.top.sub(1);
+      Some(NonNull::new_unchecked(slot.top.read()))
     }
   }
 
@@ -265,15 +282,15 @@ impl<C: Config> Drawers<C> {
   /// `off` is inside of the data. A slot of the drawer's class lies there, and its owner has given it up.
   #[inline(always)]
   pub(super) unsafe fn put(&mut self, drawer: Drawer, off: usize) -> Option<NonNull<u8>> {
-    let top = &mut self.tops[drawer.index()];
-    if *top == self.limits[drawer.index()] {
+    let slot = &mut self.slots[drawer.index()];
+    if slot.top == slot.limit {
       return None;
     }
     // SAFETY: Below its limit, a drawer has a place. The caller vouches for `off`.
     unsafe {
       let block = self.data.byte_add(off);
-      top.write(block.as_ptr());
-      *top = top.add(1);
+      slot.top.write(block.as_ptr());
+      slot.top = slot.top.add(1);
       Some(block)
     }
   }
@@ -281,20 +298,22 @@ impl<C: Config> Drawers<C> {
   /// Opens a drawer if it is closed, unless all of them rest.
   #[inline(always)]
   pub(super) fn open(&mut self, drawer: Drawer) {
-    if self.limits[drawer.index()] != self.bottoms[drawer.index()] {
+    let slot = &mut self.slots[drawer.index()];
+    if slot.limit != slot.bottom {
       return;
     }
     if self.rest != 0 {
       self.rest -= 1;
       return;
     }
-    self.limits[drawer.index()] = self.bottoms[drawer.index() + 1];
+    slot.limit = slot.end;
     self.opened |= 1 << drawer.index();
   }
 
   /// Lets an empty drawer take no block until it is opened.
   pub(super) fn close(&mut self, drawer: Drawer) {
-    self.limits[drawer.index()] = self.bottoms[drawer.index()];
+    let slot = &mut self.slots[drawer.index()];
+    slot.limit = slot.bottom;
     self.opened &= !(1 << drawer.index());
   }
 
@@ -305,9 +324,9 @@ impl<C: Config> Drawers<C> {
 
   /// How many blocks lie in a drawer.
   pub(super) fn len(&self, drawer: Drawer) -> usize {
-    let (top, bottom) = (self.tops[drawer.index()], self.bottoms[drawer.index()]);
+    let slot = self.slots[drawer.index()];
     // SAFETY: The top of a drawer is never below its bottom.
-    unsafe { top.offset_from_unsigned(bottom) }
+    unsafe { slot.top.offset_from_unsigned(slot.bottom) }
   }
 
   /// How many blocks a drawer takes.
@@ -346,7 +365,7 @@ impl<C: Config> Drawers<C> {
 impl<C: Config> Drawers<C> {
   /// The blocks in a drawer, the first one first.
   pub(super) fn blocks(&self, drawer: Drawer) -> Vec<NonNull<u8>> {
-    let bottom = self.bottoms[drawer.index()];
+    let bottom = self.slots[drawer.index()].bottom;
     // SAFETY: Each place below the top has a block.
     (0..self.len(drawer))
       .map(|at| NonNull::new(unsafe { bottom.add(at).read() }).unwrap())
@@ -356,17 +375,17 @@ impl<C: Config> Drawers<C> {
   pub(super) fn verify(&self) {
     assert_eq!(self.capacities[0], 0);
     for at in 0..DRAWERS {
-      let [bottom, end] = [self.bottoms[at], self.bottoms[at + 1]];
+      let slot = self.slots[at];
       // SAFETY: Both are places of the same table, in this order.
       assert_eq!(
-        unsafe { end.offset_from_unsigned(bottom) },
+        unsafe { slot.end.offset_from_unsigned(slot.bottom) },
         self.capacities[at] as usize
       );
       if self.opened >> at & 1 != 0 {
-        assert_eq!(self.limits[at], end);
-        assert!((bottom..=end).contains(&self.tops[at]));
+        assert_eq!(slot.limit, slot.end);
+        assert!((slot.bottom..=slot.end).contains(&slot.top));
       } else {
-        assert_eq!((self.limits[at], self.tops[at]), (bottom, bottom));
+        assert_eq!((slot.limit, slot.top), (slot.bottom, slot.bottom));
       }
     }
   }
