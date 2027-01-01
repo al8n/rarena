@@ -101,6 +101,11 @@ harness = false
 required-features = ["std", "segment"]
 
 [[bench]]
+name = "icount"
+harness = false
+required-features = ["std", "arena", "segment"]
+
+[[bench]]
 name = "segment_perf"
 harness = false
 required-features = ["std", "segment"]
