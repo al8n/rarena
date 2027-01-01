@@ -1,23 +1,25 @@
-# 0.7.0 (UNRELEASED)
+# 0.7.0 (January 2nd, 2027)
 
 The last releases are 0.6.0 of `rarena-allocator` and 0.4.0 of `rarena`. In 0.6, `sync::Arena` was
 what is `Segment` now (and `unsync::Arena` is `LocalSegment`); the main types now lie flat at the
-crate root, with supporting items in `arena` and `segment`:
+crate root, with supporting items in `arena` and `segment`. For step-by-step upgrade instructions
+see [`MIGRATING.md`](MIGRATING.md). Runnable examples for `Vec`/`Box` in an arena, a stack-array
+arena without a heap, and file persistence across close/reopen live in `rarena/examples/`:
 
-| Before | From 0.7.0 on | What it is |
+| 0.6 | From 0.7.0 on | What it is |
 |---|---|---|
-| `mem::SyncArena` | **`Arena`** | an allocator (`core::alloc::Allocator`) for `Vec`, `Box` and the like, shared by threads |
-| `mem::LocalArena` | **`LocalArena`** | the same for one thread |
-| `offset::sync::Arena` | **`Segment`** | one block of memory that keeps data and finds it again by its position; it can lie on the heap, in a map, in a file that is opened again, or in a slice of the caller |
-| `offset::unsync::Arena` | **`LocalSegment`** | the same for one thread |
-| `mem::Options`, `offset::Options` | **`ArenaOptions`**, **`SegmentOptions`** | the one name that both had |
+| | **`Arena`** | an allocator (`core::alloc::Allocator`) for `Vec`, `Box` and the like, shared by threads |
+| | **`LocalArena`** | the same for one thread |
+| `sync::Arena` | **`Segment`** | one block of memory that keeps data and finds it again by its position; it can lie on the heap, in a map, in a file that is opened again, or in a slice of the caller |
+| `unsync::Arena` | **`LocalSegment`** | the same for one thread |
+| `Options` | **`SegmentOptions`** | how a segment is made; **`ArenaOptions`** is the same for an arena |
 
 `segment`, BREAKING CHANGES
 
-- The module stands behind the feature `segment`, which is not on by default. `offset::sync::Arena` is
-  `Segment` (and `segment::Segment`), `offset::unsync::Arena` is `LocalSegment`, `offset::Allocator` is
-  `AnySegment`, `OffsetStats` is `SegmentStats`, `ArenaPosition` is `Position`, and
-  `emit_offset_stats` is `emit_segment_stats`. `memmap` needs `segment` and `std`, and turns neither of them on.
+- What 0.6 had stands behind the feature `segment`, which is not on by default. `sync::Arena` is `Segment`
+  (and `segment::Segment`), `unsync::Arena` is `LocalSegment`, `Allocator` is `segment::AnySegment`, `Options` is
+  `SegmentOptions`, and `ArenaPosition` is `segment::Position`. `memmap` needs `segment` and `std`, and turns neither
+  of them on.
 - `Segment` and `LocalSegment` have a lifetime, which is how long their memory is there. Every
   constructor of 0.6 gives a `Segment<'static>`: write that as the type of a field, or as what a function
   returns. `alloc::<Segment>()` goes on as it is.
@@ -49,8 +51,9 @@ crate root, with supporting items in `arena` and `segment`:
   `with_huge_page_fallback(HugePageFallback::Error)` is set.
 - `SegmentOptions::with_populate(true)` is now `with_prefault(PreFault::All)`.
 - `mlock` fails with `ErrorKind::QuotaExceeded` if the system refuses the lock.
-- `Error::OutOfMemory` and `Error::Io`. `LocalSegment::try_truncate` returned
-  `Error::InsufficientSpace` for every error of the system.
+- `Error` has two more kinds, `OutOfMemory` and `Io`.
+- With `tracing`, the events carry module paths under `rarena_allocator::segment::…`, so a filter that names
+  `rarena_allocator::sync` or `rarena_allocator::unsync` has to be changed.
 
 `segment`, FEATURES
 
@@ -81,8 +84,9 @@ crate root, with supporting items in `arena` and `segment`:
   before the constructor has returned.
 - `SegmentOptions::map` and `map_copy_read_only` open a file for reading alone, so nobody needs the right to
   write to it. `with_append(false)` and `with_truncate(false)` do not turn on `with_write` any more.
-- Without memory for an arena on the heap, `SegmentOptions::alloc`, `try_truncate` and, with `memmap`,
-  `truncate` return an error. They ended the process.
+- Without memory for an arena on the heap, `SegmentOptions::alloc` and, with `memmap`, `LocalSegment::truncate`
+  return an error. They ended the process. `LocalSegment::try_truncate` is new, and returns an error with every set
+  of features.
 - An arena that keeps replacing its objects no longer decays into free spans that are too small for
   any request. Free neighbours are joined before an allocation fails, and a freed span loses none of
   its bytes.
@@ -97,17 +101,17 @@ crate root, with supporting items in `arena` and `segment`:
 Arenas in memory that implement `core::alloc::Allocator`: a `Box`, a `Vec` and every other collection that
 takes an allocator can live in one. The feature `arena` is on by default.
 
-- `LocalArena` is for one thread, and threads share a `Arena`. Either takes one region of memory from the
+- `LocalArena` is for one thread, and threads share an `Arena`. Either takes one region of memory from the
   system, from the global allocator or from you, and hands out blocks from nothing else. Without `std` and
   `alloc`, a `LocalArena` works on a slice.
 - There are three engines: `Slab` for small objects of a few sizes, `Tlsf` for blocks of any size, and `Epoch`
   for blocks that go at about the same time. An arena has one, two or all three of them over the same memory,
   and each of the seven combinations has a name, `LocalHybridArena` for example.
-- An arena keeps the small blocks that were freed last at hand and gives them out again first. In a `Arena`
+- An arena keeps the small blocks that were freed last at hand and gives them out again first. In an `Arena`
   each thread has its own, so most of its blocks take no lock, and those of other threads go back to them many at
   a time. A thread gives its blocks back to their pages before the arena refuses it anything, and `SlabStats`
   counts them.
-- A `Arena` can refuse a block although memory is free, because another thread that sleeps keeps what it has
+- An `Arena` can refuse a block although memory is free, because another thread that sleeps keeps what it has
   at hand. All threads together have at most an eighth of the arena there. With
   `SyncOptions::with_thread_cache(false)` and with `ArenaOptions::strict` they have nothing. Then each block takes a
   lock, and a small one two to seven times as long.
