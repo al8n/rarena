@@ -1,6 +1,6 @@
 //! Nobody else can add engines, metrics or profiles.
 
-use rarena_allocator::mem::{Engines, HasSlab, Metrics, TlsfProfile};
+use rarena_allocator::arena::{Engines, HasSlab, Metrics, TlsfProfile};
 
 struct Mine;
 

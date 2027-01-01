@@ -1,9 +1,0 @@
-error[E0499]: cannot borrow `memory` as mutable more than once at a time
-  --> tests/ui/offset_slice_for_two.rs:9:58
-   |
- 8 |   let one = Options::new().in_slice::<sync::Arena<'_>>(&mut memory).unwrap();
-   |                                                        ----------- first mutable borrow occurs here
- 9 |   let two = Options::new().in_slice::<unsync::Arena<'_>>(&mut memory).unwrap();
-   |                                                          ^^^^^^^^^^^ second mutable borrow occurs here
-10 |   drop((one, two));
-   |         --- first borrow later used here
