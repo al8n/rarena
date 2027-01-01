@@ -9,25 +9,25 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-rarena-allocator = { path = "../rarena-allocator", default-features = false, features = ["std", "mem", "offset"] }
+rarena-allocator = { path = "../rarena-allocator", default-features = false, features = ["std", "arena", "segment"] }
 
 [[bin]]
-name = "mem_local_model"
-path = "fuzz_targets/mem_local_model.rs"
+name = "arena_local_model"
+path = "fuzz_targets/arena_local_model.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "mem_sync_model"
-path = "fuzz_targets/mem_sync_model.rs"
+name = "arena_sync_model"
+path = "fuzz_targets/arena_sync_model.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "offset_model"
-path = "fuzz_targets/offset_model.rs"
+name = "segment_model"
+path = "fuzz_targets/segment_model.rs"
 test = false
 doc = false
 bench = false

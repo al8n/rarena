@@ -1,19 +1,27 @@
-//! Differential live-interval model for `SyncHybridArena` (with and without per-thread drawers).
+//! Differential live-interval model for `LocalHybridArena`, `LocalSlabTlsfArena`,
+//! and slice-backed `LocalTlsfArena`.
 //!
-//! Tracks every live allocation and verifies alignment, bounds, pairwise non-overlap,
-//! zeroed-allocation guarantees, payload integrity across grow/shrink/deallocate, and clean
-//! teardown via `try_destroy()`.
+//! Tracks every live allocation `(start, len, layout, tag)` and verifies after each
+//! allocation, grow, shrink, and deallocation that:
+//! - every block is properly aligned to `layout.align()` and at least `layout.size()` bytes;
+//! - every non-empty block lies inside the arena bounds;
+//! - no two live intervals overlap;
+//! - `allocate_zeroed` / `grow_zeroed` zero all fresh bytes;
+//! - payload bytes survive untouched across neighbors' allocations, resizes, and frees;
+//! - `stats().region_live_allocs()` matches the live-interval count and `try_destroy()` succeeds
+//!   once all live blocks are returned.
 #![no_main]
 
 use core::{
   alloc::{Allocator, Layout},
+  mem::MaybeUninit,
   ptr::NonNull,
 };
 
 use libfuzzer_sys::fuzz_target;
-use rarena_allocator::mem::{
-  BackingKind, EpochOptions, MemoryOptions, Options, PurgeMode, SyncHybridArena, SyncOptions,
-  TlsfOptions,
+use rarena_allocator::arena::{
+  ArenaOptions, BackingKind, EpochOptions, LocalHybridArena, LocalSlabTlsfArena, LocalTlsfArena,
+  MemoryOptions, PurgeMode, TlsfOptions,
 };
 
 const MAX_OPS: usize = 256;
@@ -52,11 +60,12 @@ fn check_no_overlap(live: &[Live], start: usize, len: usize, skip_idx: Option<us
   }
 }
 
+/// Fill deterministic sentinel bytes at head, middle, and tail of `len` bytes.
 unsafe fn write_tag(ptr: NonNull<u8>, len: usize, tag: u8) {
   if len == 0 {
     return;
   }
-  // SAFETY: Exclusively owned slice of `len` bytes.
+  // SAFETY: Caller guarantees `[ptr, ptr + len)` is exclusively owned and writable.
   let slice = unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), len) };
   slice[0] = tag;
   slice[len / 2] = tag.wrapping_add(1);
@@ -67,13 +76,14 @@ unsafe fn verify_tag(ptr: NonNull<u8>, len: usize, tag: u8) {
   if len == 0 {
     return;
   }
-  // SAFETY: Exclusively owned tagged slice of `len` bytes.
+  // SAFETY: Caller guarantees `[ptr, ptr + len)` was tagged by `write_tag`.
   let slice = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), len) };
   assert_eq!(slice[0], tag, "head byte corrupted");
   assert_eq!(slice[len / 2], tag.wrapping_add(1), "middle byte corrupted");
   assert_eq!(slice[len - 1], tag.wrapping_add(2), "tail byte corrupted");
 }
 
+/// Decode a size (0..=16384) and power-of-two alignment (1..=512).
 fn decode_layout(size_lo: u8, size_hi: u8, align_byte: u8) -> Layout {
   let raw_size = u16::from_le_bytes([size_lo, size_hi]) as usize;
   let size = match raw_size % 8 {
@@ -82,37 +92,18 @@ fn decode_layout(size_lo: u8, size_hi: u8, align_byte: u8) -> Layout {
     5..=6 => 256 + (raw_size % 4096),
     _ => 4096 + (raw_size % 12_289),
   };
-  let align = 1usize << (align_byte % 10);
+  let align = 1usize << (align_byte % 10); // 1, 2, 4, ..., 512
   Layout::from_size_align(size, align).expect("valid layout")
 }
 
-fuzz_target!(|data: &[u8]| {
-  let Some((&cfg, ops)) = data.split_first() else {
-    return;
-  };
-  let zero_on_free = cfg & 1 != 0;
-  let thread_cache = cfg & 2 != 0;
-
-  let opts = Options::new()
-    .with_memory(
-      MemoryOptions::new()
-        .with_backing(BackingKind::Heap)
-        .with_virtual_capacity(512 * 1024)
-        .with_zero_on_free(zero_on_free),
-    )
-    .with_tlsf(TlsfOptions::new().with_span_size(64 * 1024))
-    .with_epoch(
-      EpochOptions::new()
-        .with_chunk_size(64 * 1024)
-        .with_initial_chunks(1),
-    )
-    .with_sync(
-      SyncOptions::new()
-        .with_max_shards(4)
-        .with_thread_cache(thread_cache),
-    );
-
-  let mut arena = SyncHybridArena::try_new(opts).expect("SyncHybridArena init");
+fn drive_arena<A: Allocator>(
+  arena: &mut A,
+  contains: impl Fn(&A, *const u8) -> bool,
+  live_count: impl Fn(&A) -> usize,
+  purge: impl Fn(&A),
+  reset: impl Fn(&mut A),
+  ops: &[u8],
+) {
   let mut live: Vec<Live> = Vec::new();
   let mut next_tag = 1u8;
 
@@ -124,38 +115,30 @@ fuzz_target!(|data: &[u8]| {
           continue;
         }
         let layout = decode_layout(chunk[1], chunk[2], chunk[3]);
-        let res = match op {
-          0 => arena.allocate(layout),
-          1 => arena.allocate_zeroed(layout),
-          _ => arena.epoch().allocate(layout),
+        let zeroed = op == 1;
+        let res = if zeroed {
+          arena.allocate_zeroed(layout)
+        } else {
+          arena.allocate(layout)
         };
         if let Ok(block) = res {
           let ptr = block.cast::<u8>();
           let len = block.len();
           let start = ptr.addr().get();
-          assert_eq!(start % layout.align(), 0, "misaligned sync allocation");
-          assert!(
-            len >= layout.size(),
-            "sync allocation shorter than requested"
-          );
+          assert_eq!(start % layout.align(), 0, "misaligned allocation");
+          assert!(len >= layout.size(), "allocation shorter than requested");
           if layout.size() > 0 {
-            assert!(
-              arena.contains(ptr.as_ptr()),
-              "sync allocation outside arena"
-            );
+            assert!(contains(arena, ptr.as_ptr()), "allocation outside arena");
             check_no_overlap(&live, start, len, None);
-            if op == 1 {
+            if zeroed {
               // SAFETY: Newly allocated zeroed block of `len` bytes.
               let bytes = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), len) };
-              assert!(
-                bytes.iter().all(|&b| b == 0),
-                "sync allocate_zeroed not zero"
-              );
+              assert!(bytes.iter().all(|&b| b == 0), "allocate_zeroed not zero");
             }
           }
           let tag = next_tag;
           next_tag = next_tag.wrapping_add(3).max(1);
-          // SAFETY: Exclusively owned newly allocated block.
+          // SAFETY: Exclusively owned newly allocated slice of `layout.size()` bytes.
           unsafe { write_tag(ptr, layout.size(), tag) };
           live.push(Live {
             ptr,
@@ -166,6 +149,7 @@ fuzz_target!(|data: &[u8]| {
         }
       }
       3 | 4 => {
+        // Grow or grow_zeroed an existing live allocation.
         if live.is_empty() {
           continue;
         }
@@ -181,7 +165,7 @@ fuzz_target!(|data: &[u8]| {
         // SAFETY: `live[idx]` is live with `old_layout`.
         unsafe { verify_tag(live[idx].ptr, old_layout.size(), live[idx].tag) };
         let res = if zeroed {
-          // SAFETY: `live[idx]` came from `arena` with `old_layout`.
+          // SAFETY: `live[idx]` came from `arena` with `old_layout` and `new_size >= old_layout.size()`.
           unsafe { arena.grow_zeroed(live[idx].ptr, old_layout, new_layout) }
         } else {
           // SAFETY: As above.
@@ -191,15 +175,13 @@ fuzz_target!(|data: &[u8]| {
           let ptr = block.cast::<u8>();
           let len = block.len();
           let start = ptr.addr().get();
-          assert_eq!(start % new_layout.align(), 0, "misaligned sync grow");
-          assert!(len >= new_layout.size(), "grown sync block too short");
+          assert_eq!(start % new_layout.align(), 0, "misaligned grow");
+          assert!(len >= new_layout.size(), "grown block too short");
           if new_layout.size() > 0 {
-            assert!(
-              arena.contains(ptr.as_ptr()),
-              "grown sync block outside arena"
-            );
+            assert!(contains(arena, ptr.as_ptr()), "grown block outside arena");
             check_no_overlap(&live, start, len, Some(idx));
-            // SAFETY: Preserved prefix of `old_layout.size()` bytes.
+            // Old prefix bytes must be preserved.
+            // SAFETY: Old `old_layout.size()` bytes were preserved by `grow`.
             unsafe { verify_tag(ptr, old_layout.size(), live[idx].tag) };
             if zeroed && len > old_layout.size() {
               // SAFETY: Grown tail `[old_layout.size()..len)` must be zeroed.
@@ -209,15 +191,12 @@ fuzz_target!(|data: &[u8]| {
                   len - old_layout.size(),
                 )
               };
-              assert!(
-                tail.iter().all(|&b| b == 0),
-                "sync grow_zeroed tail not zero"
-              );
+              assert!(tail.iter().all(|&b| b == 0), "grow_zeroed tail not zero");
             }
           }
           let tag = next_tag;
           next_tag = next_tag.wrapping_add(3).max(1);
-          // SAFETY: Exclusively owned grown block.
+          // SAFETY: Exclusively owned grown block of `new_layout.size()` bytes.
           unsafe { write_tag(ptr, new_layout.size(), tag) };
           live[idx] = Live {
             ptr,
@@ -226,11 +205,13 @@ fuzz_target!(|data: &[u8]| {
             tag,
           };
         } else {
-          // SAFETY: Failed grow leaves old block intact.
+          // On failure the old block must remain intact.
+          // SAFETY: Failed grow leaves the old allocation untouched.
           unsafe { verify_tag(live[idx].ptr, old_layout.size(), live[idx].tag) };
         }
       }
       5 => {
+        // Shrink an existing live allocation.
         if live.is_empty() {
           continue;
         }
@@ -252,24 +233,21 @@ fuzz_target!(|data: &[u8]| {
         } else {
           None
         };
-        // SAFETY: `live[idx]` came from `arena` with `old_layout`.
+        // SAFETY: `live[idx]` came from `arena` with `old_layout` and `new_size <= old_layout.size()`.
         if let Ok(block) = unsafe { arena.shrink(live[idx].ptr, old_layout, new_layout) } {
           let ptr = block.cast::<u8>();
           let len = block.len();
           let start = ptr.addr().get();
-          assert_eq!(start % new_layout.align(), 0, "misaligned sync shrink");
-          assert!(len >= new_layout.size(), "shrunk sync block too short");
+          assert_eq!(start % new_layout.align(), 0, "misaligned shrink");
+          assert!(len >= new_layout.size(), "shrunk block too short");
           if let Some(head) = old_head {
-            assert!(
-              arena.contains(ptr.as_ptr()),
-              "shrunk sync block outside arena"
-            );
+            assert!(contains(arena, ptr.as_ptr()), "shrunk block outside arena");
             check_no_overlap(&live, start, len, Some(idx));
-            // SAFETY: Byte 0 was preserved across shrink.
+            // SAFETY: Byte 0 of the preserved prefix was read before `shrink`.
             assert_eq!(
               unsafe { ptr.as_ptr().read() },
               head,
-              "sync shrink corrupted prefix"
+              "shrink corrupted prefix"
             );
           }
           let tag = next_tag;
@@ -285,6 +263,7 @@ fuzz_target!(|data: &[u8]| {
         }
       }
       6 => {
+        // Deallocate one live block.
         if live.is_empty() {
           continue;
         }
@@ -297,22 +276,105 @@ fuzz_target!(|data: &[u8]| {
         }
       }
       _ => {
-        let _ = arena.purge(PurgeMode::Logical);
+        // Purge or full reset.
+        if chunk[1] & 1 == 0 {
+          purge(arena);
+        } else if chunk[1] & 7 == 1 {
+          for entry in &live {
+            // SAFETY: Every entry in `live` is valid before `reset`.
+            unsafe { verify_tag(entry.ptr, entry.layout.size(), entry.tag) };
+          }
+          live.clear();
+          reset(arena);
+        }
       }
     }
 
     let expected_non_zst = live.iter().filter(|e| e.layout.size() > 0).count();
-    assert_eq!(arena.stats().region_live_allocs(), expected_non_zst);
+    assert_eq!(live_count(arena), expected_non_zst);
   }
 
   for entry in live.drain(..) {
-    // SAFETY: Remaining entry is live with `entry.layout`.
+    // SAFETY: Every remaining entry is live with `entry.layout`.
     unsafe {
       verify_tag(entry.ptr, entry.layout.size(), entry.tag);
       arena.deallocate(entry.ptr, entry.layout);
     }
   }
-  assert_eq!(arena.stats().region_live_allocs(), 0);
-  arena.reset();
-  arena.try_destroy().expect("clean sync destroy");
+  assert_eq!(live_count(arena), 0);
+}
+
+fuzz_target!(|data: &[u8]| {
+  let Some((&cfg, ops)) = data.split_first() else {
+    return;
+  };
+  let zero_on_free = cfg & 1 != 0;
+  let opts = ArenaOptions::new()
+    .with_memory(
+      MemoryOptions::new()
+        .with_backing(BackingKind::Heap)
+        .with_virtual_capacity(512 * 1024)
+        .with_zero_on_free(zero_on_free),
+    )
+    .with_tlsf(TlsfOptions::new().with_span_size(64 * 1024))
+    .with_epoch(
+      EpochOptions::new()
+        .with_chunk_size(64 * 1024)
+        .with_initial_chunks(1),
+    );
+
+  match (cfg >> 1) % 3 {
+    0 => {
+      let mut arena = LocalHybridArena::try_new(opts).expect("LocalHybridArena init");
+      drive_arena(
+        &mut arena,
+        |a, p| a.contains(p),
+        |a| a.stats().region_live_allocs(),
+        |a| {
+          let _ = a.purge(PurgeMode::Logical);
+        },
+        |a| a.reset(),
+        ops,
+      );
+      arena.reset();
+      assert_eq!(arena.stats().region_live_allocs(), 0);
+      arena.try_destroy().expect("clean destroy");
+    }
+    1 => {
+      let mut arena = LocalSlabTlsfArena::try_new(opts).expect("LocalSlabTlsfArena init");
+      drive_arena(
+        &mut arena,
+        |a, p| a.contains(p),
+        |a| a.stats().region_live_allocs(),
+        |a| {
+          let _ = a.purge(PurgeMode::Logical);
+        },
+        |a| a.reset(),
+        ops,
+      );
+      arena.reset();
+      assert_eq!(arena.stats().region_live_allocs(), 0);
+      arena.try_destroy().expect("clean destroy");
+    }
+    _ => {
+      let mut backing = vec![MaybeUninit::<u8>::uninit(); 64 * 1024];
+      let slice_opts =
+        ArenaOptions::new().with_memory(MemoryOptions::new().with_zero_on_free(zero_on_free));
+      let mut arena =
+        LocalTlsfArena::try_from_slice(&mut backing, slice_opts).expect("LocalTlsfArena slice");
+      drive_arena(
+        &mut arena,
+        |a, p| a.contains(p),
+        |a| a.stats().region_live_allocs(),
+        |a| {
+          let _ = a.purge(PurgeMode::Logical);
+        },
+        |a| a.reset(),
+        ops,
+      );
+      arena.reset();
+      assert_eq!(arena.stats().region_live_allocs(), 0);
+      arena.try_destroy().expect("clean destroy");
+    }
+  }
 });

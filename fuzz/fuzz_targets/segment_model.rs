@@ -1,6 +1,6 @@
-//! Differential live-interval model for `offset::sync::Arena` and `offset::unsync::Arena`.
+//! Differential live-interval model for `segment::Segment` and `segment::LocalSegment`.
 //!
-//! Backs the arena with a 64 KiB slice via `Options::in_slice`, exercises `alloc_bytes`,
+//! Backs the arena with a 64 KiB slice via `SegmentOptions::in_slice`, exercises `alloc_bytes`,
 //! `alloc_bytes_zeroed`, `alloc_uninit` + `commit`, `alloc_uninit_aligned`, and `dealloc`,
 //! and verifies every live `[offset, offset + len)` interval is aligned, in-bounds, pairwise
 //! non-overlapping, and byte-exact until freed.
@@ -9,7 +9,9 @@
 use core::mem::MaybeUninit;
 
 use libfuzzer_sys::fuzz_target;
-use rarena_allocator::offset::{Allocator, Borrows, Buffer, Freelist, Options, sync, unsync};
+use rarena_allocator::segment::{
+  AnySegment, Borrows, Buffer, Freelist, LocalSegment, Segment, SegmentOptions,
+};
 
 const MAX_OPS: usize = 256;
 const MAX_LIVE: usize = 64;
@@ -173,16 +175,18 @@ fuzz_target!(|data: &[u8]| {
   };
   let zeroed = cfg & 4 != 0;
   let mut backing = vec![MaybeUninit::<u8>::uninit(); 64 * 1024];
-  let opts = Options::new().with_freelist(freelist).with_zeroed(zeroed);
+  let opts = SegmentOptions::new()
+    .with_freelist(freelist)
+    .with_zeroed(zeroed);
 
   if cfg & 8 == 0 {
     let arena = opts
-      .in_slice::<sync::Arena<'_>>(&mut backing)
+      .in_slice::<Segment<'_>>(&mut backing)
       .expect("sync offset arena in slice");
     drive(&arena, ops);
   } else {
     let arena = opts
-      .in_slice::<unsync::Arena<'_>>(&mut backing)
+      .in_slice::<LocalSegment<'_>>(&mut backing)
       .expect("unsync offset arena in slice");
     drive(&arena, ops);
   }
