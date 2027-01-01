@@ -12,7 +12,7 @@ categories = ["data-structures", "memory-management", "concurrency", "no-std"]
 keywords = ["arena", "allocator", "lock-free", "no-std"]
 
 [features]
-default = ["std", "mem"]
+default = ["std", "arena"]
 
 # Independent capability tiers (never implied by any other feature)
 alloc = [
@@ -36,8 +36,8 @@ std = [
 ]
 
 # Orthogonal functional surfaces (none imply `std` or `alloc`)
-mem = ["dep:vitrina"]
-offset = [
+arena = ["dep:vitrina"]
+segment = [
   "dep:bitflags",
   "dep:byteorder",
   "dep:crossbeam-utils",
@@ -98,52 +98,52 @@ loom = { workspace = true }
 [[bench]]
 name = "alloc"
 harness = false
-required-features = ["std", "offset"]
+required-features = ["std", "segment"]
 
 [[bench]]
-name = "offset_perf"
+name = "segment_perf"
 harness = false
-required-features = ["std", "offset"]
+required-features = ["std", "segment"]
 
 [[bench]]
 name = "w1_slab"
 harness = false
-required-features = ["std", "mem"]
+required-features = ["std", "arena"]
 
 [[bench]]
 name = "w2_churn"
 harness = false
-required-features = ["std", "mem"]
+required-features = ["std", "arena"]
 
 [[bench]]
 name = "w3_epoch"
 harness = false
-required-features = ["std", "mem"]
+required-features = ["std", "arena"]
 
 [[bench]]
 name = "w4_tlsf"
 harness = false
-required-features = ["std", "mem"]
+required-features = ["std", "arena"]
 
 [[bench]]
 name = "w5_overaligned"
 harness = false
-required-features = ["std", "mem"]
+required-features = ["std", "arena"]
 
 [[bench]]
 name = "w6_concurrent"
 harness = false
-required-features = ["std", "mem"]
+required-features = ["std", "arena"]
 
 [[bench]]
 name = "w7_reuse"
 harness = false
-required-features = ["std", "mem"]
+required-features = ["std", "arena"]
 
 [[bench]]
 name = "w8_threads"
 harness = false
-required-features = ["std", "mem"]
+required-features = ["std", "arena"]
 
 [package.metadata.docs.rs]
 all-features = true

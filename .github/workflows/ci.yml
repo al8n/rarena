@@ -75,17 +75,17 @@ jobs:
             for flags in \
               "--no-default-features" \
               "--no-default-features --features alloc" \
-              "--no-default-features --features mem" \
-              "--no-default-features --features mem,serde" \
-              "--no-default-features --features mem,alloc" \
-              "--no-default-features --features mem,alloc,tracing" \
-              "--no-default-features --features mem,std" \
-              "--no-default-features --features offset,alloc" \
-              "--no-default-features --features offset,alloc,serde" \
-              "--no-default-features --features offset,alloc,tracing" \
-              "--no-default-features --features offset,std" \
-              "--no-default-features --features offset,std,memmap" \
-              "--no-default-features --features offset,std,allocator_api2" \
+              "--no-default-features --features arena" \
+              "--no-default-features --features arena,serde" \
+              "--no-default-features --features arena,alloc" \
+              "--no-default-features --features arena,alloc,tracing" \
+              "--no-default-features --features arena,std" \
+              "--no-default-features --features segment,alloc" \
+              "--no-default-features --features segment,alloc,serde" \
+              "--no-default-features --features segment,alloc,tracing" \
+              "--no-default-features --features segment,std" \
+              "--no-default-features --features segment,std,memmap" \
+              "--no-default-features --features segment,std,allocator_api2" \
               "--all-features"
             do
               echo "=== clippy -p $pkg --lib $flags ==="
@@ -125,7 +125,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for feat in "mem" "mem,serde"; do
+          for feat in "arena" "arena,serde"; do
             tree="$(cargo tree -p rarena-allocator --no-default-features --features "$feat" -e features,no-dev)"
             echo "=== tree ($feat) ==="
             echo "$tree"
@@ -135,7 +135,7 @@ jobs:
               exit 1
             fi
           done
-          for feat in "mem,alloc" "mem,alloc,tracing" "offset,alloc" "offset,alloc,tracing" "offset,alloc,serde"; do
+          for feat in "arena,alloc" "arena,alloc,tracing" "segment,alloc" "segment,alloc,tracing" "segment,alloc,serde"; do
             tree="$(cargo tree -p rarena-allocator --no-default-features --features "$feat" -e features,no-dev)"
             echo "=== tree ($feat) ==="
             echo "$tree"
@@ -145,25 +145,25 @@ jobs:
               exit 1
             fi
           done
-      - name: Mandatory retained offset,alloc unit-test gate (-D warnings)
+      - name: Mandatory retained segment,alloc unit-test gate (-D warnings)
         shell: bash
         run: |
           set -euo pipefail
-          RUSTFLAGS="-D warnings" cargo +${{ env.MSRV }} test -p rarena-allocator --no-default-features --features offset,alloc --lib
-      - name: Cross-check thumbv6m-none-eabi (mem, mem+serde) and bare link test
+          RUSTFLAGS="-D warnings" cargo +${{ env.MSRV }} test -p rarena-allocator --no-default-features --features segment,alloc --lib
+      - name: Cross-check thumbv6m-none-eabi (arena, arena+serde) and bare link test
         shell: bash
         run: |
           set -euo pipefail
           for pkg in rarena-allocator rarena; do
-            RUSTFLAGS="-D warnings" cargo check -p "$pkg" --lib --target thumbv6m-none-eabi --no-default-features --features mem
-            RUSTFLAGS="-D warnings" cargo check -p "$pkg" --lib --target thumbv6m-none-eabi --no-default-features --features mem,serde
+            RUSTFLAGS="-D warnings" cargo check -p "$pkg" --lib --target thumbv6m-none-eabi --no-default-features --features arena
+            RUSTFLAGS="-D warnings" cargo check -p "$pkg" --lib --target thumbv6m-none-eabi --no-default-features --features arena,serde
           done
           RUSTFLAGS="-D warnings" cargo build --manifest-path ci/thumbv6m-link-test/Cargo.toml --target thumbv6m-none-eabi --release
       - name: Cross-check thumbv7em-none-eabihf
         shell: bash
         run: |
           set -euo pipefail
-          for feat in "mem" "mem,alloc" "mem,serde" "mem,alloc,tracing" "offset,alloc" "offset,alloc,serde"; do
+          for feat in "arena" "arena,alloc" "arena,serde" "arena,alloc,tracing" "segment,alloc" "segment,alloc,serde"; do
             RUSTFLAGS="-D warnings" cargo check -p rarena-allocator --lib --target thumbv7em-none-eabihf --no-default-features --features "$feat"
           done
       - name: Cross-check wasm32 targets
@@ -171,16 +171,20 @@ jobs:
         run: |
           set -euo pipefail
           for target in wasm32-unknown-unknown wasm32-wasip1; do
-            for feat in "mem" "mem,alloc" "mem,std" "mem,serde" "mem,alloc,tracing" "offset,alloc" "offset,std" "offset,alloc,tracing" "offset,alloc,serde"; do
+            for feat in "arena" "arena,alloc" "arena,std" "arena,serde" "arena,alloc,tracing" "segment,alloc" "segment,std" "segment,alloc,tracing" "segment,alloc,serde"; do
               RUSTFLAGS="-D warnings" cargo check -p rarena-allocator --lib --target "$target" --no-default-features --features "$feat"
             done
           done
-      - name: Verify zero get_unchecked in offset production source
+      - name: Verify zero get_unchecked in segment production source
         shell: bash
         run: |
           set -euo pipefail
-          if grep -rnE 'get_unchecked(_mut)?\s*\(' rarena-allocator/src/offset/ --exclude='*tests*'; then
-            echo "::error::unexpected get_unchecked call in rarena-allocator/src/offset/"
+          if [ ! -d rarena-allocator/src/segment ]; then
+            echo "::error::missing directory rarena-allocator/src/segment"
+            exit 1
+          fi
+          if grep -rnE 'get_unchecked(_mut)?\s*\(' rarena-allocator/src/segment/ --exclude='*tests*'; then
+            echo "::error::unexpected get_unchecked call in rarena-allocator/src/segment/"
             exit 1
           fi
       - name: Cross-check non-TLS and 32-bit targets
@@ -188,18 +192,18 @@ jobs:
         run: |
           set -euo pipefail
           for target in x86_64-pc-windows-gnu aarch64-linux-android i686-unknown-linux-gnu; do
-            for feat in "mem,std" "offset,std,memmap" "mem,offset,std,memmap,serde,tracing,allocator_api2"; do
+            for feat in "arena,std" "segment,std,memmap" "arena,segment,std,memmap,serde,tracing,allocator_api2"; do
               RUSTFLAGS="-D warnings" cargo check -p rarena-allocator --lib --target "$target" --no-default-features --features "$feat"
             done
           done
-      - name: Source-parity verification of mem::tls and mem::sync target_thread_local gates
+      - name: Source-parity verification of arena::tls and arena::sync target_thread_local gates
         shell: bash
         run: |
           set -euo pipefail
           python3 -m py_compile ci/check_tls_targets.py
           python3 ci/check_tls_targets.py --selftest
           NIGHTLY_RUSTC="$(rustup which --toolchain nightly rustc)"
-          python3 ci/check_tls_targets.py --tls-rs rarena-allocator/src/mem/tls.rs --sync-rs rarena-allocator/src/mem/sync.rs --rustc "$NIGHTLY_RUSTC"
+          python3 ci/check_tls_targets.py --tls-rs rarena-allocator/src/arena/tls.rs --sync-rs rarena-allocator/src/arena/sync.rs --rustc "$NIGHTLY_RUSTC"
 
   test:
     name: test (${{ matrix.label }})
@@ -235,9 +239,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo test -p rarena-allocator
-          cargo test -p rarena-allocator --no-default-features --features mem
-          cargo test -p rarena-allocator --no-default-features --features mem,alloc
-          cargo test -p rarena-allocator --no-default-features --features offset,std
+          cargo test -p rarena-allocator --no-default-features --features arena
+          cargo test -p rarena-allocator --no-default-features --features arena,alloc
+          cargo test -p rarena-allocator --no-default-features --features segment,std
           cargo test -p rarena-allocator --all-features
           cargo test -p rarena --all-features
       - name: Run doctests across feature sets
@@ -246,8 +250,8 @@ jobs:
           set -euo pipefail
           for pkg in rarena-allocator rarena; do
             cargo test --doc -p "$pkg"
-            cargo test --doc -p "$pkg" --no-default-features --features offset,std
-            cargo test --doc -p "$pkg" --no-default-features --features offset,std,memmap
+            cargo test --doc -p "$pkg" --no-default-features --features segment,std
+            cargo test --doc -p "$pkg" --no-default-features --features segment,std,memmap
             cargo test --doc -p "$pkg" --all-features
           done
       # Last, because the other tests expect a system without huge pages.
@@ -259,7 +263,7 @@ jobs:
           sudo sysctl vm.nr_hugepages=16
           for transparent in madvise never; do
             sudo tee /sys/kernel/mm/transparent_hugepage/enabled <<< "$transparent"
-            cargo test -p rarena-allocator --all-features --test offset_pages --test mem_pages -- --ignored --test-threads=1
+            cargo test -p rarena-allocator --all-features --test segment_pages --test arena_pages -- --ignored --test-threads=1
           done
 
   no-panic:
@@ -300,7 +304,7 @@ jobs:
           echo "Negative control shim_lie failed to link as required."
       # Without its barrier, the scrub is left out in such a build alone.
       - name: zero_on_free with link-time optimization
-        run: cargo test --release -p rarena-allocator --features std,mem --test mem_zero_on_free
+        run: cargo test --release -p rarena-allocator --features std,arena --test arena_zero_on_free
 
   loom:
     name: loom (${{ matrix.os }})
@@ -328,26 +332,26 @@ jobs:
         run: |
           set -euo pipefail
           witnesses=(
-            'offset::tests::loom_cfg_witness_active'
-            'offset::sync::tests::loom_offset_v1_witness_active'
-            'mem::sync::tests::loom_sync_cfg_witness_active'
+            'segment::tests::loom_cfg_witness_active'
+            'segment::sync::tests::loom_offset_v1_witness_active'
+            'arena::sync::tests::loom_sync_cfg_witness_active'
           )
-          plain_list="$(cargo test -p rarena-allocator --features std,mem,offset --lib -- --list)"
+          plain_list="$(cargo test -p rarena-allocator --features std,arena,segment --lib -- --list)"
           for witness in "${witnesses[@]}"; do
             if grep -Fq "$witness" <<< "$plain_list"; then
               echo "::error::$witness must NOT be listed without --cfg loom"
               exit 1
             fi
           done
-          loom_list="$(RUSTFLAGS="--cfg loom" cargo test -p rarena-allocator --features std,mem,offset --lib -- --list)"
+          loom_list="$(RUSTFLAGS="--cfg loom" cargo test -p rarena-allocator --features std,arena,segment --lib -- --list)"
           for witness in "${witnesses[@]}"; do
             if ! grep -Fq "$witness" <<< "$loom_list"; then
               echo "::error::$witness MUST be listed under --cfg loom"
               exit 1
             fi
           done
-          RUSTFLAGS="--cfg loom" cargo test -p rarena-allocator --no-default-features --features std,offset,memmap --lib
-          RUSTFLAGS="--cfg loom" cargo test -p rarena-allocator --features std,mem --lib --release -- mem::sync::tests::
+          RUSTFLAGS="--cfg loom" cargo test -p rarena-allocator --no-default-features --features std,segment,memmap --lib
+          RUSTFLAGS="--cfg loom" cargo test -p rarena-allocator --features std,arena --lib --release -- arena::sync::tests::
 
   sanitizer:
     name: sanitizer

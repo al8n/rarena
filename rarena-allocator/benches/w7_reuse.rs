@@ -23,7 +23,7 @@ use std::{
   time::Instant,
 };
 
-use rarena_allocator::mem::{LocalHybridArena, Options};
+use rarena_allocator::arena::{ArenaOptions, LocalHybridArena};
 
 const ROWS: [&str; 9] = [
   "own-512",
@@ -58,7 +58,7 @@ struct Arena(LocalHybridArena<'static>);
 
 impl Arena {
   fn new() -> Self {
-    Self(LocalHybridArena::try_new(Options::new()).expect("an arena of 64 MiB"))
+    Self(LocalHybridArena::try_new(ArenaOptions::new()).expect("an arena of 64 MiB"))
   }
 }
 

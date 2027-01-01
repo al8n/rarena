@@ -6,9 +6,9 @@ use core::{
 };
 use std::{alloc::Global, time::Instant};
 
-use rarena_allocator::mem::{
-  BackingKind, Config, EpochOptions, Hybrid, LocalArena, LocalHybridArena, LocalTlsfArena,
-  MemoryOptions, MetricsSnapshot, Options, Tlsf, TlsfOptions,
+use rarena_allocator::arena::{
+  ArenaOptions, BackingKind, Config, EpochOptions, Hybrid, LocalArena, LocalHybridArena,
+  LocalTlsfArena, MemoryOptions, MetricsSnapshot, Tlsf, TlsfOptions,
 };
 
 #[path = "../tests/support/mod.rs"]
@@ -289,8 +289,8 @@ fn run_w4_cycles<T: W4Target>(
   Ok(acc)
 }
 
-fn make_rarena_opts() -> Options {
-  Options::new().with_memory(
+fn make_rarena_opts() -> ArenaOptions {
+  ArenaOptions::new().with_memory(
     MemoryOptions::new()
       .with_backing(BackingKind::AnonymousMmap)
       .with_virtual_capacity(W4_POOL_BYTES),
@@ -444,7 +444,7 @@ fn run_verify() {
   // Separate op-counter harness measuring O(1) TLSF ops vs O(n) map-tag writes.
   let mut expected_tlsf_ops = None;
   for granules in [1u32, 4, 16, 64, 256] {
-    let (tlsf_ops, map_writes) = rarena_allocator::mem::measure_tlsf_vs_pagemap_ops(granules);
+    let (tlsf_ops, map_writes) = rarena_allocator::arena::measure_tlsf_vs_pagemap_ops(granules);
     assert!(tlsf_ops > 0);
     assert_eq!(*expected_tlsf_ops.get_or_insert(tlsf_ops), tlsf_ops);
     assert_eq!(map_writes, 2 * granules as usize);
@@ -740,7 +740,7 @@ pub fn rarena_w4_hot_detailed(
 
 fn run_callgrind_nometrics() {
   let mut storage = vec![MaybeUninit::<u8>::uninit(); 4 * 1024 * 1024];
-  let mut arena = LocalTlsfArena::try_from_slice(&mut storage, Options::new()).expect("arena");
+  let mut arena = LocalTlsfArena::try_from_slice(&mut storage, ArenaOptions::new()).expect("arena");
   let mut small_live = Vec::with_capacity(256);
   let cks = black_box(rarena_w4_hot_nometrics(&mut arena, &mut small_live));
   assert_ne!(cks, 0);
@@ -749,7 +749,7 @@ fn run_callgrind_nometrics() {
 fn run_callgrind_detailed() {
   let mut storage = vec![MaybeUninit::<u8>::uninit(); 4 * 1024 * 1024];
   let mut arena =
-    LocalArena::<Detailed<Tlsf>>::try_from_slice(&mut storage, Options::new()).expect("arena");
+    LocalArena::<Detailed<Tlsf>>::try_from_slice(&mut storage, ArenaOptions::new()).expect("arena");
   let mut small_live = Vec::with_capacity(256);
   let cks = black_box(rarena_w4_hot_detailed(&mut arena, &mut small_live));
   assert_ne!(cks, 0);
@@ -781,7 +781,7 @@ pub fn rarena_w4_hybrid_hot_detailed(
 
 fn run_callgrind_hybrid(detailed: bool) {
   let mut storage = vec![MaybeUninit::<u8>::uninit(); 8 * 1024 * 1024 + 65536];
-  let opts = Options::new()
+  let opts = ArenaOptions::new()
     .with_epoch(
       EpochOptions::new()
         .with_chunk_size(64 * 1024)
