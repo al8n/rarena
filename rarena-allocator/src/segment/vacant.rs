@@ -563,29 +563,30 @@ impl<'a, A: AnySegment> VacantBuffer<'a, A> {
 
   /// Publishes the initialized prefix `[0..len)` and attempts non-shrinking reclaim of any
   /// trailing unused bytes.
+  ///
+  /// From the call on, the memory belongs to the caller and is not given back, whatever happens.
   #[inline(always)]
-  pub fn commit_and_trim(mut self) -> PublishedSpan {
-    let used_end = self.meta.ptr_offset + self.len;
-    let memory_end = self.meta.memory_offset + self.meta.memory_size;
+  pub fn commit_and_trim(self) -> PublishedSpan {
+    let mut this = core::mem::ManuallyDrop::new(self);
+    let used_end = this.meta.ptr_offset + this.len;
+    let memory_end = this.meta.memory_offset + this.meta.memory_size;
     let tail_rem = memory_end.saturating_sub(used_end);
     let reclaimed = if tail_rem > 0 {
-      self.target.try_reclaim_tail(used_end, tail_rem)
+      this.target.try_reclaim_tail(used_end, tail_rem)
     } else {
       false
     };
     let memory_size = if reclaimed {
-      used_end - self.meta.memory_offset
+      used_end - this.meta.memory_offset
     } else {
-      self.meta.memory_size
+      this.meta.memory_size
     };
-    let span = PublishedSpan {
-      offset: self.meta.ptr_offset,
-      len: self.len,
-      memory_offset: self.meta.memory_offset,
+    PublishedSpan {
+      offset: this.meta.ptr_offset,
+      len: this.len,
+      memory_offset: this.meta.memory_offset,
       memory_size,
-    };
-    core::mem::forget(self);
-    span
+    }
   }
 
   /// Publishes the reservation only if `self.len() == self.capacity()`, otherwise returning
@@ -862,6 +863,8 @@ impl<A: AnySegment> VacantBufferOwned<A> {
 
   /// Publishes the initialized prefix `[0..len)` and attempts non-shrinking reclaim of any
   /// trailing unused bytes.
+  ///
+  /// From the call on, the memory belongs to the caller and is not given back, whatever happens.
   #[inline]
   pub fn commit_and_trim(mut self) -> PublishedSpan {
     self.committed = true;

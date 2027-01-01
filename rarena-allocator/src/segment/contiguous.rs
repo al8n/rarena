@@ -426,11 +426,11 @@ impl<'a, A: AnySegment> ContiguousReservation<'a, A> {
 
   /// Publishes all parts, recording `actual_last_len` for the final part and attempting
   /// non-shrinking reclaim of trailing unused bytes.
+  ///
+  /// Once the part count and length checks pass, the memory belongs to the caller and is not given
+  /// back, whatever happens.
   #[inline(always)]
-  pub fn commit_trim_last(
-    mut self,
-    actual_last_len: u32,
-  ) -> Result<ContiguousPublished, LayoutError> {
+  pub fn commit_trim_last(self, actual_last_len: u32) -> Result<ContiguousPublished, LayoutError> {
     let count = self.layout.part_count();
     if count == 0 {
       return Err(LayoutError::PartOutOfBounds { index: 0, count: 0 });
@@ -443,22 +443,21 @@ impl<'a, A: AnySegment> ContiguousReservation<'a, A> {
       });
     }
 
-    let used_end = self.meta.ptr_offset + last.rel_offset + actual_last_len;
-    let memory_end = self.meta.memory_offset + self.meta.memory_size;
+    let mut this = core::mem::ManuallyDrop::new(self);
+    let used_end = this.meta.ptr_offset + last.rel_offset + actual_last_len;
+    let memory_end = this.meta.memory_offset + this.meta.memory_size;
     let tail_rem = memory_end.saturating_sub(used_end);
     let reclaimed = if tail_rem > 0 {
-      self.target.try_reclaim_tail(used_end, tail_rem)
+      this.target.try_reclaim_tail(used_end, tail_rem)
     } else {
       false
     };
     let memory_size = if reclaimed {
-      used_end - self.meta.memory_offset
+      used_end - this.meta.memory_offset
     } else {
-      self.meta.memory_size
+      this.meta.memory_size
     };
-    let published = self.build_published(memory_size, Some(actual_last_len));
-    core::mem::forget(self);
-    Ok(published)
+    Ok(this.build_published(memory_size, Some(actual_last_len)))
   }
 }
 
