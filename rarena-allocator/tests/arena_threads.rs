@@ -338,8 +338,26 @@ fn a_purge_asks_the_other_threads() {
   assert_eq!(arena.stats().pool().free_granules(), fresh);
 }
 
-/// How many blocks a drawer holds at most.
-const PLACES: usize = 64;
+/// How many blocks a drawer of `size`-byte slots holds at most.
+const fn drawer_places(size: usize) -> usize {
+  let max_by_bytes = 65536 / size;
+  let target = 16384 / size;
+  let desired = if target > 256 {
+    256
+  } else if target < 64 {
+    64
+  } else {
+    target
+  };
+  if max_by_bytes < desired {
+    max_by_bytes
+  } else {
+    desired
+  }
+}
+
+/// How many blocks a 128-byte drawer holds at most.
+const PLACES: usize = drawer_places(128);
 
 /// Fills as many pages with blocks of 128 bytes as a drawer has places, and frees them so that each one that stays at
 /// hand lies in a page of its own. Returns how many there are.
@@ -520,22 +538,28 @@ fn a_hopeless_request_leaves_the_blocks_at_hand_alone() {
 /// of them that come back: a full drawer gives half of them to their pages, as ever.
 #[test]
 fn a_full_drawer_gives_half_back_without_a_page_to_fill_it() {
+  let places = drawer_places(64);
+  let slots_per_page = 4096 / 64;
+  let pages = places / slots_per_page + 1;
   let arena = Arena::<Pages4K<Hybrid>>::try_new(options(256 << 10)).unwrap();
   let free_granules = || arena.stats().pool().free_granules();
   let at_hand = || arena.stats().slab().unwrap().cached_slots();
   // Each of these leaves room for small blocks in its span.
   let large: Vec<_> =
-    core::iter::from_fn(|| (free_granules() > 2).then(|| block(&arena, 2100))).collect();
-  // Two pages have so many slots.
-  let mut small = blocks(&arena, 64, 128);
+    core::iter::from_fn(|| (free_granules() > pages as u32).then(|| block(&arena, 2100))).collect();
+  // `pages` pages hold `pages * slots_per_page` slots.
+  let mut small = blocks(&arena, 64, pages * slots_per_page);
   assert_eq!((free_granules(), at_hand()), (0, 0));
   let elsewhere = block(&arena, 64);
-  assert_eq!(arena.stats().slab().unwrap().live_slot_bytes(), 128 * 64);
+  assert_eq!(
+    arena.stats().slab().unwrap().live_slot_bytes(),
+    pages * slots_per_page * 64
+  );
 
-  free_all(&arena, small.drain(..64));
-  assert_eq!(at_hand(), 64);
+  free_all(&arena, small.drain(..places));
+  assert_eq!(at_hand(), places);
   free_all(&arena, small.drain(..1));
-  assert_eq!(at_hand(), 33);
+  assert_eq!(at_hand(), places / 2 + 1);
   free_all(&arena, small.into_iter().chain(large).chain([elsewhere]));
   assert_eq!(arena.stats().region_live_allocs(), 0);
 }
@@ -1010,7 +1034,7 @@ fn a_thread_that_only_frees_holds_back_one_drawer_of_each_class() {
   };
   thread::scope(|scope| {
     let [allocates, frees] = [(); 2].map(|()| Worker::new(scope));
-    let places = |size: usize| (65536 / size).min(64);
+    let places = drawer_places;
     for &size in &sizes {
       // The first thread does nothing while the second one frees, so what changes belongs to that one.
       let has_after = |count: usize| {
@@ -1143,19 +1167,25 @@ fn a_full_drawer_with_one_own_block_keeps_half() {
   let arena = Arena::<Pages4K<Slab>>::try_new(options(1 << 20)).unwrap();
   let arena = &arena;
   thread::scope(|scope| {
+    let places = drawer_places(64);
     let [allocates, frees] = [(); 2].map(|()| Worker::new(scope));
-    let mut others = allocates.run(move || blocks(arena, 64, 100));
+    let mut others = allocates.run(move || blocks(arena, 64, places + 36));
     allocates.run(move || arena.purge(PurgeMode::ToPool));
     // The drawer is empty when it has both.
     let mut own = frees.run(move || blocks(arena, 64, 2));
     assert_eq!(slab(arena).cached_slots(), 0);
-    for next in [others.split_off(60), own.split_off(1), others.split_off(37)] {
+    let first_batch = places - 24;
+    for next in [
+      others.split_off(others.len() - first_batch),
+      own.split_off(1),
+      others.split_off(others.len() - 23),
+    ] {
       frees.run(move || free_all(arena, next));
     }
-    assert_eq!(slab(arena).cached_slots(), 40 + 1 + 23);
-    let next = others.split_off(36);
+    assert_eq!(slab(arena).cached_slots(), places);
+    let next = others.split_off(others.len() - 1);
     frees.run(move || free_all(arena, next));
-    assert_eq!(slab(arena).cached_slots(), 32 + 1);
+    assert_eq!(slab(arena).cached_slots(), places / 2 + 1);
     frees.run(move || free_all(arena, others.into_iter().chain(own)));
   });
   assert_eq!(arena.stats().region_live_allocs(), 0);

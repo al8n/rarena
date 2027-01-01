@@ -20,9 +20,14 @@ use super::{
 use crate::arena::config::{ClassTable, LUT_LEN, LUT_NONE, MAX_SLAB_CLASSES, MIN_GUARANTEED_ALIGN};
 
 const CLASSES: usize = MAX_SLAB_CLASSES;
-/// The most blocks of a drawer, and the most bytes that they have together.
-pub(super) const MAX_SLOTS: usize = 64;
+/// The most blocks of a drawer, the baseline cap for medium classes, the target bytes for smaller
+/// classes, and the most bytes that a drawer holds together.
+pub(super) const MAX_SLOTS: usize = 256;
+const MIN_SLOTS: usize = 64;
+const SMALL_TARGET_BYTES: usize = 16 << 10;
 const MAX_BYTES: usize = 64 << 10;
+/// How many frees an unsharded thread waits after a shard refusal before asking again.
+pub(super) const FREE_WAIT: usize = 64;
 /// If the shard has no block for an empty drawer, or if a thread has given everything back, so many of the next
 /// allocations ask for their own block alone. A look for more would be in vain, and cost as much again. Meanwhile no
 /// drawer gets more places. So many frees end that as well, because some threads never allocate.
@@ -40,12 +45,24 @@ pub(super) fn drawer(number: usize) -> usize {
   number & (CLASSES - 1)
 }
 
-/// How many blocks of this size a drawer holds at most.
+/// How many blocks of this size a drawer holds at most: `max(64, min(256, 16 KiB / size))`,
+/// capped at `MAX_BYTES / size` (64 KiB).
 const fn max_slots(size: usize) -> usize {
-  match MAX_BYTES.checked_div(size) {
-    Some(places) if places < MAX_SLOTS => places,
-    Some(_) => MAX_SLOTS,
-    None => 0,
+  let Some(max_by_bytes) = MAX_BYTES.checked_div(size) else {
+    return 0;
+  };
+  let target = SMALL_TARGET_BYTES / size;
+  let desired = if target > MAX_SLOTS {
+    MAX_SLOTS
+  } else if target < MIN_SLOTS {
+    MIN_SLOTS
+  } else {
+    target
+  };
+  if max_by_bytes < desired {
+    max_by_bytes
+  } else {
+    desired
   }
 }
 

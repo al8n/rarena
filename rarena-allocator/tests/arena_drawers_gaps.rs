@@ -30,7 +30,24 @@ use support::config::Pages4K;
 
 type Shared<C> = Arena<'static, C>;
 
-const PLACES: usize = 64;
+const fn drawer_places(size: usize) -> usize {
+  let max_by_bytes = 65536 / size;
+  let target = 16384 / size;
+  let desired = if target > 256 {
+    256
+  } else if target < 64 {
+    64
+  } else {
+    target
+  };
+  if max_by_bytes < desired {
+    max_by_bytes
+  } else {
+    desired
+  }
+}
+
+const PLACES: usize = drawer_places(128);
 
 fn memory(capacity: usize) -> MemoryOptions {
   MemoryOptions::new()
