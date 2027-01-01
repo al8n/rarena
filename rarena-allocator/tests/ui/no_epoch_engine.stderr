@@ -96,10 +96,10 @@ note: required by a bound in `EpochView::<A>::new`
    |
 
 error[E0277]: `Tlsf` has no epoch engine
-  --> tests/ui/no_epoch_engine.rs:17:51
+  --> tests/ui/no_epoch_engine.rs:17:52
    |
 17 |   TlsfArena::try_new(ArenaOptions::new()).unwrap().epoch();
-   |                                                   ^^^^^ this needs `Epoch`, `TlsfEpoch`, `SlabEpoch` or `Hybrid`
+   |                                                    ^^^^^ this needs `Epoch`, `TlsfEpoch`, `SlabEpoch` or `Hybrid`
    |
    = help: the trait `HasEpoch` is not implemented for `Tlsf`
 help: the following other types implement trait `HasEpoch`

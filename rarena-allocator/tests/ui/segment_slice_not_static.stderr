@@ -4,17 +4,17 @@ error: lifetime may not live long enough
 6 | fn lent(memory: &mut [MaybeUninit<u8>]) -> Result<LocalSegment<'static>, Error> {
   |                 - let's call the lifetime of this reference `'1`
 7 |   SegmentOptions::new().in_slice(memory)
-  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ returning this value requires that `'1` must outlive `'static`
+  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ returning this value requires that `'1` must outlive `'static`
 
 error[E0597]: `memory` does not live long enough
-  --> tests/ui/segment_slice_not_static.rs:12:63
+  --> tests/ui/segment_slice_not_static.rs:12:66
    |
 11 |   let mut memory = [MaybeUninit::uninit(); 4096];
    |       ---------- binding `memory` declared here
 12 |   let arena = SegmentOptions::new().in_slice::<Segment<'static>>(&mut memory);
-   |               ------------------------------------------------^^^^^^^^^^^-
-   |               |                                               |
-   |               |                                               borrowed value does not live long enough
+   |               ---------------------------------------------------^^^^^^^^^^^-
+   |               |                                                  |
+   |               |                                                  borrowed value does not live long enough
    |               argument requires that `memory` is borrowed for `'static`
 ...
 15 | }
@@ -24,9 +24,9 @@ error[E0499]: cannot borrow `memory` as mutable more than once at a time
   --> tests/ui/segment_slice_not_static.rs:14:13
    |
 12 |   let arena = SegmentOptions::new().in_slice::<Segment<'static>>(&mut memory);
-   |               ------------------------------------------------------------
-   |               |                                               |
-   |               |                                               first mutable borrow occurs here
+   |               ---------------------------------------------------------------
+   |               |                                                  |
+   |               |                                                  first mutable borrow occurs here
    |               argument requires that `memory` is borrowed for `'static`
 13 |   drop(arena);
 14 |   drop(lent(&mut memory));

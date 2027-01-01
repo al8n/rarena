@@ -6,28 +6,28 @@ error[E0046]: not all trait items implemented, missing: `allocate_epoch`, `deall
   |
   = help: implement the missing item: `fn allocate_epoch(&self, _: std::alloc::Layout, _: bool) -> Result<NonNull<[u8]>, std::alloc::AllocError> { todo!() }`
   = help: implement the missing item: `unsafe fn deallocate_epoch(&self, _: NonNull<u8>, _: std::alloc::Layout) { todo!() }`
-  = help: implement the missing item: `unsafe fn resize_epoch(&self, _: NonNull<u8>, _: std::alloc::Layout, _: std::alloc::Layout, _: rarena_allocator::arena::local::Resize) -> Result<NonNull<[u8]>, std::alloc::AllocError> { todo!() }`
+  = help: implement the missing item: `unsafe fn resize_epoch(&self, _: NonNull<u8>, _: std::alloc::Layout, _: std::alloc::Layout, _: arena::local::Resize) -> Result<NonNull<[u8]>, std::alloc::AllocError> { todo!() }`
 
-error[E0277]: the trait bound `Mine: rarena_allocator::arena::sealed::Sealed` is not satisfied
+error[E0277]: the trait bound `Mine: arena::sealed::Sealed` is not satisfied
  --> tests/ui/sealed_epoch_access.rs:7:22
   |
 7 | impl EpochAccess for Mine {}
   |                      ^^^^ unsatisfied trait bound
   |
-help: the trait `rarena_allocator::arena::sealed::Sealed` is not implemented for `Mine`
+help: the trait `arena::sealed::Sealed` is not implemented for `Mine`
  --> tests/ui/sealed_epoch_access.rs:5:1
   |
 5 | struct Mine;
   | ^^^^^^^^^^^
-  = help: the following other types implement trait `rarena_allocator::arena::sealed::Sealed`:
+  = help: the following other types implement trait `arena::sealed::Sealed`:
             &A
             Arc<A>
+            Arena<'_, C>
             Behind<H>
             CompactTlsf
             DetailedMetrics
             Epoch
             FullTlsf
-            Hybrid<P>
           and $N others
 note: required by a bound in `EpochAccess`
  --> src/arena/view.rs
