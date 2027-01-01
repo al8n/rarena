@@ -42,7 +42,7 @@ enum MemoryBackend<P: PathRefCounter> {
     path: P,
     buf: *mut memmap2::MmapMut,
     file: Option<std::fs::File>,
-    opts: Options,
+    opts: SegmentOptions,
     remove_on_drop: AtomicBool,
     /// The file never gets what is written to a copy, so there is nothing to flush. Windows refuses
     /// it if the file was opened for reading alone.
@@ -56,7 +56,7 @@ enum MemoryBackend<P: PathRefCounter> {
     remove_on_drop: AtomicBool,
   },
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  AnonymousMmap { map: AnonMap, opts: Options },
+  AnonymousMmap { map: AnonMap, opts: SegmentOptions },
 }
 
 pub(crate) struct Memory<R, P: PathRefCounter, H0, H1, G> {
@@ -150,7 +150,7 @@ fn mmap_copy_read_only(
 
 /// Refuses options that the map of a file cannot meet, before the file is touched.
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-fn check_file_options(opts: &Options) -> std::io::Result<()> {
+fn check_file_options(opts: &SegmentOptions) -> std::io::Result<()> {
   if cfg!(windows) && (opts.lock_meta() || opts.mlock()) {
     return Err(unsupported(LOCK_ON_WINDOWS));
   }
@@ -1169,7 +1169,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     }
   }
 
-  pub(crate) fn alloc(opts: Options) -> Result<Self, Error> {
+  pub(crate) fn alloc(opts: SegmentOptions) -> Result<Self, Error> {
     let alignment = Self::alignment(&opts)?;
     let cap = opts.capacity();
     let offsets = Self::offsets(&opts, cap)?;
@@ -1190,7 +1190,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   /// as the arena lives.
   pub(crate) unsafe fn in_slice(
     memory: NonNull<[MaybeUninit<u8>]>,
-    opts: Options,
+    opts: SegmentOptions,
   ) -> Result<Self, Error> {
     let alignment = Self::alignment(&opts)?;
     let start = memory.cast::<u8>();
@@ -1221,7 +1221,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
 
   /// How an arena on the heap or in a slice is aligned: a power of two, and 8 at least. These have
   /// neither locks nor huge pages.
-  fn alignment(opts: &Options) -> Result<usize, Error> {
+  fn alignment(opts: &SegmentOptions) -> Result<usize, Error> {
     #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
     if opts.mlock() || opts.insists_on_huge_pages() {
       return Err(Error::Io(std::io::ErrorKind::Unsupported));
@@ -1234,7 +1234,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   }
 
   /// Where the header and the blocks of such an arena begin, if `cap` bytes hold its own data.
-  fn offsets(opts: &Options, cap: u32) -> Result<(usize, usize), Error> {
+  fn offsets(opts: &SegmentOptions, cap: u32) -> Result<(usize, usize), Error> {
     let reserved = opts.reserved() as usize;
     check_capacity_for_version::<H0, H1>(
       reserved,
@@ -1256,7 +1256,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
     ptr: *mut u8,
     cap: u32,
     (header_offset, data_offset): (usize, usize),
-    opts: &Options,
+    opts: &SegmentOptions,
     backend: MemoryBackend<PR>,
   ) -> Self {
     let version = opts.format_version();
@@ -1338,7 +1338,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_mut<P: AsRef<std::path::Path>>(
     path: P,
-    opts: Options,
+    opts: SegmentOptions,
   ) -> std::io::Result<Self> {
     Self::map_mut_in(path.as_ref().to_path_buf(), opts, false, mmap_mut)
   }
@@ -1346,7 +1346,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_copy<P: AsRef<std::path::Path>>(
     path: P,
-    opts: Options,
+    opts: SegmentOptions,
   ) -> std::io::Result<Self> {
     Self::map_mut_in(path.as_ref().to_path_buf(), opts, true, mmap_copy)
   }
@@ -1354,7 +1354,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_mut_in(
     path: std::path::PathBuf,
-    opts: Options,
+    opts: SegmentOptions,
     is_copy: bool,
     f: impl FnOnce(MmapOptions, &std::fs::File) -> std::io::Result<memmap2::MmapMut>,
   ) -> std::io::Result<Self> {
@@ -1671,14 +1671,17 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  pub(crate) fn map<P: AsRef<std::path::Path>>(path: P, opts: Options) -> std::io::Result<Self> {
+  pub(crate) fn map<P: AsRef<std::path::Path>>(
+    path: P,
+    opts: SegmentOptions,
+  ) -> std::io::Result<Self> {
     Self::map_in(path.as_ref().to_path_buf(), opts, mmap)
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_copy_read_only<P: AsRef<std::path::Path>>(
     path: P,
-    opts: Options,
+    opts: SegmentOptions,
   ) -> std::io::Result<Self> {
     Self::map_in(path.as_ref().to_path_buf(), opts, mmap_copy_read_only)
   }
@@ -1686,7 +1689,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   pub(crate) fn map_in(
     path: std::path::PathBuf,
-    opts: Options,
+    opts: SegmentOptions,
     f: impl FnOnce(MmapOptions, &std::fs::File) -> std::io::Result<memmap2::Mmap>,
   ) -> std::io::Result<Self> {
     check_file_options(&opts)?;
@@ -1788,7 +1791,7 @@ impl<R: RefCounter, PR: PathRefCounter, H0: HeaderV0Ops, H1: HeaderV1Ops, G: Gen
   }
 
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
-  pub(crate) fn map_anon(opts: Options) -> std::io::Result<Self> {
+  pub(crate) fn map_anon(opts: SegmentOptions) -> std::io::Result<Self> {
     let unify = opts.unify();
     let reserved = opts.reserved() as usize;
     let version = opts.format_version();

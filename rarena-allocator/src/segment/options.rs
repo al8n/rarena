@@ -1,6 +1,6 @@
 use core::{mem::MaybeUninit, ptr::NonNull};
 
-use super::{Allocator, Borrows, Error, PreFault, memory::header_meta_for_version};
+use super::{AnySegment, Borrows, Error, PreFault, memory::header_meta_for_version};
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
 use super::{HugePageFallback, HugePagePolicy};
 
@@ -97,7 +97,7 @@ pub enum LegacyV0Policy {
 /// What to do with the freelist that an existing file stores.
 ///
 /// The bytes of a discarded list are lost to the arena until it is cleared, and
-/// [`discarded`](Allocator::discarded) does not count them.
+/// [`discarded`](AnySegment::discarded) does not count them.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
@@ -119,7 +119,7 @@ pub enum RecoveryMode {
 
 /// Configuration options for creating or opening an `offset` arena.
 #[derive(Debug, Clone, Copy)]
-pub struct Options {
+pub struct SegmentOptions {
   maximum_alignment: usize,
   pub(crate) capacity: Option<u32>,
   minimum_segment_size: u32,
@@ -160,14 +160,14 @@ pub struct Options {
   huge_page_fallback: HugePageFallback,
 }
 
-impl Default for Options {
+impl Default for SegmentOptions {
   #[inline]
   fn default() -> Self {
     Self::new()
   }
 }
 
-impl Options {
+impl SegmentOptions {
   /// Creates options with default values (`FormatVersion::V1`, `Freelist::Pessimistic`,
   /// `LegacyV0Policy::ReadOnlyOnly`, `RecoveryMode::Strict`).
   #[inline]
@@ -217,7 +217,7 @@ impl Options {
   /// Returns the checked data offset for a unified layout with the specified format version,
   /// or `None` if the prefix overflows `u32`.
   #[inline]
-  pub fn data_offset_for_version<A: Allocator>(&self, version: FormatVersion) -> Option<usize> {
+  pub fn data_offset_for_version<A: AnySegment>(&self, version: FormatVersion) -> Option<usize> {
     header_meta_for_version::<A::HeaderV0, A::HeaderV1>(self.reserved as usize, true, version)
       .map(|(_, data_offset)| data_offset)
   }
@@ -225,14 +225,14 @@ impl Options {
   /// Returns the checked data offset for a unified layout with `self.format_version()`,
   /// or `None` if the prefix overflows `u32`.
   #[inline]
-  pub fn data_offset_unify_checked<A: Allocator>(&self) -> Option<usize> {
+  pub fn data_offset_unify_checked<A: AnySegment>(&self) -> Option<usize> {
     self.data_offset_for_version::<A>(self.format_version)
   }
 
   /// Returns the checked data offset for a non-unified layout, or `None` if `reserved + 1`
   /// overflows `u32`.
   #[inline]
-  pub fn data_offset_checked<A: Allocator>(&self) -> Option<usize> {
+  pub fn data_offset_checked<A: AnySegment>(&self) -> Option<usize> {
     header_meta_for_version::<A::HeaderV0, A::HeaderV1>(
       self.reserved as usize,
       false,
@@ -245,32 +245,32 @@ impl Options {
   ///
   /// # Panics
   /// Panics if `reserved` plus the unified header prefix overflows `u32`.
-  /// Use [`Options::data_offset_unify_checked`] for a non-panicking alternative.
+  /// Use [`SegmentOptions::data_offset_unify_checked`] for a non-panicking alternative.
   ///
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::offset::{sync, unsync, Options, Allocator};
+  /// use rarena_allocator::segment::{Segment, LocalSegment, SegmentOptions, AnySegment};
   ///
-  /// let opts = Options::new().with_capacity(100);
-  /// let data_offset_from_opts = opts.data_offset::<sync::Arena>();
-  /// let arena = opts.alloc::<sync::Arena>().unwrap();
+  /// let opts = SegmentOptions::new().with_capacity(100);
+  /// let data_offset_from_opts = opts.data_offset::<Segment>();
+  /// let arena = opts.alloc::<Segment>().unwrap();
   /// assert_eq!(data_offset_from_opts, arena.data_offset());
   ///
-  /// let data_offset_from_opts = opts.data_offset_unify::<sync::Arena>();
-  /// let arena = opts.with_unify(true).alloc::<sync::Arena>().unwrap();
+  /// let data_offset_from_opts = opts.data_offset_unify::<Segment>();
+  /// let arena = opts.with_unify(true).alloc::<Segment>().unwrap();
   /// assert_eq!(data_offset_from_opts, arena.data_offset());
   ///
-  /// let opts = Options::new().with_capacity(100);
-  /// let data_offset_from_opts = opts.data_offset::<unsync::Arena>();
-  /// let arena = opts.alloc::<unsync::Arena>().unwrap();
+  /// let opts = SegmentOptions::new().with_capacity(100);
+  /// let data_offset_from_opts = opts.data_offset::<LocalSegment>();
+  /// let arena = opts.alloc::<LocalSegment>().unwrap();
   /// assert_eq!(data_offset_from_opts, arena.data_offset());
   ///
-  /// let data_offset_from_opts = opts.data_offset_unify::<unsync::Arena>();
-  /// let arena = opts.with_unify(true).alloc::<unsync::Arena>().unwrap();
+  /// let data_offset_from_opts = opts.data_offset_unify::<LocalSegment>();
+  /// let arena = opts.with_unify(true).alloc::<LocalSegment>().unwrap();
   /// assert_eq!(data_offset_from_opts, arena.data_offset());
   /// ```
-  pub fn data_offset_unify<A: Allocator>(&self) -> usize {
+  pub fn data_offset_unify<A: AnySegment>(&self) -> usize {
     self
       .data_offset_unify_checked::<A>()
       .expect("reserved prefix exceeds u32::MAX")
@@ -280,8 +280,8 @@ impl Options {
   ///
   /// # Panics
   /// Panics if `reserved + 1` overflows `u32`.
-  /// Use [`Options::data_offset_checked`] for a non-panicking alternative.
-  pub fn data_offset<A: Allocator>(&self) -> usize {
+  /// Use [`SegmentOptions::data_offset_checked`] for a non-panicking alternative.
+  pub fn data_offset<A: AnySegment>(&self) -> usize {
     self
       .data_offset_checked::<A>()
       .expect("reserved prefix exceeds u32::MAX")
@@ -424,7 +424,7 @@ impl Options {
 
   /// Sets which pages are brought into RAM when the arena is created, and when it grows.
   ///
-  /// [`PreFault::Bytes`] counts from [`data_offset`](Allocator::data_offset). Defaults to
+  /// [`PreFault::Bytes`] counts from [`data_offset`](AnySegment::data_offset). Defaults to
   /// [`PreFault::None`]: the first use of each page waits until the system has provided it.
   ///
   /// The pages of a file are read, and not written to. The first write to each of them still takes
@@ -495,7 +495,7 @@ impl Options {
 
 macro_rules! constructor {
   ($this:ident.$fn:ident ($($path:ident)?)) => {{
-    $crate::offset::memory::Memory::<
+    $crate::segment::memory::Memory::<
       A::RefCounter,
       A::PathRefCounter,
       A::HeaderV0,
@@ -506,8 +506,8 @@ macro_rules! constructor {
   }};
 }
 
-impl Options {
-  /// Creates a new [`Allocator`] backed by an aligned heap allocation.
+impl SegmentOptions {
+  /// Creates a new [`AnySegment`] backed by an aligned heap allocation.
   ///
   /// It fails with [`Error::OutOfMemory`] if there is no memory for the capacity, and with
   /// [`Error::InsufficientSpace`] if the capacity does not hold the data of the arena itself, so a
@@ -521,17 +521,17 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::offset::{sync, unsync, Options};
+  /// use rarena_allocator::segment::{Segment, LocalSegment, SegmentOptions};
   ///
-  /// let arena = Options::new().with_capacity(100).alloc::<sync::Arena>().unwrap();
-  /// let arena = Options::new().with_capacity(100).alloc::<unsync::Arena>().unwrap();
+  /// let arena = SegmentOptions::new().with_capacity(100).alloc::<Segment>().unwrap();
+  /// let arena = SegmentOptions::new().with_capacity(100).alloc::<LocalSegment>().unwrap();
   /// ```
   #[inline]
-  pub fn alloc<A: Allocator>(self) -> Result<A, Error> {
+  pub fn alloc<A: AnySegment>(self) -> Result<A, Error> {
     constructor!(self.alloc())
   }
 
-  /// Creates a new [`Allocator`] in `memory`, which it borrows until its last handle is gone.
+  /// Creates a new [`AnySegment`] in `memory`, which it borrows until its last handle is gone.
   ///
   /// It begins at the first address there that is a multiple of
   /// [`maximum_alignment`](Self::maximum_alignment) and of 8. From there it takes all of the slice,
@@ -559,11 +559,11 @@ impl Options {
   ///
   /// ```rust
   /// use core::mem::MaybeUninit;
-  /// use rarena_allocator::offset::{Allocator, Options, sync::Arena};
+  /// use rarena_allocator::segment::{AnySegment, SegmentOptions, Segment};
   ///
   /// let mut memory = [MaybeUninit::<u8>::uninit(); 4096];
   ///
-  /// let arena = Options::new().in_slice::<Arena<'_>>(&mut memory)?;
+  /// let arena = SegmentOptions::new().in_slice::<Segment<'_>>(&mut memory)?;
   /// let mut bytes = arena.alloc_bytes(5)?;
   /// bytes.put_slice(b"hello").unwrap();
   /// assert_eq!(&*bytes, b"hello");
@@ -571,11 +571,11 @@ impl Options {
   /// drop(arena);
   ///
   /// // The array is free again, and this arena takes a part of it.
-  /// let arena = Options::new()
+  /// let arena = SegmentOptions::new()
   ///   .with_capacity(1024)
-  ///   .in_slice::<Arena<'_>>(&mut memory[100..])?;
+  ///   .in_slice::<Segment<'_>>(&mut memory[100..])?;
   /// assert_eq!(arena.capacity(), 1024);
-  /// # Ok::<(), rarena_allocator::offset::Error>(())
+  /// # Ok::<(), rarena_allocator::segment::Error>(())
   /// ```
   #[inline]
   pub fn in_slice<'a, A: Borrows<'a>>(self, memory: &'a mut [MaybeUninit<u8>]) -> Result<A, Error> {

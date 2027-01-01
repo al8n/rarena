@@ -1,17 +1,17 @@
 //! Offset-addressed lock-free and single-threaded arena allocators with persistence support.
 //!
-//! Threads share a [`sync::Arena`], and an [`unsync::Arena`] is for one thread. [`Options`] make
+//! Threads share a [`Segment`], and an [`LocalSegment`] is for one thread. [`SegmentOptions`] make
 //! either, in one of these places:
 //!
 //! | Memory     | Constructor                                                    | What it is                                       |
 //! |------------|----------------------------------------------------------------|--------------------------------------------------|
-//! | The heap   | [`Options::alloc`]                                             | One block of the global allocator                |
-//! | The system | `Options::map_anon`                                            | An anonymous memory map                          |
-//! | A file     | `Options::map_mut`, `map`, `map_copy` and `map_copy_read_only` | A map of the file, which can be opened again     |
-//! | Yours      | [`Options::in_slice`]                                          | A slice of any lifetime, which the arena borrows |
+//! | The heap   | [`SegmentOptions::alloc`]                                             | One block of the global allocator                |
+//! | The system | `SegmentOptions::map_anon`                                            | An anonymous memory map                          |
+//! | A file     | `SegmentOptions::map_mut`, `map`, `map_copy` and `map_copy_read_only` | A map of the file, which can be opened again     |
+//! | Yours      | [`SegmentOptions::in_slice`]                                          | A slice of any lifetime, which the arena borrows |
 //!
 //! The lifetime of an arena says how long its memory is there. The first three have memory of their
-//! own, so they are an `Arena<'static>`.
+//! own, so they are an `Segment<'static>`.
 
 mod allocator;
 mod bytes;
@@ -38,7 +38,7 @@ mod tests;
 use core::{mem, num::NonZeroUsize};
 
 pub use crate::page_policy::{HugePageFallback, HugePagePolicy, PreFault};
-pub use allocator::{Allocator, Borrows};
+pub use allocator::{AnySegment, Borrows};
 pub use bytes::*;
 pub use contiguous::{
   ContiguousLayout, ContiguousPublished, ContiguousReservation, LayoutPart, MAX_CONTIGUOUS_PARTS,
@@ -47,8 +47,12 @@ pub use error::*;
 pub use object::*;
 pub use options::*;
 pub use read_only::ReadOnlyView;
-pub use stats::OffsetStats;
+pub use stats::SegmentStats;
 pub use sub_bump::{SubBump, SubBumpOwned, SubBumpStats};
+#[cfg(target_has_atomic = "64")]
+#[cfg_attr(docsrs, doc(cfg(target_has_atomic = "64")))]
+pub use sync::Segment;
+pub use unsync::LocalSegment;
 pub use vacant::{PublishedSpan, VacantBuffer, VacantBufferOwned, VacantSlice};
 
 /// For the benchmarks and tests of this crate. Not part of its interface.
@@ -127,9 +131,9 @@ static PAGE_SIZE: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
 #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
 static PAGE_SIZE: &u32 = &4096;
 
-/// Enumeration of possible methods to seek within an [`Allocator`].
+/// Enumeration of possible methods to seek within an [`AnySegment`].
 #[derive(Copy, PartialEq, Eq, Clone, Debug)]
-pub enum ArenaPosition {
+pub enum Position {
   /// Sets the offset to the provided number of bytes.
   Start(u32),
 
@@ -149,7 +153,7 @@ bitflags::bitflags! {
   }
 }
 
-/// A memory chunk allocated from an `offset` [`Allocator`].
+/// A memory chunk allocated from an `offset` [`AnySegment`].
 ///
 /// This trait is sealed: the buffers of this module implement it, and no other type can.
 pub trait Buffer: sealed::SealedBuffer {
@@ -337,7 +341,7 @@ pub(crate) fn align_offset_for_base<T>(base: *const u8, current_offset: u32) -> 
 }
 
 #[inline]
-pub(crate) fn aligned_bytes_size<T>(arena: &impl Allocator, extra: u32) -> Result<u32, Error> {
+pub(crate) fn aligned_bytes_size<T>(arena: &impl AnySegment, extra: u32) -> Result<u32, Error> {
   u32::try_from(mem::size_of::<T>())
     .ok()
     .and_then(|size| size.checked_add(extra))
@@ -488,12 +492,12 @@ macro_rules! put_varint {
 }
 
 pub(crate) trait ArenaSource {
-  type Arena: Allocator;
+  type Arena: AnySegment;
 
   fn arena_ref(&self) -> Option<&Self::Arena>;
 }
 
-impl<A: Allocator> ArenaSource for vacant::ReservationTarget<'_, A> {
+impl<A: AnySegment> ArenaSource for vacant::ReservationTarget<'_, A> {
   type Arena = A;
 
   #[inline]
@@ -502,7 +506,7 @@ impl<A: Allocator> ArenaSource for vacant::ReservationTarget<'_, A> {
   }
 }
 
-impl<A: Allocator> ArenaSource for either::Either<A, core::ptr::NonNull<u8>> {
+impl<A: AnySegment> ArenaSource for either::Either<A, core::ptr::NonNull<u8>> {
   type Arena = A;
 
   #[inline]
@@ -574,7 +578,7 @@ macro_rules! impl_bytes_mut_utils {
       if len > olen {
         // SAFETY: `olen < len <= self.capacity()`; zeroing guarantees `[0..self.len]` is initialized.
         unsafe { core::ptr::write_bytes(self.as_mut_ptr().add(olen), 0, len - olen) };
-      } else if ArenaSource::arena_ref(&self.arena).is_some_and(Allocator::zeroed) {
+      } else if ArenaSource::arena_ref(&self.arena).is_some_and(AnySegment::zeroed) {
         // SAFETY: `len < olen <= self.capacity()`.
         unsafe { core::ptr::write_bytes(self.as_mut_ptr().add(len), 0, olen - len) };
       }
@@ -674,24 +678,24 @@ macro_rules! impl_bytes_mut_utils {
   ($($ty:ident), +$(,)?) => {
     $(
       paste::paste! {
-        $crate::offset::put_byte_order!([< put_ $ty _be>]::to_be_bytes($ty, "big-endian"));
-        $crate::offset::put_byte_order!([< put_ $ty _le >]::to_le_bytes($ty, "little-endian"));
-        $crate::offset::put_byte_order!([< put_ $ty _ne >]::to_ne_bytes($ty, "native-endian"));
+        $crate::segment::put_byte_order!([< put_ $ty _be>]::to_be_bytes($ty, "big-endian"));
+        $crate::segment::put_byte_order!([< put_ $ty _le >]::to_le_bytes($ty, "little-endian"));
+        $crate::segment::put_byte_order!([< put_ $ty _ne >]::to_ne_bytes($ty, "native-endian"));
         #[cfg(feature="std")]
-        $crate::offset::write_byte_order!([< write_ $ty _be>]::[< put_ $ty _be>]::to_be_bytes($ty, "big-endian"));
+        $crate::segment::write_byte_order!([< write_ $ty _be>]::[< put_ $ty _be>]::to_be_bytes($ty, "big-endian"));
         #[cfg(feature="std")]
-        $crate::offset::write_byte_order!([< write_ $ty _le >]::[< put_ $ty _le >]::to_le_bytes($ty, "little-endian"));
+        $crate::segment::write_byte_order!([< write_ $ty _le >]::[< put_ $ty _le >]::to_le_bytes($ty, "little-endian"));
         #[cfg(feature="std")]
-        $crate::offset::write_byte_order!([< write_ $ty _ne >]::[< put_ $ty _ne >]::to_ne_bytes($ty, "native-endian"));
+        $crate::segment::write_byte_order!([< write_ $ty _ne >]::[< put_ $ty _ne >]::to_ne_bytes($ty, "native-endian"));
       }
     )*
   };
   (leb($($ty:ident), +$(,)?)) => {
     $(
       paste::paste! {
-        $crate::offset::put_varint!([< put_ $ty _varint>]($ty));
+        $crate::segment::put_varint!([< put_ $ty _varint>]($ty));
         #[cfg(feature="std")]
-        $crate::offset::write_varint!([< write_ $ty _varint>]::[< put_ $ty _varint>]($ty));
+        $crate::segment::write_varint!([< write_ $ty _varint>]::[< put_ $ty _varint>]($ty));
       }
     )*
   };
@@ -855,16 +859,16 @@ macro_rules! impl_bytes_utils {
   ($($ty:ident), +$(,)?) => {
     $(
       paste::paste! {
-        $crate::offset::get_byte_order!([< get_ $ty _be >]::from_be_bytes($ty, "big-endian"));
-        $crate::offset::get_byte_order!([< get_ $ty _le >]::from_le_bytes($ty, "little-endian"));
-        $crate::offset::get_byte_order!([< get_ $ty _ne >]::from_ne_bytes($ty, "native-endian"));
+        $crate::segment::get_byte_order!([< get_ $ty _be >]::from_be_bytes($ty, "big-endian"));
+        $crate::segment::get_byte_order!([< get_ $ty _le >]::from_le_bytes($ty, "little-endian"));
+        $crate::segment::get_byte_order!([< get_ $ty _ne >]::from_ne_bytes($ty, "native-endian"));
       }
     )*
   };
   (leb($($ty:ident), +$(,)?)) => {
     $(
       paste::paste! {
-        $crate::offset::get_varint!([< get_ $ty _varint >]($ty));
+        $crate::segment::get_varint!([< get_ $ty _varint >]($ty));
       }
     )*
   };
@@ -932,14 +936,14 @@ macro_rules! impl_write_in {
 macro_rules! impl_write {
   ($ident: ident<A>) => {
     #[cfg(feature = "std")]
-    impl<A: $crate::offset::Allocator> std::io::Write for $ident<A> {
-      $crate::offset::impl_write_in!();
+    impl<A: $crate::segment::AnySegment> std::io::Write for $ident<A> {
+      $crate::segment::impl_write_in!();
     }
   };
   ($ident: ident<'a, A>) => {
     #[cfg(feature = "std")]
-    impl<A: $crate::offset::Allocator> std::io::Write for $ident<'_, A> {
-      $crate::offset::impl_write_in!();
+    impl<A: $crate::segment::AnySegment> std::io::Write for $ident<'_, A> {
+      $crate::segment::impl_write_in!();
     }
   };
 }
@@ -995,7 +999,7 @@ impl Meta {
   }
 
   #[inline]
-  pub(crate) unsafe fn clear<A: Allocator>(&self, arena: &A) {
+  pub(crate) unsafe fn clear<A: AnySegment>(&self, arena: &A) {
     if self.ptr_size == 0 {
       return;
     }
@@ -1077,7 +1081,7 @@ macro_rules! impl_core_allocator {
         .and_then(|v| u32::try_from(v).ok())
         .ok_or($($mod)::+::AllocError)?;
 
-      let mut buf = Allocator::alloc_bytes(self, total).map_err(|_| $($mod)::+::AllocError)?;
+      let mut buf = AnySegment::alloc_bytes(self, total).map_err(|_| $($mod)::+::AllocError)?;
       let memory_offset = Buffer::buffer_offset(&buf) as u32;
       let memory_size = Buffer::buffer_capacity(&buf) as u32;
 
@@ -1086,7 +1090,7 @@ macro_rules! impl_core_allocator {
       drop(buf);
 
       // Derive from the arena's root pointer for strict provenance across `deallocate`.
-      let base_ptr = Allocator::raw_mut_ptr(self);
+      let base_ptr = AnySegment::raw_mut_ptr(self);
       // SAFETY: `memory_offset + header_size + pad + layout.size() <= memory_offset + memory_size <= cap`.
       let aligned_ptr = unsafe {
         let buf_ptr = base_ptr.add(memory_offset as usize);
@@ -1119,13 +1123,13 @@ macro_rules! impl_core_allocator {
       // provenance over both the user slice and its preceding 8-byte header.
       unsafe {
         let header_size = core::mem::size_of::<u32>() * 2;
-        let base_ptr = Allocator::raw_mut_ptr(self);
+        let base_ptr = AnySegment::raw_mut_ptr(self);
         let ptr_offset = ptr.as_ptr().offset_from(base_ptr) as usize;
         let meta_ptr = base_ptr.add(ptr_offset - header_size);
         let memory_offset = core::ptr::read_unaligned(meta_ptr.cast::<u32>());
         let memory_size =
           core::ptr::read_unaligned(meta_ptr.add(core::mem::size_of::<u32>()).cast::<u32>());
-        Allocator::dealloc(self, memory_offset, memory_size);
+        AnySegment::dealloc(self, memory_offset, memory_size);
       }
     }
   };
@@ -1134,7 +1138,7 @@ macro_rules! impl_core_allocator {
 /// Lock-free concurrent `offset` arena allocator.
 #[cfg(target_has_atomic = "64")]
 #[cfg_attr(docsrs, doc(cfg(target_has_atomic = "64")))]
-pub mod sync;
+pub(crate) mod sync;
 
 /// Single-threaded `offset` arena allocator.
-pub mod unsync;
+pub(crate) mod unsync;

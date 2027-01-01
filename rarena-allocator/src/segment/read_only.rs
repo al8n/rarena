@@ -1,27 +1,27 @@
 use core::{hash::BuildHasher, num::NonZeroUsize, slice};
 
-use super::{Allocator, DecodeVarintError, Error};
+use super::{AnySegment, DecodeVarintError, Error};
 
 /// Safe read-only view over a read-only file-backed `offset` arena.
 ///
-/// Constructed exclusively via [`Allocator::as_read_only`] when `arena.read_only() == true`.
+/// Constructed exclusively via [`AnySegment::as_read_only`] when `arena.read_only() == true`.
 /// Because read-only arenas are OS file mappings with all bytes initialized and zero in-process
 /// writers, every offset reader and whole-slice accessor on `ReadOnlyView` is 100% safe and
 /// overflow-checked.
-pub struct ReadOnlyView<'a, A: Allocator> {
+pub struct ReadOnlyView<'a, A: AnySegment> {
   arena: &'a A,
 }
 
-impl<A: Allocator> Clone for ReadOnlyView<'_, A> {
+impl<A: AnySegment> Clone for ReadOnlyView<'_, A> {
   #[inline]
   fn clone(&self) -> Self {
     *self
   }
 }
 
-impl<A: Allocator> Copy for ReadOnlyView<'_, A> {}
+impl<A: AnySegment> Copy for ReadOnlyView<'_, A> {}
 
-impl<A: Allocator + core::fmt::Debug> core::fmt::Debug for ReadOnlyView<'_, A> {
+impl<A: AnySegment + core::fmt::Debug> core::fmt::Debug for ReadOnlyView<'_, A> {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     f.debug_struct("ReadOnlyView")
       .field("arena", &self.arena)
@@ -72,7 +72,7 @@ macro_rules! ro_get_varint {
   };
 }
 
-impl<'a, A: Allocator> ReadOnlyView<'a, A> {
+impl<'a, A: AnySegment> ReadOnlyView<'a, A> {
   #[inline]
   pub(crate) fn new(arena: &'a A) -> Result<Self, Error> {
     if !arena.read_only() {

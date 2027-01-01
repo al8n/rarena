@@ -116,8 +116,8 @@ macro_rules! define_leb128_utils {
   };
 }
 
-/// Unified interface implemented by [`sync::Arena`](crate::offset::sync::Arena) and
-/// [`unsync::Arena`](crate::offset::unsync::Arena).
+/// Unified interface implemented by [`Segment`](crate::segment::Segment) and
+/// [`LocalSegment`](crate::segment::LocalSegment).
 ///
 /// # Order of writes in a file
 ///
@@ -136,7 +136,7 @@ macro_rules! define_leb128_utils {
 /// On macOS, a flush ends in the cache of the drive, and a loss of power can keep a later write
 /// and lose an earlier one. To keep the order there, follow each flush with
 /// `std::fs::File::sync_all` on the same file.
-pub trait Allocator: sealed::Sealed {
+pub trait AnySegment: sealed::Sealed {
   /// The path handle type of the allocator.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
@@ -179,7 +179,7 @@ pub trait Allocator: sealed::Sealed {
       .map(|mut b| b.to_owned())
   }
 
-  /// Allocates a byte buffer of `size` bytes (zeroed only when [`Allocator::zeroed`] is `true`).
+  /// Allocates a byte buffer of `size` bytes (zeroed only when [`AnySegment::zeroed`] is `true`).
   fn alloc_bytes(&self, size: u32) -> Result<BytesRefMut<'_, Self>, Error>;
 
   /// Allocates an owned byte buffer of `size` bytes.
@@ -281,20 +281,20 @@ pub trait Allocator: sealed::Sealed {
     ReadOnlyView::new(self)
   }
 
-  /// Returns a consistent point-in-time [`OffsetStats`] snapshot.
-  fn stats(&self) -> OffsetStats;
+  /// Returns a consistent point-in-time [`SegmentStats`] snapshot.
+  fn stats(&self) -> SegmentStats;
 
   /// Allocates a `T` directly in arena storage, returning an [`Owned`] guard.
   ///
   /// # Safety
-  /// See [`Allocator::alloc`].
+  /// See [`AnySegment::alloc`].
   ///
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options, Allocator};
+  /// use rarena_allocator::segment::{Segment, SegmentOptions, AnySegment};
   ///
-  /// let arena = Options::new().with_capacity(100).alloc::<Arena>().unwrap();
+  /// let arena = SegmentOptions::new().with_capacity(100).alloc::<Segment>().unwrap();
   ///
   /// unsafe {
   ///   let mut data = arena.alloc_owned::<u64>().unwrap();
@@ -303,7 +303,7 @@ pub trait Allocator: sealed::Sealed {
   /// }
   /// ```
   unsafe fn alloc_owned<T>(&self) -> Result<Owned<T, Self>, Error> {
-    // SAFETY: Caller upholds `Allocator::alloc` invariants.
+    // SAFETY: Caller upholds `AnySegment::alloc` invariants.
     unsafe { self.alloc::<T>().map(|mut r| r.to_owned()) }
   }
 
@@ -371,7 +371,7 @@ pub trait Allocator: sealed::Sealed {
   /// does nothing, when `self.read_only()` or `size == 0`.
   ///
   /// The bytes are overwritten at once. In a file, the last reference to them must have been
-  /// removed and flushed before: see [the order of writes](Allocator#order-of-writes-in-a-file).
+  /// removed and flushed before: see [the order of writes](AnySegment#order-of-writes-in-a-file).
   ///
   /// # Safety
   /// - `[offset..offset + size)` must be an exclusively owned live allocation not deallocated twice.
@@ -454,7 +454,7 @@ pub trait Allocator: sealed::Sealed {
 
   /// Flushes the arena metadata prefix `[reserved..data_offset)` to disk.
   ///
-  /// See [the order of writes](Allocator#order-of-writes-in-a-file).
+  /// See [the order of writes](AnySegment#order-of-writes-in-a-file).
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -480,7 +480,7 @@ pub trait Allocator: sealed::Sealed {
   ///
   /// The two can reach the disk in any order. This is the step between writing an object and
   /// writing the reference to it, not a way to flush that reference: see
-  /// [the order of writes](Allocator#order-of-writes-in-a-file).
+  /// [the order of writes](AnySegment#order-of-writes-in-a-file).
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -729,7 +729,7 @@ pub trait Allocator: sealed::Sealed {
   }
 
   /// Returns the pages that the arena got of those that
-  /// [`Options::with_huge_pages`] asks for.
+  /// [`SegmentOptions::with_huge_pages`] asks for.
   ///
   /// - An explicit policy: the arena consists of such pages.
   /// - [`HugePagePolicy::Transparent`]: the system gives the arena huge pages wherever it has one.
@@ -863,7 +863,7 @@ pub trait Allocator: sealed::Sealed {
 
   /// Locks the pages of `[offset..offset + len)` in RAM, so that the system does not swap them out.
   ///
-  /// The lock ends when the arena is given another capacity. [`Options::with_mlock`] locks the whole
+  /// The lock ends when the arena is given another capacity. [`SegmentOptions::with_mlock`] locks the whole
   /// arena for good.
   ///
   /// # Errors
@@ -954,7 +954,7 @@ pub trait Allocator: sealed::Sealed {
   /// # Safety
   /// - No live pointers or concurrent operations may access reclaimed bytes or mutate the arena
   ///   concurrently during `rewind`.
-  unsafe fn rewind(&self, pos: ArenaPosition);
+  unsafe fn rewind(&self, pos: Position);
 
   /// Attempts to acquire an exclusive advisory lock on the backing file without blocking.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -995,6 +995,6 @@ pub trait Allocator: sealed::Sealed {
 
 /// An arena that lives no longer than `'a`, so that its memory can be a slice borrowed for `'a`.
 ///
-/// [`Options::in_slice`] makes such arenas, and relies on this. The trait is sealed, as [`Allocator`]
+/// [`SegmentOptions::in_slice`] makes such arenas, and relies on this. The trait is sealed, as [`AnySegment`]
 /// is: an arena implements it for the lifetime in its own type, and for no other.
-pub trait Borrows<'a>: Allocator {}
+pub trait Borrows<'a>: AnySegment {}

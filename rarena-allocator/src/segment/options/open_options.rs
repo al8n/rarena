@@ -5,8 +5,8 @@ use std::{
   path::Path,
 };
 
-use super::{Allocator, Options};
-use crate::offset::{HugePageFallback, HugePagePolicy, memory::header_meta_for_version};
+use super::{AnySegment, SegmentOptions};
+use crate::segment::{HugePageFallback, HugePagePolicy, memory::header_meta_for_version};
 
 /// Whether `file` has nothing but zeros in `[start..start + len)`, as far as it goes.
 fn is_zero(mut file: &File, start: u64, len: u64) -> io::Result<bool> {
@@ -44,7 +44,7 @@ impl Drop for NewFile<'_> {
   }
 }
 
-impl Options {
+impl SegmentOptions {
   /// Sets whether to lock the metadata of the arena, `[reserved..data_offset)`, in RAM (`mlock`).
   ///
   /// Defaults to `false`. Ignored for an arena on the heap or in a slice, and for an anonymous
@@ -95,7 +95,7 @@ impl Options {
 
   /// Sets the option for truncating a previous file. `true` implies write access.
   ///
-  /// Requires [`Options::with_capacity`] to be configured before opening.
+  /// Requires [`SegmentOptions::with_capacity`] to be configured before opening.
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
@@ -110,7 +110,7 @@ impl Options {
 
   /// Sets the option to create a new file if missing, or open it if it already exists.
   ///
-  /// If a [capacity](Options::with_capacity) is set, a file that holds nothing yet counts as
+  /// If a [capacity](SegmentOptions::with_capacity) is set, a file that holds nothing yet counts as
   /// missing: it has nothing but zeros where the arena goes, or ends before that. A loss of power
   /// can leave such a file behind while an arena is created. Only a file that begins like this is
   /// read as far as the arena would go.
@@ -169,7 +169,7 @@ impl Options {
   /// can be huge, so the best capacity is a multiple of their size, and an arena that is smaller has
   /// none.
   ///
-  /// For a memtable, take [`PreFault::All`](crate::offset::PreFault::All) as well
+  /// For a memtable, take [`PreFault::All`](crate::segment::PreFault::All) as well
   /// ([`with_prefault`](Self::with_prefault)). Otherwise the first write to each huge page waits
   /// until the system has found the page and filled it with zeros.
   ///
@@ -186,7 +186,7 @@ impl Options {
   /// An arena over a file has the pages of its file system. Transparent huge pages do nothing there
   /// on ordinary file systems. The heap and a slice have their own pages, too.
   ///
-  /// [`Allocator::huge_pages`] tells what the arena got.
+  /// [`AnySegment::huge_pages`] tells what the arena got.
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
@@ -216,7 +216,7 @@ impl Options {
   /// Sets whether the memory map is locked in RAM (`mlock`), so that the system never swaps it out.
   ///
   /// Defaults to `false`. The lock is for the whole capacity, and brings all of its pages into RAM,
-  /// whatever [`with_prefault`](Self::with_prefault) says. To lock a part, use [`Allocator::mlock`].
+  /// whatever [`with_prefault`](Self::with_prefault) says. To lock a part, use [`AnySegment::mlock`].
   /// Locking a copy-on-write map copies its pages.
   ///
   /// A process may only lock so much memory in all: `RLIMIT_MEMLOCK` on Linux, which `ulimit -l`
@@ -239,7 +239,7 @@ impl Options {
   }
 }
 
-impl Options {
+impl SegmentOptions {
   /// Returns whether metadata `mlock` is enabled.
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -373,7 +373,7 @@ impl Options {
   }
 }
 
-impl Options {
+impl SegmentOptions {
   /// Creates a new allocator backed by an anonymous memory map.
   ///
   /// It fails with `ErrorKind::InvalidInput` if the capacity does not hold the data of the arena
@@ -382,16 +382,16 @@ impl Options {
   /// ## Example
   ///
   /// ```rust
-  /// use rarena_allocator::offset::{sync::Arena, Options};
+  /// use rarena_allocator::segment::{Segment, SegmentOptions};
   ///
-  /// let arena = Options::new().with_capacity(100).map_anon::<Arena>().unwrap();
+  /// let arena = SegmentOptions::new().with_capacity(100).map_anon::<Segment>().unwrap();
   /// ```
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
     doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
   )]
-  pub fn map_anon<A: Allocator>(self) -> std::io::Result<A> {
+  pub fn map_anon<A: AnySegment>(self) -> std::io::Result<A> {
     constructor!(self.map_anon())
   }
 
@@ -402,14 +402,14 @@ impl Options {
   ///   to its bytes.
   /// - The content of the file must be trusted, or checked by the caller. Opening checks the header
   ///   of the arena, and nothing that the application has stored. In a file that is not trusted,
-  ///   check every offset against [`allocated`](Allocator::allocated) before it is used.
+  ///   check every offset against [`allocated`](AnySegment::allocated) before it is used.
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
     doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
   )]
-  pub unsafe fn map<A: Allocator, P: AsRef<std::path::Path>>(self, p: P) -> std::io::Result<A> {
+  pub unsafe fn map<A: AnySegment, P: AsRef<std::path::Path>>(self, p: P) -> std::io::Result<A> {
     constructor!(self.map(p))
   }
 
@@ -420,14 +420,14 @@ impl Options {
   /// [`with_write(true)`](Self::with_write) is set. Then the file is made longer first.
   ///
   /// ## Safety
-  /// See [`Options::map_mut`].
+  /// See [`SegmentOptions::map_mut`].
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
     doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
   )]
   #[inline]
-  pub unsafe fn map_copy<A: Allocator, P: AsRef<std::path::Path>>(
+  pub unsafe fn map_copy<A: AnySegment, P: AsRef<std::path::Path>>(
     self,
     path: P,
   ) -> std::io::Result<A> {
@@ -437,14 +437,14 @@ impl Options {
   /// Opens a read-only copy-on-write allocator backed by a file memory map.
   ///
   /// ## Safety
-  /// See [`Options::map`].
+  /// See [`SegmentOptions::map`].
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
     doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
   )]
   #[inline]
-  pub unsafe fn map_copy_read_only<A: Allocator, P: AsRef<std::path::Path>>(
+  pub unsafe fn map_copy_read_only<A: AnySegment, P: AsRef<std::path::Path>>(
     self,
     path: P,
   ) -> std::io::Result<A> {
@@ -457,11 +457,11 @@ impl Options {
   /// has created. So no other process may open the path before this has returned.
   ///
   /// ## Safety
-  /// As for [`Options::map`]. This arena also hands out the bytes that the freelist in the file
+  /// As for [`SegmentOptions::map`]. This arena also hands out the bytes that the freelist in the file
   /// names. The list is checked for being a list, not for being free: a hostile file can name bytes
   /// that the application still refers to, and they are then handed out twice. Open a file that is
   /// not trusted with
-  /// [`RecoveryMode::DiscardFreelist`](crate::offset::RecoveryMode::DiscardFreelist), which ignores
+  /// [`RecoveryMode::DiscardFreelist`](crate::segment::RecoveryMode::DiscardFreelist), which ignores
   /// the list.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
@@ -469,7 +469,7 @@ impl Options {
     doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
   )]
   #[inline]
-  pub unsafe fn map_mut<A: Allocator, P: AsRef<std::path::Path>>(
+  pub unsafe fn map_mut<A: AnySegment, P: AsRef<std::path::Path>>(
     self,
     path: P,
   ) -> std::io::Result<A> {
@@ -477,7 +477,7 @@ impl Options {
   }
 }
 
-impl Options {
+impl SegmentOptions {
   #[inline]
   fn base_open_options(&self) -> OpenOptions {
     let mut open_opts = OpenOptions::new();

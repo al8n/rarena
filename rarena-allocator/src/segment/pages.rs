@@ -108,7 +108,7 @@ mod map {
   use memmap2::{MmapMut, MmapOptions};
 
   use super::{
-    super::{Options, invalid_input, memory::validate_mmap_capacity},
+    super::{SegmentOptions, invalid_input, memory::validate_mmap_capacity},
     one_in_each_page, touch,
   };
   #[cfg(target_os = "linux")]
@@ -122,7 +122,7 @@ mod map {
   }
 
   /// How many bytes from the start of the arena `opts` wants in RAM: all of them for a locked arena.
-  fn resident_len(opts: &Options, data_offset: usize, cap: usize) -> usize {
+  fn resident_len(opts: &SegmentOptions, data_offset: usize, cap: usize) -> usize {
     if opts.mlock() {
       cap
     } else {
@@ -209,7 +209,11 @@ mod map {
   /// Brings the pages of the map of a file into RAM and locks them there, as `opts` says.
   ///
   /// The locks end with the map.
-  pub(crate) fn settle_file(map: &[u8], opts: &Options, data_offset: usize) -> io::Result<()> {
+  pub(crate) fn settle_file(
+    map: &[u8],
+    opts: &SegmentOptions,
+    data_offset: usize,
+  ) -> io::Result<()> {
     let resident = &map[..resident_len(opts, data_offset, map.len())];
     let locked = if opts.mlock() {
       resident
@@ -259,7 +263,7 @@ mod map {
     ///
     /// The capacity gets larger if the arena consists of explicit huge pages. The locks end with
     /// the map.
-    pub(crate) fn new(opts: &Options, data_offset: usize) -> io::Result<Self> {
+    pub(crate) fn new(opts: &SegmentOptions, data_offset: usize) -> io::Result<Self> {
       let cap = validate_mmap_capacity(u64::from(opts.capacity()), data_offset as u64)?;
       let mut this = match opts.huge_pages().explicit_shift() {
         Some(shift) => Self::explicit(opts, cap, shift),
@@ -288,7 +292,7 @@ mod map {
       Ok(this)
     }
 
-    fn regular(opts: &Options, cap: u32) -> io::Result<Self> {
+    fn regular(opts: &SegmentOptions, cap: u32) -> io::Result<Self> {
       Ok(Self {
         map: map_options(opts).len(cap as usize).map_anon()?,
         start: 0,
@@ -298,7 +302,7 @@ mod map {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn transparent(opts: &Options, cap: u32) -> io::Result<Self> {
+    fn transparent(opts: &SegmentOptions, cap: u32) -> io::Result<Self> {
       Self::regular(opts, cap)
     }
 
@@ -307,7 +311,7 @@ mod map {
     /// So the arena begins at a multiple of their size. The map can only be given back as a whole,
     /// and the bytes around the arena stay mapped. They take no memory, because nobody touches them.
     #[cfg(target_os = "linux")]
-    fn transparent(opts: &Options, cap: u32) -> io::Result<Self> {
+    fn transparent(opts: &SegmentOptions, cap: u32) -> io::Result<Self> {
       let len = cap as usize;
       let huge = transparent::page_size();
       if len < huge {
@@ -331,7 +335,7 @@ mod map {
       })
     }
 
-    fn explicit(opts: &Options, cap: u32, shift: u8) -> io::Result<Self> {
+    fn explicit(opts: &SegmentOptions, cap: u32, shift: u8) -> io::Result<Self> {
       if !(12..=31).contains(&shift) {
         return Err(invalid_input(format!(
           "huge pages of 2^{shift} bytes: the exponent must be from 12 to 31"
@@ -354,7 +358,7 @@ mod map {
     /// `mmap` rounds the length of such a map up to whole pages, but `munmap` refuses a length that
     /// ends inside a page. A map cannot report that when it is dropped, and its pages would stay
     /// taken until the process ends. So the length is rounded up here.
-    fn over_huge_pages(opts: &Options, cap: u32, shift: u8) -> io::Result<(MmapMut, u32)> {
+    fn over_huge_pages(opts: &SegmentOptions, cap: u32, shift: u8) -> io::Result<(MmapMut, u32)> {
       if cfg!(not(target_os = "linux")) {
         return Err(unsupported(
           "explicit huge pages are only supported on Linux",
@@ -398,7 +402,7 @@ mod map {
     }
   }
 
-  fn map_options(opts: &Options) -> MmapOptions {
+  fn map_options(opts: &SegmentOptions) -> MmapOptions {
     let mut options = MmapOptions::new();
     if opts.stack() {
       options.stack();

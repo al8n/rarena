@@ -1,11 +1,11 @@
-//! Caller-driven `tracing` snapshot export for the `offset` arena surface.
+//! Caller-driven `tracing` snapshot export for the `segment` surface.
 
-use super::stats::OffsetStats;
+use super::stats::SegmentStats;
 
-/// Emits a structured `tracing` event describing an [`OffsetStats`] snapshot.
-pub fn emit_offset_stats(stats: &OffsetStats) {
+/// Emits a structured `tracing` event describing an [`SegmentStats`] snapshot.
+pub fn emit_segment_stats(stats: &SegmentStats) {
   tracing::info!(
-    target: "rarena::offset::stats",
+    target: "rarena::segment::stats",
     capacity = stats.capacity(),
     data_offset = stats.data_offset(),
     allocated = stats.allocated(),
@@ -18,6 +18,6 @@ pub fn emit_offset_stats(stats: &OffsetStats) {
     read_only = stats.read_only(),
     unify = stats.unify(),
     on_disk = stats.on_disk(),
-    "rarena offset stats snapshot"
+    "rarena segment stats snapshot"
   );
 }

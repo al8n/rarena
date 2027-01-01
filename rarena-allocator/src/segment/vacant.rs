@@ -1,6 +1,6 @@
 use core::{mem::MaybeUninit, num::NonZeroUsize, ptr, slice};
 
-use super::{Allocator, InsufficientData, InsufficientSpace, Meta, sub_bump::SubBumpState};
+use super::{AnySegment, InsufficientData, InsufficientSpace, Meta, sub_bump::SubBumpState};
 
 /// Committed byte span returned by [`VacantBuffer::commit`], [`VacantBuffer::commit_and_trim`],
 /// [`VacantBuffer::commit_full`], and their owned counterparts.
@@ -11,9 +11,9 @@ pub struct PublishedSpan {
   pub(crate) offset: u32,
   /// Strictly initialized byte length (`0..=capacity`).
   pub(crate) len: u32,
-  /// Backing allocation start offset (pass to [`Allocator::dealloc`]).
+  /// Backing allocation start offset (pass to [`AnySegment::dealloc`]).
   pub(crate) memory_offset: u32,
-  /// Exact owned backing byte length after any reclaimed trim (pass to [`Allocator::dealloc`]).
+  /// Exact owned backing byte length after any reclaimed trim (pass to [`AnySegment::dealloc`]).
   pub(crate) memory_size: u32,
 }
 
@@ -25,12 +25,12 @@ impl PublishedSpan {
   }
 }
 
-pub(crate) struct ReservationTarget<'a, A: Allocator> {
+pub(crate) struct ReservationTarget<'a, A: AnySegment> {
   arena: &'a A,
   state: Option<&'a mut SubBumpState>,
 }
 
-impl<'a, A: Allocator> ReservationTarget<'a, A> {
+impl<'a, A: AnySegment> ReservationTarget<'a, A> {
   #[inline(always)]
   pub(crate) fn arena_only(arena: &'a A) -> Self {
     Self { arena, state: None }
@@ -346,14 +346,14 @@ impl std::io::Write for VacantSlice<'_> {
 /// Dropping without calling [`commit`](Self::commit), [`commit_and_trim`](Self::commit_and_trim),
 /// or [`commit_full`](Self::commit_full) aborts the reservation and returns the backing span.
 #[must_use = "Uncommitted VacantBuffer is aborted and returned on drop; call commit*() to publish."]
-pub struct VacantBuffer<'a, A: Allocator> {
+pub struct VacantBuffer<'a, A: AnySegment> {
   target: ReservationTarget<'a, A>,
   meta: Meta,
   len: u32,
   zero_on_abort: bool,
 }
 
-impl<A: Allocator> core::fmt::Debug for VacantBuffer<'_, A> {
+impl<A: AnySegment> core::fmt::Debug for VacantBuffer<'_, A> {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     f.debug_struct("VacantBuffer")
       .field("offset", &self.meta.ptr_offset)
@@ -363,7 +363,7 @@ impl<A: Allocator> core::fmt::Debug for VacantBuffer<'_, A> {
   }
 }
 
-impl<'a, A: Allocator> VacantBuffer<'a, A> {
+impl<'a, A: AnySegment> VacantBuffer<'a, A> {
   #[inline(always)]
   pub(crate) fn new(target: ReservationTarget<'a, A>, meta: Meta) -> Self {
     Self {
@@ -602,7 +602,7 @@ impl<'a, A: Allocator> VacantBuffer<'a, A> {
   }
 }
 
-impl<A: Allocator> Drop for VacantBuffer<'_, A> {
+impl<A: AnySegment> Drop for VacantBuffer<'_, A> {
   #[inline]
   fn drop(&mut self) {
     if self.meta.memory_size == 0 {
@@ -637,7 +637,7 @@ impl<A: Allocator> Drop for VacantBuffer<'_, A> {
 }
 
 #[cfg(feature = "std")]
-impl<A: Allocator> std::io::Write for VacantBuffer<'_, A> {
+impl<A: AnySegment> std::io::Write for VacantBuffer<'_, A> {
   #[inline]
   fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
     self
@@ -654,7 +654,7 @@ impl<A: Allocator> std::io::Write for VacantBuffer<'_, A> {
 
 /// Owned (`Clone`-backed) variant of [`VacantBuffer`] for reservations that outlive a local borrow.
 #[must_use = "Uncommitted VacantBufferOwned is aborted and returned on drop; call commit*() to publish."]
-pub struct VacantBufferOwned<A: Allocator> {
+pub struct VacantBufferOwned<A: AnySegment> {
   arena: A,
   meta: Meta,
   len: u32,
@@ -662,7 +662,7 @@ pub struct VacantBufferOwned<A: Allocator> {
   zero_on_abort: bool,
 }
 
-impl<A: Allocator> core::fmt::Debug for VacantBufferOwned<A> {
+impl<A: AnySegment> core::fmt::Debug for VacantBufferOwned<A> {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     f.debug_struct("VacantBufferOwned")
       .field("offset", &self.meta.ptr_offset)
@@ -673,7 +673,7 @@ impl<A: Allocator> core::fmt::Debug for VacantBufferOwned<A> {
   }
 }
 
-impl<A: Allocator> VacantBufferOwned<A> {
+impl<A: AnySegment> VacantBufferOwned<A> {
   #[inline]
   pub(crate) fn new(arena: A, meta: Meta) -> Self {
     Self {
@@ -900,7 +900,7 @@ impl<A: Allocator> VacantBufferOwned<A> {
   }
 }
 
-impl<A: Allocator> Drop for VacantBufferOwned<A> {
+impl<A: AnySegment> Drop for VacantBufferOwned<A> {
   #[inline]
   fn drop(&mut self) {
     if self.committed || self.meta.memory_size == 0 {
@@ -940,7 +940,7 @@ impl<A: Allocator> Drop for VacantBufferOwned<A> {
 }
 
 #[cfg(feature = "std")]
-impl<A: Allocator> std::io::Write for VacantBufferOwned<A> {
+impl<A: AnySegment> std::io::Write for VacantBufferOwned<A> {
   #[inline]
   fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
     self

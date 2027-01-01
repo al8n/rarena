@@ -285,7 +285,7 @@ mod sealed {
   }
 }
 
-// Explicit 8-byte alignment preserves binary parity with `sync::Arena` on 32-bit targets
+// Explicit 8-byte alignment preserves binary parity with `Segment` on 32-bit targets
 // where `u64` has 4-byte alignment.
 #[repr(C, align(8))]
 struct SegmentNode(Cell<u64>);
@@ -320,7 +320,7 @@ impl SegmentNode {
 }
 
 struct SegmentV0<'a> {
-  arena: &'a Arena<'a>,
+  arena: &'a LocalSegment<'a>,
   ptr_offset: u32,
   data_offset: u32,
   data_size: u32,
@@ -328,7 +328,7 @@ struct SegmentV0<'a> {
 
 impl<'a> SegmentV0<'a> {
   #[inline]
-  unsafe fn from_offset(arena: &'a Arena<'a>, offset: u32, data_size: u32) -> Self {
+  unsafe fn from_offset(arena: &'a LocalSegment<'a>, offset: u32, data_size: u32) -> Self {
     Self {
       arena,
       ptr_offset: offset,
@@ -363,10 +363,10 @@ struct SegmentTrace {
 
 /// A single-threaded offset-addressed arena allocator.
 ///
-/// `'a` is how long its memory is there. An arena that has memory of its own is an `Arena<'static>`,
-/// and this is what to write as the type of a field. One [in a slice](Options::in_slice) lives no
+/// `'a` is how long its memory is there. An arena that has memory of its own is an `LocalSegment<'static>`,
+/// and this is what to write as the type of a field. One [in a slice](SegmentOptions::in_slice) lives no
 /// longer than the borrow of the slice, and neither does what holds a handle to it.
-pub struct Arena<'a> {
+pub struct LocalSegment<'a> {
   ptr: *mut u8,
   allocated_ptr: NonNull<Cell<u32>>,
   cap: u32,
@@ -387,10 +387,10 @@ pub struct Arena<'a> {
   _memory: PhantomData<&'a mut [MaybeUninit<u8>]>,
 }
 
-impl fmt::Debug for Arena<'_> {
+impl fmt::Debug for LocalSegment<'_> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let stats = self.stats();
-    f.debug_struct("Arena")
+    f.debug_struct("LocalSegment")
       .field("cap", &self.cap)
       .field("data_offset", &self.data_offset)
       .field("allocated", &stats.allocated())
@@ -406,7 +406,7 @@ impl fmt::Debug for Arena<'_> {
   }
 }
 
-impl Clone for Arena<'_> {
+impl Clone for LocalSegment<'_> {
   fn clone(&self) -> Self {
     // SAFETY: `self.inner` points to a live `Memory` with refcount >= 1.
     unsafe {
@@ -439,7 +439,7 @@ impl Clone for Arena<'_> {
   }
 }
 
-impl From<Memory> for Arena<'_> {
+impl From<Memory> for LocalSegment<'_> {
   fn from(memory: Memory) -> Self {
     let ptr = memory.as_mut_ptr();
     let reserved = memory.reserved();
@@ -480,7 +480,7 @@ impl From<Memory> for Arena<'_> {
   }
 }
 
-impl Sealed for Arena<'_> {
+impl Sealed for LocalSegment<'_> {
   #[cfg(feature = "std")]
   type PathRefCounter = std::rc::Rc<std::path::PathBuf>;
 
@@ -620,15 +620,15 @@ impl Sealed for Arena<'_> {
   }
 }
 
-impl AsRef<Memory> for Arena<'_> {
+impl AsRef<Memory> for LocalSegment<'_> {
   #[inline]
   fn as_ref(&self) -> &Memory {
-    // SAFETY: `self.inner` stays valid until the last `Arena` handle drops.
+    // SAFETY: `self.inner` stays valid until the last `LocalSegment` handle drops.
     unsafe { self.inner.as_ref() }
   }
 }
 
-impl Allocator for Arena<'_> {
+impl AnySegment for LocalSegment<'_> {
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -743,7 +743,7 @@ impl Allocator for Arena<'_> {
   }
 
   #[inline]
-  fn stats(&self) -> OffsetStats {
+  fn stats(&self) -> SegmentStats {
     let allocated = self.allocated_cell().get();
     let remaining = self.cap.saturating_sub(allocated);
     let (discarded, freelist_nodes, freelist_bytes, minimum_segment_size) =
@@ -768,7 +768,7 @@ impl Allocator for Arena<'_> {
         }
       };
 
-    OffsetStats {
+    SegmentStats {
       capacity: self.cap,
       data_offset: self.data_offset,
       allocated,
@@ -988,7 +988,7 @@ impl Allocator for Arena<'_> {
     self.as_ref().set_remove_on_drop(remove_on_drop);
   }
 
-  unsafe fn rewind(&self, pos: ArenaPosition) {
+  unsafe fn rewind(&self, pos: Position) {
     if self.ro {
       return;
     }
@@ -998,8 +998,8 @@ impl Allocator for Arena<'_> {
     let allocated_cell = self.allocated_cell();
     let allocated = allocated_cell.get();
     let final_offset = match pos {
-      ArenaPosition::Start(offset) => offset.max(data_offset).min(cap),
-      ArenaPosition::Current(offset) => {
+      Position::Start(offset) => offset.max(data_offset).min(cap),
+      Position::Current(offset) => {
         let offset = (allocated as i64).saturating_add(offset);
         if offset <= data_offset as i64 {
           data_offset
@@ -1009,7 +1009,7 @@ impl Allocator for Arena<'_> {
           offset as u32
         }
       }
-      ArenaPosition::End(offset) => match cap.checked_sub(offset) {
+      Position::End(offset) => match cap.checked_sub(offset) {
         Some(val) => val.max(data_offset),
         None => data_offset,
       },
@@ -1067,16 +1067,16 @@ impl Allocator for Arena<'_> {
   }
 }
 
-impl<'a> Borrows<'a> for Arena<'a> {}
+impl<'a> Borrows<'a> for LocalSegment<'a> {}
 
-impl Arena<'_> {
+impl LocalSegment<'_> {
   /// Truncates or grows the arena to `size` bytes, returning an error if read-only,
   /// if sibling clones or owned sub-bumps exist, or if the new capacity is invalid.
   ///
-  /// If `size` is smaller than [`allocated`](Allocator::allocated), the arena is clamped to
+  /// If `size` is smaller than [`allocated`](AnySegment::allocated), the arena is clamped to
   /// `allocated`. After an error the arena is what it was before, but its file can be longer.
   ///
-  /// An arena [in a slice](Options::in_slice) does not move. It can have as much as there is in the
+  /// An arena [in a slice](SegmentOptions::in_slice) does not move. It can have as much as there is in the
   /// slice from its start on.
   ///
   /// `Error::Io` has the kind of an error of the system, and not its text. With the feature `memmap`,
@@ -1821,13 +1821,13 @@ impl Arena<'_> {
 
 #[cfg(feature = "allocator_api2")]
 #[cfg_attr(docsrs, doc(cfg(feature = "allocator_api2")))]
-unsafe impl allocator_api2::alloc::Allocator for Arena<'_> {
-  impl_core_allocator!(Arena<'_>, allocator_api2::alloc);
+unsafe impl allocator_api2::alloc::Allocator for LocalSegment<'_> {
+  impl_core_allocator!(LocalSegment<'_>, allocator_api2::alloc);
 }
 
 /// The last handle lets go of the memory. An arena that is kept in a file is written to it, but an
-/// error of that is lost: `Allocator::close` reports it.
-impl Drop for Arena<'_> {
+/// error of that is lost: `AnySegment::close` reports it.
+impl Drop for LocalSegment<'_> {
   fn drop(&mut self) {
     // SAFETY: Reference-counted teardown of the shared `Memory` allocation.
     unsafe {

@@ -1,10 +1,10 @@
 use super::FormatVersion;
 
-/// Point-in-time statistics snapshot returned by [`Allocator::stats`](super::Allocator::stats).
+/// Point-in-time statistics snapshot returned by [`AnySegment::stats`](super::AnySegment::stats).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, vitrina::View)]
 #[view(get(by = copy, const, attrs(inline)), view = none)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
-pub struct OffsetStats {
+pub struct SegmentStats {
   /// Total capacity of the arena in bytes.
   pub(crate) capacity: u32,
   /// Byte offset where allocatable data starts.

@@ -5,7 +5,7 @@ use core::{
 };
 
 use super::{
-  Allocator, LayoutError, Meta, checked_align_up_u32,
+  AnySegment, LayoutError, Meta, checked_align_up_u32,
   vacant::{ReservationTarget, VacantSlice},
 };
 
@@ -160,9 +160,9 @@ impl ContiguousLayout {
 pub struct ContiguousPublished {
   /// Accessible aligned base offset (`ptr_offset`) in the arena.
   base_offset: u32,
-  /// Backing allocation start offset (pass to [`Allocator::dealloc`]).
+  /// Backing allocation start offset (pass to [`AnySegment::dealloc`]).
   memory_offset: u32,
-  /// Exact owned backing byte length after any reclaimed trim (pass to [`Allocator::dealloc`]).
+  /// Exact owned backing byte length after any reclaimed trim (pass to [`AnySegment::dealloc`]).
   memory_size: u32,
   /// Number of parts in this allocation.
   part_count: u8,
@@ -201,14 +201,14 @@ impl ContiguousPublished {
 /// Dropping without calling [`commit`](Self::commit) or [`commit_trim_last`](Self::commit_trim_last)
 /// aborts the reservation and returns the entire backing range.
 #[must_use = "Uncommitted ContiguousReservation is aborted and returned on drop; call commit*() to publish."]
-pub struct ContiguousReservation<'a, A: Allocator> {
+pub struct ContiguousReservation<'a, A: AnySegment> {
   target: ReservationTarget<'a, A>,
   meta: Meta,
   layout: ContiguousLayout,
   zero_on_abort: bool,
 }
 
-impl<A: Allocator> core::fmt::Debug for ContiguousReservation<'_, A> {
+impl<A: AnySegment> core::fmt::Debug for ContiguousReservation<'_, A> {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     f.debug_struct("ContiguousReservation")
       .field("base_offset", &self.meta.ptr_offset)
@@ -219,7 +219,7 @@ impl<A: Allocator> core::fmt::Debug for ContiguousReservation<'_, A> {
   }
 }
 
-impl<'a, A: Allocator> ContiguousReservation<'a, A> {
+impl<'a, A: AnySegment> ContiguousReservation<'a, A> {
   #[inline(always)]
   pub(crate) fn new(
     target: ReservationTarget<'a, A>,
@@ -462,7 +462,7 @@ impl<'a, A: Allocator> ContiguousReservation<'a, A> {
   }
 }
 
-impl<A: Allocator> Drop for ContiguousReservation<'_, A> {
+impl<A: AnySegment> Drop for ContiguousReservation<'_, A> {
   #[inline]
   fn drop(&mut self) {
     if self.meta.memory_size == 0 {

@@ -1,7 +1,7 @@
 use core::{cell::Cell, marker::PhantomData, mem, num::NonZeroU32};
 
 use super::{
-  Allocator, BytesRefMut, ContiguousLayout, ContiguousReservation, Error, Freelist, LayoutError,
+  AnySegment, BytesRefMut, ContiguousLayout, ContiguousReservation, Error, Freelist, LayoutError,
   Meta, VacantBuffer, align_offset_for_base_align, aligned_bytes_size, vacant::ReservationTarget,
 };
 
@@ -43,7 +43,7 @@ impl SubBumpState {
   }
 
   #[inline]
-  fn sync_generation<A: Allocator>(&mut self, arena: &A) -> u64 {
+  fn sync_generation<A: AnySegment>(&mut self, arena: &A) -> u64 {
     let cur_gen = arena.generation();
     if cur_gen != self.chunk_gen {
       self.chunk_start = 0;
@@ -55,7 +55,7 @@ impl SubBumpState {
   }
 
   #[inline]
-  pub(crate) fn flush_with<A: Allocator>(&mut self, arena: &A) -> u32 {
+  pub(crate) fn flush_with<A: AnySegment>(&mut self, arena: &A) -> u32 {
     let _ = self.sync_generation(arena);
     if self.cursor < self.end {
       let off = self.cursor;
@@ -77,7 +77,7 @@ impl SubBumpState {
   }
 
   #[inline]
-  pub(crate) fn stats_with<A: Allocator>(&self, arena: &A) -> SubBumpStats {
+  pub(crate) fn stats_with<A: AnySegment>(&self, arena: &A) -> SubBumpStats {
     if arena.generation() != self.chunk_gen || self.end == 0 {
       return SubBumpStats {
         chunk_start: 0,
@@ -97,7 +97,7 @@ impl SubBumpState {
   }
 
   #[inline]
-  pub(crate) fn remaining_with<A: Allocator>(&self, arena: &A) -> u32 {
+  pub(crate) fn remaining_with<A: AnySegment>(&self, arena: &A) -> u32 {
     if arena.generation() != self.chunk_gen || self.end == 0 {
       0
     } else {
@@ -112,7 +112,7 @@ impl SubBumpState {
   /// exhaustion so the caller falls back directly to `arena`.
   #[cold]
   #[inline(never)]
-  fn refill_chunk<A: Allocator>(&mut self, arena: &A, size: u32, align: u32) -> bool {
+  fn refill_chunk<A: AnySegment>(&mut self, arena: &A, size: u32, align: u32) -> bool {
     let cur_gen = self.sync_generation(arena);
     if size
       .checked_add(align - 1)
@@ -134,7 +134,7 @@ impl SubBumpState {
 
   #[cold]
   #[inline(never)]
-  fn alloc_fallback_raw<A: Allocator>(
+  fn alloc_fallback_raw<A: AnySegment>(
     arena: &A,
     size: u32,
     align: u32,
@@ -165,7 +165,7 @@ impl SubBumpState {
   /// Carves `(size, align)` from the local chunk, bypassing oversized requests and falling back
   /// to `arena`'s freelist when the bump tail is exhausted.
   #[inline]
-  fn carve_aligned<A: Allocator>(
+  fn carve_aligned<A: AnySegment>(
     &mut self,
     arena: &A,
     size: u32,
@@ -209,7 +209,7 @@ impl SubBumpState {
   }
 
   #[inline(always)]
-  fn alloc_uninit<'b, A: Allocator>(
+  fn alloc_uninit<'b, A: AnySegment>(
     &'b mut self,
     arena: &'b A,
     size: u32,
@@ -244,7 +244,7 @@ impl SubBumpState {
   }
 
   #[inline(always)]
-  fn alloc_uninit_aligned<'b, A: Allocator>(
+  fn alloc_uninit_aligned<'b, A: AnySegment>(
     &'b mut self,
     arena: &'b A,
     size: u32,
@@ -297,7 +297,7 @@ impl SubBumpState {
   }
 
   #[inline(always)]
-  fn alloc_contiguous<'b, A: Allocator>(
+  fn alloc_contiguous<'b, A: AnySegment>(
     &'b mut self,
     arena: &'b A,
     layout: &ContiguousLayout,
@@ -348,7 +348,7 @@ impl SubBumpState {
   }
 
   #[inline]
-  fn alloc_bytes<'b, A: Allocator>(
+  fn alloc_bytes<'b, A: AnySegment>(
     &'b mut self,
     arena: &'b A,
     size: u32,
@@ -373,7 +373,7 @@ impl SubBumpState {
   }
 
   #[inline]
-  fn alloc_bytes_zeroed<'b, A: Allocator>(
+  fn alloc_bytes_zeroed<'b, A: AnySegment>(
     &'b mut self,
     arena: &'b A,
     size: u32,
@@ -401,7 +401,7 @@ impl SubBumpState {
   }
 
   #[inline]
-  fn alloc_aligned_bytes<'b, A: Allocator, T>(
+  fn alloc_aligned_bytes<'b, A: AnySegment, T>(
     &'b mut self,
     arena: &'b A,
     extra: u32,
@@ -448,13 +448,13 @@ impl SubBumpState {
 ///
 /// `Send` iff `A: Sync`; unconditionally `!Sync` so concurrent sharing without `&mut` is forbidden.
 #[derive(Debug)]
-pub struct SubBump<'a, A: Allocator> {
+pub struct SubBump<'a, A: AnySegment> {
   arena: &'a A,
   state: SubBumpState,
   _not_sync: PhantomData<Cell<()>>,
 }
 
-impl<'a, A: Allocator> SubBump<'a, A> {
+impl<'a, A: AnySegment> SubBump<'a, A> {
   #[inline]
   pub(crate) fn new(arena: &'a A, chunk_size: NonZeroU32) -> Result<Self, Error> {
     if arena.read_only() {
@@ -543,7 +543,7 @@ impl<'a, A: Allocator> SubBump<'a, A> {
   }
 }
 
-impl<A: Allocator> Drop for SubBump<'_, A> {
+impl<A: AnySegment> Drop for SubBump<'_, A> {
   #[inline]
   fn drop(&mut self) {
     let _ = self.flush();
@@ -554,13 +554,13 @@ impl<A: Allocator> Drop for SubBump<'_, A> {
 ///
 /// `Send` iff `A: Send`; unconditionally `!Sync` so concurrent sharing without `&mut` is forbidden.
 #[derive(Debug)]
-pub struct SubBumpOwned<A: Allocator> {
+pub struct SubBumpOwned<A: AnySegment> {
   arena: A,
   state: SubBumpState,
   _not_sync: PhantomData<Cell<()>>,
 }
 
-impl<A: Allocator> SubBumpOwned<A> {
+impl<A: AnySegment> SubBumpOwned<A> {
   #[inline]
   pub(crate) fn new(arena: A, chunk_size: NonZeroU32) -> Result<Self, Error> {
     if arena.read_only() {
@@ -648,7 +648,7 @@ impl<A: Allocator> SubBumpOwned<A> {
   }
 }
 
-impl<A: Allocator> Drop for SubBumpOwned<A> {
+impl<A: AnySegment> Drop for SubBumpOwned<A> {
   #[inline]
   fn drop(&mut self) {
     let _ = self.flush();

@@ -369,7 +369,7 @@ impl<'a> Link<'a> {
 }
 
 struct FreelistGuard<'a> {
-  arena: &'a Arena<'a>,
+  arena: &'a Segment<'a>,
 }
 
 impl Drop for FreelistGuard<'_> {
@@ -385,10 +385,10 @@ impl Drop for FreelistGuard<'_> {
 /// A concurrent arena with lock-free bump allocation. A process-local guard
 /// serializes free-list operations across clones of this arena.
 ///
-/// `'a` is how long its memory is there. An arena that has memory of its own is an `Arena<'static>`,
-/// and this is what to write as the type of a field. One [in a slice](Options::in_slice) lives no
+/// `'a` is how long its memory is there. An arena that has memory of its own is an `Segment<'static>`,
+/// and this is what to write as the type of a field. One [in a slice](SegmentOptions::in_slice) lives no
 /// longer than the borrow of the slice, and neither does what holds a handle to it.
-pub struct Arena<'a> {
+pub struct Segment<'a> {
   ptr: *mut u8,
   allocated_ptr: NonNull<AtomicU32>,
   data_offset: u32,
@@ -408,10 +408,10 @@ pub struct Arena<'a> {
   _memory: PhantomData<&'a mut [MaybeUninit<u8>]>,
 }
 
-impl fmt::Debug for Arena<'_> {
+impl fmt::Debug for Segment<'_> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let stats = self.stats();
-    f.debug_struct("Arena")
+    f.debug_struct("Segment")
       .field("cap", &self.cap)
       .field("data_offset", &self.data_offset)
       .field("allocated", &stats.allocated())
@@ -427,7 +427,7 @@ impl fmt::Debug for Arena<'_> {
   }
 }
 
-impl Clone for Arena<'_> {
+impl Clone for Segment<'_> {
   fn clone(&self) -> Self {
     // SAFETY: `self.inner` points to a live `Memory` with refcount >= 1.
     unsafe {
@@ -460,7 +460,7 @@ impl Clone for Arena<'_> {
   }
 }
 
-impl From<Memory> for Arena<'_> {
+impl From<Memory> for Segment<'_> {
   fn from(memory: Memory) -> Self {
     let ptr = memory.as_mut_ptr();
     let freelist = memory.freelist();
@@ -501,7 +501,7 @@ impl From<Memory> for Arena<'_> {
   }
 }
 
-impl Sealed for Arena<'_> {
+impl Sealed for Segment<'_> {
   #[cfg(feature = "std")]
   type PathRefCounter = std::sync::Arc<std::path::PathBuf>;
 
@@ -657,15 +657,15 @@ impl Sealed for Arena<'_> {
   }
 }
 
-impl AsRef<Memory> for Arena<'_> {
+impl AsRef<Memory> for Segment<'_> {
   #[inline]
   fn as_ref(&self) -> &Memory {
-    // SAFETY: `self.inner` stays valid until the last `Arena` handle drops.
+    // SAFETY: `self.inner` stays valid until the last `Segment` handle drops.
     unsafe { self.inner.as_ref() }
   }
 }
 
-impl Allocator for Arena<'_> {
+impl AnySegment for Segment<'_> {
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -780,7 +780,7 @@ impl Allocator for Arena<'_> {
   }
 
   #[inline]
-  fn stats(&self) -> OffsetStats {
+  fn stats(&self) -> SegmentStats {
     let _guard = (!self.ro).then(|| self.lock_freelist());
     let allocated = self.allocated_atomic().load(Ordering::Acquire);
     let remaining = self.cap.saturating_sub(allocated);
@@ -813,7 +813,7 @@ impl Allocator for Arena<'_> {
         }
       };
 
-    OffsetStats {
+    SegmentStats {
       capacity: self.cap,
       data_offset: self.data_offset,
       allocated,
@@ -1066,7 +1066,7 @@ impl Allocator for Arena<'_> {
     (self.cap as usize).saturating_sub(self.allocated())
   }
 
-  unsafe fn rewind(&self, pos: ArenaPosition) {
+  unsafe fn rewind(&self, pos: Position) {
     if self.ro {
       return;
     }
@@ -1076,8 +1076,8 @@ impl Allocator for Arena<'_> {
     let data_offset = self.data_offset;
     let cap = self.cap;
     let final_offset = match pos {
-      ArenaPosition::Start(offset) => offset.max(data_offset).min(cap),
-      ArenaPosition::Current(offset) => {
+      Position::Start(offset) => offset.max(data_offset).min(cap),
+      Position::Current(offset) => {
         let offset = (allocated as i64).saturating_add(offset);
         if offset <= data_offset as i64 {
           data_offset
@@ -1087,7 +1087,7 @@ impl Allocator for Arena<'_> {
           offset as u32
         }
       }
-      ArenaPosition::End(offset) => match cap.checked_sub(offset) {
+      Position::End(offset) => match cap.checked_sub(offset) {
         Some(val) => val.max(data_offset),
         None => data_offset,
       },
@@ -1158,23 +1158,23 @@ impl Allocator for Arena<'_> {
   }
 }
 
-impl<'a> Borrows<'a> for Arena<'a> {}
+impl<'a> Borrows<'a> for Segment<'a> {}
 
 // SAFETY: The handles share what they change through atomics, and the free list under its guard. The
 // memory is the arena's own, or a `&mut [MaybeUninit<u8>]`, which any thread may have.
-unsafe impl Send for Arena<'_> {}
+unsafe impl Send for Segment<'_> {}
 // SAFETY: As above.
-unsafe impl Sync for Arena<'_> {}
-impl core::panic::UnwindSafe for Arena<'_> {}
-impl core::panic::RefUnwindSafe for Arena<'_> {}
+unsafe impl Sync for Segment<'_> {}
+impl core::panic::UnwindSafe for Segment<'_> {}
+impl core::panic::RefUnwindSafe for Segment<'_> {}
 
 #[cfg(feature = "allocator_api2")]
 #[cfg_attr(docsrs, doc(cfg(feature = "allocator_api2")))]
-unsafe impl allocator_api2::alloc::Allocator for Arena<'_> {
-  impl_core_allocator!(Arena<'_>, allocator_api2::alloc);
+unsafe impl allocator_api2::alloc::Allocator for Segment<'_> {
+  impl_core_allocator!(Segment<'_>, allocator_api2::alloc);
 }
 
-impl Arena<'_> {
+impl Segment<'_> {
   #[inline]
   fn project_allocated_ptr(inner: NonNull<Memory>) -> NonNull<AtomicU32> {
     let inner_ptr = inner.as_ptr();
@@ -1672,8 +1672,8 @@ impl FreelistGuard<'_> {
 }
 
 /// The last handle lets go of the memory. An arena that is kept in a file is written to it, but an
-/// error of that is lost: `Allocator::close` reports it.
-impl Drop for Arena<'_> {
+/// error of that is lost: `AnySegment::close` reports it.
+impl Drop for Segment<'_> {
   fn drop(&mut self) {
     // SAFETY: Arc-style reference-counted teardown of the shared `Memory` allocation.
     unsafe {
