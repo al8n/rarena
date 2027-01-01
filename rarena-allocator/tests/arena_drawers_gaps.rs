@@ -164,7 +164,6 @@ impl<'scope> Worker<'scope> {
 
 /// Fills `PLACES` 4 KiB pages with 128-byte slots and leaves one block per page in the drawer.
 fn one_in_each_page<C: Config>(arena: &Shared<C>) -> usize {
-  let before = slab_sync(arena).cached_slots();
   let mut taken = blocks(arena, 128, PLACES * (4096 / 128));
   taken.sort_by_key(Block::addr);
   let (last, others): (Vec<_>, Vec<_>) = taken
@@ -172,6 +171,8 @@ fn one_in_each_page<C: Config>(arena: &Shared<C>) -> usize {
     .partition(|b| b.addr().is_multiple_of(4096));
   assert_eq!(last.len(), PLACES);
   free_all(arena, others);
+  arena.purge(PurgeMode::ToPool);
+  let before = slab_sync(arena).cached_slots();
   free_all(arena, last);
   let held = slab_sync(arena).cached_slots() - before;
   assert!((PLACES / 2..=PLACES).contains(&held));
