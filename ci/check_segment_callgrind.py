@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic Callgrind (Ir, D1mr, DLmr) evaluator for rarena offset benchmarks."""
+"""Deterministic Callgrind (Ir, D1mr, DLmr) evaluator for rarena segment benchmarks."""
 
 from __future__ import annotations
 
@@ -64,7 +64,7 @@ def run_selftest() -> int:
     p_short = parse_callgrind_summary(short)
     assert p_short == {"Ir": 500, "D1mr": 25, "DLmr": 0}
 
-    print("check_offset_callgrind.py selftest: OK")
+    print("check_segment_callgrind.py selftest: OK")
     return 0
 
 
@@ -102,9 +102,9 @@ def build_offset_bench(repo_root: pathlib.Path) -> pathlib.Path:
             "rarena-allocator",
             "--no-default-features",
             "--features",
-            "offset,std",
+            "segment,std",
             "--bench",
-            "offset_perf",
+            "segment_perf",
             "--no-run",
             "--message-format=json",
         ],
@@ -126,19 +126,19 @@ def build_offset_bench(repo_root: pathlib.Path) -> pathlib.Path:
         if (
             msg.get("reason") == "compiler-artifact"
             and msg.get("executable")
-            and msg.get("target", {}).get("name") == "offset_perf"
+            and msg.get("target", {}).get("name") == "segment_perf"
         ):
             exes.append(pathlib.Path(msg["executable"]))
     if not exes:
-        raise RuntimeError("offset_perf benchmark binary not found")
+        raise RuntimeError("segment_perf benchmark binary not found")
     return exes[-1]
 
 
 def main(argv: Sequence[str]) -> int:
-    ap = argparse.ArgumentParser(description="Evaluate offset benchmark Callgrind Ir/D1mr/DLmr gates")
+    ap = argparse.ArgumentParser(description="Evaluate segment benchmark Callgrind Ir/D1mr/DLmr gates")
     ap.add_argument("--selftest", action="store_true", help="Run offline parser and gate selftests")
     ap.add_argument("--repo-root", default=".", help="Workspace root directory")
-    ap.add_argument("--bench-bin", help="Optional prebuilt offset_perf binary path")
+    ap.add_argument("--bench-bin", help="Optional prebuilt segment_perf binary path")
     ap.add_argument("--work-dir", required=False, help="Directory for Callgrind outputs")
     ap.add_argument("--summary-out", help="Optional markdown summary path (e.g. GITHUB_STEP_SUMMARY)")
     args = ap.parse_args(argv)
@@ -146,7 +146,7 @@ def main(argv: Sequence[str]) -> int:
     if args.selftest:
         return run_selftest()
 
-    work_dir = pathlib.Path(args.work_dir or "target/offset-callgrind")
+    work_dir = pathlib.Path(args.work_dir or "target/segment-callgrind")
     work_dir.mkdir(parents=True, exist_ok=True)
     bench_bin = (
         pathlib.Path(args.bench_bin)

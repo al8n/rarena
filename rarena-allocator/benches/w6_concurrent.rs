@@ -14,9 +14,9 @@ use std::{
   time::Instant,
 };
 
-use rarena_allocator::mem::{
-  BackingKind, Config, EpochOptions, Hybrid, MemoryOptions, Options, PurgeMode, SyncArena,
-  SyncHybridArena, SyncOptions, SyncSlabTlsfArena, TlsfOptions,
+use rarena_allocator::arena::{
+  Arena, ArenaOptions, BackingKind, Config, EpochOptions, Hybrid, HybridArena, MemoryOptions,
+  PurgeMode, SlabTlsfArena, SyncOptions, TlsfOptions,
 };
 
 #[path = "../tests/support/mod.rs"]
@@ -227,7 +227,7 @@ trait W6Target: Send + Sync {
   ) -> Result<NonNull<[u8]>, AllocError>;
 }
 
-impl<C: Config> W6Target for SyncArena<'static, C> {
+impl<C: Config> W6Target for Arena<'static, C> {
   #[inline(always)]
   fn alloc(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
     Allocator::allocate(self, layout)
@@ -1058,8 +1058,8 @@ fn run_worker_iter<T: W6Target, const FULL_ZERO: bool>(
   Ok((acc_local, acc_free, acc_realloc))
 }
 
-fn w6_options() -> Options {
-  Options::new()
+fn w6_options() -> ArenaOptions {
+  ArenaOptions::new()
     .with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AnonymousMmap)
@@ -1245,7 +1245,7 @@ pub struct StEntry {
 }
 
 fn run_single_thread_sync_hybrid<C: Config>(
-  arena: &SyncArena<'static, C>,
+  arena: &Arena<'static, C>,
   buf: &mut VecDeque<StEntry>,
 ) -> u64 {
   let mut rng = SplitMix64::new(W6_SEED);
@@ -1288,7 +1288,7 @@ fn run_single_thread_sync_hybrid<C: Config>(
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn rarena_w6_sync_hybrid_hot_nometrics(
-  arena: &SyncHybridArena<'static>,
+  arena: &HybridArena<'static>,
   buf: &mut VecDeque<StEntry>,
 ) -> u64 {
   run_single_thread_sync_hybrid(arena, buf)
@@ -1297,14 +1297,14 @@ pub fn rarena_w6_sync_hybrid_hot_nometrics(
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn rarena_w6_sync_hybrid_hot_detailed(
-  arena: &SyncArena<'static, Detailed<Hybrid>>,
+  arena: &Arena<'static, Detailed<Hybrid>>,
   buf: &mut VecDeque<StEntry>,
 ) -> u64 {
   run_single_thread_sync_hybrid(arena, buf)
 }
 
 fn run_callgrind_sync_hybrid(detailed: bool) {
-  let opts = Options::new()
+  let opts = ArenaOptions::new()
     .with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AlignedHeap)
@@ -1315,7 +1315,7 @@ fn run_callgrind_sync_hybrid(detailed: bool) {
     .with_sync(SyncOptions::new().with_max_shards(4));
   let mut buf = VecDeque::with_capacity(64);
   if detailed {
-    let arena = SyncArena::<Detailed<Hybrid>>::try_new(opts).expect("detailed sync_hybrid");
+    let arena = Arena::<Detailed<Hybrid>>::try_new(opts).expect("detailed sync_hybrid");
     // Warm up TLS shard binding once outside toggled hot loop.
     let warm = arena
       .allocate(Layout::from_size_align(64, 8).unwrap())
@@ -1329,7 +1329,7 @@ fn run_callgrind_sync_hybrid(detailed: bool) {
       arena.stats().metrics().unwrap().alloc_count()
     );
   } else {
-    let arena = SyncHybridArena::try_new(opts).expect("nometrics sync_hybrid");
+    let arena = HybridArena::try_new(opts).expect("nometrics sync_hybrid");
     let warm = arena
       .allocate(Layout::from_size_align(64, 8).unwrap())
       .unwrap();
@@ -1361,7 +1361,7 @@ fn run_scaling_report() {
   let iters = 25usize;
   for &t in &[1usize, 2, 4, 8] {
     let ops = (t * (W6A_ANCHORS + W6A_STEPS + W6A_STEPS / 4)) as f64;
-    let arena = Arc::new(SyncHybridArena::try_new(w6_options()).unwrap());
+    let arena = Arc::new(HybridArena::try_new(w6_options()).unwrap());
     let mut runner = W6Runner::new(Arc::clone(&arena), t);
     runner.activate();
     let _ = runner.run_iter_active(false, false).unwrap();
@@ -1399,7 +1399,7 @@ fn run_scaling_report() {
 /// `REMOTE_FREES` blocks, and the owner allocates those of the next round.
 fn time_remote_frees(threads: usize, rounds: usize) -> Vec<f64> {
   let layout = Layout::from_size_align(64, 8).unwrap();
-  let arena = SyncHybridArena::try_new(w6_options()).unwrap();
+  let arena = HybridArena::try_new(w6_options()).unwrap();
   let tables = [(); 2].map(|()| {
     (0..threads * REMOTE_FREES)
       .map(|_| AtomicPtr::new(core::ptr::null_mut()))
@@ -1476,7 +1476,7 @@ fn time_refusals(threads: usize) -> (Vec<f64>, f64, u64) {
   let memory = MemoryOptions::new()
     .with_backing(BackingKind::AnonymousMmap)
     .with_virtual_capacity(64 * 1024 * 1024);
-  let arena = SyncHybridArena::try_new(w6_options().with_memory(memory)).unwrap();
+  let arena = HybridArena::try_new(w6_options().with_memory(memory)).unwrap();
   let allocate = || arena.allocate(layout).ok().map(NonNull::cast::<u8>);
   let free = |block: NonNull<u8>| {
     // SAFETY: The thread that calls this has allocated the block, and drops it from its cache.
@@ -1544,7 +1544,7 @@ fn run_refusal_report() {
 
 fn run_w6b_churn() {
   let t0 = Instant::now();
-  let opts = Options::new()
+  let opts = ArenaOptions::new()
     .with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AnonymousMmap)
@@ -1562,7 +1562,7 @@ fn run_w6b_churn() {
         .with_scavenge_on_oom(true),
     );
 
-  let arena = SyncHybridArena::try_new(opts).expect("W6b SyncHybrid");
+  let arena = HybridArena::try_new(opts).expect("W6b SyncHybrid");
   let l64 = Layout::from_size_align(64, 8).unwrap();
   let l4k = Layout::from_size_align(4096, 8).unwrap();
 
@@ -1680,7 +1680,7 @@ fn run_w6b_churn() {
 
 fn run_verify() {
   // 1. Verify W6a exact checksum across SyncHybrid, SyncSlabTlsf, System, mimalloc3, jemalloc.
-  let hyb = Arc::new(SyncHybridArena::try_new(w6_options()).unwrap());
+  let hyb = Arc::new(HybridArena::try_new(w6_options()).unwrap());
   let mut hyb_runner = W6Runner::new(Arc::clone(&hyb), W6A_THREADS);
   let cks_hyb = hyb_runner.run_iter(false, true).unwrap();
   assert_eq!(
@@ -1698,7 +1698,7 @@ fn run_verify() {
   assert_eq!(st.region_live_allocs(), 0);
   assert_eq!(hyb.take_diagnostics().fallback_events(), 0);
 
-  let stlsf = Arc::new(SyncSlabTlsfArena::try_new(w6_options()).unwrap());
+  let stlsf = Arc::new(SlabTlsfArena::try_new(w6_options()).unwrap());
   let mut stlsf_runner = W6Runner::new(Arc::clone(&stlsf), W6A_THREADS);
   assert_eq!(
     stlsf_runner.run_iter(false, true).unwrap(),
@@ -1737,7 +1737,7 @@ fn run_verify() {
 fn main() {
   let args: Vec<String> = std::env::args().skip(1).collect();
   if args.iter().any(|a| a == "--print-nometrics-size") {
-    println!("{}", size_of::<SyncHybridArena<'static>>());
+    println!("{}", size_of::<HybridArena<'static>>());
     return;
   }
   if args.iter().any(|a| a == "--callgrind-nometrics") {
@@ -1794,14 +1794,14 @@ fn main() {
     }
     match variant.as_str() {
       "sync_hybrid" => {
-        let arena = Arc::new(SyncHybridArena::try_new(w6_options()).unwrap());
+        let arena = Arc::new(HybridArena::try_new(w6_options()).unwrap());
         run_abba_for(arena, &contender, max_blocks, samples, |a| {
           assert_eq!(a.stats().region_live_allocs(), 0);
           assert_eq!(a.take_diagnostics().fallback_events(), 0);
         });
       }
       "sync_slab_tlsf" => {
-        let arena = Arc::new(SyncSlabTlsfArena::try_new(w6_options()).unwrap());
+        let arena = Arc::new(SlabTlsfArena::try_new(w6_options()).unwrap());
         run_abba_for(arena, &contender, max_blocks, samples, |a| {
           assert_eq!(a.stats().region_live_allocs(), 0);
           assert_eq!(a.take_diagnostics().fallback_events(), 0);

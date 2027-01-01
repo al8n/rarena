@@ -25,39 +25,39 @@ cargo miri setup --target "$TARGET"
 
 echo "=== Miri Stacked Borrows: Job A (strict provenance + symbolic alignment) ==="
 export MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check"
-cargo miri test -p rarena-allocator --target "$TARGET" --lib -- mem::
-cargo miri test -p rarena-allocator --target "$TARGET" --test mem_local -- --skip external_slice
-cargo miri test -p rarena-allocator --target "$TARGET" --test mem_tlsf -- --skip external_slice
-cargo miri test -p rarena-allocator --target "$TARGET" --test mem_slab -- --skip external_slice
-cargo miri test -p rarena-allocator --target "$TARGET" --test mem_composite -- --skip external_slice
-cargo miri test -p rarena-allocator --target "$TARGET" --test mem_room --test mem_footprint --test mem_zero_on_free --test mem_at_hand
-cargo miri test -p rarena-allocator --target "$TARGET" --test mem_sync -- --skip external_slice
-cargo miri test -p rarena-allocator --target "$TARGET" --test mem_threads --test mem_reentry --test mem_tls
-cargo miri test -p rarena-allocator --target "$TARGET" --features std,mem,tracing --test mem_tracing
+cargo miri test -p rarena-allocator --target "$TARGET" --lib -- arena::
+cargo miri test -p rarena-allocator --target "$TARGET" --test arena_local -- --skip external_slice
+cargo miri test -p rarena-allocator --target "$TARGET" --test arena_tlsf -- --skip external_slice
+cargo miri test -p rarena-allocator --target "$TARGET" --test arena_slab -- --skip external_slice
+cargo miri test -p rarena-allocator --target "$TARGET" --test arena_composite -- --skip external_slice
+cargo miri test -p rarena-allocator --target "$TARGET" --test arena_room --test arena_footprint --test arena_zero_on_free --test arena_at_hand
+cargo miri test -p rarena-allocator --target "$TARGET" --test arena_sync -- --skip external_slice
+cargo miri test -p rarena-allocator --target "$TARGET" --test arena_threads --test arena_reentry --test arena_tls
+cargo miri test -p rarena-allocator --target "$TARGET" --features std,arena,tracing --test arena_tracing
 cargo miri test -p rarena-allocator --target "$TARGET" --doc
 
-echo "=== Miri Stacked Borrows: Job A (offset surface) ==="
+echo "=== Miri Stacked Borrows: Job A (segment surface) ==="
 MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check" \
-  cargo miri test -p rarena-allocator --target "$TARGET" --no-default-features --features offset,std,allocator_api2 --lib -- --test-threads=1
+  cargo miri test -p rarena-allocator --target "$TARGET" --no-default-features --features segment,std,allocator_api2 --lib -- --test-threads=1
 MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check" \
-  cargo miri test -p rarena-allocator --target "$TARGET" --no-default-features --features offset,std,allocator_api2 --test offset_v1_miri --test offset_freelist --test offset_out_of_memory
+  cargo miri test -p rarena-allocator --target "$TARGET" --no-default-features --features segment,std,allocator_api2 --test segment_v1_miri --test segment_freelist --test segment_out_of_memory
 
 echo "=== Miri Stacked Borrows: Job B (strict provenance multi-seed ExternalSlice) ==="
 for seed in 0 1 42; do
   MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-seed=${seed}" \
-    cargo miri test -p rarena-allocator --target "$TARGET" --test mem_local -- external_slice
+    cargo miri test -p rarena-allocator --target "$TARGET" --test arena_local -- external_slice
   MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-seed=${seed}" \
-    cargo miri test -p rarena-allocator --target "$TARGET" --test mem_tlsf -- external_slice
+    cargo miri test -p rarena-allocator --target "$TARGET" --test arena_tlsf -- external_slice
   MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-seed=${seed}" \
-    cargo miri test -p rarena-allocator --target "$TARGET" --test mem_slab -- external_slice
+    cargo miri test -p rarena-allocator --target "$TARGET" --test arena_slab -- external_slice
   MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-seed=${seed}" \
-    cargo miri test -p rarena-allocator --target "$TARGET" --test mem_composite -- external_slice
+    cargo miri test -p rarena-allocator --target "$TARGET" --test arena_composite -- external_slice
   MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-seed=${seed}" \
-    cargo miri test -p rarena-allocator --target "$TARGET" --test mem_sync -- external_slice
+    cargo miri test -p rarena-allocator --target "$TARGET" --test arena_sync -- external_slice
   MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-seed=${seed}" \
-    cargo miri test -p rarena-allocator --target "$TARGET" --features offset --test offset_slice
+    cargo miri test -p rarena-allocator --target "$TARGET" --features segment --test segment_slice
 done
 
 echo "=== Miri Stacked Borrows: Job C (isolated leak tests) ==="
 MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-ignore-leaks" \
-  cargo miri test -p rarena-allocator --target "$TARGET" --test mem_leaks --test mem_losses
+  cargo miri test -p rarena-allocator --target "$TARGET" --test arena_leaks --test arena_losses

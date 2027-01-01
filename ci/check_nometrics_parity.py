@@ -62,7 +62,7 @@ ROWS = (
     Row("W4[Hybrid]", "w4_tlsf", "rarena_w4_hybrid_hot", "--callgrind-hybrid", 103_000, 109_000),
     Row("W5", "w5_overaligned", "rarena_w5_hot", "--callgrind", 1_183_000, 1_282_000),
     Row("W5[Hybrid]", "w5_overaligned", "rarena_w5_hybrid_hot", "--callgrind-hybrid", 681_000, 768_000),
-    Row("W6[SyncHybrid 1T]", "w6_concurrent", "rarena_w6_sync_hybrid_hot", "--callgrind", 216_000, 286_000),
+    Row("W6[Hybrid 1T]", "w6_concurrent", "rarena_w6_sync_hybrid_hot", "--callgrind", 216_000, 286_000),
     # One thread on a shared arena, with drawers and without.
     Row("W8[own]", "w8_threads", "rarena_w8_own_hot", "--callgrind", 137_000, 227_000),
     Row("W8[own, no drawers]", "w8_threads", "rarena_w8_own_hot", "--callgrind-locked", 355_000, 369_000),
@@ -78,7 +78,7 @@ SIZES = (
     ("LocalHybridArena", "w1_slab", "--print-hybrid-nometrics-size"),
     ("LocalEpochArena", "w3_epoch", "--print-nometrics-size"),
     ("LocalTlsfArena", "w4_tlsf", "--print-nometrics-size"),
-    ("SyncHybridArena", "w6_concurrent", "--print-nometrics-size"),
+    ("HybridArena", "w6_concurrent", "--print-nometrics-size"),
 )
 
 MAX_BASE_RATIO = 1.02
@@ -783,7 +783,7 @@ def run_callgrind(bench_bin: pathlib.Path, toggle_fn: str, flag: str, out_file: 
 
 
 def run_selftest() -> int:
-    local_rs = pathlib.Path(__file__).resolve().parent.parent / "rarena-allocator/src/mem/local.rs"
+    local_rs = pathlib.Path(__file__).resolve().parent.parent / "rarena-allocator/src/arena/local.rs"
     source = local_rs.read_text(encoding="utf-8")
     stripped = strip_metrics_from_local_rs(source)
     assert "_metrics: PhantomData<M>," in stripped
@@ -961,7 +961,7 @@ def run_selftest() -> int:
 
     print("check_nometrics_parity.py selftest (local.rs): OK")
 
-    sync_rs = pathlib.Path(__file__).resolve().parent.parent / "rarena-allocator/src/mem/sync.rs"
+    sync_rs = pathlib.Path(__file__).resolve().parent.parent / "rarena-allocator/src/arena/sync.rs"
     sync_src = sync_rs.read_text(encoding="utf-8")
     sync_stripped = strip_metrics_from_sync_rs(sync_src)
     assert "_metrics: PhantomData<M>," in sync_stripped
@@ -1043,7 +1043,7 @@ def run_judge_selftest(repo_root: pathlib.Path) -> None:
     slab = ("W1[Freelist]", "detailed")
     assert failures(base=head | {slab: head[slab] * 100 // 105}) == [(*slab, "base")]
     # A merge base that is just as high does not help a row above its ceiling.
-    shared = ("W6[SyncHybrid 1T]", "nometrics")
+    shared = ("W6[Hybrid 1T]", "nometrics")
     high = {shared: ROWS[-1].ceiling + 1}
     assert failures(high, stripped=stripped | high, base=head | high) == [(*shared, None)]
     assert failures({hybrid: head[hybrid] + 1}) == [(*hybrid, "stripped")]
@@ -1102,7 +1102,7 @@ def main(argv: Sequence[str]) -> int:
         ("sync.rs", strip_metrics_from_sync_rs),
         ("sync/drawers.rs", strip_metrics_from_sync_drawers_rs),
     ):
-        path = uninstr_dir / "rarena-allocator" / "src" / "mem" / name
+        path = uninstr_dir / "rarena-allocator" / "src" / "arena" / name
         path.write_text(strip(path.read_text(encoding="utf-8")), encoding="utf-8")
 
     trees = {"head": repo_root, "stripped": uninstr_dir}

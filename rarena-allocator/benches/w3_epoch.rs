@@ -8,9 +8,9 @@ use std::{alloc::Global, time::Instant};
 
 use allocator_api2_02::alloc::Allocator as Allocator2;
 use bumpalo::Bump;
-use rarena_allocator::mem::{
-  BackingKind, Epoch, EpochOptions, EpochView, Hybrid, LocalArena, LocalEpochArena,
-  LocalHybridArena, MemoryOptions, MetricsSnapshot, Options, TlsfOptions,
+use rarena_allocator::arena::{
+  ArenaOptions, BackingKind, Epoch, EpochOptions, EpochView, Hybrid, LocalArena, LocalEpochArena,
+  LocalHybridArena, MemoryOptions, MetricsSnapshot, TlsfOptions,
 };
 
 #[path = "../tests/support/mod.rs"]
@@ -550,8 +550,8 @@ fn run_w3_frames<T: W3Target>(
   Ok(acc)
 }
 
-fn make_rarena_opts() -> Options {
-  Options::new()
+fn make_rarena_opts() -> ArenaOptions {
+  ArenaOptions::new()
     .with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AnonymousMmap)
@@ -866,7 +866,7 @@ pub fn rarena_w3_hot_detailed(
 
 fn run_callgrind_nometrics() {
   let mut storage = vec![MaybeUninit::<u8>::uninit(); 4 * 1024 * 1024 + 65536];
-  let opts = Options::new().with_epoch(
+  let opts = ArenaOptions::new().with_epoch(
     EpochOptions::new()
       .with_chunk_size(512 * 1024)
       .with_initial_chunks(4),
@@ -879,7 +879,7 @@ fn run_callgrind_nometrics() {
 
 fn run_callgrind_detailed() {
   let mut storage = vec![MaybeUninit::<u8>::uninit(); 4 * 1024 * 1024 + 65536];
-  let opts = Options::new().with_epoch(
+  let opts = ArenaOptions::new().with_epoch(
     EpochOptions::new()
       .with_chunk_size(512 * 1024)
       .with_initial_chunks(4),
@@ -914,7 +914,7 @@ pub fn rarena_w3_hybrid_hot_detailed(
 
 fn run_callgrind_hybrid(detailed: bool) {
   let mut storage = vec![MaybeUninit::<u8>::uninit(); 4 * 1024 * 1024 + 65536];
-  let opts = Options::new()
+  let opts = ArenaOptions::new()
     .with_epoch(
       EpochOptions::new()
         .with_chunk_size(512 * 1024)
