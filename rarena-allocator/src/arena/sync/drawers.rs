@@ -457,6 +457,17 @@ impl<E: Counts> Drawers<E> {
     let mut go = len - keep;
     // SAFETY: The first `len` places hold blocks, and nobody else has the drawer.
     let blocks = unsafe { core::slice::from_raw_parts_mut(bottom.cast::<NonNull<u8>>(), go) };
+    // Sort by address so blocks from the same granule and bitmap word form contiguous runs.
+    for k in 1..go {
+      let key = blocks[k];
+      let key_addr = key.addr().get();
+      let mut j = k;
+      while j > 0 && blocks[j - 1].addr().get() > key_addr {
+        blocks[j] = blocks[j - 1];
+        j -= 1;
+      }
+      blocks[j] = key;
+    }
     let owner = |block: NonNull<u8>| {
       let off = block.addr().get() - cell.region_root_addr;
       let (_, entry) = cell.load_pagemap_for_off(off)?;
