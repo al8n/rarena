@@ -2,7 +2,7 @@ error[E0502]: cannot borrow `memory` as immutable because it is also borrowed as
   --> tests/ui/segment_slice_in_use.rs:11:15
    |
  8 |   let arena = SegmentOptions::new().in_slice::<Segment<'_>>(&mut memory).unwrap();
-   |                                                          ----------- mutable borrow occurs here
+   |                                                             ----------- mutable borrow occurs here
 ...
 11 |   let first = memory.first();
    |               ^^^^^^ immutable borrow occurs here
@@ -13,9 +13,9 @@ error[E0502]: cannot borrow `memory` as immutable because it is also borrowed as
   --> tests/ui/segment_slice_in_use.rs:16:15
    |
 15 |   let _arena = SegmentOptions::new().in_slice::<LocalSegment<'_>>(&mut memory).unwrap();
-   |                                                             ----------- mutable borrow occurs here
+   |                                                                   ----------- mutable borrow occurs here
 16 |   let first = memory.first();
    |               ^^^^^^ immutable borrow occurs here
 17 |   drop(first);
 18 | }
-   | - mutable borrow might be used here, when `_arena` is dropped and runs the `Drop` code for type `rarena_allocator::segment::LocalSegment`
+   | - mutable borrow might be used here, when `_arena` is dropped and runs the `Drop` code for type `LocalSegment`
