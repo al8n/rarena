@@ -467,7 +467,7 @@ impl<'a, A: AnySegment> SubBump<'a, A> {
     })
   }
 
-  /// Reserves `size` uninitialized bytes from the local chunk (or parent arena on refill/bypass).
+  /// Reserves `size` uninitialized bytes from the local chunk (or parent segment on refill/bypass).
   #[inline(always)]
   pub fn alloc_uninit(&mut self, size: u32) -> Result<VacantBuffer<'_, A>, Error> {
     self.state.alloc_uninit(self.arena, size)
@@ -510,13 +510,13 @@ impl<'a, A: AnySegment> SubBump<'a, A> {
     self.state.alloc_contiguous(self.arena, layout)
   }
 
-  /// Returns the arena that the chunks come from.
+  /// Returns the segment that the chunks come from.
   #[inline]
   pub const fn arena(&self) -> &'a A {
     self.arena
   }
 
-  /// Returns any unused local chunk remainder back to the parent arena.
+  /// Returns any unused local chunk remainder back to the parent segment.
   ///
   /// Returns the number of bytes flushed (`0` if empty or invalidated by a generation change).
   #[inline]
@@ -574,7 +574,7 @@ impl<A: AnySegment> SubBumpOwned<A> {
     })
   }
 
-  /// Reserves `size` uninitialized bytes from the local chunk (or parent arena on refill/bypass).
+  /// Reserves `size` uninitialized bytes from the local chunk (or parent segment on refill/bypass).
   #[inline(always)]
   pub fn alloc_uninit(&mut self, size: u32) -> Result<VacantBuffer<'_, A>, Error> {
     self.state.alloc_uninit(&self.arena, size)
@@ -617,13 +617,13 @@ impl<A: AnySegment> SubBumpOwned<A> {
     self.state.alloc_contiguous(&self.arena, layout)
   }
 
-  /// Returns the arena that the chunks come from.
+  /// Returns the segment that the chunks come from.
   #[inline]
   pub const fn arena(&self) -> &A {
     &self.arena
   }
 
-  /// Returns any unused local chunk remainder back to the parent arena.
+  /// Returns any unused local chunk remainder back to the parent segment.
   #[inline]
   pub fn flush(&mut self) -> u32 {
     self.state.flush_with(&self.arena)

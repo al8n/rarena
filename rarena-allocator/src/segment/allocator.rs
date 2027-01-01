@@ -122,13 +122,13 @@ macro_rules! define_leb128_utils {
 /// # Order of writes in a file
 ///
 /// The system writes the pages of a mapped file in any order. After a loss of power, each page
-/// that was not flushed is found in its old or in its new state. The arena survives that, but an
+/// that was not flushed is found in its old or in its new state. The segment survives that, but an
 /// object is only as safe as the order in which it was made reachable:
 ///
 /// - **To add an object:** write it, then call `flush_header_and_range` for its range. Only when
 ///   that has returned, write the reference that makes it reachable, and flush that with
-///   `flush_range`. If the reference can reach the disk before the header, the arena can come back
-///   without the object: it then lies behind the end of the arena, and the next allocation
+///   `flush_range`. If the reference can reach the disk before the header, the segment can come back
+///   without the object: it then lies behind the end of the segment, and the next allocation
 ///   overwrites it.
 /// - **To free an object:** remove the last reference to it and flush that. Only then free it. A
 ///   freed range is written to at once, by the free list or by its next owner.
@@ -145,7 +145,7 @@ pub trait AnySegment: sealed::Sealed {
   )]
   type Path;
 
-  /// Returns the number of caller-reserved prefix bytes at the start of the arena.
+  /// Returns the number of caller-reserved prefix bytes at the start of the segment.
   fn reserved_bytes(&self) -> usize;
 
   /// Returns the caller-reserved prefix bytes `[0..reserved_bytes)`.
@@ -157,16 +157,16 @@ pub trait AnySegment: sealed::Sealed {
   /// The caller must ensure there are no concurrent accesses to the reserved slice.
   ///
   /// # Panics
-  /// Panics if the arena is read-only and `reserved_bytes() > 0`.
+  /// Panics if the segment is read-only and `reserved_bytes() > 0`.
   #[allow(clippy::mut_from_ref)]
   unsafe fn reserved_slice_mut(&self) -> &mut [u8];
 
-  /// Allocates a slot for `T` directly inside arena storage.
+  /// Allocates a slot for `T` directly inside segment storage.
   ///
   /// # Safety
   /// - If `T` needs drop and callers invoke [`Buffer::detach`], the caller must drop `T` before
-  ///   the arena drops.
-  /// - For file-backed arenas, `T` must be byte-recoverable across process restarts.
+  ///   the segment drops.
+  /// - For file-backed segments, `T` must be byte-recoverable across process restarts.
   unsafe fn alloc<T>(&self) -> Result<RefMut<'_, T, Self>, Error>;
 
   /// Allocates a byte slice aligned for `T` with room for `size_of::<T>() + size` bytes.
@@ -284,7 +284,7 @@ pub trait AnySegment: sealed::Sealed {
   /// Returns a consistent point-in-time [`SegmentStats`] snapshot.
   fn stats(&self) -> SegmentStats;
 
-  /// Allocates a `T` directly in arena storage, returning an [`Owned`] guard.
+  /// Allocates a `T` directly in segment storage, returning an [`Owned`] guard.
   ///
   /// # Safety
   /// See [`AnySegment::alloc`].
@@ -322,23 +322,23 @@ pub trait AnySegment: sealed::Sealed {
     unsafe { core::slice::from_raw_parts(self.raw_ptr(), allocated) }
   }
 
-  /// Returns the raw mutable base pointer of the arena backing.
+  /// Returns the raw mutable base pointer of the segment backing.
   fn raw_mut_ptr(&self) -> *mut u8;
 
-  /// Returns the raw const base pointer of the arena backing.
+  /// Returns the raw const base pointer of the segment backing.
   fn raw_ptr(&self) -> *const u8;
 
-  /// Returns the total capacity of the arena in bytes.
+  /// Returns the total capacity of the segment in bytes.
   #[inline]
   fn capacity(&self) -> usize {
     self.as_ref().cap() as usize
   }
 
-  /// Resets the arena back to its initial empty state, invalidating all outstanding reservations
+  /// Resets the segment back to its initial empty state, invalidating all outstanding reservations
   /// and parked sub-bumps.
   ///
   /// # Safety
-  /// - No live pointers, guards, or concurrent operations may access the arena during or after `clear`.
+  /// - No live pointers, guards, or concurrent operations may access the segment during or after `clear`.
   unsafe fn clear(&self) -> Result<(), Error>;
 
   /// Returns the byte offset where allocatable data starts.
@@ -364,7 +364,7 @@ pub trait AnySegment: sealed::Sealed {
     unsafe { core::slice::from_raw_parts(self.raw_ptr().add(offset), len) }
   }
 
-  /// Gives `[offset..offset + size)` back to the arena.
+  /// Gives `[offset..offset + size)` back to the segment.
   ///
   /// Returns `true` if the bytes were reclaimed, or counted as [`discarded`](Self::discarded)
   /// because they are too few for the free list. Do not count them again. Returns `false`, and
@@ -395,15 +395,15 @@ pub trait AnySegment: sealed::Sealed {
     self.as_ref().flush()
   }
 
-  /// Writes the whole arena to its file, waits until the file has it, and lets go of this handle.
+  /// Writes the whole segment to its file, waits until the file has it, and lets go of this handle.
   ///
   /// Dropping the last handle writes the file as well, but an error of that is lost. `close`
   /// reports it.
   ///
   /// Other handles go on: clones, owned buffers and owned sub-bumps. The file then has what the
-  /// arena held when `close` was called. What is written later has to be flushed again.
+  /// segment held when `close` was called. What is written later has to be flushed again.
   ///
-  /// There is nothing to write for an arena that no file keeps, and `close` returns `Ok`: one on the
+  /// There is nothing to write for a segment that no file keeps, and `close` returns `Ok`: one on the
   /// heap, in a slice or in an anonymous memory map, a read-only or a copy-on-write one, and one that
   /// removes its file ([`remove_on_drop`](Self::remove_on_drop)).
   ///
@@ -452,7 +452,7 @@ pub trait AnySegment: sealed::Sealed {
     self.as_ref().flush_async_range(offset, len)
   }
 
-  /// Flushes the arena metadata prefix `[reserved..data_offset)` to disk.
+  /// Flushes the segment metadata prefix `[reserved..data_offset)` to disk.
   ///
   /// See [the order of writes](AnySegment#order-of-writes-in-a-file).
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -465,7 +465,7 @@ pub trait AnySegment: sealed::Sealed {
     self.flush_header_and_range(0, 0)
   }
 
-  /// Asynchronously flushes the arena metadata prefix `[reserved..data_offset)` to disk.
+  /// Asynchronously flushes the segment metadata prefix `[reserved..data_offset)` to disk.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
@@ -476,7 +476,7 @@ pub trait AnySegment: sealed::Sealed {
     self.flush_async_header_and_range(0, 0)
   }
 
-  /// Flushes both the arena metadata prefix `[reserved..data_offset)` and `[offset..offset + len)`.
+  /// Flushes both the segment metadata prefix `[reserved..data_offset)` and `[offset..offset + len)`.
   ///
   /// The two can reach the disk in any order. This is the step between writing an object and
   /// writing the reference to it, not a way to flush that reference: see
@@ -521,7 +521,7 @@ pub trait AnySegment: sealed::Sealed {
   /// `offset` must be `<= self.capacity()`.
   ///
   /// # Panics
-  /// Panics if the arena is read-only.
+  /// Panics if the segment is read-only.
   #[inline]
   unsafe fn get_pointer_mut(&self, offset: usize) -> *mut u8 {
     assert!(!self.read_only(), "ARENA is read-only");
@@ -562,7 +562,7 @@ pub trait AnySegment: sealed::Sealed {
   /// A nonzero `offset` must cover both alignment padding and `size_of::<T>()` bytes within capacity.
   ///
   /// # Panics
-  /// Panics if the arena is read-only, the aligned range overflows or exceeds capacity, or
+  /// Panics if the segment is read-only, the aligned range overflows or exceeds capacity, or
   /// `align_of::<T>()` exceeds the effective on-disk page alignment cap.
   unsafe fn get_aligned_pointer_mut<T>(&self, offset: usize) -> core::ptr::NonNull<T> {
     assert!(!self.read_only(), "ARENA is read-only");
@@ -583,7 +583,7 @@ pub trait AnySegment: sealed::Sealed {
   /// Returns a shared byte slice over `[offset..offset + size)`.
   ///
   /// # Safety
-  /// `offset..offset + size` must be within arena bounds, initialized, and free of concurrent writes.
+  /// `offset..offset + size` must be within segment bounds, initialized, and free of concurrent writes.
   unsafe fn get_bytes(&self, offset: usize, size: usize) -> &[u8] {
     if size == 0 {
       return &[];
@@ -679,7 +679,7 @@ pub trait AnySegment: sealed::Sealed {
   /// `offset..offset + size` must be within bounds, initialized, and exclusively owned.
   ///
   /// # Panics
-  /// Panics if the arena is read-only and `size > 0`.
+  /// Panics if the segment is read-only and `size > 0`.
   #[allow(clippy::mut_from_ref)]
   unsafe fn get_bytes_mut(&self, offset: usize, size: usize) -> &mut [u8] {
     if size == 0 {
@@ -728,16 +728,16 @@ pub trait AnySegment: sealed::Sealed {
     self.is_map() && !self.is_ondisk()
   }
 
-  /// Returns the pages that the arena got of those that
+  /// Returns the pages that the segment got of those that
   /// [`SegmentOptions::with_huge_pages`] asks for.
   ///
-  /// - An explicit policy: the arena consists of such pages.
-  /// - [`HugePagePolicy::Transparent`]: the system gives the arena huge pages wherever it has one.
+  /// - An explicit policy: the segment consists of such pages.
+  /// - [`HugePagePolicy::Transparent`]: the system gives the segment huge pages wherever it has one.
   ///   How many there are changes with time, and Linux shows it as `AnonHugePages` in
   ///   `/proc/self/smaps`.
   /// - [`HugePagePolicy::None`]: regular pages, or those of the file system or the heap. That is also
   ///   the answer if the system has refused huge pages, if it does not let the process read its
-  ///   setting (in `/sys`), or if the arena is smaller than one.
+  ///   setting (in `/sys`), or if the segment is smaller than one.
   ///
   /// For transparent pages this reads the setting of the system, so do not call it often.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -784,7 +784,7 @@ pub trait AnySegment: sealed::Sealed {
   /// Returns the application-defined magic version.
   fn magic_version(&self) -> u16;
 
-  /// Returns the entire arena backing `[0..capacity)` as a shared byte slice.
+  /// Returns the entire segment backing `[0..capacity)` as a shared byte slice.
   ///
   /// # Safety
   /// - Every byte in `[0..capacity)` must be initialized.
@@ -803,7 +803,7 @@ pub trait AnySegment: sealed::Sealed {
   /// # Safety
   /// - All bytes in `reserved_bytes()..allocated()` must be initialized and valid for shared reads.
   /// - No concurrent writes may occur while `checksum` executes, and `cks` must not reentrantly
-  ///   mutate or remap this arena.
+  ///   mutate or remap this segment.
   unsafe fn checksum<S: BuildHasher>(&self, cks: &S) -> u64 {
     let reserved = self.reserved_bytes();
     let allocated = self.allocated();
@@ -847,7 +847,7 @@ pub trait AnySegment: sealed::Sealed {
   /// Sets the minimum segment size threshold.
   fn set_minimum_segment_size(&self, size: u32);
 
-  /// Returns `true` if the arena uses the unified inline-header layout.
+  /// Returns `true` if the segment uses the unified inline-header layout.
   #[inline]
   fn unify(&self) -> bool {
     self.as_ref().unify()
@@ -863,11 +863,11 @@ pub trait AnySegment: sealed::Sealed {
 
   /// Locks the pages of `[offset..offset + len)` in RAM, so that the system does not swap them out.
   ///
-  /// The lock ends when the arena is given another capacity. [`SegmentOptions::with_mlock`] locks the whole
-  /// arena for good.
+  /// The lock ends when the segment is given another capacity. [`SegmentOptions::with_mlock`] locks the whole
+  /// segment for good.
   ///
   /// # Errors
-  /// - `ErrorKind::Unsupported` on Windows, and for an arena on the heap or in a slice.
+  /// - `ErrorKind::Unsupported` on Windows, and for a segment on the heap or in a slice.
   /// - `ErrorKind::InvalidInput` for a range that is out of bounds.
   /// - `ErrorKind::QuotaExceeded` if the system does not let the process lock that much memory. The
   ///   text of the error names the limit.
@@ -901,16 +901,16 @@ pub trait AnySegment: sealed::Sealed {
     unsafe { self.as_ref().munlock(offset, len) }
   }
 
-  /// Returns the byte offset of `ptr` relative to the start of this arena.
+  /// Returns the byte offset of `ptr` relative to the start of this segment.
   ///
   /// # Safety
-  /// `ptr` must point within (or one byte past) this arena's backing allocation.
+  /// `ptr` must point within (or one byte past) this segment's backing allocation.
   unsafe fn offset(&self, ptr: *const u8) -> usize;
 
   /// Returns the non-zero byte offset of `ptr`, or `None` if `offset == 0`.
   ///
   /// # Safety
-  /// `ptr` must point within (or one byte past) this arena's backing allocation.
+  /// `ptr` must point within (or one byte past) this segment's backing allocation.
   #[inline]
   unsafe fn non_zero_offset(&self, ptr: *const u8) -> Option<core::num::NonZeroUsize> {
     // SAFETY: Forwarded with identical preconditions.
@@ -920,7 +920,7 @@ pub trait AnySegment: sealed::Sealed {
   /// Returns the host OS page size (`4096` in `no_std` / `wasm` builds).
   fn page_size(&self) -> usize;
 
-  /// Returns `true` if the arena is read-only.
+  /// Returns `true` if the segment is read-only.
   #[inline]
   fn read_only(&self) -> bool {
     self.as_ref().read_only()
@@ -932,7 +932,7 @@ pub trait AnySegment: sealed::Sealed {
     self.as_ref().zeroed()
   }
 
-  /// Returns the current reference count across clones of this arena.
+  /// Returns the current reference count across clones of this segment.
   fn refs(&self) -> usize;
 
   /// Returns the remaining unallocated bump capacity (`capacity - allocated`).
@@ -952,7 +952,7 @@ pub trait AnySegment: sealed::Sealed {
   /// invalidating parked sub-bumps.
   ///
   /// # Safety
-  /// - No live pointers or concurrent operations may access reclaimed bytes or mutate the arena
+  /// - No live pointers or concurrent operations may access reclaimed bytes or mutate the segment
   ///   concurrently during `rewind`.
   unsafe fn rewind(&self, pos: Position);
 
@@ -993,8 +993,8 @@ pub trait AnySegment: sealed::Sealed {
   fn version(&self) -> u16;
 }
 
-/// An arena that lives no longer than `'a`, so that its memory can be a slice borrowed for `'a`.
+/// A segment that lives no longer than `'a`, so that its memory can be a slice borrowed for `'a`.
 ///
-/// [`SegmentOptions::in_slice`] makes such arenas, and relies on this. The trait is sealed, as [`AnySegment`]
-/// is: an arena implements it for the lifetime in its own type, and for no other.
+/// [`SegmentOptions::in_slice`] makes such segments, and relies on this. The trait is sealed, as [`AnySegment`]
+/// is: a segment implements it for the lifetime in its own type, and for no other.
 pub trait Borrows<'a>: AnySegment {}

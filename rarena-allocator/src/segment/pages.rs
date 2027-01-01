@@ -1,4 +1,4 @@
-//! The pages of an arena: brought into RAM beforehand, locked there, and huge ones.
+//! The pages of a segment: brought into RAM beforehand, locked there, and huge ones.
 
 use core::mem::MaybeUninit;
 
@@ -121,7 +121,7 @@ mod map {
     io::Error::new(io::ErrorKind::Unsupported, reason)
   }
 
-  /// How many bytes from the start of the arena `opts` wants in RAM: all of them for a locked arena.
+  /// How many bytes from the start of the segment `opts` wants in RAM: all of them for a locked segment.
   fn resident_len(opts: &SegmentOptions, data_offset: usize, cap: usize) -> usize {
     if opts.mlock() {
       cap
@@ -249,19 +249,19 @@ mod map {
     Ok(())
   }
 
-  /// An anonymous map, and the part of it that is the arena.
+  /// An anonymous map, and the part of it that is the segment.
   pub(crate) struct AnonMap {
     map: MmapMut,
-    /// Where the arena begins in `map`.
+    /// Where the segment begins in `map`.
     start: usize,
     cap: u32,
     huge_pages: HugePagePolicy,
   }
 
   impl AnonMap {
-    /// Maps an arena with the capacity of `opts`, brings its pages into RAM and locks them there.
+    /// Maps a segment with the capacity of `opts`, brings its pages into RAM and locks them there.
     ///
-    /// The capacity gets larger if the arena consists of explicit huge pages. The locks end with
+    /// The capacity gets larger if the segment consists of explicit huge pages. The locks end with
     /// the map.
     pub(crate) fn new(opts: &SegmentOptions, data_offset: usize) -> io::Result<Self> {
       let cap = validate_mmap_capacity(u64::from(opts.capacity()), data_offset as u64)?;
@@ -306,10 +306,10 @@ mod map {
       Self::regular(opts, cap)
     }
 
-    /// Asks the system for huge pages where the arena covers whole ones.
+    /// Asks the system for huge pages where the segment covers whole ones.
     ///
-    /// So the arena begins at a multiple of their size. The map can only be given back as a whole,
-    /// and the bytes around the arena stay mapped. They take no memory, because nobody touches them.
+    /// So the segment begins at a multiple of their size. The map can only be given back as a whole,
+    /// and the bytes around the segment stay mapped. They take no memory, because nobody touches them.
     #[cfg(target_os = "linux")]
     fn transparent(opts: &SegmentOptions, cap: u32) -> io::Result<Self> {
       let len = cap as usize;
@@ -383,7 +383,7 @@ mod map {
       Ok((map, cap))
     }
 
-    /// The start of the arena.
+    /// The start of the segment.
     pub(crate) fn as_mut_ptr(&mut self) -> *mut u8 {
       self.map[self.start..].as_mut_ptr()
     }
@@ -392,7 +392,7 @@ mod map {
       self.cap
     }
 
-    /// The pages that the arena got.
+    /// The pages that the segment got.
     pub(crate) fn huge_pages(&self) -> HugePagePolicy {
       #[cfg(target_os = "linux")]
       if self.huge_pages == HugePagePolicy::Transparent && !transparent_pages_are_on() {

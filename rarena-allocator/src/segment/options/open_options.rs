@@ -24,7 +24,7 @@ fn is_zero(mut file: &File, start: u64, len: u64) -> io::Result<bool> {
   }
 }
 
-/// A file that has been created for an arena. It goes again unless the arena is finished.
+/// A file that has been created for a segment. It goes again unless the segment is finished.
 ///
 /// Drop it after the file and its map, because Windows does not remove a file that is in use.
 pub(crate) struct NewFile<'a>(Option<&'a Path>);
@@ -45,9 +45,9 @@ impl Drop for NewFile<'_> {
 }
 
 impl SegmentOptions {
-  /// Sets whether to lock the metadata of the arena, `[reserved..data_offset)`, in RAM (`mlock`).
+  /// Sets whether to lock the metadata of the segment, `[reserved..data_offset)`, in RAM (`mlock`).
   ///
-  /// Defaults to `false`. Ignored for an arena on the heap or in a slice, and for an anonymous
+  /// Defaults to `false`. Ignored for a segment on the heap or in a slice, and for an anonymous
   /// memory map without the unified layout, because no metadata lies in a map there. On Windows,
   /// every other constructor fails with `ErrorKind::Unsupported`.
   #[inline]
@@ -111,9 +111,9 @@ impl SegmentOptions {
   /// Sets the option to create a new file if missing, or open it if it already exists.
   ///
   /// If a [capacity](SegmentOptions::with_capacity) is set, a file that holds nothing yet counts as
-  /// missing: it has nothing but zeros where the arena goes, or ends before that. A loss of power
-  /// can leave such a file behind while an arena is created. Only a file that begins like this is
-  /// read as far as the arena would go.
+  /// missing: it has nothing but zeros where the segment goes, or ends before that. A loss of power
+  /// can leave such a file behind while a segment is created. Only a file that begins like this is
+  /// read as far as the segment would go.
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
@@ -163,10 +163,10 @@ impl SegmentOptions {
 
   /// Sets the pages that an anonymous memory map consists of. Defaults to [`HugePagePolicy::None`].
   ///
-  /// **[`HugePagePolicy::Transparent`] is the choice for most arenas.** On Linux, the arena begins
+  /// **[`HugePagePolicy::Transparent`] is the choice for most segments.** On Linux, the segment begins
   /// at a huge page, and the system takes one wherever it has it. It never fails. These pages have
-  /// 2 MiB on x86-64, and on AArch64 with ordinary pages of 4 KiB. Only whole ones inside the arena
-  /// can be huge, so the best capacity is a multiple of their size, and an arena that is smaller has
+  /// 2 MiB on x86-64, and on AArch64 with ordinary pages of 4 KiB. Only whole ones inside the segment
+  /// can be huge, so the best capacity is a multiple of their size, and a segment that is smaller has
   /// none.
   ///
   /// For a memtable, take [`PreFault::All`](crate::segment::PreFault::All) as well
@@ -176,17 +176,17 @@ impl SegmentOptions {
   /// The explicit policies (`MAP_HUGETLB` on Linux) take pages that were set aside for the whole
   /// system, for example with `sysctl vm.nr_hugepages=16` for pages of 2 MiB:
   ///
-  /// - The capacity is rounded up to whole pages, and the arena can use all of it.
+  /// - The capacity is rounded up to whole pages, and the segment can use all of it.
   /// - [`with_huge_page_fallback`](Self::with_huge_page_fallback) says what happens if there are too
   ///   few of them, or if the system has no pages of this size.
-  /// - An arena that grows takes its new pages before it gives the old ones back.
-  /// - The exponent of the size must be from 12 to 31. Creating the arena fails with
+  /// - A segment that grows takes its new pages before it gives the old ones back.
+  /// - The exponent of the size must be from 12 to 31. Creating the segment fails with
   ///   `ErrorKind::InvalidInput` for any other.
   ///
-  /// An arena over a file has the pages of its file system. Transparent huge pages do nothing there
+  /// A segment over a file has the pages of its file system. Transparent huge pages do nothing there
   /// on ordinary file systems. The heap and a slice have their own pages, too.
   ///
-  /// [`AnySegment::huge_pages`] tells what the arena got.
+  /// [`AnySegment::huge_pages`] tells what the segment got.
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
@@ -198,7 +198,7 @@ impl SegmentOptions {
     self
   }
 
-  /// Sets what happens if the arena cannot have the explicit huge pages that
+  /// Sets what happens if the segment cannot have the explicit huge pages that
   /// [`with_huge_pages`](Self::with_huge_pages) asks for.
   ///
   /// Defaults to [`HugePageFallback::Regular`]: it gets regular ones.
@@ -220,13 +220,13 @@ impl SegmentOptions {
   /// Locking a copy-on-write map copies its pages.
   ///
   /// A process may only lock so much memory in all: `RLIMIT_MEMLOCK` on Linux, which `ulimit -l`
-  /// shows. If the system refuses the lock, creating the arena fails with
-  /// `ErrorKind::QuotaExceeded`, and the text of the error names the limit. An arena that grows
+  /// shows. If the system refuses the lock, creating the segment fails with
+  /// `ErrorKind::QuotaExceeded`, and the text of the error names the limit. A segment that grows
   /// locks its new memory before it gives the old one back, so the limit has to cover both.
   ///
   /// Explicit huge pages stay in RAM without a lock, and no limit counts them.
   ///
-  /// On Windows, on the heap and in a slice, creating the arena fails with `ErrorKind::Unsupported`.
+  /// On Windows, on the heap and in a slice, creating the segment fails with `ErrorKind::Unsupported`.
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
@@ -350,7 +350,7 @@ impl SegmentOptions {
     self.huge_pages
   }
 
-  /// Returns what happens if the arena cannot have explicit huge pages.
+  /// Returns what happens if the segment cannot have explicit huge pages.
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
@@ -376,7 +376,7 @@ impl SegmentOptions {
 impl SegmentOptions {
   /// Creates a new allocator backed by an anonymous memory map.
   ///
-  /// It fails with `ErrorKind::InvalidInput` if the capacity does not hold the data of the arena
+  /// It fails with `ErrorKind::InvalidInput` if the capacity does not hold the data of the segment
   /// itself, so a capacity is required.
   ///
   /// ## Example
@@ -398,10 +398,10 @@ impl SegmentOptions {
   /// Opens a read-only allocator backed by a file memory map.
   ///
   /// ## Safety
-  /// - Nothing may change the file from outside while it is mapped. The arena hands out references
+  /// - Nothing may change the file from outside while it is mapped. The segment hands out references
   ///   to its bytes.
   /// - The content of the file must be trusted, or checked by the caller. Opening checks the header
-  ///   of the arena, and nothing that the application has stored. In a file that is not trusted,
+  ///   of the segment, and nothing that the application has stored. In a file that is not trusted,
   ///   check every offset against [`allocated`](AnySegment::allocated) before it is used.
   #[inline]
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -415,7 +415,7 @@ impl SegmentOptions {
 
   /// Opens a writable copy-on-write allocator backed by a file memory map.
   ///
-  /// What the arena writes never goes into the file, so the right to read the file is enough. An arena
+  /// What the segment writes never goes into the file, so the right to read the file is enough. A segment
   /// whose capacity goes beyond the end of the file ends there, unless
   /// [`with_write(true)`](Self::with_write) is set. Then the file is made longer first.
   ///
@@ -453,11 +453,11 @@ impl SegmentOptions {
 
   /// Creates or opens a writable allocator backed by a file memory map.
   ///
-  /// The header of a new arena is on disk when this returns. If it fails, it removes the file that it
+  /// The header of a new segment is on disk when this returns. If it fails, it removes the file that it
   /// has created. So no other process may open the path before this has returned.
   ///
   /// ## Safety
-  /// As for [`SegmentOptions::map`]. This arena also hands out the bytes that the freelist in the file
+  /// As for [`SegmentOptions::map`]. This segment also hands out the bytes that the freelist in the file
   /// names. The list is checked for being a list, not for being free: a hostile file can name bytes
   /// that the application still refers to, and they are then handed out twice. Open a file that is
   /// not trusted with
@@ -493,7 +493,7 @@ impl SegmentOptions {
     open_opts
   }
 
-  /// Whether an arena of the configured format fits into the configured capacity.
+  /// Whether a segment of the configured format fits into the configured capacity.
   fn fits_new_arena<H0, H1>(&self) -> bool {
     self.capacity.is_some_and(|cap| {
       header_meta_for_version::<H0, H1>(self.reserved as usize, true, self.format_version)
@@ -501,10 +501,10 @@ impl SegmentOptions {
     })
   }
 
-  /// Whether an arena can be created in `file` although it exists, because it holds nothing yet.
+  /// Whether a segment can be created in `file` although it exists, because it holds nothing yet.
   ///
   /// A new file gets its length before its header. A loss of power between the two leaves zeros.
-  /// Any other byte in the place of the arena can be data.
+  /// Any other byte in the place of the segment can be data.
   ///
   /// Callers must have already validated `offset + capacity` overflow.
   pub(crate) fn is_blank<H0, H1>(&self, file: &File) -> io::Result<bool> {
@@ -560,7 +560,7 @@ impl SegmentOptions {
     Ok((NewFile(None), self.truncate, file))
   }
 
-  /// Whether the arena must consist of explicit huge pages.
+  /// Whether the segment must consist of explicit huge pages.
   pub(crate) fn insists_on_huge_pages(&self) -> bool {
     self.huge_page_fallback == HugePageFallback::Error && self.huge_pages.explicit_shift().is_some()
   }

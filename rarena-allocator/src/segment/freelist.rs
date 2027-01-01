@@ -96,7 +96,7 @@ pub(crate) struct SegregatedIndex {
   pub(crate) heads: [u32; TOTAL_BINS],
   /// Whether a span was freed since the last merge pass, so that another one may find neighbours.
   pub(crate) merge_pending: bool,
-  /// Where the highest free span ended after the last merge pass. Once the arena ends there too,
+  /// Where the highest free span ended after the last merge pass. Once the segment ends there too,
   /// another pass can give that span back to the bump region.
   pub(crate) highest_end: u32,
 }
@@ -177,7 +177,7 @@ pub(crate) trait V1HeaderOps {
   fn store_freelist_bytes(&self, bytes: u32);
   fn set_dirty_freelist(&self);
   fn clear_dirty_freelist(&self);
-  /// Gives the free span `[start .. end)` back to the bump region, if the arena is allocated
+  /// Gives the free span `[start .. end)` back to the bump region, if the segment is allocated
   /// exactly up to `end`. The span must not be in the freelist any more.
   fn try_release_tail(&self, start: u32, end: u32) -> bool;
 }
@@ -818,7 +818,7 @@ pub(crate) fn pop_v1<H: V1HeaderOps>(
 
 /// [`pop_v1`], and once more after free neighbours were joined, if nothing fits at first.
 ///
-/// An error can still mean that there is room: the pass may have moved the end of the arena, so
+/// An error can still mean that there is room: the pass may have moved the end of the segment, so
 /// the caller tries the bump region again.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pop_or_merge_v1<H: V1HeaderOps>(
@@ -859,7 +859,7 @@ pub(crate) fn pop_or_merge_v1<H: V1HeaderOps>(
   pop(idx)
 }
 
-/// Joins free spans that touch each other. One that ends where the arena ends goes back to the
+/// Joins free spans that touch each other. One that ends where the segment ends goes back to the
 /// bump region.
 ///
 /// A freed span does not know its neighbours, so nothing is joined when it is freed, and under

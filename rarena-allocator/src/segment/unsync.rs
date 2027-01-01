@@ -361,9 +361,9 @@ struct SegmentTrace {
   next_node_offset: u32,
 }
 
-/// A single-threaded offset-addressed arena allocator.
+/// A single-threaded offset-addressed segment.
 ///
-/// `'a` is how long its memory is there. An arena that has memory of its own is an `LocalSegment<'static>`,
+/// `'a` is how long its memory is there. A segment that has memory of its own is a `LocalSegment<'static>`,
 /// and this is what to write as the type of a field. One [in a slice](SegmentOptions::in_slice) lives no
 /// longer than the borrow of the slice, and neither does what holds a handle to it.
 pub struct LocalSegment<'a> {
@@ -1070,13 +1070,13 @@ impl AnySegment for LocalSegment<'_> {
 impl<'a> Borrows<'a> for LocalSegment<'a> {}
 
 impl LocalSegment<'_> {
-  /// Truncates or grows the arena to `size` bytes, returning an error if read-only,
+  /// Truncates or grows the segment to `size` bytes, returning an error if read-only,
   /// if sibling clones or owned sub-bumps exist, or if the new capacity is invalid.
   ///
-  /// If `size` is smaller than [`allocated`](AnySegment::allocated), the arena is clamped to
-  /// `allocated`. After an error the arena is what it was before, but its file can be longer.
+  /// If `size` is smaller than [`allocated`](AnySegment::allocated), the segment is clamped to
+  /// `allocated`. After an error the segment is what it was before, but its file can be longer.
   ///
-  /// An arena [in a slice](SegmentOptions::in_slice) does not move. It can have as much as there is in the
+  /// A segment [in a slice](SegmentOptions::in_slice) does not move. It can have as much as there is in the
   /// slice from its start on.
   ///
   /// `Error::Io` has the kind of an error of the system, and not its text. With the feature `memmap`,
@@ -1120,9 +1120,9 @@ impl LocalSegment<'_> {
     res
   }
 
-  /// Truncates or grows the arena to a new capacity.
+  /// Truncates or grows the segment to a new capacity.
   ///
-  /// If the new capacity is less than the current allocated size, the arena is clamped to the
+  /// If the new capacity is less than the current allocated size, the segment is clamped to the
   /// allocated size. Returns an error if read-only or while sibling clones or owned sub-bumps
   /// exist.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
@@ -1156,11 +1156,11 @@ impl LocalSegment<'_> {
     res
   }
 
-  /// Truncates or grows the arena to a new capacity.
+  /// Truncates or grows the segment to a new capacity.
   ///
   /// # Panics
-  /// Panics if the arena is read-only, if sibling clones or owned sub-bumps exist, if `size`
-  /// exceeds arena limits, or if there is no memory. Prefer [`try_truncate`](Self::try_truncate) for
+  /// Panics if the segment is read-only, if sibling clones or owned sub-bumps exist, if `size`
+  /// exceeds segment limits, or if there is no memory. Prefer [`try_truncate`](Self::try_truncate) for
   /// fallible handling.
   #[cfg(not(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))]
   pub fn truncate(&mut self, size: usize) {
@@ -1825,7 +1825,7 @@ unsafe impl allocator_api2::alloc::Allocator for LocalSegment<'_> {
   impl_core_allocator!(LocalSegment<'_>, allocator_api2::alloc);
 }
 
-/// The last handle lets go of the memory. An arena that is kept in a file is written to it, but an
+/// The last handle lets go of the memory. A segment that is kept in a file is written to it, but an
 /// error of that is lost: `AnySegment::close` reports it.
 impl Drop for LocalSegment<'_> {
   fn drop(&mut self) {

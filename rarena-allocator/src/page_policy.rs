@@ -1,4 +1,4 @@
-//! What an arena asks of the system for its pages. `mem` and `offset` take the same types.
+//! What an arena or segment asks of the system for its pages. `arena` and `segment` take the same types.
 
 /// Which pages of an arena are brought into RAM when it is made.
 ///
