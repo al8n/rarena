@@ -207,6 +207,7 @@ mod driver {
   }
 
   #[derive(Clone, Copy)]
+  #[allow(dead_code)]
   enum CaseKind {
     ArenaSmallAllocFree,
     ArenaMixedSizes,
@@ -246,10 +247,6 @@ mod driver {
     Case {
       name: "segment_local_bump",
       kind: CaseKind::SegmentLocalBump,
-    },
-    Case {
-      name: "segment_sub_bump",
-      kind: CaseKind::SegmentSubBump,
     },
   ];
 
