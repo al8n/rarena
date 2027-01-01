@@ -322,34 +322,34 @@ impl core::fmt::Display for LayoutError {
 
 impl core::error::Error for LayoutError {}
 
-/// An error returned by `offset` arena operations.
+/// An error returned by segment operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
-  /// Insufficient space in the arena.
+  /// Insufficient space in the segment.
   InsufficientSpace {
     /// The requested size.
     requested: u32,
     /// The remaining size.
     available: u32,
   },
-  /// There is no memory for an arena of this capacity.
+  /// There is no memory for a segment of this capacity.
   OutOfMemory {
     /// The requested capacity.
     requested: u32,
   },
-  /// The memory of the arena could not be mapped, extended or locked.
+  /// The memory of the segment could not be mapped, extended or locked.
   #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]
   #[cfg_attr(
     docsrs,
     doc(cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm"))))
   )]
   Io(std::io::ErrorKind),
-  /// The arena is read-only.
+  /// The segment is read-only.
   ReadOnly,
-  /// The arena is writable, so a [`ReadOnlyView`](super::ReadOnlyView) cannot be created.
+  /// The segment is writable, so a [`ReadOnlyView`](super::ReadOnlyView) cannot be created.
   NotReadOnly,
-  /// The arena cannot be truncated while sibling clones or owned sub-bumps exist.
+  /// The segment cannot be truncated while sibling clones or owned sub-bumps exist.
   SharedClones {
     /// Current reference count (`> 1`).
     refs: usize,
@@ -358,7 +358,7 @@ pub enum Error {
   OutOfBounds {
     /// The offset.
     offset: usize,
-    /// The current allocated size of the arena.
+    /// The current allocated size of the segment.
     allocated: usize,
   },
   /// Returned when decoding a LEB128 value fails.

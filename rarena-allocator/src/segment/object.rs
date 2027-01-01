@@ -6,7 +6,7 @@ use core::{
 
 use super::*;
 
-/// An owned reservation for a value `T` stored directly in arena memory.
+/// An owned reservation for a value `T` stored directly in segment memory.
 #[derive(Debug)]
 #[must_use = "The `T` is uninitialized, and must be initialized by `write` before it is used, if `T` is not a zero-sized type."]
 pub struct Owned<T, A: AnySegment> {
@@ -28,7 +28,7 @@ impl<T, A: AnySegment> crate::segment::Buffer for Owned<T, A> {
     self.allocated.ptr_size as usize
   }
 
-  /// Returns the aligned offset of `T` from the start of the arena (`0` for ZST).
+  /// Returns the aligned offset of `T` from the start of the segment (`0` for ZST).
   #[inline]
   fn offset(&self) -> usize {
     self.allocated.ptr_offset as usize
@@ -40,7 +40,7 @@ impl<T, A: AnySegment> crate::segment::Buffer for Owned<T, A> {
     self.allocated.memory_size as usize
   }
 
-  /// Returns the backing allocation start offset from the start of the arena (`0` for ZST).
+  /// Returns the backing allocation start offset from the start of the segment (`0` for ZST).
   #[inline]
   fn buffer_offset(&self) -> usize {
     self.allocated.memory_offset as usize
@@ -69,7 +69,7 @@ impl<T, A: AnySegment> crate::segment::Buffer for Owned<T, A> {
 }
 
 impl<T, A: AnySegment> Owned<T, A> {
-  /// Writes `value` directly into the arena slot, dropping any previously written value first.
+  /// Writes `value` directly into the segment slot, dropping any previously written value first.
   #[inline]
   pub fn write(&mut self, value: T) {
     if self.initialized && mem::needs_drop::<T>() {
@@ -112,7 +112,7 @@ impl<T, A: AnySegment> Owned<T, A> {
     unsafe { self.ptr.as_mut() }
   }
 
-  /// Returns a non-null pointer to the underlying in-arena `T` storage (or [`NonNull::dangling()`]
+  /// Returns a non-null pointer to the underlying in-segment `T` storage (or [`NonNull::dangling()`]
   /// for zero-sized types).
   #[inline]
   pub fn as_mut_ptr(&mut self) -> NonNull<T> {
@@ -143,7 +143,7 @@ impl<T, A: AnySegment> Drop for Owned<T, A> {
   }
 }
 
-/// A borrowed mutable reservation for a value `T` stored directly in arena memory.
+/// A borrowed mutable reservation for a value `T` stored directly in segment memory.
 #[derive(Debug)]
 #[must_use = "The `T` is uninitialized, and must be initialized by `write` before it is used, if `T` is not a zero-sized type."]
 pub struct RefMut<'a, T, A: AnySegment> {
@@ -176,12 +176,12 @@ impl<T, A: AnySegment> crate::segment::Buffer for RefMut<'_, T, A> {
     self.allocated.memory_offset as usize
   }
 
-  /// Detaches the value from the arena so dropping this guard does not run `Drop` on `T`
+  /// Detaches the value from the segment so dropping this guard does not run `Drop` on `T`
   /// and does not deallocate the backing range.
   ///
   /// # Safety
   /// If `core::mem::needs_drop::<T>()` is `true`, the caller becomes responsible for dropping
-  /// the value before the arena is dropped.
+  /// the value before the segment is dropped.
   #[inline]
   unsafe fn detach(&mut self) {
     self.detached = true;
@@ -205,7 +205,7 @@ impl<T, A: AnySegment> crate::segment::Buffer for RefMut<'_, T, A> {
 }
 
 impl<'a, T, A: AnySegment> RefMut<'a, T, A> {
-  /// Writes `value` directly into the arena slot, dropping any previously written value first.
+  /// Writes `value` directly into the segment slot, dropping any previously written value first.
   #[inline]
   pub fn write(&mut self, value: T) {
     if self.initialized && mem::needs_drop::<T>() {
@@ -248,7 +248,7 @@ impl<'a, T, A: AnySegment> RefMut<'a, T, A> {
     unsafe { self.ptr.as_mut() }
   }
 
-  /// Returns a non-null pointer to the underlying in-arena `T` storage (or [`NonNull::dangling()`]
+  /// Returns a non-null pointer to the underlying in-segment `T` storage (or [`NonNull::dangling()`]
   /// for zero-sized types).
   #[inline]
   pub fn as_mut_ptr(&mut self) -> NonNull<T> {

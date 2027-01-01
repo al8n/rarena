@@ -1,4 +1,4 @@
-//! Offset-addressed lock-free and single-threaded arena allocators with persistence support.
+//! Offset-addressed lock-free and single-threaded segments with persistence support.
 //!
 //! Threads share a [`Segment`], and a [`LocalSegment`] is for one thread. [`SegmentOptions`] make
 //! either, in one of these places:
@@ -8,9 +8,9 @@
 //! | The heap   | [`SegmentOptions::alloc`]                                                 | One block of the global allocator                |
 //! | The system | `SegmentOptions::map_anon`                                                | An anonymous memory map                          |
 //! | A file     | `SegmentOptions::map_mut`, `map`, `map_copy` and `map_copy_read_only`     | A map of the file, which can be opened again     |
-//! | Yours      | [`SegmentOptions::in_slice`]                                              | A slice of any lifetime, which the arena borrows |
+//! | Yours      | [`SegmentOptions::in_slice`]                                              | A slice of any lifetime, which the segment borrows |
 //!
-//! The lifetime of an arena says how long its memory is there. The first three have memory of their
+//! The lifetime of a segment says how long its memory is there. The first three have memory of their
 //! own, so they are a `Segment<'static>`.
 
 mod allocator;
@@ -160,19 +160,19 @@ pub trait Buffer: sealed::SealedBuffer {
   /// Returns how many accessible bytes the buffer occupies.
   fn capacity(&self) -> usize;
 
-  /// Returns the accessible offset from the start of the arena.
+  /// Returns the accessible offset from the start of the segment.
   fn offset(&self) -> usize;
 
   /// Returns how many total backing bytes the buffer occupies (including alignment padding).
   fn buffer_capacity(&self) -> usize;
 
-  /// Returns the backing allocation start offset from the start of the arena.
+  /// Returns the backing allocation start offset from the start of the segment.
   fn buffer_offset(&self) -> usize;
 
-  /// Detaches the buffer from the arena so dropping it does not deallocate the backing range.
+  /// Detaches the buffer from the segment so dropping it does not deallocate the backing range.
   ///
   /// # Safety
-  /// The caller must ensure no dangling references or leaked destructors outlive the arena.
+  /// The caller must ensure no dangling references or leaked destructors outlive the segment.
   unsafe fn detach(&mut self);
 
   /// Flushes the buffer range to disk.
@@ -588,8 +588,8 @@ macro_rules! impl_bytes_mut_utils {
     ///
     /// # Safety
     /// - The cursor must be aligned for `T` if `T` is not zero-sized (call `align_to::<T>()` first).
-    /// - If `T` needs drop and the buffer is detached, the caller must drop `T` before the arena drops.
-    /// - For file-backed arenas, `T` must be byte-recoverable across process restarts.
+    /// - If `T` needs drop and the buffer is detached, the caller must drop `T` before the segment drops.
+    /// - For file-backed segments, `T` must be byte-recoverable across process restarts.
     /// - If the buffer is subsequently read as `&[u8]`, `T` must contain no uninitialized padding bytes.
     pub unsafe fn put<T>(&mut self, val: T) -> Result<&mut T, InsufficientSpace> {
       let size = core::mem::size_of::<T>();
@@ -622,8 +622,8 @@ macro_rules! impl_bytes_mut_utils {
     /// Aligns the buffer cursor for `T` (zero-filling padding) and writes `val`.
     ///
     /// # Safety
-    /// - If `T` needs drop and the buffer is detached, the caller must drop `T` before the arena drops.
-    /// - For file-backed arenas, `T` must be byte-recoverable across process restarts.
+    /// - If `T` needs drop and the buffer is detached, the caller must drop `T` before the segment drops.
+    /// - For file-backed segments, `T` must be byte-recoverable across process restarts.
     /// - If the buffer is subsequently read as `&[u8]`, `T` must contain no uninitialized padding bytes.
     pub unsafe fn put_aligned<T>(&mut self, val: T) -> Result<&mut T, InsufficientSpace> {
       let size = mem::size_of::<T>();
@@ -962,7 +962,7 @@ pub(crate) use write_byte_order;
 #[cfg(feature = "std")]
 pub(crate) use write_varint;
 
-/// Metadata describing an allocated region within an `offset` arena.
+/// Metadata describing an allocated region within a segment.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Meta {
   parent_ptr: *const u8,
@@ -1135,10 +1135,10 @@ macro_rules! impl_core_allocator {
   };
 }
 
-/// Lock-free concurrent `offset` arena allocator.
+/// Lock-free concurrent segment.
 #[cfg(target_has_atomic = "64")]
 #[cfg_attr(docsrs, doc(cfg(target_has_atomic = "64")))]
 pub(crate) mod sync;
 
-/// Single-threaded `offset` arena allocator.
+/// Single-threaded segment.
 pub(crate) mod unsync;

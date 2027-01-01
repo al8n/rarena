@@ -68,7 +68,7 @@ impl<'a, A: AnySegment> ReservationTarget<'a, A> {
     self.arena.try_reclaim_tail(used_end, tail_rem)
   }
 
-  /// Returns an uncommitted reservation back to the owning `SubBump` or parent `Arena`.
+  /// Returns an uncommitted reservation back to the owning `SubBump` or parent segment.
   #[inline]
   pub(crate) fn abort_release(&mut self, memory_offset: u32, memory_size: u32) {
     if memory_size == 0 {
@@ -340,7 +340,7 @@ impl std::io::Write for VacantSlice<'_> {
   }
 }
 
-/// Exclusive uninitialized reservation over a contiguous arena byte range with an explicitly
+/// Exclusive uninitialized reservation over a contiguous segment byte range with an explicitly
 /// tracked initialized prefix `[0..len)` and uninitialized spare tail `[len..capacity)`.
 ///
 /// Dropping without calling [`commit`](Self::commit), [`commit_and_trim`](Self::commit_and_trim),
@@ -374,7 +374,7 @@ impl<'a, A: AnySegment> VacantBuffer<'a, A> {
     }
   }
 
-  /// Returns the accessible aligned start offset (`ptr_offset`) in the arena.
+  /// Returns the accessible aligned start offset (`ptr_offset`) in the segment.
   #[inline(always)]
   pub const fn offset(&self) -> u32 {
     self.meta.ptr_offset
@@ -386,7 +386,7 @@ impl<'a, A: AnySegment> VacantBuffer<'a, A> {
     self.meta.ptr_size
   }
 
-  /// Returns the backing allocation start offset in the arena.
+  /// Returns the backing allocation start offset in the segment.
   #[inline]
   pub const fn memory_offset(&self) -> u32 {
     self.meta.memory_offset
@@ -685,7 +685,7 @@ impl<A: AnySegment> VacantBufferOwned<A> {
     }
   }
 
-  /// Returns the accessible aligned start offset (`ptr_offset`) in the arena.
+  /// Returns the accessible aligned start offset (`ptr_offset`) in the segment.
   #[inline]
   pub const fn offset(&self) -> u32 {
     self.meta.ptr_offset
@@ -697,7 +697,7 @@ impl<A: AnySegment> VacantBufferOwned<A> {
     self.meta.ptr_size
   }
 
-  /// Returns the backing allocation start offset in the arena.
+  /// Returns the backing allocation start offset in the segment.
   #[inline]
   pub const fn memory_offset(&self) -> u32 {
     self.meta.memory_offset
