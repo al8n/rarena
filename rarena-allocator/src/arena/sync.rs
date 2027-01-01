@@ -2708,7 +2708,7 @@ impl<'a, C: Config> SyncCell<'a, C> {
         self.arena_id,
         &self.presence,
         self.max_shards,
-        drawers::MAX_SLOTS,
+        drawers::FREE_WAIT,
         || self.flush_abandoned_drawers_once(),
         |shard| self.drawers_address(shard),
       )

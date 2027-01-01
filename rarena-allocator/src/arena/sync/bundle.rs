@@ -1,6 +1,6 @@
 //! A block that names others, on its way back to the shard that they all belong to.
 //!
-//! A full drawer sends up to 64 blocks away at once, and all of them can belong to another thread. If each one led to
+//! A full drawer sends up to 256 blocks away at once, and all of them can belong to another thread. If each one led to
 //! the next, their owner would read every block out of the other processor's cache, and each read would wait for the
 //! one before. So the first block carries a list of the others, and that is all that the owner reads. The blocks that
 //! it names stay as they are.

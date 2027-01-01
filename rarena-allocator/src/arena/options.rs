@@ -367,8 +367,8 @@ pub struct SyncOptions {
   /// back. With the default options, each shard can keep 8 empty pages for each of 36 size classes, 18 MiB.
   scavenge_on_oom: bool,
   /// Whether a thread keeps the blocks of small sizes that it has freed at hand for its next allocations: at most
-  /// 64 blocks and 64 KiB of each size class. Most allocations and frees then take neither a lock nor an atomic
-  /// exchange.
+  /// 64 blocks and 64 KiB of each size class, or up to 256 blocks within 16 KiB for smaller classes. Most
+  /// allocations and frees then take neither a lock nor an atomic exchange.
   ///
   /// If nobody says anything, it is on, and off with [`ArenaOptions::strict`]. What is said here holds in both cases.
   ///
@@ -380,14 +380,15 @@ pub struct SyncOptions {
   /// The ways out are [`purge`](super::Arena::purge) on a thread before it sleeps, and `false` here.
   ///
   /// All threads together keep at most an eighth of the arena at hand, so a thread that comes when it is given away
-  /// goes without. A thread that uses every size class wants 1.2 MiB, so give the arena 10 MiB for each such
+  /// goes without. A thread that uses every size class wants about 1.3 MiB, so give the arena 11 MiB for each such
   /// thread. The places for the blocks lie outside of the arena's memory and are not locked:
   /// [`Footprint::heap_bytes`](super::Footprint::heap_bytes) counts them.
   ///
   /// An arena of one thread refuses nothing for the blocks that it keeps at hand.
   ///
   /// **A thread that only frees keeps blocks at hand as well,** so that it can send many of them back at once: up to
-  /// 64 blocks and 64 KiB of each size class, until it has more or is asked for them. For that it takes a shard, but
+  /// 64 blocks and 64 KiB of each size class (up to 256 blocks within 16 KiB for smaller classes), until it has more
+  /// or is asked for them. For that it takes a shard, but
   /// no page, and only if threads have at most half of the shards then. The others stay for threads that allocate.
   /// In an arena of [`ArenaOptions::strict`], no free takes a shard.
   ///
