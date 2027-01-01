@@ -1,19 +1,20 @@
 #![cfg(all(
-  feature = "offset",
+  feature = "segment",
   feature = "memmap",
   feature = "std",
   not(target_family = "wasm"),
   not(miri)
 ))]
 
-//! Additional coverage for `offset` file close/drop/remove_on_drop and legacy v0 policies.
+//! Additional coverage for `segment` file close/drop/remove_on_drop and legacy v0 policies.
 
 use std::{fs, io::ErrorKind, num::NonZeroU32, path::PathBuf};
 
 #[cfg(target_has_atomic = "64")]
-use rarena_allocator::offset::sync;
-use rarena_allocator::offset::{
-  Allocator, Buffer, FormatVersion, Freelist, LegacyV0Policy, Options, RecoveryMode, unsync,
+use rarena_allocator::segment::Segment;
+use rarena_allocator::segment::{
+  AnySegment, Buffer, FormatVersion, Freelist, LegacyV0Policy, LocalSegment, RecoveryMode,
+  SegmentOptions,
 };
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -24,10 +25,10 @@ fn fixture_path(name: &str) -> PathBuf {
     .join(name)
 }
 
-fn close_handles_and_drop_persist<A: Allocator + core::fmt::Debug>(name: &str) {
+fn close_handles_and_drop_persist<A: AnySegment + core::fmt::Debug>(name: &str) {
   let dir = tempfile::tempdir().unwrap();
   let path = dir.path().join(name);
-  let opts = Options::new().with_read(true).with_write(true);
+  let opts = SegmentOptions::new().with_read(true).with_write(true);
 
   let (off_before, off_sbo, off_bm, off_vbo, off_own);
   {
@@ -93,14 +94,14 @@ fn close_handles_and_drop_persist<A: Allocator + core::fmt::Debug>(name: &str) {
 
 #[test]
 fn owned_handles_and_sub_bump_continue_after_close_and_drop_persists() {
-  close_handles_and_drop_persist::<unsync::Arena<'static>>("handles_unsync.bin");
+  close_handles_and_drop_persist::<LocalSegment<'static>>("handles_unsync.bin");
   #[cfg(target_has_atomic = "64")]
-  close_handles_and_drop_persist::<sync::Arena<'static>>("handles_sync.bin");
+  close_handles_and_drop_persist::<Segment<'static>>("handles_sync.bin");
 }
 
-fn check_remove_on_drop<A: Allocator + core::fmt::Debug>(prefix: &str) {
+fn check_remove_on_drop<A: AnySegment + core::fmt::Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
-  let opts = Options::new().with_read(true).with_write(true);
+  let opts = SegmentOptions::new().with_read(true).with_write(true);
 
   let make_file = |suffix: &str| {
     let p = dir.path().join(format!("{prefix}_{suffix}.bin"));
@@ -173,12 +174,12 @@ fn check_remove_on_drop<A: Allocator + core::fmt::Debug>(prefix: &str) {
 
 #[test]
 fn remove_on_drop_waits_for_last_handle_and_works_on_read_only_and_copy_maps() {
-  check_remove_on_drop::<unsync::Arena<'static>>("unsync");
+  check_remove_on_drop::<LocalSegment<'static>>("unsync");
   #[cfg(target_has_atomic = "64")]
-  check_remove_on_drop::<sync::Arena<'static>>("sync");
+  check_remove_on_drop::<Segment<'static>>("sync");
 }
 
-fn check_v0_cross_policy<A: Allocator + core::fmt::Debug>(prefix: &str) {
+fn check_v0_cross_policy<A: AnySegment + core::fmt::Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
 
   // v0 Optimistic fixture opened with `Freelist::Pessimistic` keeps its stored `Optimistic` policy.
@@ -187,7 +188,7 @@ fn check_v0_cross_policy<A: Allocator + core::fmt::Debug>(prefix: &str) {
   fs::write(&opt_copy, &opt_src).unwrap();
   // SAFETY: Private copy of v0 fixture.
   let arena = unsafe {
-    Options::new()
+    SegmentOptions::new()
       .with_magic_version(0x1234)
       .with_freelist(Freelist::Pessimistic)
       .with_legacy_v0_policy(LegacyV0Policy::ReadWriteCompat)
@@ -214,7 +215,7 @@ fn check_v0_cross_policy<A: Allocator + core::fmt::Debug>(prefix: &str) {
   fs::write(&pess_copy, &pess_src).unwrap();
   // SAFETY: Private copy of v0 fixture.
   let arena = unsafe {
-    Options::new()
+    SegmentOptions::new()
       .with_reserved(5)
       .with_magic_version(0x5678)
       .with_freelist(Freelist::Optimistic)
@@ -236,12 +237,12 @@ fn check_v0_cross_policy<A: Allocator + core::fmt::Debug>(prefix: &str) {
 
 #[test]
 fn v0_file_keeps_its_own_freelist_policy_when_opened_with_the_other() {
-  check_v0_cross_policy::<unsync::Arena<'static>>("unsync");
+  check_v0_cross_policy::<LocalSegment<'static>>("unsync");
   #[cfg(target_has_atomic = "64")]
-  check_v0_cross_policy::<sync::Arena<'static>>("sync");
+  check_v0_cross_policy::<Segment<'static>>("sync");
 }
 
-fn check_v0_recovery_modes<A: Allocator + core::fmt::Debug>(prefix: &str) {
+fn check_v0_recovery_modes<A: AnySegment + core::fmt::Debug>(prefix: &str) {
   let dir = tempfile::tempdir().unwrap();
   let orig = fs::read(fixture_path("v0_sync_optimistic_r0.bin")).unwrap();
   let path = dir.path().join(format!("{prefix}_v0_damaged.bin"));
@@ -257,7 +258,7 @@ fn check_v0_recovery_modes<A: Allocator + core::fmt::Debug>(prefix: &str) {
 
   // Both Strict and DiscardCorruptFreelist MUST reject a damaged v0 freelist.
   for mode in [RecoveryMode::Strict, RecoveryMode::DiscardCorruptFreelist] {
-    let ro_opts = Options::new()
+    let ro_opts = SegmentOptions::new()
       .with_magic_version(0x1234)
       .with_recovery_mode(mode)
       .with_read(true);
@@ -287,7 +288,7 @@ fn check_v0_recovery_modes<A: Allocator + core::fmt::Debug>(prefix: &str) {
     fs::write(&path, bytes).unwrap();
 
     // Read-only: discards freelist in stats without mutating the file.
-    let ro_opts = Options::new()
+    let ro_opts = SegmentOptions::new()
       .with_magic_version(0x1234)
       .with_recovery_mode(RecoveryMode::DiscardFreelist)
       .with_read(true);
@@ -331,7 +332,7 @@ fn check_v0_recovery_modes<A: Allocator + core::fmt::Debug>(prefix: &str) {
 
     // SAFETY: Writer closed above.
     let strict_ro = unsafe {
-      Options::new()
+      SegmentOptions::new()
         .with_magic_version(0x1234)
         .with_recovery_mode(RecoveryMode::Strict)
         .with_read(true)
@@ -349,7 +350,7 @@ fn check_v0_recovery_modes<A: Allocator + core::fmt::Debug>(prefix: &str) {
 
 #[test]
 fn v0_damaged_freelist_is_rejected_by_discard_corrupt_and_ignored_by_discard_freelist() {
-  check_v0_recovery_modes::<unsync::Arena<'static>>("unsync");
+  check_v0_recovery_modes::<LocalSegment<'static>>("unsync");
   #[cfg(target_has_atomic = "64")]
-  check_v0_recovery_modes::<sync::Arena<'static>>("sync");
+  check_v0_recovery_modes::<Segment<'static>>("sync");
 }

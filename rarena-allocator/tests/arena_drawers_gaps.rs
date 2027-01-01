@@ -1,12 +1,12 @@
 #![cfg(all(
-  feature = "mem",
+  feature = "arena",
   feature = "std",
   not(target_family = "wasm"),
   target_has_atomic = "64",
   target_has_atomic = "ptr"
 ))]
 
-//! Additional coverage for documented per-thread drawer promises in `mem`.
+//! Additional coverage for documented per-thread drawer promises in `arena`.
 
 use core::{
   alloc::{Allocator, Layout},
@@ -18,9 +18,9 @@ use std::{
   thread,
 };
 
-use rarena_allocator::mem::{
-  BackingKind, Config, Epoch, EpochOptions, HasEpoch, Hybrid, LocalArena, MemoryOptions, Options,
-  PurgeMode, Slab, SlabEpoch, SlabStats, SlabTlsf, SyncArena, SyncOptions, Tlsf, TlsfOptions,
+use rarena_allocator::arena::{
+  Arena, ArenaOptions, BackingKind, Config, Epoch, EpochOptions, HasEpoch, Hybrid, LocalArena,
+  MemoryOptions, PurgeMode, Slab, SlabEpoch, SlabStats, SlabTlsf, SyncOptions, Tlsf, TlsfOptions,
   losses,
 };
 
@@ -28,7 +28,7 @@ mod support;
 
 use support::config::Pages4K;
 
-type Shared<C> = SyncArena<'static, C>;
+type Shared<C> = Arena<'static, C>;
 
 const PLACES: usize = 64;
 
@@ -38,9 +38,9 @@ fn memory(capacity: usize) -> MemoryOptions {
     .with_virtual_capacity(capacity)
 }
 
-fn options(capacity: usize) -> Options {
+fn options(capacity: usize) -> ArenaOptions {
   support::leave_low_addresses();
-  Options::new()
+  ArenaOptions::new()
     .with_memory(memory(capacity))
     .with_epoch(
       EpochOptions::new()
@@ -178,7 +178,7 @@ fn one_in_each_page<C: Config>(arena: &Shared<C>) -> usize {
   held
 }
 
-/// Fills every granule of a single-thread `SyncArena` with blocks at hand in this thread's drawer.
+/// Fills every granule of a single-thread `Arena` with blocks at hand in this thread's drawer.
 fn fill_all_granules_with_own_drawers<C: Config>() -> Shared<C> {
   const SIZE: usize = 128;
   // Large enough that the 1/8th drawer budget covers all granules' single cached slot
@@ -389,9 +389,9 @@ fn thread_cache_false_and_strict_never_refuse_beside_sleeping_thread() {
         .with_max_shards(4)
         .with_thread_cache(false),
     );
-  // `Options::strict` leaves `sync.thread_cache == None` (off by default); override backing to heap
+  // `ArenaOptions::strict` leaves `sync.thread_cache == None` (off by default); override backing to heap
   // so this runs on every target and under Miri.
-  let strict_heap = Options::strict(cap)
+  let strict_heap = ArenaOptions::strict(cap)
     .with_memory(memory(cap))
     .with_tlsf(
       TlsfOptions::new()
@@ -490,9 +490,9 @@ fn footprint_heap_bytes_counts_sync_drawers_and_keeps_them_unlocked() {
       .heap_bytes()
   );
 
-  // Under `Options::strict`, drawers default to off; opting in increases `heap_bytes` without
+  // Under `ArenaOptions::strict`, drawers default to off; opting in increases `heap_bytes` without
   // changing `locked_bytes` (drawer places are not locked).
-  let strict_default = Options::strict(cap).with_sync(SyncOptions::new().with_max_shards(4));
+  let strict_default = ArenaOptions::strict(cap).with_sync(SyncOptions::new().with_max_shards(4));
   let strict_tc_on = strict_default.with_sync(
     SyncOptions::new()
       .with_max_shards(4)
@@ -562,7 +562,7 @@ fn full_page_stays_full_while_slot_is_at_hand_until_purge() {
     free_all(&arena, page_blocks);
   }
 
-  // 2. SyncArena
+  // 2. Arena
   if has_shards() {
     let arena = Shared::<Pages4K<Slab>>::try_new(options(256 << 10)).unwrap();
     let mut page_blocks = blocks(&arena, SIZE, SLOTS_PER_PAGE);
@@ -622,7 +622,7 @@ fn try_destroy_busy_count_excludes_cached_slots() {
     assert!(arena.try_destroy().is_ok());
   }
 
-  // 2. SyncArena: 2 live on main + 4 cached on main + 1 live & 6 cached on an ended worker -> Busy(3)
+  // 2. Arena: 2 live on main + 4 cached on main + 1 live & 6 cached on an ended worker -> Busy(3)
   {
     let arena = Shared::<Pages4K<Hybrid>>::try_new(options(512 << 10)).unwrap();
     let main_live = blocks(&arena, 64, 2);
@@ -660,7 +660,7 @@ fn local_borrowed_slice_drawers_lifo_purge_reset_and_destroy() {
   // SAFETY: Contiguous 4 KiB pages viewed as `[MaybeUninit<u8>]`.
   let slice =
     unsafe { core::slice::from_raw_parts_mut(pages.as_mut_ptr().cast(), size_of_val(&*pages)) };
-  let opts = Options::new()
+  let opts = ArenaOptions::new()
     .with_epoch(
       EpochOptions::new()
         .with_chunk_size(4096)

@@ -36,31 +36,31 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy on new test targets
         run: |
-          cargo clippy -p rarena-allocator --all-features --test offset_slice_gaps --test mem_drawers_gaps --test mem_teardown_gaps --test offset_teardown_gaps -- -D warnings
-          cargo clippy -p rarena-allocator --no-default-features --features offset,std --test offset_slice_gaps -- -D warnings
+          cargo clippy -p rarena-allocator --all-features --test segment_slice_gaps --test arena_drawers_gaps --test arena_teardown_gaps --test segment_teardown_gaps -- -D warnings
+          cargo clippy -p rarena-allocator --no-default-features --features segment,std --test segment_slice_gaps -- -D warnings
       - name: Run new tests (all-features and offset tiers)
         run: |
-          cargo test --no-fail-fast -p rarena-allocator --all-features --test offset_slice_gaps --test mem_drawers_gaps --test mem_teardown_gaps --test offset_teardown_gaps
-          cargo test -p rarena-allocator --no-default-features --features offset,std --test offset_slice_gaps
-          cargo test -p rarena-allocator --no-default-features --features offset,alloc --test offset_slice_gaps
+          cargo test --no-fail-fast -p rarena-allocator --all-features --test segment_slice_gaps --test arena_drawers_gaps --test arena_teardown_gaps --test segment_teardown_gaps
+          cargo test -p rarena-allocator --no-default-features --features segment,std --test segment_slice_gaps
+          cargo test -p rarena-allocator --no-default-features --features segment,alloc --test segment_slice_gaps
       - name: Miri Stacked Borrows on new tests
         shell: bash
         run: |
           set -euo pipefail
           cargo +nightly miri setup
           MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" \
-            cargo +nightly miri test -p rarena-allocator --test mem_drawers_gaps --test mem_teardown_gaps
+            cargo +nightly miri test -p rarena-allocator --test arena_drawers_gaps --test arena_teardown_gaps
           for seed in 0 1 42; do
             MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-seed=${seed}" \
-              cargo +nightly miri test -p rarena-allocator --no-default-features --features offset,std,allocator_api2 --test offset_slice_gaps
+              cargo +nightly miri test -p rarena-allocator --no-default-features --features segment,std,allocator_api2 --test segment_slice_gaps
           done
       - name: Miri Tree Borrows on new tests
         shell: bash
         run: |
           set -euo pipefail
           MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows" \
-            cargo +nightly miri test -p rarena-allocator --test mem_drawers_gaps --test mem_teardown_gaps
+            cargo +nightly miri test -p rarena-allocator --test arena_drawers_gaps --test arena_teardown_gaps
           for seed in 0 1 42; do
             MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-tree-borrows -Zmiri-seed=${seed}" \
-              cargo +nightly miri test -p rarena-allocator --no-default-features --features offset,std,allocator_api2 --test offset_slice_gaps
+              cargo +nightly miri test -p rarena-allocator --no-default-features --features segment,std,allocator_api2 --test segment_slice_gaps
           done

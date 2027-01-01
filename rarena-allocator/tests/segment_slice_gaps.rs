@@ -1,11 +1,12 @@
-#![cfg(all(feature = "offset", any(feature = "std", feature = "alloc")))]
+#![cfg(all(feature = "segment", any(feature = "std", feature = "alloc")))]
 
-//! Additional coverage for documented `offset` promises over borrowed slices.
+//! Additional coverage for documented `segment` promises over borrowed slices.
 
 use std::{fmt::Debug, mem::MaybeUninit, num::NonZeroU32, ops::Range};
 
-use rarena_allocator::offset::{
-  Allocator, ArenaPosition, Borrows, Buffer, ContiguousLayout, Error, Freelist, Options, unsync,
+use rarena_allocator::segment::{
+  AnySegment, Borrows, Buffer, ContiguousLayout, Error, Freelist, LocalSegment, Position,
+  SegmentOptions,
 };
 
 #[path = "support/place.rs"]
@@ -20,7 +21,7 @@ trait Kind: 'static {
 struct Single;
 
 impl Kind for Single {
-  type Arena<'a> = unsync::Arena<'a>;
+  type Arena<'a> = LocalSegment<'a>;
 }
 
 #[cfg(target_has_atomic = "64")]
@@ -28,7 +29,7 @@ struct Shared;
 
 #[cfg(target_has_atomic = "64")]
 impl Kind for Shared {
-  type Arena<'a> = rarena_allocator::offset::sync::Arena<'a>;
+  type Arena<'a> = rarena_allocator::segment::Segment<'a>;
 }
 
 macro_rules! test_both {
@@ -78,19 +79,19 @@ fn is_untouched(slice: &[MaybeUninit<u8>]) -> bool {
     .all(|&b| b == PATTERN)
 }
 
-fn write<A: Allocator>(arena: &A, text: &[u8]) -> Range<usize> {
+fn write<A: AnySegment>(arena: &A, text: &[u8]) -> Range<usize> {
   let mut span = arena.alloc_uninit(text.len() as u32).unwrap();
   span.put_slice(text).unwrap();
   let start = span.commit().offset() as usize;
   start..start + text.len()
 }
 
-fn read<A: Allocator>(arena: &A, at: Range<usize>) -> &[u8] {
+fn read<A: AnySegment>(arena: &A, at: Range<usize>) -> &[u8] {
   // SAFETY: Bytes were written above and have no concurrent writers.
   unsafe { arena.get_bytes(at.start, at.len()) }
 }
 
-fn data_offset<A: Allocator>(options: Options) -> usize {
+fn data_offset<A: AnySegment>(options: SegmentOptions) -> usize {
   if options.unify() {
     options.data_offset_unify::<A>()
   } else {
@@ -100,7 +101,7 @@ fn data_offset<A: Allocator>(options: Options) -> usize {
 
 fn capacity_below_data_offset_and_reserved_overflow_leave_slice_untouched<K: Kind>() {
   let lender = Lender::default();
-  for options in every_kind(Options::new().with_reserved(5)) {
+  for options in every_kind(SegmentOptions::new().with_reserved(5)) {
     let own = data_offset::<K::Arena<'_>>(options);
     let block = lender.lend(4096);
     fill(block);
@@ -132,7 +133,7 @@ fn capacity_below_data_offset_and_reserved_overflow_leave_slice_untouched<K: Kin
 
 fn clear_rewind_sub_bump_and_read_only_rejection_in_slice<K: Kind>() {
   for options in every_kind(
-    Options::new()
+    SegmentOptions::new()
       .with_capacity(512)
       .with_reserved(7)
       .with_freelist(Freelist::Optimistic),
@@ -168,7 +169,7 @@ fn clear_rewind_sub_bump_and_read_only_rejection_in_slice<K: Kind>() {
 
       let old_alloc = arena.allocated();
       // SAFETY: Quiescent rewind with no live borrows into the reclaimed region.
-      unsafe { arena.rewind(ArenaPosition::Start(arena.data_offset() as u32)) };
+      unsafe { arena.rewind(Position::Start(arena.data_offset() as u32)) };
       assert_eq!(arena.allocated(), arena.data_offset());
       assert_eq!(sb.remaining(), 0);
       assert_eq!(sb.stats().remaining(), 0);
@@ -203,7 +204,7 @@ fn clear_rewind_sub_bump_and_read_only_rejection_in_slice<K: Kind>() {
 
 fn contiguous_layout_reservation_and_trim_in_slice<K: Kind>() {
   let mut memory = [MaybeUninit::<u8>::uninit(); 2048];
-  for options in every_kind(Options::new().with_freelist(Freelist::Pessimistic)) {
+  for options in every_kind(SegmentOptions::new().with_freelist(Freelist::Pessimistic)) {
     let arena = options.in_slice::<K::Arena<'_>>(&mut memory).unwrap();
     let (layout, p_hdr) = ContiguousLayout::new().push_typed::<u64>().unwrap();
     let (layout, p_key) = layout.push_bytes(12).unwrap();
@@ -247,7 +248,7 @@ where
   use core::alloc::Layout;
 
   let mut memory = [MaybeUninit::<u8>::uninit(); 4096];
-  let arena = Options::new()
+  let arena = SegmentOptions::new()
     .with_maximum_alignment(64)
     .with_freelist(Freelist::Pessimistic)
     .in_slice::<K::Arena<'_>>(&mut memory)
@@ -290,9 +291,9 @@ where
 #[test]
 fn owned_handles_block_slice_truncate_until_dropped() {
   let mut memory = [MaybeUninit::<u8>::uninit(); 2048];
-  let mut arena = Options::new()
+  let mut arena = SegmentOptions::new()
     .with_capacity(512)
-    .in_slice::<unsync::Arena<'_>>(&mut memory)
+    .in_slice::<LocalSegment<'_>>(&mut memory)
     .unwrap();
 
   // 1. SubBumpOwned
@@ -372,12 +373,12 @@ fn owned_handles_block_slice_truncate_until_dropped() {
 #[cfg(target_has_atomic = "64")]
 #[test]
 fn owned_handles_of_sync_slice_arena_move_to_scoped_threads() {
-  use rarena_allocator::offset::sync;
+  use rarena_allocator::segment::Segment;
 
   let mut memory = [MaybeUninit::<u8>::uninit(); 4096];
   let start = memory.as_ptr().addr();
-  let arena = Options::new()
-    .in_slice::<sync::Arena<'_>>(&mut memory)
+  let arena = SegmentOptions::new()
+    .in_slice::<Segment<'_>>(&mut memory)
     .unwrap();
   let lead = arena.raw_ptr().addr() - start;
 
@@ -449,7 +450,7 @@ mod truncate {
 
   #[test]
   fn reserved_prefix_and_unused_slice_tail_survive_resize() {
-    for options in every_kind(Options::new().with_capacity(200).with_reserved(13)) {
+    for options in every_kind(SegmentOptions::new().with_capacity(200).with_reserved(13)) {
       for zeroed in [false, true] {
         let lender = Lender::default();
         let block = lender.lend(1024);
@@ -457,7 +458,7 @@ mod truncate {
 
         let mut arena = options
           .with_zeroed(zeroed)
-          .in_slice::<unsync::Arena<'_>>(&mut block[3..])
+          .in_slice::<LocalSegment<'_>>(&mut block[3..])
           .unwrap();
         let raw = arena.raw_ptr();
         // SAFETY: Exclusive access to reserved prefix.
@@ -490,12 +491,12 @@ mod truncate {
 
   #[test]
   fn regrowing_after_tail_reclaim_and_shrink_zeroes_reentered_bytes() {
-    for options in every_kind(Options::new().with_capacity(300).with_zeroed(true)) {
+    for options in every_kind(SegmentOptions::new().with_capacity(300).with_zeroed(true)) {
       let lender = Lender::default();
       let block = lender.lend(1024);
       fill(block);
 
-      let mut arena = options.in_slice::<unsync::Arena<'_>>(block).unwrap();
+      let mut arena = options.in_slice::<LocalSegment<'_>>(block).unwrap();
       let kept = write(&arena, b"anchor");
       let anchor_end = arena.allocated();
 
@@ -524,9 +525,9 @@ mod truncate {
   #[test]
   fn non_memmap_truncate_resizes_in_place() {
     let mut memory = [MaybeUninit::<u8>::uninit(); 1024];
-    let mut arena = Options::new()
+    let mut arena = SegmentOptions::new()
       .with_capacity(256)
-      .in_slice::<unsync::Arena<'_>>(&mut memory)
+      .in_slice::<LocalSegment<'_>>(&mut memory)
       .unwrap();
     let at = write(&arena, b"no-memmap");
     arena.truncate(512);
@@ -541,9 +542,9 @@ mod truncate {
   #[should_panic(expected = "cannot truncate arena")]
   fn non_memmap_truncate_panics_past_slice_end() {
     let mut memory = [MaybeUninit::<u8>::uninit(); 512];
-    let mut arena = Options::new()
+    let mut arena = SegmentOptions::new()
       .with_capacity(256)
-      .in_slice::<unsync::Arena<'_>>(&mut memory)
+      .in_slice::<LocalSegment<'_>>(&mut memory)
       .unwrap();
     arena.truncate(1024);
   }
@@ -553,9 +554,9 @@ mod truncate {
   #[should_panic(expected = "cannot truncate arena")]
   fn non_memmap_truncate_panics_with_sibling_clone() {
     let mut memory = [MaybeUninit::<u8>::uninit(); 1024];
-    let mut arena = Options::new()
+    let mut arena = SegmentOptions::new()
       .with_capacity(256)
-      .in_slice::<unsync::Arena<'_>>(&mut memory)
+      .in_slice::<LocalSegment<'_>>(&mut memory)
       .unwrap();
     let _clone = arena.clone();
     arena.truncate(512);

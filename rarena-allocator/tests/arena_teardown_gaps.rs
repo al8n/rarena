@@ -1,12 +1,12 @@
 #![cfg(all(
-  feature = "mem",
+  feature = "arena",
   feature = "std",
   not(target_family = "wasm"),
   target_has_atomic = "64",
   target_has_atomic = "ptr"
 ))]
 
-//! Additional coverage for closed, destroyed, dropped, reset, and purged `mem` arenas
+//! Additional coverage for closed, destroyed, dropped, reset, and purged `arena` arenas
 //! and `static_arena!`.
 
 use core::{
@@ -20,10 +20,10 @@ use std::{
 };
 
 use rarena_allocator::{
-  mem::{
-    BackingKind, Epoch, EpochOptions, Hybrid, InitError, LocalArena, MemoryOptions, Options,
-    PurgeMode, Slab, SyncArena, SyncEpochArena, SyncHybridArena, SyncOptions, SyncSlabArena,
-    SyncSlabEpochArena, SyncSlabTlsfArena, SyncTlsfArena, SyncTlsfEpochArena, TlsfOptions, losses,
+  arena::{
+    Arena, ArenaOptions, BackingKind, Epoch, EpochArena, EpochOptions, Hybrid, HybridArena,
+    InitError, LocalArena, MemoryOptions, PurgeMode, Slab, SlabArena, SlabEpochArena,
+    SlabTlsfArena, SyncOptions, TlsfArena, TlsfEpochArena, TlsfOptions, losses,
   },
   static_arena,
 };
@@ -39,9 +39,9 @@ use support::config::{Detailed, Fallback, Pages4K};
 
 const MIB: usize = 1 << 20;
 
-fn heap_opts(capacity: usize) -> Options {
+fn heap_opts(capacity: usize) -> ArenaOptions {
   support::leave_low_addresses();
-  Options::new()
+  ArenaOptions::new()
     .with_memory(
       MemoryOptions::new()
         .with_backing(BackingKind::AlignedHeap)
@@ -120,7 +120,7 @@ fn static_arena_uninitialized_concurrent_init_and_cross_thread_lifecycle() {
   assert_eq!(losses().regions(), regions_before);
 
   // Initialized state: `get`, `with`, `epoch`, and cross-thread alloc/resize/dealloc.
-  let arena_ref: &'static SyncArena<'static, Detailed<Pages4K<Hybrid>>> = SharedTest.get().unwrap();
+  let arena_ref: &'static Arena<'static, Detailed<Pages4K<Hybrid>>> = SharedTest.get().unwrap();
   assert_eq!(SharedTest.with(|a| a.bounds()), Some(arena_ref.bounds()));
 
   let mut v = Vec::new_in(SharedTest);
@@ -182,7 +182,7 @@ fn all_seven_sync_arenas_return_busy_and_destroy_cleanly() {
   macro_rules! check {
     ($($arena:ident),+ $(,)?) => {$(
       let arena = <$arena<'static>>::try_new(
-        Options::new()
+        ArenaOptions::new()
           .with_memory(
             MemoryOptions::new()
               .with_backing(BackingKind::AlignedHeap)
@@ -219,13 +219,13 @@ fn all_seven_sync_arenas_return_busy_and_destroy_cleanly() {
   }
 
   check!(
-    SyncSlabArena,
-    SyncTlsfArena,
-    SyncEpochArena,
-    SyncSlabTlsfArena,
-    SyncTlsfEpochArena,
-    SyncSlabEpochArena,
-    SyncHybridArena,
+    SlabArena,
+    TlsfArena,
+    EpochArena,
+    SlabTlsfArena,
+    TlsfEpochArena,
+    SlabEpochArena,
+    HybridArena,
   );
 }
 
@@ -244,7 +244,7 @@ fn sync_try_destroy_counts_all_engines_huge_and_fallback_and_drains_remote_frees
         .with_span_size(8192)
         .with_huge_direct_threshold(16 << 10),
     );
-  let arena = SyncArena::<Fallback<Pages4K<Hybrid>>>::try_new(opts).unwrap();
+  let arena = Arena::<Fallback<Pages4K<Hybrid>>>::try_new(opts).unwrap();
   let l_slab = layout(64);
   let l_tlsf = layout(3000);
   let l_huge = layout(16 << 10);
@@ -290,7 +290,7 @@ fn sync_try_destroy_counts_all_engines_huge_and_fallback_and_drains_remote_frees
         .with_max_shards(4)
         .with_thread_cache(false),
     );
-  let arena = Arc::new(SyncArena::<Pages4K<Hybrid>>::try_new(no_tc).unwrap());
+  let arena = Arc::new(Arena::<Pages4K<Hybrid>>::try_new(no_tc).unwrap());
   let s = SendPtr(arena.allocate(l_slab).unwrap().cast::<u8>());
   let t = SendPtr(arena.allocate(l_tlsf).unwrap().cast::<u8>());
 
@@ -402,7 +402,7 @@ fn tls_hybrid_thread_exit_with_cached_slots_loses_no_region() {
 ))]
 #[test]
 fn tls_try_destroy_reports_busy_for_fallback_block() {
-  use rarena_allocator::mem::DestroyError;
+  use rarena_allocator::arena::DestroyError;
 
   rarena_allocator::thread_local_arena! { struct TlsFallback: Fallback<Pages4K<Hybrid>>; }
 
@@ -456,7 +456,7 @@ fn reset_preserves_cumulative_metrics_and_cache_limits_and_clears_remote_state()
     );
   }
 
-  // 2. SyncArena: preserves metrics & limits, clears undrained remote frees & abandoned shard state
+  // 2. Arena: preserves metrics & limits, clears undrained remote frees & abandoned shard state
   {
     let opts = heap_opts(512 << 10)
       .with_memory(
@@ -470,7 +470,7 @@ fn reset_preserves_cumulative_metrics_and_cache_limits_and_clears_remote_state()
           .with_max_shards(4)
           .with_thread_cache(false),
       );
-    let mut arena = SyncArena::<Detailed<Pages4K<Hybrid>>>::try_new(opts).unwrap();
+    let mut arena = Arena::<Detailed<Pages4K<Hybrid>>>::try_new(opts).unwrap();
     arena.set_slab_empty_page_cache_limit(2);
     arena.set_tlsf_empty_span_cache_limit(1);
 
@@ -534,7 +534,7 @@ fn purge_report_invariants_for_heap_and_borrowed_slice_arenas() {
 
   fn check_non_mapped<A: Allocator>(
     arena: &A,
-    purge: impl Fn(&A, PurgeMode) -> rarena_allocator::mem::PurgeReport,
+    purge: impl Fn(&A, PurgeMode) -> rarena_allocator::arena::PurgeReport,
     free_bytes: impl Fn(&A) -> usize,
   ) {
     let b = arena.allocate(layout(64)).unwrap();
@@ -557,7 +557,7 @@ fn purge_report_invariants_for_heap_and_borrowed_slice_arenas() {
     assert_eq!(phys.failed_bytes(), 0);
   }
 
-  let slice_opts = Options::new()
+  let slice_opts = ArenaOptions::new()
     .with_epoch(
       EpochOptions::new()
         .with_chunk_size(4096)
@@ -583,11 +583,11 @@ fn purge_report_invariants_for_heap_and_borrowed_slice_arenas() {
   );
   drop(local_slice);
 
-  // SyncArena on borrowed slice
+  // Arena on borrowed slice
   // SAFETY: Previous arena dropped; exclusive borrow of pages.
   let slice =
     unsafe { core::slice::from_raw_parts_mut(pages.as_mut_ptr().cast(), size_of_val(&*pages)) };
-  let sync_slice = SyncArena::<Pages4K<Hybrid>>::try_from_slice(slice, slice_opts).unwrap();
+  let sync_slice = Arena::<Pages4K<Hybrid>>::try_from_slice(slice, slice_opts).unwrap();
   check_non_mapped(
     &sync_slice,
     |a, m| a.purge(m),
@@ -595,8 +595,8 @@ fn purge_report_invariants_for_heap_and_borrowed_slice_arenas() {
   );
   drop(sync_slice);
 
-  // SyncArena on AlignedHeap
-  let sync_heap = SyncArena::<Pages4K<Hybrid>>::try_new(heap_opts(256 << 10)).unwrap();
+  // Arena on AlignedHeap
+  let sync_heap = Arena::<Pages4K<Hybrid>>::try_new(heap_opts(256 << 10)).unwrap();
   check_non_mapped(
     &sync_heap,
     |a, m| a.purge(m),
@@ -615,7 +615,7 @@ fn sync_epoch_purge_with_initial_chunks_and_release_excess_chunks() {
         .with_release_excess_chunks(false),
     )
     .with_sync(SyncOptions::new().with_max_shards(2));
-  let arena = SyncArena::<Pages4K<Epoch>>::try_new(opts_keep).unwrap();
+  let arena = Arena::<Pages4K<Epoch>>::try_new(opts_keep).unwrap();
   let mut held = Vec::new();
   for _ in 0..3 {
     held.push(arena.allocate(layout(64)).unwrap());
@@ -641,7 +641,7 @@ fn sync_epoch_purge_with_initial_chunks_and_release_excess_chunks() {
         .with_release_excess_chunks(true),
     )
     .with_sync(SyncOptions::new().with_max_shards(2));
-  let arena = SyncArena::<Pages4K<Epoch>>::try_new(opts_release).unwrap();
+  let arena = Arena::<Pages4K<Epoch>>::try_new(opts_release).unwrap();
   let mut held = Vec::new();
   for _ in 0..4 {
     held.push(arena.allocate(layout(64)).unwrap());
