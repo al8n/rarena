@@ -538,9 +538,8 @@ impl Options {
   /// but at most 4 GiB less one byte, or as much as [`with_capacity`](Self::with_capacity) says.
   ///
   /// The arena has some data of its own in front of the blocks: see
-  /// [`data_offset`](Self::data_offset) and [`data_offset_unify`](Self::data_offset_unify). What all
-  /// handles share does not lie in the slice. As for [`alloc`](Self::alloc), that takes a small
-  /// `Box` or two.
+  /// [`data_offset`](Self::data_offset) and [`data_offset_unify`](Self::data_offset_unify). The rest
+  /// of what all handles share takes a small `Box` or two, as for [`alloc`](Self::alloc).
   ///
   /// The other bytes stay as they are, unless [`with_zeroed(true)`](Self::with_zeroed) is set: then
   /// the arena is filled with zeros. The slice consists of [`MaybeUninit`], because an arena can leave
@@ -551,7 +550,8 @@ impl Options {
   /// - [`Error::InsufficientSpace`] if the slice does not hold the capacity, or not even the data of
   ///   the arena itself.
   /// - [`Error::OutOfMemory`] if the system has no memory for pages that
-  ///   [`with_prefault`](Self::with_prefault) asks for.
+  ///   [`with_prefault`](Self::with_prefault) asks for, or, on Linux, does not know these pages
+  ///   yet: a part of a stack that nobody has touched.
   /// - `Error::Io(ErrorKind::Unsupported)` for a lock (`with_mlock`) and for huge pages without a
   ///   fallback, as from [`alloc`](Self::alloc).
   ///

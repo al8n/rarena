@@ -87,8 +87,8 @@ pub(crate) struct Memory<R, P: PathRefCounter, H0, H1, G> {
 }
 
 /// Readies more of a lent slice for the arena at `start`, which has `held` bytes of it and gets
-/// `size`: full of zeros if it wants that. Otherwise no byte changes, and the pages of the first
-/// `resident` bytes of the arena are brought into RAM.
+/// `size`: brings the pages of the first `resident` bytes of the arena into RAM, and fills what is
+/// new with zeros if it wants that. Otherwise no byte changes.
 ///
 /// Returns `None` if there is no memory for these pages.
 ///
@@ -107,13 +107,14 @@ unsafe fn take_lent(
   // SAFETY: Both stay in the range of the caller.
   unsafe {
     let new = start.add(held);
+    // Before the zeros: the system can say no to this, but a write to a page that it does not have
+    // ends the process.
+    touch_and_keep(new, resident.min(size).saturating_sub(held)).ok()?;
     if zeroed {
-      // This brings the pages in, too.
       new.write_bytes(0, size - held);
-      return Some(());
     }
-    touch_and_keep(new, resident.min(size).saturating_sub(held)).ok()
   }
+  Some(())
 }
 
 #[cfg(all(feature = "memmap", feature = "std", not(target_family = "wasm")))]

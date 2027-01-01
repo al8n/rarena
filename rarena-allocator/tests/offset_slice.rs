@@ -669,4 +669,83 @@ mod truncate {
       }
     }
   }
+
+  #[test]
+  #[cfg(all(target_os = "linux", feature = "memmap", feature = "std", not(miri)))]
+  fn prefault_fails_before_zeroing_unbacked_pages() {
+    let page = rustix::param::page_size();
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(page as u64).unwrap();
+    // SAFETY: The file is private to this test and mapped exclusively here.
+    let mut map = unsafe {
+      memmap2::MmapOptions::new()
+        .len(4 * page)
+        .map_mut(&file)
+        .unwrap()
+    };
+
+    // Probe whether the kernel supports `MADV_POPULATE_WRITE` on the backed page; without it,
+    // `touch_and_keep` falls back to volatile writes that would raise `SIGBUS` on unbacked pages.
+    // SAFETY: The first page is backed by `file` and exclusively mapped here.
+    if unsafe {
+      rustix::mm::madvise(
+        map.as_mut_ptr().cast(),
+        page,
+        rustix::mm::Advice::LinuxPopulateWrite,
+      )
+    }
+    .is_err()
+    {
+      return;
+    }
+
+    // SAFETY: `MaybeUninit<u8>` has the same layout as `u8`, and `map` is exclusively borrowed.
+    let slice = unsafe {
+      std::slice::from_raw_parts_mut(map.as_mut_ptr().cast::<MaybeUninit<u8>>(), map.len())
+    };
+    let four_pages = (4 * page) as u32;
+
+    for zeroed in [false, true] {
+      let err = Options::new()
+        .with_zeroed(zeroed)
+        .with_prefault(PreFault::All)
+        .in_slice::<unsync::Arena<'_>>(slice)
+        .unwrap_err();
+      assert_eq!(
+        err,
+        Error::OutOfMemory {
+          requested: four_pages,
+        },
+        "creation zeroed={zeroed}"
+      );
+    }
+
+    for zeroed in [false, true] {
+      let mut arena = Options::new()
+        .with_capacity(page as u32)
+        .with_zeroed(zeroed)
+        .with_prefault(PreFault::All)
+        .in_slice::<unsync::Arena<'_>>(slice)
+        .unwrap();
+      let at = write(&arena, b"kept");
+      let allocated = arena.allocated();
+
+      assert_eq!(
+        arena.try_truncate(4 * page),
+        Err(Error::OutOfMemory {
+          requested: four_pages,
+        }),
+        "try_truncate zeroed={zeroed}"
+      );
+      let io_err = arena.truncate(4 * page).unwrap_err();
+      assert_eq!(
+        io_err.kind(),
+        std::io::ErrorKind::OutOfMemory,
+        "truncate zeroed={zeroed}"
+      );
+      assert_eq!(arena.capacity(), page);
+      assert_eq!(arena.allocated(), allocated);
+      assert_eq!(read(&arena, at), b"kept");
+    }
+  }
 }
