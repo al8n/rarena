@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Source-parity verification for rarena-allocator's native TLS target_thread_local gate.
 
-Parses the exact `cfg(...)` predicate directly from `rarena-allocator/src/mem/tls.rs`
+Parses the exact `cfg(...)` predicate directly from `rarena-allocator/src/arena/tls.rs`
 between `// BEGIN_TLS_TARGET_CFG` and `// END_TLS_TARGET_CFG`, evaluates it across all
 targets emitted by `rustc --print target-list` using `rustc -Z unstable-options --print cfg`,
 asserts every admitted target advertises `target_thread_local`, and verifies mandatory
@@ -195,7 +195,7 @@ def run_selftest() -> int:
     assert eval_cfg(ast, flags_wg, kv_wg, {"std"}) is False
 
     # Sync TLS gate marker extraction + 32-bit x86 Linux check
-    sync_rs = pathlib.Path(__file__).resolve().parent.parent / "rarena-allocator/src/mem/sync.rs"
+    sync_rs = pathlib.Path(__file__).resolve().parent.parent / "rarena-allocator/src/arena/sync.rs"
     sync_expr = extract_tls_cfg_expr(
         sync_rs.read_text(encoding="utf-8"),
         "// BEGIN_SYNC_TLS_TARGET_CFG",
@@ -264,16 +264,16 @@ def verify_gate(
 
 
 def main(argv: Sequence[str]) -> int:
-    ap = argparse.ArgumentParser(description="Verify rarena mem::tls & mem::sync target_thread_local cfg gates")
+    ap = argparse.ArgumentParser(description="Verify rarena arena::tls & arena::sync target_thread_local cfg gates")
     ap.add_argument(
         "--tls-rs",
-        default="rarena-allocator/src/mem/tls.rs",
-        help="Path to mem/tls.rs",
+        default="rarena-allocator/src/arena/tls.rs",
+        help="Path to arena/tls.rs",
     )
     ap.add_argument(
         "--sync-rs",
         default=None,
-        help="Optional path to mem/sync.rs to verify BEGIN_SYNC_TLS_TARGET_CFG gate",
+        help="Optional path to arena/sync.rs to verify BEGIN_SYNC_TLS_TARGET_CFG gate",
     )
     ap.add_argument(
         "--rustc",
@@ -327,11 +327,11 @@ def main(argv: Sequence[str]) -> int:
             raise RuntimeError(f"rustc --print cfg failed for {target}: {proc.stderr.strip()}")
         target_cfgs[target] = parse_rustc_cfg_output(proc.stdout)
 
-    errors = verify_gate("mem::tls", ast, target_cfgs)
+    errors = verify_gate("arena::tls", ast, target_cfgs)
     if sync_ast is not None:
         errors.extend(
             verify_gate(
-                "mem::sync",
+                "arena::sync",
                 sync_ast,
                 target_cfgs,
                 require_atomic64=True,

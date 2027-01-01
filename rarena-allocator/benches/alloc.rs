@@ -1,23 +1,23 @@
 use criterion::*;
-use rarena_allocator::offset::{self, Allocator, Buffer, Freelist, Options};
+use rarena_allocator::segment::{self, AnySegment, Buffer, Freelist, SegmentOptions};
 use std::sync::{Arc, Mutex, atomic::*};
 use std::thread;
 
 // --- Helpers ---
 
-fn make_sync_arena(cap: u32, freelist: Freelist) -> offset::sync::Arena<'static> {
-  Options::new()
+fn make_sync_arena(cap: u32, freelist: Freelist) -> segment::Segment<'static> {
+  SegmentOptions::new()
     .with_capacity(cap)
     .with_freelist(freelist)
-    .alloc::<offset::sync::Arena<'static>>()
+    .alloc::<segment::Segment<'static>>()
     .unwrap()
 }
 
-fn make_unsync_arena(cap: u32, freelist: Freelist) -> offset::unsync::Arena<'static> {
-  Options::new()
+fn make_unsync_arena(cap: u32, freelist: Freelist) -> segment::LocalSegment<'static> {
+  SegmentOptions::new()
     .with_capacity(cap)
     .with_freelist(freelist)
-    .alloc::<offset::unsync::Arena<'static>>()
+    .alloc::<segment::LocalSegment<'static>>()
     .unwrap()
 }
 
