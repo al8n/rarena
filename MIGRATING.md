@@ -47,6 +47,8 @@ use rarena_allocator::{Segment, SegmentOptions, segment::AnySegment};
 
 For `no_std` with `alloc`, use `default-features = false, features = ["alloc", "segment"]`.
 
+With `serde`, formats that record struct names (such as XML and RON, not JSON) and `serde`'s own deserialization errors now use the new names (`ArenaOptions` and `SegmentStats`). With `tracing`, `emit_segment_stats` now emits to target `rarena::segment::stats` and debug events carry module paths under `rarena_allocator::segment::…`, so update any matching filters.
+
 Minimum supported Rust version is now **Rust 1.100** (edition 2024).
 
 ---
