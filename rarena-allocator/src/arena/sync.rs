@@ -490,6 +490,43 @@ mod tls_binding {
     arena_id: u64,
   }
 
+  /// Field-wise cells for the primary fast TLS hint so the hot drawer lookup reads only
+  /// `with_drawers` and `drawers` (16 B) instead of copying the full 32 B `FastTlsHint`.
+  struct FastTlsHintCells {
+    drawers: Cell<Option<NonNull<u8>>>,
+    with_drawers: Cell<u64>,
+    binding: Cell<Binding>,
+    arena_id: Cell<u64>,
+  }
+
+  impl FastTlsHintCells {
+    const fn new() -> Self {
+      Self {
+        drawers: Cell::new(None),
+        with_drawers: Cell::new(0),
+        binding: Cell::new(Binding::overflow(0)),
+        arena_id: Cell::new(0),
+      }
+    }
+
+    #[inline]
+    fn get(&self) -> FastTlsHint {
+      FastTlsHint {
+        binding: self.binding.get(),
+        with_drawers: self.with_drawers.get(),
+        arena_id: self.arena_id.get(),
+      }
+    }
+
+    #[inline]
+    fn set(&self, hint: FastTlsHint) {
+      self.drawers.set(hint.binding.drawers);
+      self.with_drawers.set(hint.with_drawers);
+      self.binding.set(hint.binding);
+      self.arena_id.set(hint.arena_id);
+    }
+  }
+
   impl FastTlsHint {
     const EMPTY: Self = Self {
       binding: Binding::overflow(0),
@@ -511,7 +548,8 @@ mod tls_binding {
         arena_id,
       };
       let _ = SYNC_FAST_HINT.try_with(|last| {
-        let prev = last.replace(hint);
+        let prev = last.get();
+        last.set(hint);
         if prev.arena_id != 0 && prev.arena_id != arena_id {
           let _ = SYNC_SECOND_HINT.try_with(|second| second.set(prev));
         }
@@ -530,7 +568,7 @@ mod tls_binding {
         return;
       }
       let _ = SYNC_FAST_HINT.try_with(|h| {
-        if h.get().arena_id == arena_id {
+        if h.arena_id.get() == arena_id {
           h.set(Self::EMPTY);
         }
       });
@@ -563,7 +601,7 @@ mod tls_binding {
   #[cfg(not(all(loom, test)))]
   std::thread_local! {
     static SYNC_TEARDOWN_TERMINATED: Cell<bool> = const { Cell::new(false) };
-    static SYNC_FAST_HINT: Cell<FastTlsHint> = const { Cell::new(FastTlsHint::EMPTY) };
+    static SYNC_FAST_HINT: FastTlsHintCells = const { FastTlsHintCells::new() };
     static SYNC_SECOND_HINT: Cell<FastTlsHint> = const { Cell::new(FastTlsHint::EMPTY) };
     /// How many more frees do not ask for a shard, because the last one that did was refused.
     static SYNC_FREES_TO_WAIT: Cell<usize> = const { Cell::new(0) };
@@ -573,7 +611,7 @@ mod tls_binding {
   #[cfg(all(loom, test))]
   loom::thread_local! {
     static SYNC_TEARDOWN_TERMINATED: Cell<bool> = Cell::new(false);
-    static SYNC_FAST_HINT: Cell<FastTlsHint> = Cell::new(FastTlsHint::EMPTY);
+    static SYNC_FAST_HINT: FastTlsHintCells = FastTlsHintCells::new();
     static SYNC_SECOND_HINT: Cell<FastTlsHint> = Cell::new(FastTlsHint::EMPTY);
     static SYNC_FREES_TO_WAIT: Cell<usize> = Cell::new(0);
     static SYNC_TLS_CACHE: TlsShardCache = TlsShardCache::new();
@@ -656,19 +694,25 @@ mod tls_binding {
   /// The drawers of the calling thread, if this is the arena that it used last, and it has some there.
   #[inline(always)]
   pub(super) fn drawers(arena_id: u64) -> Option<NonNull<u8>> {
-    let hint = SYNC_FAST_HINT.try_with(Cell::get).ok()?;
-    if hint.with_drawers != arena_id {
-      return None;
-    }
-    // SAFETY: `set` writes this ID only beside drawers, and an arena never has the ID 0.
-    Some(unsafe { hint.binding.drawers.unwrap_unchecked() })
+    SYNC_FAST_HINT
+      .try_with(|hint| {
+        if hint.with_drawers.get() != arena_id {
+          return None;
+        }
+        // SAFETY: `set` writes this ID only beside drawers, and an arena never has the ID 0.
+        Some(unsafe { hint.drawers.get().unwrap_unchecked() })
+      })
+      .ok()
+      .flatten()
   }
 
   /// The binding of the calling thread, if this is the arena that it used last.
   #[inline(always)]
   fn hint(arena_id: u64) -> Option<Binding> {
-    let hint = SYNC_FAST_HINT.try_with(Cell::get).ok()?;
-    (hint.arena_id == arena_id).then_some(hint.binding)
+    SYNC_FAST_HINT
+      .try_with(|hint| (hint.arena_id.get() == arena_id).then(|| hint.binding.get()))
+      .ok()
+      .flatten()
   }
 
   /// The binding of the calling thread in this arena, if it has one. It never looks for a shard.

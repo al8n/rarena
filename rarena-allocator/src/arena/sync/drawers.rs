@@ -820,16 +820,16 @@ impl<C: Config> SyncCell<'_, C> {
   /// It calls nothing, so it can be a part of the caller.
   #[inline(always)]
   pub(super) fn take_at_hand(&self, layout: Layout, zeroed: bool) -> Option<NonNull<[u8]>> {
-    if !Self::SHORT_WAY || layout.align() > MIN_GUARANTEED_ALIGN || layout.size() > 8192 {
+    if !Self::SHORT_WAY || layout.align() > MIN_GUARANTEED_ALIGN {
       return None;
     }
+    let word =
+      layout.size().wrapping_add(MIN_GUARANTEED_ALIGN - 1) >> MIN_GUARANTEED_ALIGN.trailing_zeros();
+    let table = &Tables::<C>::DRAWERS;
+    let row = drawer(table.get(word).copied()? as usize);
     let drawers = tls_binding::drawers(self.arena_id)?;
     // SAFETY: The binding was read just now.
     let drawers = unsafe { self.drawers_at(drawers) };
-    let word =
-      (layout.size() + (MIN_GUARANTEED_ALIGN - 1)) >> MIN_GUARANTEED_ALIGN.trailing_zeros();
-    let table = &Tables::<C>::DRAWERS;
-    let row = drawer(table.get(word).copied()? as usize);
     // SAFETY: The binding names these drawers, and nothing is called here.
     let block = unsafe {
       drawers.with_owner(
