@@ -133,13 +133,22 @@ impl<C: Config> Drawers<C> {
     table
   };
 
-  /// How many blocks each drawer takes if none takes more than `most`. It is no more than half of a page, so
-  /// no class has more than half of a granule at hand.
+  /// How many blocks each drawer takes if none takes more than `most`. Smaller classes can hold
+  /// up to `min(256, 16 KiB / size)` blocks and larger ones up to 64, never more than half of a
+  /// page so no class has more than half of a granule at hand.
   fn capacities(most: u32) -> [u32; DRAWERS] {
     let mut capacities = [0; DRAWERS];
     let table = &ClassTable::<C>::CLASS_GEOM;
-    for (capacity, geom) in capacities.iter_mut().skip(1).zip(table) {
-      *capacity = most.min(geom.slot_cap / 2);
+    for ((capacity, geom), &size) in capacities
+      .iter_mut()
+      .skip(1)
+      .zip(table)
+      .zip(C::SIZE_CLASSES)
+    {
+      let by_size = (16usize << 10)
+        .checked_div(size)
+        .map_or(0, |n| n.clamp(64, 256) as u32);
+      *capacity = most.min(by_size).min(geom.slot_cap / 2);
     }
     capacities
   }

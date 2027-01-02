@@ -3,6 +3,7 @@
 `arena`
 
 - Size per-thread shared drawers by slot size (`max(64, min(256, 16 KiB / size))`, still capped at 64 KiB per class), raising small-class burst capacity while leaving classes of 256 bytes and above unchanged. With the 36 default classes, drawer table memory (`Footprint::heap_bytes`) changes from 14.2 KiB to 29.8 KiB per shard, and maximum cached bytes per thread from 1,161 KiB to 1,265 KiB.
+- Size `LocalArena` slab drawers by slot size (`max(64, min(256, 16 KiB / size))`, still capped at half a page per class and 1/64th of the arena), matching the shared-drawer sizing for small classes.
 
 # 0.7.0 (January 2nd, 2027)
 
