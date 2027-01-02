@@ -203,13 +203,11 @@ impl<C: Config> Drawers<C> {
   /// The drawer for a new block. `None` if that takes a search.
   #[inline(always)]
   pub(super) fn for_layout(layout: Layout) -> Option<Drawer> {
-    let table = &Self::BY_SIZE;
-    if layout.size() > LARGEST || layout.align() > STEP {
+    if layout.align() > STEP {
       return None;
     }
-    table
-      .get((layout.size() + (STEP - 1)) >> STEP.trailing_zeros())
-      .copied()
+    let idx = layout.size().wrapping_add(STEP - 1) >> STEP.trailing_zeros();
+    Self::BY_SIZE.get(idx).copied()
   }
 
   /// The size of the slots in a drawer that has room for some.

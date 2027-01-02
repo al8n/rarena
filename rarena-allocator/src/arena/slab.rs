@@ -614,19 +614,27 @@ impl<C: Config> SlabEngine<C> {
     Ok(meta_ptr)
   }
 
-  /// Takes the block out of a drawer that came last. If there is none, the drawer opens, unless it has to rest.
+  /// Takes the block out of a drawer that came last. If there is none, the drawer opens unless
+  /// it has to rest or per-free scrubbing/poisoning is active.
   #[inline(always)]
   fn take_at_hand(&mut self, drawer: Drawer, zeroed: bool) -> Option<NonNull<[u8]>> {
     let Some(block) = self.drawers.take(drawer) else {
-      self.drawers.open(drawer);
+      let can_cache = !self.zero_on_free && {
+        #[cfg(rarena_asan_poison)]
+        {
+          !self.poison
+        }
+        #[cfg(not(rarena_asan_poison))]
+        {
+          true
+        }
+      };
+      if can_cache {
+        self.drawers.open(drawer);
+      }
       return None;
     };
     let size = Drawers::<C>::slot_size(drawer);
-    #[cfg(rarena_asan_poison)]
-    if self.poison {
-      // SAFETY: The slot belongs to the caller from now on.
-      unsafe { unpoison_slot(block, size) };
-    }
     if zeroed {
       // SAFETY: As above, and this is its whole length.
       unsafe { block.as_ptr().write_bytes(0, size) };
@@ -933,12 +941,10 @@ impl<C: Config> SlabEngine<C> {
     };
     let drawer = page.drawer();
     // SAFETY: `page_at` has found `off` inside of the data, and the map names the drawer for the slots there. The
-    // caller has given this one up.
-    if let Some(block) = unsafe { self.drawers.put(drawer, off) } {
-      let size = Drawers::<C>::slot_size(drawer);
-      // SAFETY: The caller has given the slot up.
-      unsafe { self.wipe(block, size) };
-      freed(size);
+    // caller has given this one up. Drawers are only opened when neither `zero_on_free` nor ASan poisoning is
+    // active, so a hit here needs no wipe.
+    if unsafe { self.drawers.put(drawer, off) }.is_some() {
+      freed(Drawers::<C>::slot_size(drawer));
       return true;
     }
     let Some(meta_ptr) = page.meta() else {
