@@ -93,19 +93,19 @@ fn drawers_take_little_of_an_arena() {
 
   type Many = Classes<Pages4K<Slab>, EveryWord>;
   for granules in (3..5000).step_by(if cfg!(miri) { 499 } else { 1 }) {
-    // With the default classes, no drawer gets shorter. Up to 165 MiB, they cost nothing.
+    // With the default classes, no drawer gets shorter. Up to 115 MiB, they cost nothing.
     let [without, with] = layouts::<Slab>(granules);
-    assert_eq!(with.drawers.unwrap().most, 64);
+    assert_eq!(with.drawers.unwrap().most, 256);
     let taken = without.num_data_granules() - with.num_data_granules();
     assert!(
-      taken == 0 || taken == 1 && granules > 165 * 16,
+      taken == 0 || taken == 1 && granules > 115 * 16,
       "{granules}"
     );
 
     // 64 classes in 4 KiB would take more than a 64th of the shortest arenas.
     let [without, with] = layouts::<Many>(granules);
     let layout = with.drawers.unwrap();
-    assert!(layout.most == 64 || granules < 200, "{granules}");
+    assert!(layout.most == 256 || granules < 200, "{granules}");
     assert!(layout.most >= 4, "{granules}");
     let taken = without.num_data_granules() - with.num_data_granules();
     assert!(taken as usize <= granules / 64 + 1, "{granules}");

@@ -145,11 +145,9 @@ impl<C: Config> Drawers<C> {
       .zip(table)
       .zip(C::SIZE_CLASSES)
     {
-      let by_size = if size == 0 {
-        0
-      } else {
-        ((16 << 10) / size).clamp(64, 256) as u32
-      };
+      let by_size = (16usize << 10)
+        .checked_div(size)
+        .map_or(0, |n| n.clamp(64, 256) as u32);
       *capacity = most.min(by_size).min(geom.slot_cap / 2);
     }
     capacities
