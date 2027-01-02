@@ -1793,6 +1793,9 @@ pub struct SyncCell<'a, C: Config> {
   huge_direct_threshold: usize,
   pagemap: NonNull<AtomicU64>,
   slab_map: Option<SlabMap>,
+  /// Copy of `slab_map` present only when drawers are enabled and `zero_on_free` is off,
+  /// letting `put_at_hand` start the slab-map lookup from `&self` without chasing `drawers`.
+  fast_put_map: Option<SlabMap>,
   budget: CachePad128<Budget>,
   epoch_dir: Option<NonNull<AtomicPtr<u8>>>,
   presence: PresenceRef,
@@ -2039,6 +2042,11 @@ impl<'a, C: Config> SyncCell<'a, C> {
       .unwrap_or(usize::MAX),
       pagemap: place.pagemap,
       slab_map: SlabMap::new(place),
+      fast_put_map: if drawers::places::<C>(&opts) != 0 && !opts.memory().zero_on_free() {
+        SlabMap::new(place)
+      } else {
+        None
+      },
       budget: CachePad128::new(Budget::new(
         (layout.num_span_granules() as usize) << C::GRANULE_SHIFT,
       )),

@@ -866,17 +866,17 @@ impl<C: Config> SyncCell<'_, C> {
     if !Self::SHORT_WAY {
       return false;
     }
+    let Some(map) = self.fast_put_map else {
+      return false;
+    };
     let Some(drawers) = tls_binding::drawers(self.arena_id) else {
+      return false;
+    };
+    let Some((row, block)) = map.lookup::<C>(addr) else {
       return false;
     };
     // SAFETY: The binding was read just now.
     let drawers = unsafe { self.drawers_at(drawers) };
-    let Some((row, block)) = drawers.map.lookup::<C>(addr) else {
-      return false;
-    };
-    if drawers.zero_on_free {
-      return false;
-    }
     // SAFETY: The binding names these drawers, and nothing is called here. Drawer 0 is always full.
     unsafe {
       drawers.with_owner(
