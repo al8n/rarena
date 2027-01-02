@@ -1285,8 +1285,47 @@ unsafe fn push_remote_chain<S, M: MetricsTracker>(
 ) {
   // SAFETY: As the caller guarantees.
   let link = unsafe { RemoteLink::of(root, last) };
-  let mut head = slot.freed.0.load(Ordering::Relaxed);
+  let head = slot.freed.0.load(Ordering::Relaxed);
+  // SAFETY: Until the exchange succeeds, the block belongs to this thread alone.
+  unsafe { link.write(RemoteLink::new(head)) };
+  if let Err(now) =
+    slot
+      .freed
+      .0
+      .compare_exchange_weak(head, first, Ordering::AcqRel, Ordering::Relaxed)
+  {
+    // SAFETY: Forwarded unchanged; the exchange above failed so the caller still owns the chain.
+    unsafe { push_remote_chain_contended(slot, link, first, now) };
+  }
+}
+
+/// Contended retry path for [`push_remote_chain`] with bounded exponential backoff.
+///
+/// # Safety
+/// As for [`push_remote_chain`]; `link` points to the tail block's `RemoteLink`.
+#[cold]
+#[inline(never)]
+unsafe fn push_remote_chain_contended<S, M: MetricsTracker>(
+  slot: &ShardSlot<S, M>,
+  link: NonNull<RemoteLink>,
+  first: usize,
+  mut head: usize,
+) {
+  #[cfg(not(all(loom, test)))]
+  let mut spins = 1u32;
   loop {
+    #[cfg(not(all(loom, test)))]
+    {
+      for _ in 0..spins {
+        core::hint::spin_loop();
+      }
+      spins = (spins << 1).min(64);
+      head = slot.freed.0.load(Ordering::Relaxed);
+    }
+    #[cfg(all(loom, test))]
+    {
+      loom::thread::yield_now();
+    }
     // SAFETY: Until the exchange succeeds, the block belongs to this thread alone.
     unsafe { link.write(RemoteLink::new(head)) };
     match slot
@@ -1295,10 +1334,8 @@ unsafe fn push_remote_chain<S, M: MetricsTracker>(
       .compare_exchange_weak(head, first, Ordering::AcqRel, Ordering::Relaxed)
     {
       Ok(_) => return,
-      // This value is fresh, and the failure has brought its cache line here.
       Err(now) => head = now,
     }
-    core::hint::spin_loop();
   }
 }
 
