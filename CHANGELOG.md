@@ -1,3 +1,9 @@
+# Unreleased
+
+`arena`
+
+- Size `LocalArena` slab drawers by slot size (`max(64, min(256, 16 KiB / size))`, still capped at half a page per class and 1/64th of the arena), matching the shared-drawer sizing for small classes.
+
 # 0.7.0 (January 2nd, 2027)
 
 The last releases are 0.6.0 of `rarena-allocator` and 0.4.0 of `rarena`. In 0.6, `sync::Arena` was
