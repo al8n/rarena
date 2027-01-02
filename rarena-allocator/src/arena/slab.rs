@@ -323,8 +323,18 @@ impl<C: Config> SlabEngine<C> {
     }
     // Whoever plans a region with this engine gives it a map and drawers.
     let layout = pool.layout().drawers.ok_or(InitError::CapacityTooSmall)?;
+    let drawers_enabled = !zero_on_free && {
+      #[cfg(rarena_asan_poison)]
+      {
+        !poison
+      }
+      #[cfg(not(rarena_asan_poison))]
+      {
+        true
+      }
+    };
     // SAFETY: The pool is fresh, and it has one slab engine.
-    let drawers = unsafe { Drawers::new(pool, layout) };
+    let drawers = unsafe { Drawers::new(pool, layout, drawers_enabled) };
     // SAFETY: The caller exclusively claims `directory` in `pool`.
     let descriptors = unsafe { DescriptorPool::new(pool, directory, 1 << 30)? };
     Ok(Self {
@@ -622,11 +632,6 @@ impl<C: Config> SlabEngine<C> {
       return None;
     };
     let size = Drawers::<C>::slot_size(drawer);
-    #[cfg(rarena_asan_poison)]
-    if self.poison {
-      // SAFETY: The slot belongs to the caller from now on.
-      unsafe { unpoison_slot(block, size) };
-    }
     if zeroed {
       // SAFETY: As above, and this is its whole length.
       unsafe { block.as_ptr().write_bytes(0, size) };
@@ -933,12 +938,10 @@ impl<C: Config> SlabEngine<C> {
     };
     let drawer = page.drawer();
     // SAFETY: `page_at` has found `off` inside of the data, and the map names the drawer for the slots there. The
-    // caller has given this one up.
-    if let Some(block) = unsafe { self.drawers.put(drawer, off) } {
-      let size = Drawers::<C>::slot_size(drawer);
-      // SAFETY: The caller has given the slot up.
-      unsafe { self.wipe(block, size) };
-      freed(size);
+    // caller has given this one up. Drawers have nonzero capacity only when neither `zero_on_free` nor ASan
+    // poisoning is active, so a hit here needs no wipe.
+    if unsafe { self.drawers.put(drawer, off) }.is_some() {
+      freed(Drawers::<C>::slot_size(drawer));
       return true;
     }
     let Some(meta_ptr) = page.meta() else {

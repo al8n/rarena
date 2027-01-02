@@ -161,11 +161,13 @@ impl<C: Config> Drawers<C> {
       .sum()
   }
 
-  /// Empty drawers, all of them closed, and a map without a page.
+  /// Empty drawers, all of them closed, and a map without a page. When `enabled` is `false`,
+  /// every drawer has zero capacity so `put` and `take` always miss without checking a runtime
+  /// flag on the hot path.
   ///
   /// # Safety
   /// `pool` is fresh, `layout` is its own, and only these drawers use what it names.
-  pub(super) unsafe fn new(pool: &GranulePool<C>, layout: DrawerLayout) -> Self {
+  pub(super) unsafe fn new(pool: &GranulePool<C>, layout: DrawerLayout, enabled: bool) -> Self {
     // SAFETY: The layout has put the map and the places in front of the data.
     let (data, map, first) = unsafe {
       (
@@ -174,7 +176,11 @@ impl<C: Config> Drawers<C> {
         pool.ptr_at(layout.places_off).cast::<*mut u8>(),
       )
     };
-    let capacities = Self::capacities(layout.most);
+    let capacities = if enabled {
+      Self::capacities(layout.most)
+    } else {
+      [0; DRAWERS]
+    };
     let mut bottoms = [first; DRAWERS + 1];
     let mut end = first;
     for (bottom, &capacity) in bottoms.iter_mut().skip(1).zip(&capacities) {
